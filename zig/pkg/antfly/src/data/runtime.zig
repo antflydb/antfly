@@ -7078,12 +7078,12 @@ pub const DataServer = struct {
         _ = owner_source.withRestoreDescriptorRecovery(.{ .ptr = self, .recover_fn = recoverRestoreDescriptor });
         _ = owner_source.withRemoteContent(self.api_server_cfg.remote_content);
         _ = owner_source.withCoordinatedTtl(.{ .ptr = self, .expire_fn = expireRelationalRows });
-        // This dispatcher publishes through Data-Raft. Native standalone
+        // This dispatcher publishes through the distributed shard owner. Native standalone
         // owners use their local producer/coverage protocol; installing the
         // dispatcher there fences local production behind an unavailable
         // replicated authority, even for an empty index.
         if (owner_source.online_source_authority == .raft)
-            _ = owner_source.withArtifactPublications(.{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied });
+            _ = owner_source.withArtifactPublications(self.artifactPublicationPort());
         owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
         _ = owner_source.withSecretStore(self.api_server_cfg.secret_store);
         if (comptime linked_storage) {
@@ -9552,6 +9552,10 @@ pub const DataServer = struct {
         if (self.data_raft_apply) |apply_sm| _ = apply_sm.write_source.withCoordinatedTtl(ttl_port);
     }
 
+    pub fn artifactPublicationPort(self: *DataServer) artifact_publication_dispatch.Port {
+        return .{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied };
+    }
+
     fn enqueueArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8) !void {
         return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, null);
     }
@@ -9568,14 +9572,48 @@ pub const DataServer = struct {
         if (runtime.durable_jobs.executesInline()) return error.ArtifactCatalogDrift;
         const io = runtime.io() orelse return error.ArtifactCatalogDrift;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        if (self.group_leadership_source) |leadership| if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
-        if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(command)) {
-            var catalog = try @import("antfly_local_sources").storage_db_artifact_catalog_proposal.decode(self.alloc, command);
+        const route = if (self.quepaxa_shards) |host| host.route(group_id) else .raft;
+        switch (route) {
+            .raft => if (self.group_leadership_source) |leadership| {
+                if (!leadership.isLocalLeader(group_id)) return error.NotLeader;
+            },
+            .unavailable => return error.NotLeader,
+            .mounted => {},
+        }
+        const local = @import("antfly_local_sources");
+        const catalog_proposal = local.storage_db_artifact_catalog_proposal.isProposal(command);
+        if (catalog_proposal) {
+            var catalog = try local.storage_db_artifact_catalog_proposal.decode(self.alloc, command);
             defer catalog.deinit();
             if (!std.mem.eql(u8, &catalog.value.namespace, &namespace)) return error.IdentityNamespaceMismatch;
         }
-        const recovery = try @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint.decode(command);
-        const class: artifact_publication_dispatch.Queue.Class = if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(command) or recovery != null or @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.controlAdmissionHint(command)) .control else .producer;
+        const recovery = try local.storage_db_artifact_publication_transport.RecoveryHint.decode(command);
+        const legacy_catalog = std.mem.startsWith(u8, command, "ACP1");
+        const class: artifact_publication_dispatch.Queue.Class = if (catalog_proposal or recovery != null or local.storage_db_artifact_publication_transport_codec.controlAdmissionHint(command) or (route == .mounted and legacy_catalog)) .control else .producer;
+        const work_token: ?@import("quepaxa_table.zig").WorkToken = switch (route) {
+            .raft => null,
+            .unavailable => unreachable,
+            .mounted => |host| work: {
+                // Only the catalog bootstrap operations may enter without a
+                // proof from the native producer's original computation.
+                if (!catalog_proposal and !legacy_catalog) {
+                    if (class != .control or recovery != null or command.len > local.storage_db_artifact_publication_transport_codec.chunk_bytes)
+                        return error.ArtifactPublicationPending;
+                    var decoded = try local.storage_db_artifact_publication_transport_codec.decodeBorrowed(self.alloc, command);
+                    defer decoded.deinit();
+                    if (decoded.command.mode != .activate) return error.ArtifactPublicationPending;
+                    if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
+                }
+                const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+                break :work host.acquireWork(group_id, cancellation.token()) catch |err| switch (err) {
+                    error.ShardWorkChanged => host.claimWork(group_id, 0, cancellation.token()) catch |claim_err| switch (claim_err) {
+                        error.ShardWorkChanged => return error.NotLeader,
+                        else => return claim_err,
+                    },
+                    else => return err,
+                };
+            },
+        };
         const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;
         errdefer self.artifact_publication_queue.release(io, proposal);
         errdefer if (receipt) |out| {
@@ -9584,12 +9622,17 @@ pub const DataServer = struct {
         };
         const job = try self.alloc.create(ArtifactPublicationJob);
         errdefer self.alloc.destroy(job);
-        job.* = .{ .server = self, .proposal = proposal, .io = io };
+        job.* = .{ .server = self, .proposal = proposal, .io = io, .work_token = work_token };
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
     }
 
     fn artifactPublicationApplied(ptr: *anyopaque, group_id: u64, out: *artifact_publication_dispatch.Receipt.Applied) void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        // QuePaxa receipts use the durable native marker observed by the
+        // replay worker. A Raft cursor from a previous owner is unrelated.
+        if (self.quepaxa_shards) |host| {
+            if (host.route(group_id) != .raft) return;
+        }
         // A receipt poll must never wait on the Raft apply owner while the
         // storage replay worker is reconciling its own state.
         if (!self.data_raft_mutex.tryLock()) return;
@@ -9614,6 +9657,8 @@ pub const DataServer = struct {
         next_chunk: usize = 0,
         graph_publication: bool = false,
         table_name: ?[]u8 = null,
+        work_token: ?@import("quepaxa_table.zig").WorkToken = null,
+        work_fence: ?antfly.metadata_api.CatalogRouteFence = null,
     };
 
     fn runArtifactPublicationJob(ptr: *anyopaque) !void {
@@ -9696,13 +9741,52 @@ pub const DataServer = struct {
         return antfly.metadata.table_manager.tableRoutingHasDag(self.alloc, table);
     }
 
+    fn captureArtifactWorkRoute(job: *ArtifactPublicationJob, cancellation: antfly.db.types.CancellationToken) !void {
+        const self = job.server;
+        const table_catalog = antfly.public_api.table_catalog;
+        var budget = self.write_source.catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| data_raft_batch_leader_wait_ns;
+        budget.cancellation = cancellation;
+        var snapshot = (try table_catalog.captureTableRouting(self.alloc, self.write_source.catalog, job.table_name.?, budget, true)) orelse return error.TopologyChanged;
+        defer snapshot.deinit(self.alloc);
+        if (snapshot.execution != .raft or snapshot.has_dag) return error.UnsupportedTableCommand;
+        const publication = @import("antfly_local_sources").storage_db_artifact_publication;
+        const namespace = publication.namespaceFromBytes(job.proposal.namespace);
+        const range = for (snapshot.ranges) |range| {
+            if (range.group_id == job.proposal.group_id and identityNamespaceFromRange(range.*).eql(namespace)) break range;
+        } else return error.TopologyChanged;
+        var fence = snapshot.fenceForRoute(snapshot.routeForRange(range));
+        table_catalog.narrowRouteFenceBudget(&fence, budget);
+        job.work_fence = fence;
+    }
+
+    fn submitArtifactPublicationBatch(job: *ArtifactPublicationJob, request: antfly.db.types.BatchRequest, route: DataRaftBatchRoute) !void {
+        const self = job.server;
+        const group = job.proposal.group_id;
+        const table = job.table_name.?;
+        const token = job.work_token orelse return self.proposeRaftBatchGroup(self.alloc, group, table, request, route);
+        const host = self.quepaxa_shards orelse return error.TopologyChanged;
+        const mounted = switch (host.route(group)) {
+            .mounted => |value| value,
+            else => return error.TopologyChanged,
+        };
+        const fence = job.work_fence orelse return error.TopologyChanged;
+        var position: antfly.db.types.OrderedApplyReceipt = .{ .term = 0, .index = 0 };
+        defer if (route.local_proposal) |receipt| {
+            if (position.index != 0) receipt.* = .{ .index = position.index, .term = position.term };
+        };
+        try mounted.batchOwnedObserved(self.alloc, fence, table, request, route.visibility_cancellation, token, if (route.local_proposal != null) &position else null);
+    }
+
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
-        if (self.group_leadership_source) |leadership|
-            if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
+        if (job.work_token == null) {
+            if (self.group_leadership_source) |leadership|
+                if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
+        }
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
@@ -9710,9 +9794,7 @@ pub const DataServer = struct {
         const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
-        // Until the native publication apply path is installed, do not
-        // substitute a Raft-shaped receipt for a standalone owner's clock.
-        if (self.data_raft == null) return error.ArtifactCatalogDrift;
+        if (job.work_token != null) try captureArtifactWorkRoute(job, cancellation.token()) else if (self.data_raft == null) return error.ArtifactCatalogDrift;
         // A privacy producer can request catalog admission, but only this
         // routed Raft owner may publish the catalog and activate its epoch.
         // Both commands retain ordinary ordered apply validation and receipts.
@@ -9723,26 +9805,26 @@ pub const DataServer = struct {
             const catalog = parsed.value;
             try catalog.validate();
             if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
             var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
             activation.publication_digest = activation.digest();
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
             return;
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
             if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
         if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(job.proposal.command)) {
             var catalog = try @import("antfly_local_sources").storage_db_artifact_catalog_proposal.decode(self.alloc, job.proposal.command);
             defer catalog.deinit();
             if (!std.mem.eql(u8, &catalog.value.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog.value, .sync_level = .write }, control_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_catalog = catalog.value, .sync_level = .write }, control_route);
             var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.value.namespace, .authority_epoch = catalog.value.binding.epoch, .catalog_digest = catalog.value.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
             activation.publication_digest = activation.digest();
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
             return;
         }
         const local_route = artifactPublicationRoute(&cancellation, true);
@@ -9768,7 +9850,7 @@ pub const DataServer = struct {
                 defer if (job.observed.index != 0) {
                     job.observed.state = .ordered;
                 };
-                try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = command, .sync_level = .write }, route);
+                try submitArtifactPublicationBatch(job, .{ .artifact_publication = command, .sync_level = .write }, route);
                 return;
             }
             var hashes: [codec.max_chunks]transport.Digest = undefined;
@@ -9777,7 +9859,7 @@ pub const DataServer = struct {
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
             const begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
             job.upload_root = begin.proposedManifest().root();
             job.publication_digest = command.publication_digest;
         }
@@ -9813,7 +9895,7 @@ pub const DataServer = struct {
                 // another proposal from this job.
                 job.observed.state = .upload;
             };
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .chunk, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, route);
+            try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = .{ .action = .chunk, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, route);
             job.next_chunk += 1;
             slice_chunks += 1;
         }
@@ -9822,7 +9904,7 @@ pub const DataServer = struct {
         if (job.graph_publication) return;
         var finalize_route = local_route;
         finalize_route.local_proposal = &job.observed;
-        try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
+        try submitArtifactPublicationBatch(job, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
     }
 
     fn coordinateStagedDagPublication(

@@ -114,7 +114,7 @@ pub const TableHost = struct {
         ptr: *anyopaque,
         acquire: *const fn (*anyopaque, types.CancellationToken) anyerror!WorkToken,
         claim: *const fn (*anyopaque, u64, types.CancellationToken) anyerror!WorkToken,
-        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken) anyerror!void,
+        batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, WorkToken, ?*types.OrderedApplyReceipt) anyerror!void,
     };
 
     pub const Registration = struct {
@@ -259,9 +259,17 @@ pub const TableHost = struct {
     }
 
     pub fn batchOwned(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
+        return self.batchOwnedObserved(a, fence, table, req, cancellation, token, null);
+    }
+
+    /// Return the command's chosen position even when local apply fails.
+    /// If the decision reply is lost, return the only position where this
+    /// command could have won so observers can wait for that slot to settle.
+    pub fn batchOwnedObserved(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt) !void {
+        if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token);
+        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt);
     }
 
     pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
@@ -349,9 +357,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.claimWork(expected_generation, cancellation);
         }
 
-        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
+        fn batchMountedWork(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, receipt: ?*types.OrderedApplyReceipt) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try self.batchOwned(a, fence, table, req, cancellation, token);
+            if (req.sync_level == .propose) return error.ApplicationResultsUnavailable;
+            try self.batchRouted(a, fence, table, req, cancellation, token, receipt);
         }
 
         pub fn batcher(self: *@This()) writes.RaftBatcher {
@@ -539,15 +548,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.batchRouted(a, fence, table, incoming, cancellation, null);
+            return self.batchRouted(a, fence, table, incoming, cancellation, null, null);
         }
 
         pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
             if (incoming.sync_level == .propose) return error.ApplicationResultsUnavailable;
-            return self.batchRouted(a, fence, table, incoming, cancellation, token);
+            return self.batchRouted(a, fence, table, incoming, cancellation, token, null);
         }
 
-        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken) !void {
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken, proposal_receipt: ?*types.OrderedApplyReceipt) !void {
             // Public ingress attaches this local callback even to an ordinary
             // insert. This profile admits no prepared seed packets to report.
             var req = incoming;
@@ -579,7 +588,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -716,7 +725,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         a.free(encoded);
                         return err;
                     };
-                    break :blk quorum.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, may_have_effects) catch |err| {
+                    var dispatched = false;
+                    const dispatch_flag = if (work.proposal_receipt != null) &dispatched else may_have_effects;
+                    break :blk quorum.runTracked(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }, dispatch_flag) catch |err| {
                         a.free(encoded);
                         switch (err) {
                             error.PrefixChanged => {
@@ -725,11 +736,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 continue;
                             },
                             error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
-                            else => return error.RaftBatchWriteOutcomeUnknown,
+                            else => {
+                                if (dispatched) {
+                                    work.proposal_receipt.?.* = .{ .term = work.work_token.?.configuration, .index = prefix +| 1 };
+                                }
+                                return error.RaftBatchWriteOutcomeUnknown;
+                            },
                         }
                     };
                 };
                 defer a.free(encoded);
+                if (work.proposal_receipt) |receipt| receipt.* = .{ .term = work.work_token.?.configuration, .index = index };
                 if (req.sync_level == .propose) return;
                 while (true) {
                     self.peer.applyThrough(index, self.sink, self.max_entries) catch |err| switch (err) {
@@ -903,6 +920,7 @@ const QueuedRows = struct {
     deadline: u64,
     quorum: ConsensusWait,
     work_token: ?WorkToken = null,
+    proposal_receipt: ?*types.OrderedApplyReceipt = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;

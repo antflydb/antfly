@@ -772,7 +772,9 @@ const QuePaxaWorkHandoff = struct {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");
     const replicas = @import("data/quepaxa_replica.zig");
-    const Replica = replicas.Replica(3);
+    const Host = @import("data/quepaxa_shards.zig").Host;
+    const Replica = Host.Replica;
+    const backend = @import("antfly_local_sources").storage_background_runtime;
     const transport = app.raft.transport;
     const CatalogSource = app.public_api.table_catalog.CatalogSource;
     const Bound = @import("api/linked_owner_test_fixture.zig").Bound;
@@ -822,6 +824,11 @@ const QuePaxaWorkHandoff = struct {
             return self.snapshot;
         }
 
+        fn adminWithBudget(ptr: *anyopaque, budget: app.public_api.table_catalog.RoutingBudget) !app.metadata_api.AdminSnapshot {
+            try budget.checkpoint();
+            return admin(ptr);
+        }
+
         fn free(_: *anyopaque, _: *app.metadata_api.AdminSnapshot) void {}
 
         fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
@@ -831,6 +838,7 @@ const QuePaxaWorkHandoff = struct {
         fn source(self: *@This()) CatalogSource {
             return .{ .ptr = self, .vtable = &.{
                 .admin_snapshot = admin,
+                .admin_snapshot_with_budget = adminWithBudget,
                 .free_admin_snapshot = free,
                 .routing_snapshot = Routing.routingSnapshot,
                 .linearizable_routing_snapshot = Routing.routingSnapshot,
@@ -847,7 +855,8 @@ const QuePaxaWorkHandoff = struct {
         apply: runtime.RaftTableApplyStateMachine,
         bound: Bound,
         projection: ApplyStore,
-        table_host: mounted.TableHost,
+        host: *Host,
+        table_host: *mounted.TableHost,
         port: Network.Port,
         replica: *Replica,
 
@@ -869,8 +878,13 @@ const QuePaxaWorkHandoff = struct {
             errdefer self.projection.deinit();
             self.apply.kernel_owner_source = self.bound.owner;
             self.apply.topology_apply_store = &self.projection;
-            self.table_host = .{ .alloc = a, .io = io, .node = member.node_id, .metadata_group = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation };
-            errdefer self.table_host.deinit();
+            self.host = try Host.init(a, io, @splat(71));
+            errdefer self.host.deinit();
+            self.table_host = try self.host.bind(member.node_id, .{
+                .metadata_group_id = binding.metadata_group,
+                .metadata_incarnation = binding.metadata_incarnation,
+            });
+            try self.host.remember(group);
             self.port = .{ .network = network, .node = member.node_id };
             const options: Replica.Options = .{
                 .root = self.layout.root_dir,
@@ -894,13 +908,13 @@ const QuePaxaWorkHandoff = struct {
                 .apply = &self.apply,
                 .projection = &self.projection,
             };
-            self.replica = try Replica.open(&self.table_host, &network.router, options);
+            self.replica = try Replica.open(self.table_host, &network.router, options);
+            self.host.publish(group, self.replica);
             _ = self.bound.owner.withReadSafetyBarrier(self.table_host.readSafetyBarrier());
         }
 
         fn deinit(self: *@This()) void {
-            self.replica.deinit();
-            self.table_host.deinit();
+            self.host.deinit();
             self.projection.deinit();
             self.apply.deinit();
             self.bound.deinitOwner();
@@ -923,6 +937,63 @@ const QuePaxaWorkHandoff = struct {
                 defer row.deinit(a);
                 return std.testing.expectEqualStrings(expected, row.json);
             }
+        }
+    };
+
+    const Dispatcher = struct {
+        runtime_value: backend.BackendRuntime,
+        original_lane: backend.DurableJobLane,
+        server: runtime.DataServer,
+        pending: ?backend.Job = null,
+
+        fn init(self: *Dispatcher, io: std.Io, voter: *Voter, catalog: CatalogSource) !void {
+            self.* = undefined;
+            self.pending = null;
+            self.runtime_value = try backend.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
+            self.original_lane = self.runtime_value.durable_jobs;
+            self.runtime_value.durable_jobs = .{ .ptr = self, .vtable = &.{ .submit = enqueue, .drain_owner = drain, .close_owner = drain, .poll = poll } };
+            self.server = .{
+                .alloc = a,
+                .backend_runtime = &self.runtime_value,
+                .quepaxa_shards = voter.host,
+                .provisioned_storage = app.public_api.ProvisionedGroupStorage.init(a),
+                .read_source = app.public_api.ProvisionedTableReadSource.init(voter.root, catalog, voter.table_host.readSafetyBarrier()),
+                .write_source = app.public_api.ProvisionedTableWriteSource.init(voter.root, catalog),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .nothing,
+                .listener_cfg = undefined,
+            };
+        }
+
+        fn deinit(self: *Dispatcher) void {
+            self.server.quepaxa_shards = null;
+            self.server.deinit();
+            self.runtime_value.durable_jobs = self.original_lane;
+            self.runtime_value.deinit();
+        }
+
+        fn enqueue(ptr: *anyopaque, job: backend.Job) !void {
+            const self: *Dispatcher = @ptrCast(@alignCast(ptr));
+            if (self.pending != null) return error.ConcurrencyUnavailable;
+            self.pending = job;
+        }
+
+        fn drain(ptr: *anyopaque, _: u64) void {
+            const self: *Dispatcher = @ptrCast(@alignCast(ptr));
+            if (self.pending) |job| job.deinit(job.ptr);
+            self.pending = null;
+        }
+
+        fn poll(_: *anyopaque, _: usize) !usize {
+            return 0;
+        }
+
+        fn run(self: *Dispatcher) !void {
+            const job = self.pending orelse return error.MissingPublicationJob;
+            self.pending = null;
+            defer job.deinit(job.ptr);
+            try job.run(job.ptr);
         }
     };
 
@@ -957,26 +1028,14 @@ const QuePaxaWorkHandoff = struct {
             try voter.init(io, dir, root, &network, catalog, index);
             opened += 1;
         }
-        const original = &voters[0].table_host;
-        const successor = &voters[1].table_host;
-        var write: [1]app.db.types.BatchWrite = undefined;
-        const suspended = try original.claimWork(group, 0, .none);
-        try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
-
-        network.isolated.store(members[0].node_id, .release);
-        const replacement = try successor.claimWork(group, suspended.generation, .none);
-        try std.testing.expectEqual(members[1].node_id, replacement.node);
-        try std.testing.expect(replacement.generation > suspended.generation);
-        var forged = replacement;
-        forged.decision ^= 1;
-        try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
-        try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
-        try voters[2].expectRow(io, "{\"count\":2}");
-
-        network.isolated.store(0, .release);
-        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
-        try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
-
+        const original = voters[0].table_host;
+        const successor = voters[1].table_host;
+        var original_dispatch: Dispatcher = undefined;
+        try original_dispatch.init(io, &voters[0], catalog);
+        defer original_dispatch.deinit();
+        var successor_dispatch: Dispatcher = undefined;
+        try successor_dispatch.init(io, &voters[1], catalog);
+        defer successor_dispatch.deinit();
         const local = @import("antfly_local_sources");
         const catalog_value: local.storage_db_artifact_inventory.Catalogs = .{};
         const identity = fence.route.identity_namespace;
@@ -993,15 +1052,43 @@ const QuePaxaWorkHandoff = struct {
             },
             .sync_level = .write,
         };
+        const proposal = try local.storage_db_artifact_catalog_proposal.encode(a, admit.artifact_catalog.?);
+        defer a.free(proposal);
+        // Admission makes the first assignment and holds it in the queued job.
+        try original_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
+        var write: [1]app.db.types.BatchWrite = undefined;
+        const suspended = try original.acquireWork(group, .none);
+        try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
+
+        network.isolated.store(members[0].node_id, .release);
+        const replacement = try successor.claimWork(group, suspended.generation, .none);
+        try std.testing.expectEqual(members[1].node_id, replacement.node);
+        try std.testing.expect(replacement.generation > suspended.generation);
+        var forged = replacement;
+        forged.decision ^= 1;
+        try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
+        try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
+        try voters[2].expectRow(io, "{\"count\":2}");
+
+        network.isolated.store(0, .release);
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
+        try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
+
         const before_artifact = try voters[1].replica.appliedIndex();
         try std.testing.expectError(error.UnsupportedTableCommand, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, admit, .none));
-        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, admit, .none, suspended));
+        var receipt: app.db.types.OrderedApplyReceipt = .{ .term = 99, .index = 99 };
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwnedObserved(a, fence, binding.table, admit, .none, suspended, &receipt));
+        try std.testing.expectEqual(@as(u64, 0), receipt.index);
         var crossed = admit;
         crossed.artifact_catalog.?.namespace[0] ^= 1;
         try std.testing.expectError(error.IdentityNamespaceMismatch, successor.batchOwned(a, fence, binding.table, crossed, .none, replacement));
+        try std.testing.expectError(error.ShardWorkChanged, original_dispatch.run());
+        try std.testing.expectEqual(before_artifact, try voters[0].replica.appliedIndex());
         try std.testing.expectEqual(before_artifact, try voters[1].replica.appliedIndex());
 
-        try successor.batchOwned(a, fence, binding.table, admit, .none, replacement);
+        try successor_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
+        try successor_dispatch.run();
+        try std.testing.expectEqual(before_artifact + 2, try voters[1].replica.appliedIndex());
         var activate: local.storage_db_artifact_publication.Command = .{
             .mode = .activate,
             .namespace = namespace,
@@ -1014,18 +1101,30 @@ const QuePaxaWorkHandoff = struct {
             .publication_digest = @splat(0),
         };
         activate.publication_digest = activate.digest();
-        try successor.batchOwned(a, fence, binding.table, .{ .artifact_publication = activate, .sync_level = .write }, .none, replacement);
+        const codec = local.storage_db_artifact_publication_transport_codec;
+        const activated = try codec.encodeAlloc(a, activate);
+        defer a.free(activated);
+        const publication_port = successor_dispatch.server.artifactPublicationPort();
+        var tracked: @import("storage/artifact_publication_dispatch.zig").Receipt = .{};
+        defer tracked.release();
+        try publication_port.enqueue_tracked_fn.?(publication_port.ptr, group, namespace, activated, &tracked);
+        try successor_dispatch.run();
+        const observed = tracked.observe() orelse return error.MissingPublicationReceipt;
+        try std.testing.expectEqual(.ordered, observed.state);
+        try std.testing.expectEqual(before_artifact + 3, observed.index);
+        try std.testing.expectEqual(replacement.configuration, observed.term);
 
         // The producer proof scan is empty for this catalog. Stage its
         // validation page using the same codec as a large worker result.
         const upload = local.storage_db_artifact_publication_transport;
-        const codec = local.storage_db_artifact_publication_transport_codec;
         var validation = activate;
         validation.mode = .validate_inputs;
         validation.validation = .{ .mutation_epoch = 0, .expected_cursor = "", .next_cursor = "", .at_end = true, .repair_documents = &.{} };
         validation.publication_digest = validation.digest();
         const payload = try codec.encodeAlloc(a, validation);
         defer a.free(payload);
+        try std.testing.expectError(error.ArtifactPublicationPending, publication_port.enqueue(group, namespace, payload));
+        try std.testing.expect(successor_dispatch.pending == null);
         const begin: upload.Request = .{
             .action = .begin,
             .namespace = namespace,
@@ -1056,7 +1155,7 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
         const applied = try voters[1].replica.appliedIndex();
-        try std.testing.expectEqual(before_artifact + 5, applied);
+        try std.testing.expectEqual(before_artifact + 6, applied);
         for (&voters) |*voter| {
             try voter.expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(applied, try voter.replica.appliedIndex());
