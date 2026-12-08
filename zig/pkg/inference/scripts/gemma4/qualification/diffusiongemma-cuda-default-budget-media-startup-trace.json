@@ -1,0 +1,142 @@
+{
+  "package_and_projectors": {
+    "antfly": "2179d63dd9dc0f9876bd13a9272d1cdd3c7d8cd2aa16bc4e305bcb0774b831a9",
+    "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+    "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "runs": [
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "forward",
+      "fresh_s": 9.998283097,
+      "first_commit_s": 9.198753084,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "peak_rss_bytes": 2065997824,
+      "sampled_gpu_peak_bytes": 53096660992,
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "media_projection_s": 1.103539445,
+      "loaded_text_s": 1.254585916,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": null,
+      "resident_pages_before_launch": {
+        "text-bf16.gguf": [
+          12339072,
+          12339072
+        ],
+        "goal-diffusion-mmproj-bf16-verified.gguf": [
+          291706,
+          291706
+        ]
+      },
+      "storage_read_bytes": 1015017472,
+      "process_read_bytes": 50683942460,
+      "weight_load_phases_ns": {
+        "manifest": 44041865,
+        "tokenizer": 231407217,
+        "gguf": 17307652,
+        "cuda_init": 326609298,
+        "admission": 9050189,
+        "weights": 6208998561,
+        "weight_release": 569541471
+      },
+      "expert_bank_load_ns": 5131956829,
+      "expert_bank_count": 60,
+      "slowest_expert_banks_ns": {
+        "blk.29.ffn_gate_up_exps.weight": 834481565,
+        "blk.19.ffn_gate_up_exps.weight": 110974537,
+        "blk.18.ffn_gate_up_exps.weight": 109265083,
+        "blk.2.ffn_gate_up_exps.weight": 106997392,
+        "blk.0.ffn_gate_up_exps.weight": 103402530
+      }
+    },
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "invoice",
+      "fresh_s": 9.336758785,
+      "first_commit_s": 8.535176072,
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "peak_rss_bytes": 2073923584,
+      "sampled_gpu_peak_bytes": 53241888768,
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "media_projection_s": 1.477728585,
+      "loaded_text_s": 0.926657025,
+      "matching_output_ids": 15,
+      "exact_first_pass_words": null,
+      "resident_pages_before_launch": {
+        "text-bf16.gguf": [
+          12339072,
+          12339072
+        ],
+        "goal-diffusion-mmproj-bf16-verified.gguf": [
+          291706,
+          291706
+        ]
+      },
+      "storage_read_bytes": 1149460480,
+      "process_read_bytes": 50683970283,
+      "weight_load_phases_ns": {
+        "manifest": 43959801,
+        "tokenizer": 196189036,
+        "gguf": 17073337,
+        "cuda_init": 375586658,
+        "admission": 11531303,
+        "weights": 5483152344,
+        "weight_release": 554883603
+      },
+      "expert_bank_load_ns": 4543497886,
+      "expert_bank_count": 60,
+      "slowest_expert_banks_ns": {
+        "blk.29.ffn_gate_up_exps.weight": 851213301,
+        "blk.19.ffn_gate_up_exps.weight": 99498701,
+        "blk.18.ffn_gate_up_exps.weight": 97201961,
+        "blk.2.ffn_gate_up_exps.weight": 92524885,
+        "blk.0.ffn_gate_up_exps.weight": 88886055
+      }
+    }
+  ],
+  "uninstrumented_invoice_pair": [
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "invoice",
+      "fresh_s": 18.493714133,
+      "first_commit_s": 17.696203557,
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "peak_rss_bytes": 2073456640,
+      "sampled_gpu_peak_bytes": 53241888768,
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "media_projection_s": 1.46914823,
+      "loaded_text_s": 0.944795286,
+      "matching_output_ids": 15,
+      "exact_first_pass_words": null
+    },
+    {
+      "arm": "fork",
+      "engine": "fork",
+      "rep": 0,
+      "case": "invoice",
+      "fresh_s": 9.066922142,
+      "first_commit_s": 8.131432704,
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+      "peak_rss_bytes": 4873740288,
+      "sampled_gpu_peak_bytes": 54016196608,
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "media_plus_generation_s": 1.728827
+    }
+  ],
+  "scope": "One uninstrumented raw invoice pair on Glowworm, followed by one traced native launch each for invoice and forward MP4. The trace launches measured initial file residency and process I/O. Every native output ID matched its frozen reference."
+}
