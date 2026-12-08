@@ -29156,6 +29156,8 @@ fn applyParsedRuntimeGeneratedUnitText(
                 unit.reader_revision = parsed.reader_revision;
                 parsed.reader_model = null;
                 parsed.reader_revision = null;
+                unit.reader_provenance_json = parsed.reader_provenance_json;
+                parsed.reader_provenance_json = null;
             }
             if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
             unit.text_regions = mapped_regions;
@@ -29186,6 +29188,8 @@ fn clearRuntimeReaderAttribution(alloc: Allocator, unit: *document_extraction_mo
     if (unit.reader_revision) |value| alloc.free(value);
     unit.reader_model = null;
     unit.reader_revision = null;
+    if (unit.reader_provenance_json) |value| alloc.free(value);
+    unit.reader_provenance_json = null;
 }
 
 fn isDocumentWideOcrFailure(err: anyerror) bool {
@@ -29281,6 +29285,7 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
             if (std.mem.eql(u8, unit.unit_type, "image")) {
                 alloc.free(unit.text);
                 unit.text = try alloc.dupe(u8, "");
+                clearRuntimeReaderAttribution(alloc, unit);
                 if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
                 unit.text_regions = &.{};
                 if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -29320,6 +29325,7 @@ const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
     reader_model: ?[]u8 = null,
     reader_revision: ?[]u8 = null,
+    reader_provenance_json: ?[]u8 = null,
     confidence: ?f64 = null,
     bbox: ?[4]f64 = null,
     warning: ?[]u8 = null,
@@ -29344,6 +29350,8 @@ const RuntimeParsedGeneratedUnitText = struct {
         if (self.reader_revision) |value| alloc.free(value);
         self.reader_model = null;
         self.reader_revision = null;
+        if (self.reader_provenance_json) |value| alloc.free(value);
+        self.reader_provenance_json = null;
     }
 };
 
@@ -29458,11 +29466,99 @@ fn parseStructuredReaderUnitTextOutputAlloc(
     return out;
 }
 
+const RuntimeReaderAttribution = struct {
+    model: []const u8,
+    revision: []const u8,
+    revision_source: []const u8,
+
+    fn valid(self: RuntimeReaderAttribution) bool {
+        if (!std.mem.eql(u8, self.revision_source, "configured") or
+            self.model.len == 0 or self.model.len > 512 or
+            (self.revision.len != 40 and self.revision.len != 64)) return false;
+        for (self.revision) |byte| if (!std.ascii.isHex(byte)) return false;
+        for (self.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return false;
+        return true;
+    }
+};
+
+const RuntimeReaderRegion = struct {
+    text: []const u8,
+    text_start: ?usize = null,
+    text_end: ?usize = null,
+    validated: bool = false,
+    reader_attribution: ?RuntimeReaderAttribution = null,
+    reader_evidence: []const RuntimeReaderEvidence = &.{},
+    children: []const std.json.Value = &.{},
+};
+
+const RuntimeReaderSpan = struct {
+    start: usize,
+    end: usize,
+    reader: ?RuntimeReaderAttribution,
+    evidence: []const RuntimeReaderEvidence,
+};
+
+const RuntimeReaderEvidence = struct {
+    kind: enum { native_text, independent_reader },
+    reader_alias: ?[]const u8 = null,
+    reader_attribution: ?RuntimeReaderAttribution = null,
+
+    fn validates(entries: []const RuntimeReaderEvidence) bool {
+        if (entries.len > 16) return false;
+        for (entries) |entry| {
+            if (entry.kind == .native_text and (entry.reader_alias != null or entry.reader_attribution != null)) return false;
+            if (entry.reader_alias) |alias| {
+                if (alias.len == 0 or alias.len > 512) return false;
+                for (alias) |byte| if (byte <= ' ' or byte == 0x7f) return false;
+            } else if (entry.kind == .independent_reader) return false;
+            if (entry.reader_attribution) |ref| if (!ref.valid()) return false;
+        }
+        return true;
+    }
+};
+
+/// Collect ordered overrides. A verified replacement with unknown identity
+/// masks the default reader for its range.
+fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.ArrayList(RuntimeReaderSpan), text: []const u8, regions: []const RuntimeReaderRegion, bounds: [2]usize, depth: usize) !bool {
+    if (depth > 16 or regions.len > 1024) return false;
+    var previous = bounds[0];
+    for (regions) |region| {
+        const contributes = region.validated or region.reader_attribution != null or region.reader_evidence.len != 0;
+        if (!contributes and region.children.len == 0) continue;
+        const start = region.text_start orelse return false;
+        const end = region.text_end orelse return false;
+        if (start < previous or end <= start or end > bounds[1] or
+            !std.mem.eql(u8, region.text, text[start..end]) or !std.unicode.utf8ValidateSlice(region.text)) return false;
+        previous = end;
+        if (region.reader_attribution) |reader| if (!reader.valid()) return false;
+        if (contributes) {
+            if (spans.items.len >= 1024) return false;
+            if (!RuntimeReaderEvidence.validates(region.reader_evidence)) return false;
+            try spans.append(alloc, .{ .start = start, .end = end, .reader = region.reader_attribution, .evidence = region.reader_evidence });
+        }
+        if (region.children.len > 0) {
+            if (depth >= 16 or region.children.len > 1024) return false;
+            const child_regions = try scratch.alloc(RuntimeReaderRegion, region.children.len);
+            for (region.children, child_regions) |value, *child| {
+                child.* = std.json.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return false;
+                };
+            }
+            if (!try collectRuntimeReaderSpans(alloc, scratch, spans, text, child_regions, .{ start, end }, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
 fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out: *RuntimeParsedGeneratedUnitText) !void {
     const Metadata = struct {
         text: ?[]const u8 = null,
         status: ?[]const u8 = null,
-        reader_attribution: ?struct { model: []const u8, revision: []const u8, revision_source: []const u8 } = null,
+        reader_attribution: ?RuntimeReaderAttribution = null,
+        base_reader_attribution: ?RuntimeReaderAttribution = null,
+        reader_evidence: []const RuntimeReaderEvidence = &.{},
+        regions: []const RuntimeReaderRegion = &.{},
     };
     const decoded = std.json.parseFromSlice(Metadata, alloc, document_json, .{ .ignore_unknown_fields = true }) catch |err| {
         if (err == error.OutOfMemory) return err;
@@ -29470,16 +29566,28 @@ fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out
     };
     defer decoded.deinit();
     const metadata = decoded.value;
-    const attribution = metadata.reader_attribution orelse return;
     const text = metadata.text orelse return;
-    if (!std.mem.eql(u8, metadata.status orelse "", "complete") or !std.mem.eql(u8, text, out.text) or
-        !std.mem.eql(u8, attribution.revision_source, "configured") or
-        attribution.model.len == 0 or attribution.model.len > 512 or
-        (attribution.revision.len != 40 and attribution.revision.len != 64)) return;
-    for (attribution.revision) |byte| if (!std.ascii.isHex(byte)) return;
-    for (attribution.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return;
-    out.reader_model = try alloc.dupe(u8, attribution.model);
-    out.reader_revision = try alloc.dupe(u8, attribution.revision);
+    if (!std.mem.eql(u8, metadata.status orelse "", "complete") or !std.mem.eql(u8, text, out.text)) return;
+    if (!RuntimeReaderEvidence.validates(metadata.reader_evidence)) return;
+    const base = metadata.reader_attribution orelse metadata.base_reader_attribution;
+    if (base) |ref| if (!ref.valid()) return;
+    var spans: std.ArrayList(RuntimeReaderSpan) = .empty;
+    defer spans.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    if (!try collectRuntimeReaderSpans(alloc, scratch.allocator(), &spans, text, metadata.regions, .{ 0, text.len }, 0)) return;
+    if (spans.items.len == 0) if (metadata.reader_attribution) |attribution| {
+        out.reader_model = try alloc.dupe(u8, attribution.model);
+        out.reader_revision = try alloc.dupe(u8, attribution.revision);
+    };
+    if (spans.items.len == 0 and metadata.reader_evidence.len == 0) return;
+    out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, .{
+        .version = @as(u8, 1),
+        .text_bytes = text.len,
+        .base_reader = base,
+        .base_evidence = metadata.reader_evidence,
+        .overrides = spans.items,
+    }, .{});
 }
 
 fn parseRuntimeReaderRegionsAlloc(
@@ -29813,6 +29921,8 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (reader_model) |value| alloc.free(value);
     const reader_revision = try cloneOptionalBytes(alloc, unit.reader_revision);
     errdefer if (reader_revision) |value| alloc.free(value);
+    const reader_provenance_json = try cloneOptionalBytes(alloc, unit.reader_provenance_json);
+    errdefer if (reader_provenance_json) |value| alloc.free(value);
     var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
     errdefer if (ocr_failure_stage) |value| alloc.free(value);
     const page_review = if (unit.page_review) |review| try review.clone(alloc) else null;
@@ -29852,6 +29962,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
         .ocr_failure_stage = ocr_failure_stage,
         .reader_model = reader_model,
         .reader_revision = reader_revision,
+        .reader_provenance_json = reader_provenance_json,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = ocr_trigger_reasons,
         .ocr_embedded_quality = ocr_embedded_quality,
@@ -46822,6 +46933,52 @@ test "structured Reader stores attribution only for its matching complete text" 
             try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
         } else try std.testing.expect(unit.reader_revision == null);
     }
+}
+
+test "structured Reader persists mixed attribution with authenticated text spans" {
+    const a = std.testing.allocator;
+    const revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+    const text = "Invoice total USD 42.50";
+    const fast = RuntimeReaderAttribution{ .model = "lighton/fast:safetensors", .revision = revision, .revision_source = "configured" };
+    const fallback = RuntimeReaderAttribution{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = "configured" };
+    const document = try std.json.Stringify.valueAlloc(a, .{
+        .text = text,
+        .status = "complete",
+        .base_reader_attribution = fast,
+        .regions = &[_]RuntimeReaderRegion{
+            .{ .text = "42.50", .text_start = 18, .text_end = 23, .validated = true, .reader_attribution = fallback, .reader_evidence = &.{.{ .kind = .native_text }} },
+        },
+    }, .{});
+    defer a.free(document);
+    const produced = try std.json.Stringify.valueAlloc(a, .{.{ .text = text, .document_json = document }}, .{});
+    var unit: document_extraction_mod.Unit = .{
+        .unit_id = try a.dupe(u8, "page:000001"),
+        .unit_type = try a.dupe(u8, "page"),
+        .method = try a.dupe(u8, "pdf_text"),
+        .text = try a.dupe(u8, ""),
+    };
+    defer unit.deinit(a);
+    try applyRuntimeGeneratedUnitText(a, a, &unit, produced, "ocr_text", "completed", .ocr, .structured_reader, .{}, "");
+    try std.testing.expect(unit.reader_model == null and unit.reader_revision == null);
+    const provenance = unit.reader_provenance_json orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, provenance, "\"start\":18,\"end\":23") != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, fast.model) != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, fallback.model) != null);
+    try std.testing.expect(std.mem.indexOf(u8, provenance, "\"evidence\":[{\"kind\":\"native_text\"") != null);
+    const digest = try document_unit_fingerprint.fingerprintAlloc(a, unit);
+    defer a.free(digest);
+    try std.testing.expectEqual(.v10, document_unit_fingerprint.persistedVersion(digest).?);
+    const payload = try documentUnitPayloadAlloc(a, "doc", "units", unit, digest, "source.pdf", "application/pdf", .{ .range_id = "units-0" });
+    defer a.free(payload);
+    var decoded = try @import("document_unit_payload.zig").decodeAlloc(a, payload, .{ .document = "doc", .producer = "units", .unit = unit.unit_id });
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings(provenance, decoded.unit.reader_provenance_json.?);
+    try std.testing.expect(!try document_unit_fingerprint.matchesPersistedFingerprint(a, .{
+        .unit_id = unit.unit_id,
+        .unit_type = unit.unit_type,
+        .text = unit.text,
+        .method = unit.method,
+    }, digest));
 }
 
 test "structured Reader regions survive OCR application and allocation failures" {

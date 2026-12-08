@@ -134,6 +134,7 @@ pub const ReadRequest = types.ReadRequest;
 pub const ReadResponse = types.ReadResponse;
 pub const ReadResult = types.ReadResult;
 pub const ReaderAttribution = types.ReaderAttribution;
+pub const ReaderEvidence = types.ReaderEvidence;
 pub const RerankObject = types.RerankObject;
 pub const RerankRequest = types.RerankRequest;
 pub const RerankResponse = types.RerankResponse;

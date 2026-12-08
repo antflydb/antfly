@@ -1282,6 +1282,8 @@ pub const Unit = struct {
     ocr_failure_stage: ?[]u8 = null,
     reader_model: ?[]u8 = null,
     reader_revision: ?[]u8 = null,
+    /// Canonical accepted reader spans for text with several contributors.
+    reader_provenance_json: ?[]u8 = null,
     ocr_failure_retryable: ?bool = null,
     ocr_trigger_reasons: ?[]u8 = null,
     ocr_embedded_quality: ?[]u8 = null,
@@ -1319,6 +1321,7 @@ pub const Unit = struct {
         if (self.ocr_failure_stage) |value| alloc.free(value);
         if (self.reader_model) |value| alloc.free(value);
         if (self.reader_revision) |value| alloc.free(value);
+        if (self.reader_provenance_json) |value| alloc.free(value);
         if (self.page_label) |value| alloc.free(value);
         if (self.text_regions.len > 0) alloc.free(self.text_regions);
         if (self.text_blocks.len > 0) alloc.free(self.text_blocks);

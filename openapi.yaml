@@ -59036,6 +59036,16 @@ components:
             - derived
             - estimated
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -59219,7 +59229,7 @@ components:
         - model
         - revision
         - revision_source
-      description: Configured immutable identity of the reader that supplied the whole-page text.
+      description: Configured immutable identity of the reader that supplied the attributed text or evidence.
       properties:
         model:
           type: string
@@ -59232,6 +59242,25 @@ components:
           enum:
             - configured
           description: The coordinator resolved this revision from its immutable binding.
+    InferenceReaderEvidence:
+      type: object
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - native_text
+            - independent_reader
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     InferenceReadResult:
       type: object
       required:
@@ -59284,6 +59313,18 @@ components:
           nullable: true
           description: Whole-page reader attribution, when available. Independently revised regions require
             separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution
+            overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed
+            page.
         origin:
           type: string
           enum:

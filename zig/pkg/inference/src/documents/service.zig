@@ -240,7 +240,7 @@ pub fn Service(comptime Node: type) type {
             return control.io orelse if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
         }
         fn driver(self: *Self) executor.Driver {
-            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .validate_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
+            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .verify_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
         }
         fn prepareRegions(raw: *anyopaque, run: *c.Run) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -965,8 +965,8 @@ pub fn Service(comptime Node: type) type {
                         }
                     };
                     run.control = .{ .ptr = &nested.control, .check_fn = Probe.check };
-                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
-                    return .{ .text = page.text, .model = binding.model, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
+                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
+                    return .{ .text = page.text, .model = binding.model, .reader_attribution = page.reader_attribution, .base_reader_attribution = page.base_reader_attribution, .reader_evidence = page.reader_evidence, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
                 }
                 const pinned = try self.verifyBinding(a, binding);
                 var permit = try run.acquire(ioFor(self.node, self.control), false);
@@ -1119,13 +1119,26 @@ pub fn Service(comptime Node: type) type {
                 nested.source = &nested_source;
                 nested.rendered_costs = try view_costs.costs.snapshot(a);
                 nested.rendered = .{ .bytes = data, .mime_type = mime, .width = raster_width, .height = raster_height, .effective_dpi = 0, .raster_to_source = .{} };
-                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
+                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
                 const ir = @import("representation.zig");
                 const regions = try ir.cloneRegions(a, page.regions, run.limits.max_regions);
                 const tables = try ir.cloneTables(a, page.tables, run.limits.max_regions);
                 try ir.transformRegions(regions, view.raster_to_source, offset, binding.output_origin == .interpretation);
                 try ir.transformTables(tables, view.raster_to_source, offset, binding.output_origin == .interpretation);
-                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .blocks = page.blocks, .findings = page.findings, .fields = page.fields };
+                return .{
+                    .text = page.text,
+                    .model = binding.model,
+                    .reader_attribution = page.reader_attribution,
+                    .base_reader_attribution = page.base_reader_attribution,
+                    .reader_evidence = page.reader_evidence,
+                    .origin = ir.inheritOrigin(page.origin, binding.output_origin),
+                    .status = page.status,
+                    .regions = regions,
+                    .tables = tables,
+                    .blocks = page.blocks,
+                    .findings = page.findings,
+                    .fields = page.fields,
+                };
             }
             const pinned = try self.verifyBinding(a, binding);
             const request = readers.EncodedRequest{
@@ -1265,18 +1278,18 @@ pub fn Service(comptime Node: type) type {
             if (answers != .array or answers.array.items.len != 1) return error.InvalidDocumentModelResult;
             return routingAction(answers.array.items[0], error.InvalidDocumentModelResult);
         }
-        fn validate(raw: *anyopaque, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.Validation {
+        fn validate(raw: *anyopaque, a: A, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.ValidationReceipt {
             const self: *Self = @ptrCast(@alignCast(raw));
             const ir = @import("representation.zig");
             const original = if (region) |r| r.text else page.text;
             const original_origin = if (region) |r| r.origin else page.origin;
             const unchanged = std.mem.eql(u8, original, candidate.text);
             const structure_changed = !try @import("content.zig").sameAccepted(page, region, candidate);
-            const no_support: executor.Validation = if (unchanged and !structure_changed) .unchanged else .unsupported;
+            const no_support: executor.ValidationReceipt = .{ .outcome = if (unchanged and !structure_changed) .unchanged else .unsupported };
             // Reusing equal literal text or another nonliteral answer is a
             // no-op. A literal upgrade of interpreted text still needs proof.
-            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .unchanged;
-            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .source_supported;
+            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .{ .outcome = .unchanged };
+            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .{ .outcome = .source_supported, .evidence = .{ .kind = .native_text } };
             if (region) |selected| if (selected.bbox == null) return no_support;
             const name = self.definition.read.?.verification_reader orelse return no_support;
             const binding = try self.definition.binding(name, .read);
@@ -1292,7 +1305,12 @@ pub fn Service(comptime Node: type) type {
             var arena = std.heap.ArenaAllocator.init(run.work_allocator orelse self.work_allocator);
             defer arena.deinit();
             const corroboration = try read(raw, arena.allocator(), binding, 0, if (region) |r| r.bbox else null, run);
-            return if (try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) .source_supported else no_support;
+            if (!try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) return no_support;
+            return .{ .outcome = .source_supported, .evidence = .{
+                .kind = .independent_reader,
+                .reader_alias = binding.model,
+                .reader_attribution = try ir.cloneReaderAttribution(a, corroboration.reader_attribution),
+            } };
         }
         fn corroborates(a: A, candidate: executor.Candidate, corroboration: executor.Candidate, structure_changed: bool) !bool {
             return !corroboration.truncated and (corroboration.status == null or corroboration.status.? == .complete) and
@@ -3156,10 +3174,20 @@ test "document specialists nested readers and verifiers receive identical alpha 
         pub fn documentResolveBinding(_: *@This(), _: A, b: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(b.model, &identity, .{});
-            return .{ .binding = b, .path = b.model, .identity = identity };
+            return .{
+                .binding = b,
+                .path = b.model,
+                .identity = identity,
+                .remote = true,
+                .max_total_tokens = 16384,
+                .reader_attribution = .{ .model = b.model, .revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c", .revision_source = .configured },
+            };
         }
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return error.UnexpectedCall;
+        }
+        pub fn documentReadRemoteImage(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, control: Control, _: *c.Run) !?readers.BatchResult {
+            return try self.readEncodedImagesReportedDirectWithControl(a, name, req, control);
         }
         pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.reads += 1;
@@ -3204,6 +3232,12 @@ test "document specialists nested readers and verifiers receive identical alpha 
         try std.testing.expectEqualStrings("complete", page.object.get("status").?.string);
         try std.testing.expectEqualStrings("Fixed", page.object.get("text").?.string);
         try std.testing.expect(region.object.get("validated").?.bool);
+        try std.testing.expect(page.object.get("reader_attribution").? == .null);
+        try std.testing.expectEqualStrings("initial", page.object.get("base_reader_attribution").?.object.get("model").?.string);
+        try std.testing.expectEqualStrings("accurate", region.object.get("reader_attribution").?.object.get("model").?.string);
+        const evidence = region.object.get("reader_evidence").?.array.items[0];
+        try std.testing.expectEqualStrings("independent_reader", evidence.object.get("kind").?.string);
+        try std.testing.expectEqualStrings("verifier", evidence.object.get("reader_attribution").?.object.get("model").?.string);
         try std.testing.expectEqual(@as(usize, 3), fake.reads);
     }
 }

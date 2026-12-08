@@ -4435,6 +4435,10 @@ pub const ReadObject = struct {
     model: OpenApiOptionalNullable([]const u8) = .absent,
     /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
     reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -4469,6 +4473,8 @@ pub const ReadObject = struct {
         .{ "status", "status", true },
         .{ "model", "model", false },
         .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -4553,6 +4559,21 @@ pub const ReadObject = struct {
                 try jw.objectField("reader_attribution");
                 try jw.write(value);
             },
+        }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
+            try jw.write(value);
         }
         if (self.origin) |value| {
             try jw.objectField("origin");
@@ -4776,6 +4797,10 @@ pub const ReadResult = struct {
     model: OpenApiOptionalNullable([]const u8) = .absent,
     /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
     reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -4807,6 +4832,8 @@ pub const ReadResult = struct {
         .{ "status", "status", true },
         .{ "model", "model", false },
         .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -4890,6 +4917,21 @@ pub const ReadResult = struct {
                 try jw.write(value);
             },
         }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
+            try jw.write(value);
+        }
         if (self.origin) |value| {
             try jw.objectField("origin");
             try jw.write(value);
@@ -4946,7 +4988,7 @@ pub const ReadResult = struct {
     }
 };
 
-/// Configured immutable identity of the reader that supplied the whole-page text.
+/// Configured immutable identity of the reader that supplied the attributed text or evidence.
 pub const ReaderAttribution = struct {
     /// Concrete model identifier including its artifact variant when configured.
     model: []const u8,
@@ -4954,6 +4996,43 @@ pub const ReaderAttribution = struct {
     revision: []const u8,
     /// The coordinator resolved this revision from its immutable binding.
     revision_source: []const u8,
+};
+
+pub const ReaderEvidence = struct {
+    kind: []const u8,
+    /// Verifier binding, when corroborated by an independent reader.
+    reader_alias: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Concrete verifier identity, when available.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        switch (self.reader_alias) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_alias");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_alias");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
 };
 
 pub const RerankObject = struct {
@@ -5112,6 +5191,10 @@ pub const TextRegion = struct {
     id: ?i64 = null,
     /// Default provenance of this region; nested region origins override it.
     origin: ?[]const u8 = null,
+    /// Accepted reader for this region. Explicit child attribution overrides it.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported this region's accepted text.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Start UTF-8 byte offset in the containing page text; null when unmapped.
     text_start: OpenApiOptionalNullable(i64) = .absent,
     /// Exclusive end UTF-8 byte offset in the containing page text.
@@ -5137,6 +5220,8 @@ pub const TextRegion = struct {
     pub const openApiFieldMetadata = .{
         .{ "id", "id", true },
         .{ "origin", "origin", true },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "text_start", "text_start", false },
         .{ "text_end", "text_end", false },
         .{ "children", "children", true },
@@ -5165,6 +5250,21 @@ pub const TextRegion = struct {
         }
         if (self.origin) |value| {
             try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
             try jw.write(value);
         }
         switch (self.text_start) {

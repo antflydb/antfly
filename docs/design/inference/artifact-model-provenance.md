@@ -11,7 +11,19 @@ the configured variant and the revision has the evidence level `configured`.
 The caller can use the page's `model` field to display the configured alias.
 The OCR writer transfers the concrete model and revision into the existing
 unit provenance fields only when it publishes the matching, complete OCR text.
-Legacy responses and unsupported attribution shapes can still publish text.
+Nested coordinators carry the accepted leaf forward. If a region replaces
+part of the page, the page carries the retained reader as the default and
+the accepted region carries its own contributor and source evidence.
+
+The OCR writer validates each override against the UTF-8 bytes of the
+published text. Its `reader_provenance_json` records the original text length,
+the default reader and evidence, and ordered span overrides from outer regions
+to inner regions. An override with unknown reader identity masks the default.
+Each override can carry its own evidence, including the configured identity of
+an independent verifier. The unit fingerprint authenticates this metadata
+along with the text. Legacy responses and unsupported attribution shapes can
+still publish text. Deploy readers that support the new unit fingerprint
+before writing mixed provenance on a shared store.
 
 ## Shared contract
 
