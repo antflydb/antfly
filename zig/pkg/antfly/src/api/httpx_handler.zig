@@ -27210,10 +27210,6 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
             try std.testing.expectEqual(@as(usize, 1), record.inputs.len);
             const submitted = try store.read(work, record.inputs[0], 1024 * 1024);
             try std.testing.expectEqualStrings(submitted, call.body.slice());
-            const request = try std.json.parseFromSliceLeaky(std.json.Value, work, submitted, .{});
-            const document = request.object.get("documents").?.array.items[0].object;
-            try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
-            try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
             const lease: runs.Lease = .{ .run_id = client.id, .owner = client.owner, .attempt = record.attempt, .nonce = record.nonce };
             try store.prepare(work, lease, record.identity, record.limits, record.inputs, research_jobs.nowMillis());
             const key: runs.Digest = @splat(17);
@@ -27262,6 +27258,13 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     defer arena.deinit();
     const work = arena.allocator();
     try std.testing.expectError(error.DocumentRunNotFound, store.load(work, id, "bob"));
+    const queued_read = try store.load(work, id, "anonymous");
+    const saved_read = try store.read(work, queued_read.inputs[0], 1024 * 1024);
+    const read_request = try std.json.parseFromSliceLeaky(std.json.Value, work, saved_read, .{});
+    const document = read_request.object.get("documents").?.array.items[0].object;
+    try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
+
     try server.scheduleDocumentsOnce();
     const until = research_jobs.nowMillis() + 5000;
     while (target.calls.load(.acquire) == 0 and research_jobs.nowMillis() < until) try std.testing.io.sleep(.fromMilliseconds(5), .awake);
