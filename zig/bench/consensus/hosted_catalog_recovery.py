@@ -380,9 +380,15 @@ def assert_public_sql_recovery(
             not_yet_visible = (
                 await_visibility and status == 400 and reply.get("code") == "42P01"
             )
+            busy_not_applied = (
+                status == 503
+                and reply.get("code") == "55P03"
+                and reply.get("retryable")
+                and reply.get("transaction_status") == "idle"
+            )
             if not (
                 sql_fk
-                and (read_unavailable or not_yet_visible)
+                and (read_unavailable or not_yet_visible or busy_not_applied)
                 and time.monotonic() < deadline
             ):
                 return status, reply
