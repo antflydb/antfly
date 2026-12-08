@@ -200,10 +200,12 @@ class PipelineTest(unittest.TestCase):
             model.write_bytes(b"fixture")
             worker = root / "worker"
             worker.write_text("""#!/usr/bin/env python3
-import hashlib, struct, sys
+import hashlib, os, struct, sys
 r, w = sys.stdin.buffer, sys.stdout.buffer
 args = sys.argv
 lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
+upload = os.environ.get('ANTFLY_INFERENCE_METAL_RESIDENT_STAGE_INPUTS', '0')
+print(f'resident_stage_inputs={upload}', file=sys.stderr)
 limit = int(args[args.index('--max-tokens') + 1])
 for flag, value in [('--combined-budget-mb','40960'),('--host-budget-mb','8192'),('--scratch-budget-mb','512')]:
     assert args[args.index(flag) + 1] == value
@@ -286,6 +288,21 @@ w.flush()
             for name, limit, extra, ids, reason, response in [
                 ("normal", 9, [], [0, 1, 2], "stop", "猫"),
                 ("coalesced", 9, ["--coalesce-decode"], [0, 1, 2], "stop", "猫"),
+                (
+                    "resident-inputs",
+                    9,
+                    [
+                        "--resident-stage-inputs",
+                        "--streamed-stage",
+                        "1",
+                        "6144",
+                        "--a4b-out-dir",
+                        str(root / "resident-input-workers"),
+                    ],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
                 (
                     "deadline",
                     9,
@@ -383,6 +400,17 @@ w.flush()
                     self.assertEqual(proc.stdout, response + "\n")
                     result = json.loads(receipt.read_text())
                     self.assertEqual(result["token_ids"], ids)
+                    self.assertEqual(
+                        result["resident_input_stages"],
+                        [2] if name == "resident-inputs" else [],
+                    )
+                    if name == "resident-inputs":
+                        for index in range(3):
+                            log = root / "resident-input-workers" / f"stage-{index}.log"
+                            self.assertIn(
+                                f"resident_stage_inputs={int(index == 2)}",
+                                log.read_text(),
+                            )
                     self.assertEqual(
                         result["share_media_prompt"], "--share-media-prompt" in extra
                     )
@@ -653,6 +681,7 @@ os.execvp(argv[0], argv)
                 "--prefill-chunk-size",
                 "7",
                 "--buffer-prefill-writes",
+                "--resident-stage-inputs",
                 "--kv-budget-mb",
                 "5120",
                 "--prompt",
@@ -667,6 +696,7 @@ os.execvp(argv[0], argv)
             received = json.loads((delegated / "timing.json").read_text())
             self.assertEqual(received["token_ids"], [1, 2, 3])
             self.assertTrue(received["buffer_prefill_writes"])
+            self.assertEqual(received["resident_input_stages"], [1])
             self.assertEqual(received["coordinator_worker"], 0)
             self.assertEqual([w[0] for w in received["workers"]], ["relay.test"] * 2)
             self.assertGreater(

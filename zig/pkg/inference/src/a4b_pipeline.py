@@ -345,6 +345,11 @@ async def benchmark(args):
                 "streamed stage needs a unique zero-based index and positive MiB budget"
             )
         streamed[index] = budget
+    resident_input_stages = (
+        [index for index in range(1, len(args.worker)) if index not in streamed]
+        if getattr(args, "resident_stage_inputs", False)
+        else []
+    )
     memory_limits = [
         {
             name: getattr(args, name)
@@ -435,7 +440,14 @@ async def benchmark(args):
                 "env",
                 "-u",
                 "ANTFLY_INFERENCE_SERVER_URL",
+                "-u",
+                "ANTFLY_INFERENCE_METAL_RESIDENT_STAGE_INPUTS",
                 *residency_env,
+                *(
+                    ["ANTFLY_INFERENCE_METAL_RESIDENT_STAGE_INPUTS=1"]
+                    if idx in resident_input_stages
+                    else []
+                ),
                 *(
                     ["ANTFLY_A4B_REUSE_DECODE_READBACK=1"]
                     if getattr(args, "reuse_decode_readback", False)
@@ -654,6 +666,7 @@ async def benchmark(args):
             "share_media_prompt": share_media_prompt,
             "suffix_device_kv": suffix_device_kv,
             "reuse_decode_readback": getattr(args, "reuse_decode_readback", False),
+            "resident_input_stages": resident_input_stages,
             "text_device_kv_stages": [] if media else device_kv_stages,
             "media_device_kv_stages": device_kv_stages if media else [],
             "time_to_first_token_seconds": first_token - verified,
@@ -768,6 +781,11 @@ def delegate(args):
 
 
 def add_media_stage_options(parser):
+    parser.add_argument(
+        "--resident-stage-inputs",
+        action="store_true",
+        help="Upload incoming FP32 activations on resident noninitial Metal workers",
+    )
     parser.add_argument(
         "--overlap-verified-startup",
         action="store_true",
@@ -1129,6 +1147,7 @@ def public_generate(argv):
         "trace_shard_boundaries",
         "overlap_verified_startup",
         "reuse_decode_readback",
+        "resident_stage_inputs",
         "compress_prefill",
         "coalesce_decode",
         "prefill_read_ahead",
