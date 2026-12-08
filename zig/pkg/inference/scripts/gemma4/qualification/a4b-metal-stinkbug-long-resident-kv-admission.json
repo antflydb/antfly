@@ -1,0 +1,218 @@
+{
+  "scope": "One fresh process per arm, with model file warmed before launch. Resident arms used the named eager Metal long-prefill schedule and 16 GiB A4B model envelope. Global host, backend, combined, KV and scratch limits used their CLI defaults. The 512-token pilot followed a passing 16-token screen.",
+  "prompt_tokens": 3750,
+  "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "frozen_512_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+  "package": {
+    "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+  },
+  "programs": [
+    {
+      "host": "Stinkbug",
+      "short": [
+        {
+          "mode": "default",
+          "tokens": 16,
+          "fresh_s": 17.72253875003662,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "streamed",
+          "timing_ms": {
+            "load_model": 170,
+            "prompt_prep": 0,
+            "scheduler": 3,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 17465,
+            "total": 17639,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15434,
+            "decode_inner": 2030,
+            "text_decode_inner": 0,
+            "total_inner": 17464
+          },
+          "resident_decode": false
+        },
+        {
+          "mode": "resident",
+          "tokens": 16,
+          "fresh_s": 0.2208364160032943,
+          "returncode": 1,
+          "peers": [],
+          "error": "+2026-12-08T04:14:11Z warn  [default] inference run admission denied error=ResourceLimitExceeded retryable=false pressure=unknown denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=17179869184 admitted_kv_bytes=1073741824 admitted_scratch_bytes=67108864 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248\n+2026-12-08T04:14:11Z warn  [default] inference run admission request index=0 backend=gpu host_bytes=6116 backend_bytes=3238002688 kv_bytes=2783969280 scratch_bytes=454039524 host_limit_bytes=28991029248 backend_limit_bytes=28991029248 combined_limit_bytes=28991029248 kv_limit_bytes=3221225472 scratch_limit_bytes=2147483648\n+2026-12-08T04:14:11Z err   [default] ResourceLimitExceeded"
+        }
+      ],
+      "advance": false,
+      "long": [],
+      "model_kv_reserve_mib": null
+    },
+    {
+      "host": "Stinkbug",
+      "short": [
+        {
+          "mode": "default",
+          "tokens": 16,
+          "fresh_s": 17.88401266699657,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "streamed",
+          "timing_ms": {
+            "load_model": 168,
+            "prompt_prep": 0,
+            "scheduler": 3,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 17483,
+            "total": 17656,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15454,
+            "decode_inner": 2029,
+            "text_decode_inner": 0,
+            "total_inner": 17483
+          },
+          "resident_decode": false
+        },
+        {
+          "mode": "resident",
+          "tokens": 16,
+          "fresh_s": 5.002783500007354,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "resident",
+          "timing_ms": {
+            "load_model": 168,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 4688,
+            "total": 4861,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4451,
+            "decode_inner": 237,
+            "text_decode_inner": 0,
+            "total_inner": 4861
+          },
+          "resident_decode": true
+        }
+      ],
+      "advance": true,
+      "long": [
+        {
+          "mode": "resident",
+          "tokens": 512,
+          "fresh_s": 0.25375833397265524,
+          "returncode": 1,
+          "peers": [],
+          "error": "+2026-12-08T04:15:49Z warn  [default] inference run admission denied error=ResourceLimitExceeded retryable=false pressure=unknown denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=17179869184 admitted_kv_bytes=134217728 admitted_scratch_bytes=67108864 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248\n+2026-12-08T04:15:49Z warn  [default] inference run admission request index=0 backend=gpu host_bytes=8700 backend_bytes=3607625728 kv_bytes=3153592320 scratch_bytes=454042108 host_limit_bytes=28991029248 backend_limit_bytes=28991029248 combined_limit_bytes=28991029248 kv_limit_bytes=3221225472 scratch_limit_bytes=2147483648\n+2026-12-08T04:15:49Z err   [default] ResourceLimitExceeded"
+        }
+      ],
+      "model_kv_reserve_mib": 128
+    },
+    {
+      "host": "Stinkbug",
+      "short": [
+        {
+          "mode": "default",
+          "tokens": 16,
+          "fresh_s": 17.867010166984983,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "streamed",
+          "timing_ms": {
+            "load_model": 169,
+            "prompt_prep": 0,
+            "scheduler": 3,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 17482,
+            "total": 17656,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 15452,
+            "decode_inner": 2030,
+            "text_decode_inner": 0,
+            "total_inner": 17482
+          },
+          "resident_decode": false
+        },
+        {
+          "mode": "resident",
+          "tokens": 16,
+          "fresh_s": 4.994822916924022,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "resident",
+          "timing_ms": {
+            "load_model": 173,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 4698,
+            "total": 4876,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4459,
+            "decode_inner": 239,
+            "text_decode_inner": 0,
+            "total_inner": 4876
+          },
+          "resident_decode": true
+        }
+      ],
+      "advance": true,
+      "long": [
+        {
+          "mode": "resident",
+          "tokens": 512,
+          "fresh_s": 11.792469542007893,
+          "returncode": 0,
+          "peers": [],
+          "exact": true,
+          "residency": "resident",
+          "timing_ms": {
+            "load_model": 172,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 3,
+            "decode_setup": 0,
+            "generate": 11390,
+            "total": 11566,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 0,
+            "runtime_prepare_inner": 3,
+            "prefill_inner": 4457,
+            "decode_inner": 6933,
+            "text_decode_inner": 0,
+            "total_inner": 11566
+          },
+          "resident_decode": true
+        }
+      ],
+      "model_kv_reserve_mib": 64
+    }
+  ]
+}
