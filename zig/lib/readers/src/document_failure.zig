@@ -24,25 +24,50 @@ pub const Failure = struct {
     cause: ?anyerror = null,
 };
 const terminal = .{
-    error.DocumentStorageNotConfigured,       error.DocumentModelRevisionMismatch,
-    error.DocumentBudgetExhausted,            error.UnsupportedMediaTokenBudget,
-    error.InvalidDocumentCheckpoint,          error.InvalidDocumentSource,
-    error.UnsupportedDocumentFormat,          error.DocumentSourceLimitExceeded,
-    error.DocumentOutputTooLarge,             error.DocumentPageLimitExceeded,
-    error.DocumentPixelLimitExceeded,         error.DocumentMediaTypeMismatch,
-    error.DocumentTokenLimitExceeded,         error.InvalidDocumentSelection,
-    error.DuplicateDocumentSource,            error.DocumentUnresolved,
-    error.DocumentCapabilityMismatch,         error.UnsupportedDocumentRequestField,
-    error.ModelNotFound,                      error.RemoteDocumentModelDenied,
-    error.CloudflareCredentialMissing,        error.InvalidCloudflareConfig,
-    error.UnsupportedCloudflareModel,         error.UnsupportedCloudflareSchema,
-    error.CloudflareAuthenticationFailed,     error.InvalidExtractorResponse,
-    error.UnsupportedExtractionSchemaVersion, error.InvalidInferenceRequest,
-    error.InferenceEndpointAccessDenied,      error.DocumentArtifactNotFound,
-    error.DocumentArtifactExpired,            error.UnsupportedAudioReadCapability,
-    error.AudioTooLong,                       error.UnsupportedAudioInput,
-    error.InvalidTranscriptionLanguage,       error.SpeakerModelUnavailable,
-    error.InvalidReadCacheDType,              error.UnsupportedReadCacheDType,
+    error.DocumentStorageNotConfigured,
+    error.DocumentModelRevisionMismatch,
+    error.DocumentBudgetExhausted,
+    error.UnsupportedMediaTokenBudget,
+    error.InvalidDocumentCheckpoint,
+    error.InvalidDocumentSource,
+    error.UnsupportedDocumentFormat,
+    error.ReadRequestFailed,
+    error.ReaderRequestTooLarge,
+    error.DocumentSourceLimitExceeded,
+    error.ImageTooLarge,
+    error.ImageBatchTooLarge,
+    error.DocumentOutputTooLarge,
+    error.DocumentPageLimitExceeded,
+    error.DocumentPixelLimitExceeded,
+    error.DocumentMediaTypeMismatch,
+    error.DocumentTokenLimitExceeded,
+    error.InvalidDocumentSelection,
+    error.DuplicateDocumentSource,
+    error.DocumentUnresolved,
+    error.DocumentCapabilityMismatch,
+    error.UnsupportedDocumentRequestField,
+    error.ModelNotFound,
+    error.RemoteDocumentModelDenied,
+    error.CloudflareCredentialMissing,
+    error.InvalidCloudflareConfig,
+    error.UnsupportedCloudflareModel,
+    error.UnsupportedCloudflareSchema,
+    error.CloudflareAuthenticationFailed,
+    error.InvalidExtractorResponse,
+    error.UnsupportedExtractionSchemaVersion,
+    error.InvalidInferenceRequest,
+    error.InferenceEndpointAccessDenied,
+    error.DocumentArtifactNotFound,
+    error.DocumentArtifactExpired,
+    error.UnsupportedAudioReadCapability,
+    error.InvalidReadCacheDType,
+    error.UnsupportedReadCacheDType,
+    error.AudioTooLong,
+    error.UnsupportedAudioInput,
+    error.InvalidTranscriptionLanguage,
+    error.SpeakerModelUnavailable,
+    error.ResourceLimitExceeded,
+    error.MemoryBudgetExceeded,
     error.ReadOutputTruncated,
 };
 const transient = .{
@@ -65,7 +90,12 @@ pub fn recognized(a: A, body: []const u8) ?Failure {
     var parsed = std.json.parseFromSlice(struct { @"error": []const u8 = "" }, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return null;
     defer parsed.deinit();
     // /read's image endpoint predates the native error-name envelope.
+    if (std.mem.eql(u8, parsed.value.@"error", "IMAGE_TOO_LARGE")) return fromError(error.ImageTooLarge);
+    if (std.mem.eql(u8, parsed.value.@"error", "IMAGE_BATCH_TOO_LARGE")) return fromError(error.ImageBatchTooLarge);
     if (std.mem.eql(u8, parsed.value.@"error", "OUTPUT_TRUNCATED")) return fromError(error.ReadOutputTruncated);
+    if (std.mem.eql(u8, parsed.value.@"error", "MODEL_NOT_FOUND")) return fromError(error.ModelNotFound);
+    if (std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_LIMIT")) return fromError(error.ResourceLimitExceeded);
+    if (std.mem.eql(u8, parsed.value.@"error", "MEMORY_BUDGET_EXCEEDED")) return fromError(error.MemoryBudgetExceeded);
     inline for (terminal ++ transient) |err| if (std.mem.eql(u8, parsed.value.@"error", @errorName(err))) return fromError(err);
     return null;
 }

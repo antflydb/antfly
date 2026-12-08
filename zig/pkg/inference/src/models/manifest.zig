@@ -674,9 +674,25 @@ pub const ModelManifest = struct {
 
     /// Readers whose vision and text decoder execute through generation,
     /// shared by HTTP, embedded reads and the standalone reader command.
+    /// Use the same input contract for generation discovery and media adapters.
+    /// A manifest with explicit inputs owns that declaration. Legacy bundles
+    /// with known artifact layouts can supply their missing input metadata.
+    pub fn generationInputs(self: *const ModelManifest) []const []const u8 {
+        const gemma4 = self.gguf_generator_gemma4 or std.mem.eql(u8, self.config_model_arch, "gemma4");
+        if (gemma4 and self.usesGgufWeights() and self.gguf_projector_path == null) return &.{"text"};
+        if (self.inputs.len != 0) return self.inputs;
+        if (gemma4 and self.gguf_projector_path != null) return &.{ "text", "image" };
+        if (self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker()) return &.{ "text", "image" };
+        return &.{};
+    }
+
     pub fn isGenerativeReader(self: *const ModelManifest) bool {
-        return (self.isLightOnOcr3() and self.hasTask("read")) or
-            (self.model_type == .generator and self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker());
+        if (self.isLightOnOcr3() and self.hasTask("read")) return true;
+        if (self.model_type != .generator or self.isQwen3VlReranker()) return false;
+        for (self.generationInputs()) |input| {
+            if (std.mem.eql(u8, input, "image")) return true;
+        }
+        return false;
     }
 
     pub fn hasTask(self: *const ModelManifest, task: []const u8) bool {

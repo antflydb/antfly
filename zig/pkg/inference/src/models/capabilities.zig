@@ -73,6 +73,11 @@ pub fn generatorAcceptsVideo(manifest: *const manifest_mod.ModelManifest) bool {
         (manifest.gguf_generator_gemma4 or std.mem.eql(u8, manifest.config_model_arch, "gemma4"));
 }
 
+pub fn modelInputs(manifest: *const manifest_mod.ModelManifest) []const []const u8 {
+    if (manifest.model_type == .generator) return manifest.generationInputs();
+    return manifest.inputs;
+}
+
 pub fn modelAcceptsInput(manifest: *const manifest_mod.ModelManifest, input: []const u8) bool {
     if (std.mem.eql(u8, input, "video")) return generatorAcceptsVideo(manifest) or manifest.embedding_style == .embedding_gemma2 and modelAcceptsInput(manifest, "image");
     return modelKindAcceptsInput(

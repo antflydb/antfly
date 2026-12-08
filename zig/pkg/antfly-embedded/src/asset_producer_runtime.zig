@@ -3514,6 +3514,7 @@ pub const Runtime = struct {
                 self.readReaderWindow(alloc, cfg_parsed.value, readers.EncodedRequest{
                     .images = flat_encoded.items[image_offset..image_end],
                     .require_batch_contract = true,
+                    .allow_incomplete = true,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .source_fingerprint = chunk_source_fingerprint,
@@ -3574,22 +3575,7 @@ pub const Runtime = struct {
             alloc.free(results);
         }
 
-        const out = try alloc.alloc([]u8, requests.len);
-        errdefer {
-            for (out) |item| {
-                if (item.len > 0) alloc.free(item);
-            }
-            alloc.free(out);
-        }
-        for (out) |*item| item.* = "";
-        var offset: usize = 0;
-        for (requests, image_counts, 0..) |request, count, i| {
-            out[i] = try encodeReaderResults(alloc, request.content_type, results[offset .. offset + count]);
-            offset += count;
-        }
-        try reader_execution.validate();
-        std.debug.assert(reader_execution.requested_items == requests.len);
-        return try asset_producer.producedBatchFromOutputs(alloc, requests, out, reader_execution);
+        return encodeReaderPageBatch(alloc, requests, results, reader_execution);
     }
 
     fn proxyDecisionRevisionCapabilities(self: *Runtime, a: Allocator, raw: std.json.Value) !?inference_work.InferenceCapabilities {
@@ -4012,8 +3998,18 @@ pub const Runtime = struct {
     }
 
     fn smallerReaderWindow(err: anyerror, items: usize) ?usize {
-        if (items <= 1 or (err != error.InferenceDiscoveryTooManyItems and err != error.ReaderRequestTooLarge)) return null;
-        return items / 2;
+        if (items <= 1) return null;
+        return switch (err) {
+            error.InferenceDiscoveryTooManyItems,
+            error.ReaderRequestTooLarge,
+            error.ImageTooLarge,
+            error.ImageBatchTooLarge,
+            error.DocumentSourceLimitExceeded,
+            error.DocumentOutputTooLarge,
+            error.DocumentPixelLimitExceeded,
+            => items / 2,
+            else => null,
+        };
     }
 
     fn readReaderWindow(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: anytype, comptime readOnce: anytype) !readers.BatchResult {
@@ -6593,6 +6589,57 @@ fn encodeReaderResults(alloc: Allocator, content_type: []const u8, results: []re
         try out.appendSlice(alloc, result.text);
     }
     return try out.toOwnedSlice(alloc);
+}
+
+fn encodeReaderPageBatch(
+    alloc: Allocator,
+    requests: []const asset_producer.Request,
+    results: []readers.Result,
+    execution: inference_work.ExecutionReport,
+) !asset_producer.ProducedBatch {
+    try execution.validate();
+    if (results.len != requests.len or execution.requested_items != requests.len) return error.InvalidReaderResponse;
+    const items = try alloc.alloc(asset_producer.ProducedItem, requests.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (items[0..initialized]) |item| switch (item.result) {
+            .value => |value| if (value.len > 0) alloc.free(value),
+            .item_error => {},
+        };
+        alloc.free(items);
+    }
+    for (requests, items, 0..) |request, *item, i| {
+        const result = &results[i];
+        item.* = .{
+            .identity = .{
+                .item_id = request.item_id,
+                .source_fingerprint = request.source_fingerprint,
+                .page_number = request.page_number,
+            },
+            .result = if (readers.completionError(result.*)) |cause|
+                .{ .item_error = .{ .cause = cause, .retryable = false } }
+            else
+                .{ .value = try encodeReaderResults(alloc, request.content_type, results[i..][0..1]) },
+        };
+        initialized += 1;
+    }
+    return .{ .items = items, .execution = execution };
+}
+
+test "asset producer runtime preserves remote reader healthy pages beside unresolved ones" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "first", .page_number = 9 },
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "second", .page_number = 10 },
+    };
+    var results = [_]readers.Result{ .{ .text = try a.dupe(u8, "indexed text") }, .{ .text = "", .completion = .unresolved } };
+    defer for (&results) |*result| readers.deinitResult(a, result);
+    var batch = try encodeReaderPageBatch(a, &requests, &results, .{ .requested_items = 2, .serial_items = 2 });
+    defer batch.deinit(a);
+    try batch.validateForRequests(&requests);
+    try std.testing.expectEqualStrings("indexed text", batch.items[0].result.value);
+    try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+    try std.testing.expect(!batch.items[1].result.item_error.retryable);
 }
 
 test "plain singleton reader output transfers its text buffer" {

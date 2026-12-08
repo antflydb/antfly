@@ -419,9 +419,39 @@ Child names below are examples and must resolve to installed models.
 The equivalent short reading form uses `reader`, `router`, `accurate_reader`,
 `table_reader`, `fallback_reader`, and `verification_reader` directly inside
 `read`. Omit `router` for deterministic routing: table regions use the table
-reader, uncertain/empty regions use the accurate reader, and other regions retain
-the initial reading. Layout comes from native source analysis and reader regions.
+reader and uncertain or empty regions use the accurate reader. If there is
+still no supported reading, the planner can try the fallback reader once.
+The run's model call and refinement budgets apply to every attempt. Accepted
+text and source evidence are preserved until a replacement passes validation.
+Layout comes from native source analysis and reader regions.
 An ordinary fixed pipeline such as Surya can serve as any reader binding.
+A composed image reader can also dispatch a leaf to a separate Antfly
+inference deployment. In the coordinator's runtime configuration, give the
+reader a `document/` name, set `provider` to `antfly`, and supply its inference
+endpoint and an explicit model format with a commit revision. For example
+
+```json
+{
+  "readers": {
+    "document/ocr-accurate": {
+      "provider": "antfly",
+      "url": "http://127.0.0.1:8091/ai/v1",
+      "model": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+      "max_tokens": 8192
+    }
+  }
+}
+```
+
+Give the document definition `allow_remote: true` and bind a read model to
+`readers/document/ocr-accurate`. Give each remote binding a
+`max_total_tokens` that covers the target deployment's input and output
+ceilings. The coordinator charges that allowance before submitting the page.
+The destination and its credentials belong to the coordinator's deployment
+configuration. For Cloud, use an authenticated inference endpoint. Place the
+coordinator separately from the leaf pools so it can wait for a leaf without
+taking that pool's reader admission slot.
+
 Reader bindings default to `output_origin: "transcription"`; use
 `output_origin: "interpretation"` for a caption/diagram-description operation.
 Assembly and source references retain that distinction through refinement.

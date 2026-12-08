@@ -1805,6 +1805,7 @@ class PdfOcrE2EServer:
         self._form_pdf = (
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
+        self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
@@ -2001,10 +2002,18 @@ class PdfOcrE2EServer:
                             "images": request_images,
                         }
                     )
+                document = {}
+                if outer.composed_reader_envelope:
+                    for item in data:
+                        item.update(source_id=f"image-{item.pop('index')}", number=1)
+                        del item["object"]
+                    data.reverse()
+                    document = {"document": {"page_count": len(data)}}
                 body = json.dumps(
                     {
                         "object": "list",
                         "data": data,
+                        **document,
                         "model": payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
