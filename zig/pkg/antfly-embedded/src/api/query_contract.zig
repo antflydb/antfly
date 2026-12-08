@@ -7308,6 +7308,16 @@ fn buildProfileValue(
     }
     if (result.document_authority_version != 0) try parsed.value.object.put(alloc, "document_authority_version", .{ .integer = result.document_authority_version });
     if (meta.aggregation_execution) |execution| try parsed.value.object.put(alloc, "aggregation_execution", .{ .string = execution });
+    if (req.profile) {
+        // The operator list the request executed (docs/design/query-api.md,
+        // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
+        var plan_arena = std.heap.ArenaAllocator.init(alloc);
+        defer plan_arena.deinit();
+        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), "", req);
+        const plan_json = try @import("query_plan.zig").encodeAlloc(plan_arena.allocator(), plan);
+        const plan_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, plan_json, .{ .allocate = .alloc_always });
+        try parsed.value.object.put(alloc, "plan", plan_value);
+    }
     return parsed.value;
 }
 
