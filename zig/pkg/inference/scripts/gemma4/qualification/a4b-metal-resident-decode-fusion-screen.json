@@ -1,0 +1,136 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+  "runs": [
+    {
+      "arm": "control",
+      "cap": 64,
+      "phase": "start",
+      "exact": true,
+      "wall_s": 2.2724099159240723,
+      "options": {},
+      "prefill_ms": 1095,
+      "decode_ms": 868,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "fused-sumsq",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.2464180419920012,
+      "options": {
+        "TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ": "1"
+      },
+      "prefill_ms": 1091,
+      "decode_ms": 869,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "fused-f16-project",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.248810291988775,
+      "options": {
+        "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT": "1"
+      },
+      "prefill_ms": 1089,
+      "decode_ms": 872,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "both-fused",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.3860718329669908,
+      "options": {
+        "TERMITE_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ": "1",
+        "TERMITE_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT": "1"
+      },
+      "prefill_ms": 1094,
+      "decode_ms": 873,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "keep-gqa-scratch",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.375593165983446,
+      "options": {
+        "TERMITE_METAL_ENABLE_A4B_DECODE_GQA_SPLIT_FRAME_SCRATCH": "1"
+      },
+      "prefill_ms": 1092,
+      "decode_ms": 869,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "no-pipelined-frame",
+      "cap": 64,
+      "phase": "screen",
+      "exact": true,
+      "wall_s": 2.423993958043866,
+      "options": {
+        "TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME": "1"
+      },
+      "prefill_ms": 1096,
+      "decode_ms": 907,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    },
+    {
+      "arm": "control",
+      "cap": 64,
+      "phase": "end",
+      "exact": true,
+      "wall_s": 2.3931486250367016,
+      "options": {},
+      "prefill_ms": 1092,
+      "decode_ms": 873,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+      "prepared_frame": {
+        "fast_path": 63,
+        "fallback": 0
+      }
+    }
+  ],
+  "eligible_arms": [],
+  "prompt_tokens": 870,
+  "output_tokens": 64,
+  "cache_dtype": "f16",
+  "warm_file_before_each_launch": true,
+  "decision": "All launches reproduced the 64 frozen IDs. No candidate reached the 10% decode-time saving required for follow-up. Each switch configuration was screened once between two default launches.",
+  "dispatch_scope": "Prepared frame counters establish use of the fast path. Operator dispatch verification for each switch was reserved for candidates passing the timing threshold."
+}
