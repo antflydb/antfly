@@ -358,17 +358,20 @@ def _serialize_graph_queries(graph_queries: GraphQueriesInput) -> dict[str, Any]
             if isinstance(start, Mapping) and "result_ref" in start:
                 path = f"graph_queries[{name!r}].traverse.start"
                 result_ref = start.get("result_ref")
-                if result_ref != "$query_results":
-                    prefix = "$graph_results."
-                    if not isinstance(result_ref, str) or not result_ref.startswith(prefix):
-                        raise AntflyException(
-                            f"{path}.result_ref must be $query_results or $graph_results.<query-name>"
-                        )
-                    _require_graph_identifier(result_ref[len(prefix) :], f"{path}.result_ref query name")
+                if not isinstance(result_ref, str):
+                    raise AntflyException(f"{path}.result_ref must be a string")
+                prefix, separator, ref_name = result_ref.partition(".")
+                graph_ref = separator and prefix in ("$graph", "$graph_results")
+                if graph_ref:
+                    _require_graph_identifier(ref_name, f"{path}.result_ref query name")
+                elif result_ref not in ("$hits", "$fused", "$query_results") and not (
+                    prefix == "$retrievers" and ref_name and "." not in ref_name
+                ):
+                    raise AntflyException(f"{path}.result_ref is invalid")
                 binding = start.get("binding")
                 if binding is not None:
-                    if result_ref == "$query_results":
-                        raise AntflyException(f"{path}.binding requires a $graph_results.<query-name> reference")
+                    if not graph_ref:
+                        raise AntflyException(f"{path}.binding requires a $graph_results or $graph reference")
                     _require_graph_identifier(binding, f"{path}.binding")
             _validate_graph_hydration(traverse, f"graph_queries[{name!r}].traverse")
         for operation in ("shortest_path", "k_shortest_paths"):
