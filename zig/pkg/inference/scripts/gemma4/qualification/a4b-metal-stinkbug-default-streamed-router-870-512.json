@@ -1,0 +1,57 @@
+{
+  "host": "Stinkbug",
+  "prompt_tokens": 870,
+  "output_tokens": 512,
+  "binary_and_fixture_sha256": {
+    "antfly": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+  },
+  "flags": {
+    "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+  },
+  "runs": [
+    {
+      "arm": "native-device",
+      "prefill_ms": 2137.0,
+      "decode_ms": 66483.0,
+      "fresh_s": 73.60914670792408,
+      "reported_offload": null,
+      "residency": "streamed",
+      "frozen_prefix": 512,
+      "frozen_positions": 512,
+      "output_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "native",
+      "prefill_ms": 3119.0,
+      "decode_ms": 66505.0,
+      "fresh_s": 69.92930099996738,
+      "reported_offload": null,
+      "residency": "streamed",
+      "frozen_prefix": 512,
+      "frozen_positions": 512,
+      "output_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "arm": "pinned-fixed",
+      "prefill_ms": 671.06,
+      "decode_ms": 5304.82,
+      "fresh_s": 6.962711583008058,
+      "reported_offload": "31/31",
+      "residency": null,
+      "frozen_prefix": 512,
+      "frozen_positions": 512,
+      "output_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    }
+  ],
+  "package": {
+    "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+  },
+  "default_memory_limits": true,
+  "scope": "One untraced launch per arm at 870 input and 512 output tokens. The native-device arm used automatic routing. The native arm set ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES=0. Pinned llama.cpp replayed the frozen native history and reported 31 of 31 layers offloaded."
+}
