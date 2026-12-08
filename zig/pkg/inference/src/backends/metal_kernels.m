@@ -32471,13 +32471,16 @@ static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
     if (p->page_size != 16u || p->v_element_bytes != 2u ||
         !termite_metal_a4b_flash_prefill_hd256_shape(p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window)) return nil;
     const bool medium = p->q_len == 870u && p->kv_tokens == p->q_len &&
-        p->query_position_offset == 0 && p->kv_position_offset == 0 &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL"));
+        p->query_position_offset == 0 && p->kv_position_offset == 0;
     const bool chunked = (p->q_len == 896u || p->q_len == 166u) &&
         !p->contiguous_blocks && p->query_position_offset >= p->kv_position_offset &&
-        p->kv_tokens == (size_t)p->query_position_offset - p->kv_position_offset + p->q_len &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_CHUNKED_ORDERED_GQA2_PREFILL"));
+        p->kv_tokens == (size_t)p->query_position_offset - p->kv_position_offset + p->q_len;
     if (!medium && !chunked) return nil;
+    const char *override = getenv(medium ? "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL" :
+        "ANTFLY_INFERENCE_METAL_CHUNKED_ORDERED_GQA2_PREFILL");
+    const bool enabled = override != NULL ? termite_metal_env_flag_enabled(override) :
+        !p->contiguous_blocks && [runtime->device.name isEqualToString:@"Apple M4 Max"];
+    if (!enabled) return nil;
     const size_t scratch_keys = MIN(p->kv_tokens, (size_t)p->sliding_window + TERMITE_METAL_GENERATED_DECODE_THREADS - 1u);
     const size_t required = termite_metal_threadgroup_memory_16(
         (3u * scratch_keys + 2u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
@@ -32493,8 +32496,8 @@ static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
     *scratch_bytes = required;
     if (!runtime->paged_attention_ordered_gqa2_reported) {
         runtime->paged_attention_ordered_gqa2_reported = true;
-        fprintf(stderr, "metal_ordered_gqa2_prefill: rows=%u kv_rows=%u scratch_bytes=%zu\n",
-            p->q_len, p->kv_tokens, required);
+        fprintf(stderr, "metal_ordered_gqa2_prefill: rows=%u kv_rows=%u scratch_bytes=%zu policy=%s\n",
+            p->q_len, p->kv_tokens, required, override != NULL ? "explicit" : "auto");
     }
     return pipeline;
 }

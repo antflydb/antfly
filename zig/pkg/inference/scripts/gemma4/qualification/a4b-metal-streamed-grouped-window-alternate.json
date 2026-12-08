@@ -1,0 +1,93 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "f9c5e9d7223488787a7cdcd56319528c29804009cd8abe405aeeafc8c0c67fa5",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_file_sha256": "20c0de0ebe798316c05f6163089ed0b8ffa9f29d57743305abbe4dfbcaa58cdf",
+  "runs": [
+    {
+      "name": "control",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 13.330626417067833,
+      "prefill_ms": 8695,
+      "decode_ms": 4234,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "5e74dd3b51f1a05a01d4babf3185c3010c6c26ae2e761da0e894e6f9826cbc2c",
+      "dispatch": []
+    },
+    {
+      "name": "grouped",
+      "cap": 32,
+      "pair": 0,
+      "wall_s": 11.90528850001283,
+      "prefill_ms": 7273,
+      "decode_ms": 4237,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "5e74dd3b51f1a05a01d4babf3185c3010c6c26ae2e761da0e894e6f9826cbc2c",
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800"
+      ]
+    },
+    {
+      "name": "grouped",
+      "cap": 32,
+      "pair": 1,
+      "wall_s": 11.89939845900517,
+      "prefill_ms": 7294,
+      "decode_ms": 4253,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "5e74dd3b51f1a05a01d4babf3185c3010c6c26ae2e761da0e894e6f9826cbc2c",
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800"
+      ]
+    },
+    {
+      "name": "control",
+      "cap": 32,
+      "pair": 1,
+      "wall_s": 13.094119499903172,
+      "prefill_ms": 8639,
+      "decode_ms": 4209,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "5e74dd3b51f1a05a01d4babf3185c3010c6c26ae2e761da0e894e6f9826cbc2c",
+      "dispatch": []
+    },
+    {
+      "name": "control",
+      "cap": 512,
+      "pair": 2,
+      "wall_s": 76.04265150008723,
+      "prefill_ms": 8626,
+      "decode_ms": 67185,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "aa99a2108edd60de4b8384a4a217c718d860548c02be02c38054e9ce751ce7de",
+      "dispatch": []
+    },
+    {
+      "name": "grouped",
+      "cap": 512,
+      "pair": 2,
+      "wall_s": 73.82435545802582,
+      "prefill_ms": 6910,
+      "decode_ms": 66650,
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "aa99a2108edd60de4b8384a4a217c718d860548c02be02c38054e9ce751ce7de",
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800"
+      ]
+    },
+    {
+      "name": "pinned",
+      "cap": 512,
+      "prefill_ms": 2936.29,
+      "decode_ms": 5460.12,
+      "wall_s": 9.373462290968746,
+      "package_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "prompt_ids_sha256_le_i32": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_ids_sha256_le_i32": "aa99a2108edd60de4b8384a4a217c718d860548c02be02c38054e9ce751ce7de",
+      "fixed_history": true
+    }
+  ],
+  "short_passed": true,
+  "scope": "Alternate 3,750-token Stinkbug prompt. Four short launches in opposite orders used the same packaged streamed settings. Sustained processes explicitly requested raw token IDs, then pinned replayed those 512 raw IDs. All used F16 KV."
+}
