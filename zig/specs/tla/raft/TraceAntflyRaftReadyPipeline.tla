@@ -52,7 +52,9 @@
   a fresh model incarnation (crashes are outside the model). Events the
   model cannot represent are rejected, not skipped: async persistence
   outcomes, oversized Readies and quarantine, idle quiescence, hints from
-  maintenance, and log truncation below the stable index.
+  maintenance, and log truncation into the committed or applied prefix or
+  under a pending write. Truncation of the persisted uncommitted tail by a
+  new leader's append is accepted (EnvJump).
 
   Usage (single worker, BFS): see TraceAntflyRaftReadyPipeline.cfgs, or
     make tla-conformance SCENARIO=metadata DOMAIN=raft-ready \
@@ -97,40 +99,57 @@ Ctl(t) == [ty |-> "hb", tm |-> t, i |-> 0]
 St(t) == [ty |-> "st", tm |-> t, i |-> 0]
 HasCtl(f) == \E m \in f : m.ty = "hb"
 
-\* HasReady(g) with the Raft-core fields replaced (host-owned fields as now).
-ReadyWith(g, t, s, c, f) ==
+\* HasReady(g) with the Raft-core fields replaced (host-owned fields as now,
+\* except the stable index st, which a truncation lowers).
+ReadyWithStable(g, t, s, c, f, st) ==
     \/ g = HotGroup
-    \/ s > accIdx[g] \/ t # accTerm[g]
+    \/ s > (IF st < accIdx[g] THEN st ELSE accIdx[g]) \/ t # accTerm[g]
     \/ f # {}
     \/ (IF BuggyApplyUnstableEntries \/ SyncPersist THEN c
-        ELSE IF c <= stable[g] THEN c ELSE stable[g]) > applying[g]
+        ELSE IF c <= st THEN c ELSE st) > applying[g]
+
+ReadyWith(g, t, s, c, f) == ReadyWithStable(g, t, s, c, f, stable[g])
 
 \* Front after observing snapshot s: pending messages as one control message,
 \* other readiness as a marker.
 FrontObs(g, s) ==
     LET f0 == front[g] \cup (IF s.msgs > 0 THEN {Ctl(s.term)} ELSE {})
-    IN f0 \cup (IF s.has_ready /\ ~ReadyWith(g, s.term, s.last, s.commit, f0)
+    IN f0 \cup (IF s.has_ready /\ ~ReadyWithStable(g, s.term, s.last, s.commit, f0, s.stable)
                 THEN {St(s.term)} ELSE {})
 
-\* The Raft core moved to snapshot s. Host-owned state must already agree.
+\* The Raft core moved to snapshot s. Host-owned state must already agree,
+\* except that an append from a new leader may truncate the persisted,
+\* uncommitted, unapplied tail (raft log.zig truncateAndAppend lowers
+\* stable_index); the next Ready rewrites it. Truncation needs no pending
+\* write and never reaches the commit or applied index.
 EnvJump(g, s) ==
-    LET f == FrontObs(g, s) IN
+    LET f == FrontObs(g, s)
+        cut == s.stable < stable[g]
+    IN
     /\ Registered(g) /\ ~Quarantined(g) /\ ~Locked
     /\ s.term >= term[g] /\ s.commit >= commit[g]
-    /\ s.last >= accIdx[g]                 \* no truncation of persisted log
-    /\ s.stable = stable[g] /\ s.applied = applying[g]
+    /\ s.applied = applying[g]
+    /\ s.stable <= stable[g]
+    /\ cut => /\ pend[g] = {}
+              /\ s.stable >= s.commit /\ s.stable >= commit[g]
+              /\ s.stable >= applying[g]
+              /\ s.last > s.stable
+    /\ s.last >= (IF cut THEN s.stable ELSE accIdx[g])
     /\ (s.msgs = 0) = ~HasCtl(f)
-    /\ s.has_ready = ReadyWith(g, s.term, s.last, s.commit, f)
+    /\ s.has_ready = ReadyWithStable(g, s.term, s.last, s.commit, f, s.stable)
     /\ term' = [term EXCEPT ![g] = s.term]
     /\ last' = [last EXCEPT ![g] = s.last]
     /\ commit' = [commit EXCEPT ![g] = s.commit]
     /\ front' = [front EXCEPT ![g] = f]
+    /\ stable' = [stable EXCEPT ![g] = s.stable]
+    /\ accIdx' = IF cut THEN [accIdx EXCEPT ![g] = s.stable] ELSE accIdx
+    /\ durSet' = IF cut THEN [durSet EXCEPT ![g] = @ \cap 1..s.stable] ELSE durSet
 
 EnvRest ==
     UNCHANGED <<laneVars, contQ, cursor, visitSeq, prioRem, fbChecked, steps,
                 attempts, contLimit, passAttempted, passProgressed,
-                fairVisited, productive, scratch, durTerm, accTerm, accIdx,
-                durSet, stable, applying, pend, ioVars, quarVars, reg>>
+                fairVisited, productive, scratch, durTerm, accTerm,
+                applying, pend, ioVars, quarVars, reg>>
 
 \* The model agrees with a snapshot taken at a round start (no change since
 \* the last observation).
