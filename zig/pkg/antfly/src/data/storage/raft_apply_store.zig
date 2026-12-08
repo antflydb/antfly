@@ -33,6 +33,7 @@ const shard_mod = @import("antfly_local_sources").storage_shard;
 const raft_state_machine = @import("../../raft/state_machine/mod.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
+const shard_work = @import("../quepaxa_work.zig");
 const batch_shard_count: usize = 64;
 const default_cached_group_stores_per_shard: usize = 4;
 const group_store_owner_accounting_bytes: u64 = 64 * 1024;
@@ -747,6 +748,17 @@ pub const RaftApplyStore = struct {
         try self.waitForGenerationPreparationLocked(shard, group_id);
         const batch = (try self.ensureLoaded(shard, group_id)) orelse return null;
         return batch.*;
+    }
+
+    pub fn workAssignment(self: *RaftApplyStore, group_id: u64) !?shard_work.Assignment {
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const group_store = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
+        var key_buf: [128]u8 = undefined;
+        return loadWorkAssignment(&group_store.store, self.alloc, try workAssignmentKey(&key_buf, group_id));
     }
 
     /// Returns a transition watermark without waiting behind snapshot
@@ -2266,6 +2278,7 @@ pub const RaftApplyStore = struct {
             errdefer self.alloc.free(outcome_value);
             try writes.append(self.alloc, .{ .key = outcome_key, .value = outcome_value });
         }
+        try appendWorkAssignment(&group_store.store, self.alloc, group_id, if (existing_batch) |batch| batch.last_entry_index else 0, decoded_entries, &writes);
         try shard_state_store.appendOperationEffects(&group_store.store, self.alloc, group_id, metadata.operations, &writes, &deletes);
         try shard_state_store.putOwnedBatch(&group_store.store, self.alloc, writes.items, deletes.items);
 
@@ -2594,6 +2607,51 @@ pub const RaftApplyStore = struct {
             .entry_identities = owned_entry_identities,
             .operations = owned_operations,
         };
+    }
+
+    fn workAssignmentKey(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:quepaxa_shard_work:{d}", .{group_id});
+    }
+
+    fn loadWorkAssignment(store: *docstore.DocStore, alloc: std.mem.Allocator, key: []const u8) !?shard_work.Assignment {
+        const value = store.get(alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        defer alloc.free(value);
+        return try shard_work.Assignment.decode(value);
+    }
+
+    fn appendWorkAssignment(
+        store: *docstore.DocStore,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        applied: u64,
+        entries: []const raft_state_machine.DecodedCommittedEntry,
+        writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
+    ) !void {
+        var key_buf: [128]u8 = undefined;
+        var key: ?[]const u8 = null;
+        var next: ?shard_work.Assignment = null;
+        for (entries) |entry| {
+            if (entry.index <= applied or entry.entry_type != .normal) continue;
+            const claim = (try shard_work.Claim.decode(entry.data)) orelse continue;
+            if (key == null) {
+                key = try workAssignmentKey(&key_buf, group_id);
+                next = try loadWorkAssignment(store, alloc, key.?);
+            }
+            const previous = if (next) |old| old.generation else 0;
+            if (previous != claim.previous) continue;
+            if (entry.index <= previous or entry.term == 0) return error.InvalidShardWorkClaim;
+            next = .{ .claim = claim, .generation = entry.index, .configuration = entry.term };
+        }
+        const assignment = next orelse return;
+        if (assignment.generation <= applied) return;
+        const owned_key = try alloc.dupe(u8, key.?);
+        errdefer alloc.free(owned_key);
+        const owned_value = try alloc.dupe(u8, &assignment.encode());
+        errdefer alloc.free(owned_value);
+        try writes.append(alloc, .{ .key = owned_key, .value = owned_value });
     }
 
     fn keyForGroup(buf: []u8, group_id: u64) ![]const u8 {

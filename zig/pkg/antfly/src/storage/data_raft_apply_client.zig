@@ -117,6 +117,13 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    pub fn workAssignment(self: *RaftApplyStore, group_id: u64) !?@import("../data/quepaxa_work.zig").Assignment {
+        var response = try self.projection(.{ .kind = .quepaxa_work_assignment, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        return try @import("../data/quepaxa_work.zig").Assignment.decode(response.slice());
+    }
+
     pub fn latestBatchForTransition(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest_for_transition(self.handle, &.{

@@ -697,8 +697,12 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer sibling_row.deinit(a);
         try std.testing.expectEqual(@as(u16, 200), sibling_row.status);
         try std.testing.expectEqualStrings(if (pass == 0) "{\"count\":23}" else "{\"count\":24}", sibling_row.body);
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 2 else 3), try second_replica.appliedIndex());
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 2 else 4), try second_replica.appliedIndex());
         if (pass == 0) {
+            try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.acquireWork(.none));
+            const token = try second_replica.mount.claimWork(0, .none);
+            try std.testing.expectEqual(@as(u64, 3), token.generation);
+            try std.testing.expectEqualDeep(token, try second_replica.mount.claimWork(0, .none));
             // Stop between the raw projection and native application. The
             // cold host must accept the one exact pending projection and
             // finish the still-unapplied write through its shared checkpoint.
@@ -707,13 +711,46 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .sync_level = .propose,
                 .source_producer = .ordinary,
             }, .none);
-            const decided = (try second_replica.log.next(a, 2)) orelse return error.MissingDecision;
+            const decided = (try second_replica.log.next(a, 3)) orelse return error.MissingDecision;
             defer decided.content.deinit(a);
             const entry = @import("raft/state_machine/quepaxa_apply.zig").committedEntry(decided);
             const payload = try sm.encodeCommittedEntries(a, &.{entry});
             defer a.free(payload);
             try projection.applyBatch(second_cfg.group, entry.index, payload);
-            try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
-        } else try second_replica.startFollowing();
+            try std.testing.expectEqual(@as(u64, 3), try second_replica.appliedIndex());
+        } else {
+            try second_replica.startFollowing();
+            const suspended = try second_replica.mount.acquireWork(.none);
+            try std.testing.expectEqual(@as(u64, 3), suspended.generation);
+            const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
+            try std.testing.expect(replacement.generation > suspended.generation);
+            const publish: app.db.types.BatchRequest = .{
+                .writes = &.{.{ .key = "zulu", .value = "{\"count\":25}" }},
+                .sync_level = .write,
+                .source_producer = .ordinary,
+            };
+            try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.batchOwned(a, right_fence, "docs", publish, .none, suspended));
+            try std.testing.expectEqual(replacement.generation, try second_replica.appliedIndex());
+            var unchanged = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/zulu?consistency=read_index" });
+            defer unchanged.deinit(a);
+            try std.testing.expectEqual(@as(u16, 200), unchanged.status);
+            try std.testing.expectEqualStrings("{\"count\":24}", unchanged.body);
+            const Publisher = struct {
+                fn run(replica: *Replica, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, batch: app.db.types.BatchRequest, token: mounted.WorkToken) !void {
+                    try replica.mount.batchOwned(alloc, route, "docs", batch, .none, token);
+                }
+            };
+            // Apply crosses the linked storage units. Exercise it from a
+            // worker stack, as the hosted background publishers do.
+            var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+            defer worker.deinit();
+            const worker_io = worker.io();
+            var publication = try worker_io.concurrent(Publisher.run, .{ second_replica, a, right_fence, publish, replacement });
+            try publication.await(worker_io);
+            var published = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/zulu?consistency=read_index" });
+            defer published.deinit(a);
+            try std.testing.expectEqual(@as(u16, 200), published.status);
+            try std.testing.expectEqualStrings("{\"count\":25}", published.body);
+        }
     }
 }

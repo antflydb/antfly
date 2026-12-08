@@ -29,6 +29,8 @@ const types = @import("antfly_local_sources").storage_db_types;
 const runtime = @import("runtime.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
+const shard_work = @import("quepaxa_work.zig");
+pub const WorkToken = shard_work.Token;
 
 pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis;
 
@@ -295,6 +297,8 @@ pub const TableHost = struct {
 
 pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     return struct {
+        const Self = @This();
+
         peer: *Peer,
         sink: *Sink,
         apply: *runtime.RaftTableApplyStateMachine,
@@ -383,12 +387,112 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return error.TopologyChanged;
         }
 
+        const WorkObservation = struct {
+            mount: *Self,
+            assignment: ?shard_work.Assignment = null,
+
+            pub fn open(capture: *WorkObservation, index: u64) !void {
+                const self = capture.mount;
+                const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+                const group = self.peer.log.config.group;
+                capture.assignment = null;
+                const assignment = (try projection.workAssignment(group)) orelse return;
+                if (assignment.generation > index) return error.InvalidShardWorkClaim;
+                const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
+                defer entry.content.deinit(self.peer.alloc);
+                if (entry.disposition != .execute or entry.slot.configuration != assignment.configuration or
+                    !std.mem.eql(u8, entry.content.bytes(), &assignment.claim.encode()))
+                    return error.InvalidShardWorkClaim;
+                capture.assignment = assignment;
+            }
+        };
+
+        fn workWait(self: *@This(), cancellation: types.CancellationToken) ConsensusWait {
+            var clock = catalog.RoutingBudget.initIo(null, self.peer.io);
+            clock.deadline_ns = clock.nowNs() +| 5 * std.time.ns_per_s;
+            return .{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
+        }
+
+        fn observeWork(self: *@This(), observation: *WorkObservation, random: std.Random) !u64 {
+            return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation);
+        }
+
+        pub fn acquireWork(self: *@This(), cancellation: types.CancellationToken) !WorkToken {
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            var observation: WorkObservation = .{ .mount = self };
+            _ = try self.workWait(cancellation).run(.admission, observeWork, .{ self, &observation, entropy.interface() });
+            return self.requireLocalWork(observation.assignment);
+        }
+
+        /// The caller's scheduler chooses when to take over. Repeating a claim
+        /// against its original predecessor recovers the installed assignment.
+        pub fn claimWork(self: *@This(), expected_generation: u64, cancellation: types.CancellationToken) !WorkToken {
+            if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
+            const config = self.peer.log.config;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            const quorum = self.workWait(cancellation);
+            var observation: WorkObservation = .{ .mount = self };
+            var prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+            if (prefix == 0) {
+                if (expected_generation != 0) return error.ShardWorkChanged;
+                const barrier = try self.binding.activation(self.peer.alloc);
+                defer self.peer.alloc.free(barrier);
+                if (quorum.run(.admission, Peer.submitAfter, .{ self.peer, prefix, @as(u128, 0), barrier, random, self.max_rounds })) |_| {} else |err| {
+                    if (err != error.PrefixChanged) return err;
+                }
+                prefix = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+            }
+            const previous = if (observation.assignment) |assignment| assignment.generation else 0;
+            if (observation.assignment) |assignment| {
+                if (assignment.claim.previous == expected_generation and assignment.claim.node == config.node)
+                    if (assignment.token(config)) |token| return token;
+            }
+            if (expected_generation != previous) return error.ShardWorkChanged;
+            const claim = shard_work.Claim{ .previous = previous, .node = config.node };
+            const command = claim.encode();
+            const request_id = random.int(u128) | 1;
+            const index = quorum.run(.admission, Peer.submitResultAfter, .{
+                self.peer, prefix, request_id, &command, random, self.max_rounds, self.sink, self.max_entries,
+            }) catch |err| switch (err) {
+                error.PrefixChanged => return error.ShardWorkChanged,
+                else => return err,
+            };
+            _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
+            const token = try self.requireLocalWork(observation.assignment);
+            if (token.generation != index) return error.ShardWorkChanged;
+            return token;
+        }
+
+        fn requireLocalWork(self: *@This(), assignment: ?shard_work.Assignment) !WorkToken {
+            const holder = assignment orelse return error.ShardWorkChanged;
+            const token = holder.token(self.peer.log.config) orelse return error.ShardWorkChanged;
+            if (token.node != self.peer.log.config.node) return error.ShardWorkChanged;
+            return token;
+        }
+
+        fn ownedPredecessor(self: *@This(), token: WorkToken, random: std.Random) !u64 {
+            var observation: WorkObservation = .{ .mount = self };
+            const index = try self.observeWork(&observation, random);
+            if (!token.equals(try self.requireLocalWork(observation.assignment))) return error.ShardWorkChanged;
+            return index;
+        }
+
         fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.batchRouted(a, fence, table, incoming, cancellation, null);
+        }
+
+        pub fn batchOwned(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken) !void {
+            if (incoming.sync_level == .propose) return error.ApplicationResultsUnavailable;
+            return self.batchRouted(a, fence, table, incoming, cancellation, token);
+        }
+
+        fn batchRouted(self: *@This(), a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken, work_token: ?WorkToken) !void {
             // Public ingress attaches this local callback even to an ordinary
             // insert. This profile admits no prepared seed packets to report.
             var req = incoming;
             req.seed_report = null;
-            const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const group = self.peer.log.config.group;
             if (fence.route.execution != .raft or fence.route.group_id != group or fence.table_id != self.binding.table_id or
@@ -407,7 +511,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
             {
-                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum } };
+                var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
                 try self.submitQueuedRows(a, table, waiter.work);
@@ -469,11 +573,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var repair_prefix = false;
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
-                const candidate = if (repair_prefix) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
+                const candidate = if (repair_prefix or work.work_token != null) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => null,
                     else => return err,
                 };
-                const prefix = candidate orelse quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                const observed = if (work.work_token) |token|
+                    quorum.run(.admission, ownedPredecessor, .{ self, token, random })
+                else if (candidate) |prefix|
+                    @as(anyerror!u64, prefix)
+                else
+                    quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
+                const prefix = observed catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
@@ -719,11 +829,12 @@ const QueuedRows = struct {
     fence: metadata.CatalogRouteFence,
     deadline: u64,
     quorum: ConsensusWait,
+    work_token: ?WorkToken = null,
 
     fn singleKey(self: QueuedRows) ?[]const u8 {
         const req = self.req;
         const fence = self.fence;
-        if (req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
+        if (self.work_token != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             self.quorum.cancellation.ptr != null or fence.admission_cancellation.ptr != null or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or

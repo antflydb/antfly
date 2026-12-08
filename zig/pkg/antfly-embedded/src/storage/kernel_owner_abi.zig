@@ -84,7 +84,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
 // The immutable state header and DB maintenance owners have new lifetime metadata.
 // Version 144 adds replica-local repair controls and the storage-owner table point projection.
-pub const abi_version: u32 = 144;
+// Version 145 adds the committed work assignment for a QuePaxa data shard.
+pub const abi_version: u32 = 145;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -775,6 +776,7 @@ pub const DataApplyProjectionKind = enum(u32) {
     merge_membership = 9,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
+    quepaxa_work_assignment = 11,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.

@@ -4029,6 +4029,11 @@ pub fn dataApplyStoreProjection(
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
     const alloc = handle.alloc;
     const encoded = switch (request.kind) {
+        .quepaxa_work_assignment => blk: {
+            const assignment = handle.store.workAssignment(request.group_id) catch |err| return storageOwnerStatusFromError(err);
+            if (assignment) |holder| break :blk alloc.dupe(u8, &holder.encode()) catch |err| return storageOwnerStatusFromError(err);
+            return .ok;
+        },
         .committed_normal_entry => blk: {
             if (request.max_entries != 0 or !std.meta.eql(request.expected, kernel_owner_abi.DataApplyLatestResult{}) or
                 !std.mem.allEqual(u8, &request.root_incarnation_le, 0) or request.range_start.len != 0 or
