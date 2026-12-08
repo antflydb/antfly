@@ -1,0 +1,53 @@
+{
+  "host": "Stinkbug",
+  "prompt_tokens": 3750,
+  "output_tokens": 16,
+  "binary_and_fixture_sha256": {
+    "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+  },
+  "flags": {
+    "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+  },
+  "runs": [
+    {
+      "arm": "native-device",
+      "prefill_ms": 11628.0,
+      "decode_ms": 2101.0,
+      "fresh_s": 13.961652374942787,
+      "reported_offload": null,
+      "residency": "streamed",
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+    },
+    {
+      "arm": "native-four-values",
+      "prefill_ms": 10560.0,
+      "decode_ms": 2118.0,
+      "fresh_s": 13.03726079093758,
+      "reported_offload": null,
+      "residency": "streamed",
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+    }
+  ],
+  "package": {
+    "sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "6d56a8124247ea3a0c2331aee23a2522b48227e20a2ab6454fba307dfa2f0810"
+  },
+  "default_memory_limits": true,
+  "flags_both_arms": {
+    "--prefill-chunk-size": 896,
+    "ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES": "1"
+  },
+  "flags_four_values_arm": {
+    "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1"
+  },
+  "single_screen_prefill_reduction": 0.09184726522187825
+}
