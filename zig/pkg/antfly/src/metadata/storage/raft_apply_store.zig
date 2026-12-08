@@ -25849,6 +25849,72 @@ pub const RaftApplyStore = struct {
         return std.json.Stringify.valueAlloc(alloc, managed_file.WorkPage{ .items = items[0..count], .next_after = next_after }, .{});
     }
 
+    pub fn managedFileOfferAssignment(self: *RaftApplyStore, group: u64, input: managed_file.TicketRequest) !managed_file.OfferRequest {
+        try input.verify(.offer_file);
+        if (input.metadata_group != group) return error.StoreRootEnrollmentChanged;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
+        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, input.range_group)) orelse return error.StoreRootEnrollmentChanged;
+        try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
+        var key: [128]u8 = undefined;
+        const raw = (try stagingGet(&txn, try managed_cohort.key(&key, group, input.range_group))) orelse return error.CatalogPublicationProofPending;
+        var parsed = try managed_cohort.checked(a, raw);
+        defer parsed.deinit();
+        try parsed.value.requireAuthority(a, authority);
+        for (parsed.value.replicas, 1..) |replica, slot| {
+            if (std.meta.eql(replica.identity, input.identity)) return .{
+                .scope = parsed.value.scope,
+                .cohort_digest = managed_cohort.durableDigest(raw),
+                .slot = .{ .identity = input.identity, .replica_id = slot },
+            };
+        }
+        return error.StoreRootEnrollmentChanged;
+    }
+
+    /// Observe existing reservations and read the exact missing voter slots
+    /// without loading table data, runtime diagnostics or unrelated stores.
+    pub fn managedCohortFileWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_cohort.AssemblyRequest) ![]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, request.range_group)) orelse return error.CatalogNotFound;
+        if (!std.mem.eql(u8, &authority.pending.definition.policy.id, &request.policy_id)) return error.CatalogGenerationChanged;
+        var key: [192]u8 = undefined;
+        const raw = (try stagingGet(&txn, try managed_cohort.key(&key, group, request.range_group))) orelse return error.CatalogPublicationProofPending;
+        var parsed = try managed_cohort.checked(a, raw);
+        defer parsed.deinit();
+        try parsed.value.requireAuthority(a, authority);
+        const digest = managed_cohort.durableDigest(raw);
+        const missing = try a.alloc(managed_file.ReservationWork.Destination, parsed.value.replicas.len);
+        var count: usize = 0;
+        for (parsed.value.replicas, 1..) |replica, slot| {
+            const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, replica.identity.store_id);
+            if (try stagingGet(&txn, address)) |bytes| {
+                const entry = try managed_file.validateStored(a, group, address, bytes);
+                if (entry.plan.replica_id != slot or !std.meta.eql(entry.plan.identity, replica.identity) or
+                    !std.mem.eql(u8, &(entry.plan.cohort_digest orelse return error.InvalidCatalogRecord), &digest))
+                    return error.InvalidCatalogRecord;
+                continue;
+            }
+            missing[count] = .{
+                .slot = .{ .identity = replica.identity, .replica_id = slot },
+                .api_url = try self.managedDataUrlTxn(a, &txn, group, replica.identity),
+            };
+            count += 1;
+        }
+        return std.json.Stringify.valueAlloc(alloc, managed_file.ReservationWork{
+            .scope = parsed.value.scope,
+            .cohort_digest = digest,
+            .missing = missing[0..count],
+        }, .{});
+    }
+
     pub fn managedFileProvisionTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest) ![]u8 {
         return self.managedFileTicketJson(alloc, group, request, .provision);
     }
@@ -25884,7 +25950,7 @@ pub const RaftApplyStore = struct {
         };
         return switch (purpose) {
             .provision => std.json.Stringify.valueAlloc(alloc, ticket, .{}),
-            .attest_cohort => error.InvalidCatalogMutation,
+            .attest_cohort, .offer_file => error.InvalidCatalogMutation,
             .bootstrap => std.json.Stringify.valueAlloc(alloc, managed_file.BootstrapTicket{ .file = ticket, .cohort_json = cohort_bytes }, .{}),
         };
     }
@@ -89596,8 +89662,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: local.api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
-            try std.testing.expect(input == .managed_cohort_attestation_scope);
-            return std.json.Stringify.valueAlloc(alloc, try self.store.managedCohortAttestationScope(self.group, input.managed_cohort_attestation_scope), .{});
+            return switch (input) {
+                .managed_cohort_attestation_scope => |signed_scope| std.json.Stringify.valueAlloc(alloc, try self.store.managedCohortAttestationScope(self.group, signed_scope), .{}),
+                .managed_file_offer_assignment => |signed_offer| std.json.Stringify.valueAlloc(alloc, try self.store.managedFileOfferAssignment(self.group, signed_offer), .{}),
+                else => error.TestUnexpectedResult,
+            };
         }
     };
     var scope_catalog: ScopeCatalog = .{ .store = &store, .group = group };
@@ -89670,7 +89739,8 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const Assembly = struct {
         const http = @import("../../raft/transport/http_common.zig");
         const authenticator = @import("../../api/internal_service_auth.zig");
-        const endpoint = @import("../../internal/routes.zig").managed_cohort_attest;
+        const routes = @import("../../internal/routes.zig");
+        const operator_secret = "0123456789abcdef0123456789abcdef";
         const config: authenticator.Config = .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "assembly-test" };
 
         store: *RaftApplyStore,
@@ -89682,6 +89752,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         blocked: bool = true,
         calls: usize = 0,
         proposals: usize = 0,
+        offer_calls: usize = 0,
 
         fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, query: managed_cohort.CandidateQuery) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -89704,17 +89775,37 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             return error.MetadataMutationOutcomeUnknown;
         }
 
+        fn reserve(raw: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, plan: managed_file.Plan) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const group_id = self.authority.metadata_group_id;
+            const reservation_cmd: managed_file.Command = .{ .reserve = plan };
+            const reservation_json = try std.json.Stringify.valueAlloc(alloc, reservation_cmd, .{});
+            defer alloc.free(reservation_json);
+            try self.store.applyStandaloneCommand(group_id, .{ .apply_managed_table_file = reservation_json });
+            const observed = try self.store.managedTableFileControlJson(alloc, group_id, .{ .observe = reservation_cmd });
+            alloc.free(observed);
+        }
+
         fn send(raw: *anyopaque, alloc: std.mem.Allocator, outgoing: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
+            const file_offer = std.mem.endsWith(u8, outgoing.uri, routes.managed_file_offer);
+            if (file_offer) self.offer_calls += 1 else self.calls += 1;
             try std.testing.expectEqual(.POST, outgoing.method);
             try authenticator.verifyToken(alloc, outgoing.header(authenticator.header_name).?, config, 41);
-            const parsed = try std.json.parseFromSlice(managed_cohort.Scope, alloc, outgoing.body, .{});
-            defer parsed.deinit();
             for (self.nodes, self.evidence, 0..) |replica_node, proof, position| {
+                const endpoint = if (file_offer) routes.managed_file_offer else routes.managed_cohort_attest;
                 const url = try std.fmt.allocPrint(alloc, "https://store-{d}.example.test{s}", .{ replica_node.store_id, endpoint });
                 defer alloc.free(url);
                 if (!std.mem.eql(u8, outgoing.uri, url)) continue;
+                if (file_offer) {
+                    if (position != 0) return .{ .status = 503 };
+                    const parsed = try std.json.parseFromSlice(managed_file.OfferRequest, alloc, outgoing.body, .{});
+                    defer parsed.deinit();
+                    const offer = try replica_node.offerManagedFile(alloc, self.io, self.authority, proof.reporter_incarnation, parsed.value, operator_secret, self.scope_source, .{});
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, offer, .{}) };
+                }
+                const parsed = try std.json.parseFromSlice(managed_cohort.Scope, alloc, outgoing.body, .{});
+                defer parsed.deinit();
                 if (self.blocked and position == 0) return .{ .status = 503 };
                 const fresh = try replica_node.attestManagedCohort(alloc, self.io, self.authority, proof.reporter_incarnation, parsed.value, self.scope_source, .{});
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, fresh, .{}) };
@@ -89729,9 +89820,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var assembly: Assembly = .{ .store = &store, .authority = catalog_authority, .scope_source = scope_source, .nodes = &candidate_nodes, .evidence = &replicas, .io = io };
     const cohort_coordinator: @import("../managed_cohort_coordinator.zig").Coordinator = .{
         .catalog = .{ .ptr = &assembly, .read_page = Assembly.read, .prepare = Assembly.prepare, .admit = Assembly.submit },
-        .executor = .{ .ptr = &assembly, .vtable = &.{ .execute = Assembly.send }, .realtime_ns_fn = Assembly.wall },
-        .secret = Assembly.config.secret,
-        .issuer = Assembly.config.issuer,
+        .transport = .{
+            .executor = .{ .ptr = &assembly, .vtable = &.{ .execute = Assembly.send }, .realtime_ns_fn = Assembly.wall },
+            .secret = Assembly.config.secret,
+            .issuer = Assembly.config.issuer,
+        },
     };
     const assembly_request: managed_cohort.AssemblyRequest = .{ .range_group = data_group, .policy_id = scope.field_policy };
     var wrong_assembly = assembly_request;
@@ -89757,33 +89850,27 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const replica_path = try std.fs.path.join(scratch, &.{ root_parent, "replica-0" });
     try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data = "{\"active\":\"field\",\"keys\":[{\"id\":\"field\",\"key\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}" });
     var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "fields.json", scratch) };
-    const observed = try std.json.Stringify.valueAlloc(scratch, first.identity, .{});
-    const replica = try first.identity.managedTableReplica(a, observed, authority.binding());
     const protected = local.storage_lite_protected_documents;
     const definition = authority.pending.definition;
     const secret = "0123456789abcdef0123456789abcdef";
-    const reserved = try protected.EnrollmentReservation.createForOwner(a, io, definition.policy, definition.issuer, null, secret, replica);
-    const expected_file: @import("antfly_local_sources").common_config.primary_key_policy.ManagedFileExpectation = .{
-        .owner_binding = try replica.bindFile(provisional.table_id, scope.field_policy, scope.definition_digest),
-        .file_id = reserved.file_id,
-        .installed_digest = reserved.installed_digest.?,
-    };
-    const file_plan: managed_file.Plan = .{
-        .identity = first.identity,
-        .group = authority.binding(),
-        .replica_id = 1,
-        .primary_policy = scope.primary_policy,
-        .policy_id = scope.field_policy,
-        .policy_digest = scope.definition_digest,
-        .expected = expected_file,
+    const offered_slot: managed_file.OfferRequest = .{
+        .scope = scope,
         .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
+        .slot = .{ .identity = first.identity, .replica_id = 1 },
     };
-    const node: @import("../../data/managed_replica.zig").Node = .{
-        .node_id = first.identity.node_id,
-        .store_id = first.identity.store_id,
-        .replica_root_dir = replica_path,
-        .registry = .{ .directory = replica_path },
-    };
+    const node = candidate_nodes[0];
+    const offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
+    try offer.verify(a, offered_slot);
+    const retry_offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
+    try std.testing.expectEqualDeep(offer, retry_offer);
+    var forged_offer = offer;
+    forged_offer.plan.expected.installed_digest[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, forged_offer.verify(a, offered_slot));
+    var changed_slot = offered_slot;
+    changed_slot.slot.replica_id = 2;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, changed_slot, secret, scope_source, .{}));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, node.offerManagedFile(a, io, catalog_authority, 11, offered_slot, secret, scope_source, .{}));
+    const file_plan = offer.plan;
     const request_ticket = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedFileProvisionTicketJson(scratch, group, request_ticket));
     var wrong = file_plan;
@@ -89795,9 +89882,15 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .reserve = file_plan } });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(scratch, group, .{ .observe = .{ .reserve = file_plan } }));
     const file_command: managed_file.Command = .{ .reserve = file_plan };
-    const file_bytes = try std.json.Stringify.valueAlloc(scratch, file_command, .{});
-    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = file_bytes });
+    const file_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
+    const coordinator_mod = @import("../managed_cohort_coordinator.zig");
+    const reservation_progress = try coordinator_mod.reserveFiles(a, try coordinator_mod.setupDeadline(.{}), cohort_coordinator.transport, file_work, .{ .ptr = &assembly, .reserve = Assembly.reserve });
+    try std.testing.expectEqualDeep(managed_file.ReservationProgress{ .reserved = 1, .pending = 2 }, reservation_progress);
+    try std.testing.expectEqual(@as(usize, 3), assembly.offer_calls);
     _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = file_command });
+    const retry_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
+    try std.testing.expectEqual(@as(usize, 2), retry_work.missing.len);
+    for (retry_work.missing) |destination| try std.testing.expect(destination.slot.replica_id != offered_slot.slot.replica_id);
     var forged_ticket = request_ticket;
     forged_ticket.reporter += 1;
     try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, forged_ticket));
@@ -90111,7 +90204,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     for (items) |item| {
         if (item.range_group == data_group) {
             try std.testing.expectEqual(resumed_config.reporter, item.installed_reporter.?);
-            try std.testing.expectEqual(reserved.file_id, item.file_id);
+            try std.testing.expectEqual(file_plan.expected.file_id, item.file_id);
         } else {
             try std.testing.expect(item.installed_reporter == null);
             try std.testing.expectEqual(second.expected.file_id, item.file_id);
@@ -90166,7 +90259,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const file_status = try recovered.managedTableFileControlJson(scratch, group, .{ .observe = confirmed });
         const status = try std.json.parseFromSliceLeaky(managed_file.Status, scratch, file_status, .{});
         try std.testing.expectEqual(.installed, status.phase);
-        try std.testing.expectEqual(reserved.file_id, status.file_id);
+        try std.testing.expectEqual(file_plan.expected.file_id, status.file_id);
         try std.testing.expectEqualStrings(latest_bytes, try recovered.managedFileProvisionTicketJson(scratch, group, resumed_request));
         try std.testing.expectEqualStrings(resumed_boot_json, try recovered.managedRaftBootstrapTicketJson(scratch, group, resumed_boot));
         try std.testing.expectEqualStrings(page_bytes, try recovered.managedFileWorkPageJson(scratch, group, page_request));

@@ -66,6 +66,26 @@ pub const Node = struct {
         return cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, parsed.value, request.identity, reporter);
     }
 
+    pub fn offerManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: managed_file.OfferRequest, secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext) !managed_file.ReservationOffer {
+        try context.ensureActive();
+        const range = expected.scope.range;
+        if (range.metadata_group_id != authority.metadata_group_id or
+            !std.mem.eql(u8, &range.metadata_incarnation, &authority.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
+        const request = try self.ticketRequest(a, io, authority, range.group_id, reporter, .offer_file);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_offer_assignment = request });
+        defer a.free(bytes);
+        if (bytes.len > managed_file.max_offer_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(managed_file.OfferRequest, a, bytes, .{});
+        defer parsed.deinit();
+        if (!std.meta.eql(parsed.value, expected) or !std.meta.eql(parsed.value.slot.identity, request.identity)) return error.StoreRootEnrollmentChanged;
+        const path = try self.registry.keyringPath(a, io, .{ .bytes = expected.scope.primary_policy });
+        defer a.free(path);
+        try context.ensureActive();
+        var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        return parsed.value.offer(a, secret, root);
+    }
+
     fn ticketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, purpose: managed_file.TicketPurpose) !managed_file.TicketRequest {
         var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);

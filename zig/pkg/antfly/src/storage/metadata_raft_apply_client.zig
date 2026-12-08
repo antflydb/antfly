@@ -1423,6 +1423,14 @@ pub const RaftApplyStore = struct {
         return self.catalogProjection([]u8, alloc, group, .{ .managed_file_work_page = request });
     }
 
+    pub fn managedFileOfferAssignment(self: *RaftApplyStore, group: u64, request: @import("../metadata/managed_table_file.zig").TicketRequest) !@import("../metadata/managed_table_file.zig").OfferRequest {
+        return self.catalogProjection(@import("../metadata/managed_table_file.zig").OfferRequest, self.alloc, group, .{ .managed_file_offer_assignment = request });
+    }
+
+    pub fn managedCohortFileWorkJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
+        return self.catalogProjection([]u8, alloc, group, .{ .managed_cohort_file_work = request });
+    }
+
     pub fn managedCohortAssemblyPageJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: @import("../metadata/managed_replica_cohort.zig").CandidateQuery) ![]u8 {
         return self.catalogProjection([]u8, alloc, group, .{ .managed_cohort_assembly_page = query });
     }

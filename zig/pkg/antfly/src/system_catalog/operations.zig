@@ -3057,6 +3057,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.managedFileWorkPageJson(alloc, svc.metadata_group_id, request);
         },
+        .managed_file_offer_assignment => |request| blk: {
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk std.json.Stringify.valueAlloc(alloc, try store.managedFileOfferAssignment(svc.metadata_group_id, request), .{});
+        },
+        .reserve_managed_cohort_files => |request| @import("../metadata/service.zig").reserveManagedCohortFiles(svc, alloc, context, request),
         .managed_cohort_attestation_scope => |request| blk: {
             try context.ensureActive();
             try svc.ensureLinearizableReadWithContext(context);

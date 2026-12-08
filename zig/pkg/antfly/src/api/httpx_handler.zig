@@ -1998,6 +1998,11 @@ pub const AntflyApiHandler = struct {
                 try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
         }
         try server.get(routes.internal_capabilities, httpx.Handler.bind(self, internalCapabilities));
+        const offer_limit = @import("../metadata/managed_table_file.zig").max_offer_bytes;
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(internal_routes.managed_file_offer, offer_limit, httpx.Handler.bind(self, internalManagedFileOffer))
+        else
+            try server.post(internal_routes.managed_file_offer, httpx.Handler.bind(self, internalManagedFileOffer));
         const attestation_limit = @import("../metadata/managed_replica_cohort.zig").max_attestation_bytes;
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
             try server.postWithBodyLimit(internal_routes.managed_cohort_attest, attestation_limit, httpx.Handler.bind(self, internalManagedCohortAttest))
@@ -4852,27 +4857,43 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalManagedCohortAttest(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedSetup(ctx, false);
+    }
+
+    fn internalManagedFileOffer(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        return self.internalManagedSetup(ctx, true);
+    }
+
+    fn internalManagedSetup(self: *AntflyApiHandler, ctx: *httpx.Context, comptime file_offer: bool) !httpx.Response {
         const cohort = @import("../metadata/managed_replica_cohort.zig");
+        const wire = @import("../metadata/managed_table_file.zig");
         const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
         var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
         defer identity.deinit(self.api_server.alloc);
         if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
-        const port = self.api_server.cfg.managed_cohort_attest orelse return textResponse(ctx, 503, "managed replica attestation unavailable");
+        const port = (if (file_offer) self.api_server.cfg.managed_file_offer else self.api_server.cfg.managed_cohort_attest) orelse
+            return textResponse(ctx, 503, "managed replica setup unavailable");
         @import("../request_deadline.zig").tighten(ctx, 1000);
         try ctx.setHeader("Cache-Control", "no-store");
-        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed cohort scope required");
-        if (body.len > cohort.max_attestation_bytes) return textResponse(ctx, 413, "managed cohort scope exceeds byte limit");
-        const parsed = std.json.parseFromSlice(cohort.Scope, ctx.allocator, body, .{}) catch |err| switch (err) {
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed replica setup request required");
+        if (body.len > (if (file_offer) wire.max_offer_bytes else cohort.max_attestation_bytes))
+            return textResponse(ctx, 413, "managed replica setup request exceeds byte limit");
+        const Input = if (file_offer) wire.OfferRequest else cohort.Scope;
+        const parsed = std.json.parseFromSlice(Input, ctx.allocator, body, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return textResponse(ctx, 400, "invalid managed cohort scope"),
+            else => return textResponse(ctx, 400, "invalid managed replica setup request"),
         };
         defer parsed.deinit();
-        const replica = port.attest_fn(port.ptr, ctx.allocator, parsed.value, operationContext(ctx, null)) catch |err| switch (err) {
+        const context = operationContext(ctx, null);
+        const response = (if (file_offer)
+            port.offer_fn(port.ptr, ctx.allocator, parsed.value, context)
+        else
+            port.attest_fn(port.ptr, ctx.allocator, parsed.value, context)) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return textResponse(ctx, 409, @errorName(err)),
-            error.MetadataUnavailable, error.BackendRuntimeUnavailable => return textResponse(ctx, 503, @errorName(err)),
+            error.CatalogPublicationProofPending, error.MetadataUnavailable, error.BackendRuntimeUnavailable => return textResponse(ctx, 503, @errorName(err)),
             else => return managedPointFailure(ctx, err),
         };
-        return ctx.json(replica);
+        return ctx.json(response);
     }
 
     fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {

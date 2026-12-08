@@ -20,6 +20,7 @@ const routes = @import("../internal/routes.zig");
 const http = @import("../raft/transport/http_common.zig");
 const clock = @import("antfly_platform").time;
 const cohort = @import("managed_replica_cohort.zig");
+const files = @import("managed_table_file.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const A = std.mem.Allocator;
 
@@ -32,14 +33,10 @@ pub const Catalog = struct {
 
 pub const Coordinator = struct {
     catalog: Catalog,
-    executor: http.RequestExecutor,
-    secret: ?[]const u8,
-    issuer: ?[]const u8,
+    transport: ReplicaTransport,
 
     pub fn run(self: Coordinator, a: A, input: Context, request: cohort.AssemblyRequest) ![]u8 {
-        var context = try input.platformDeadline();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), clock.monotonicNs() +| 15 * std.time.ns_per_s);
-        context.deadline_io = null;
+        const context = try setupDeadline(input);
         var selected: std.ArrayList(cohort.Replica) = .empty;
         defer selected.deinit(a);
         var expected: ?cohort.Scope = null;
@@ -107,44 +104,9 @@ pub const Coordinator = struct {
     }
 
     fn attest(self: Coordinator, a: A, context: Context, scope: cohort.Scope, candidate: cohort.Candidate) !cohort.Replica {
-        const secret = self.secret orelse return error.SettingAuthorityUnavailable;
-        const issuer = self.issuer orelse return error.SettingAuthorityUnavailable;
-        if (!cohort.Candidate.validUrl(candidate.api_url)) return error.StoreRootEnrollmentChanged;
-        const body = try std.json.Stringify.valueAlloc(a, scope, .{});
-        defer a.free(body);
-        const base = std.mem.trimEnd(u8, candidate.api_url, "/");
-        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ base, routes.managed_cohort_attest });
-        defer a.free(uri);
-        const wall = self.executor.realtimeNs() orelse clock.realtimeNs();
-        const credential = try auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(wall, std.time.ns_per_s)));
-        defer {
-            std.crypto.secureZero(u8, credential);
-            a.free(credential);
-        }
-        try context.ensureActive();
-        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
-        var response = self.executor.execute(a, .{
-            .method = .POST,
-            .uri = uri,
-            .content_type = "application/json",
-            .headers = &.{.{ .name = auth.header_name, .value = credential }},
-            .body = body,
-            .timeout_ms = @min((try context.remainingTimeoutMs()).?, 1100),
-            .max_response_bytes = cohort.max_attestation_bytes,
-            .cancellation = &cancellation,
-        }) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled, error.Cancelled => return err,
-            else => return error.ReadUnavailable,
-        };
-        defer response.deinit(a);
-        if (response.status != 200 or response.body.len > cohort.max_attestation_bytes) return error.ReadUnavailable;
-        const parsed = std.json.parseFromSlice(cohort.Replica, a, response.body, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.StoreRootEnrollmentChanged,
-        };
-        defer parsed.deinit();
-        try parsed.value.requireCandidate(scope, candidate);
-        return parsed.value;
+        const reply = try self.transport.post(a, context, candidate.api_url, routes.managed_cohort_attest, scope, cohort.Replica, cohort.max_attestation_bytes);
+        try reply.requireCandidate(scope, candidate);
+        return reply;
     }
 
     fn requireScope(request: cohort.AssemblyRequest, scope: cohort.Scope) !void {
@@ -185,3 +147,85 @@ pub const Coordinator = struct {
         return left.identity.node_id < right.identity.node_id;
     }
 };
+
+pub const ReplicaTransport = struct {
+    executor: http.RequestExecutor,
+    secret: ?[]const u8,
+    issuer: ?[]const u8,
+
+    fn post(self: ReplicaTransport, a: A, context: Context, api_url: []const u8, path: []const u8, payload: anytype, comptime Response: type, limit: usize) !Response {
+        const secret = self.secret orelse return error.SettingAuthorityUnavailable;
+        const issuer = self.issuer orelse return error.SettingAuthorityUnavailable;
+        if (!cohort.Candidate.validUrl(api_url)) return error.StoreRootEnrollmentChanged;
+        const body = try std.json.Stringify.valueAlloc(a, payload, .{});
+        defer a.free(body);
+        const base = std.mem.trimEnd(u8, api_url, "/");
+        const uri = try std.fmt.allocPrint(a, "{s}{s}", .{ base, path });
+        defer a.free(uri);
+        const wall = self.executor.realtimeNs() orelse clock.realtimeNs();
+        const credential = try auth.tokenAlloc(a, .{ .secret = secret, .issuer = issuer }, @intCast(@divFloor(wall, std.time.ns_per_s)));
+        defer {
+            std.crypto.secureZero(u8, credential);
+            a.free(credential);
+        }
+        try context.ensureActive();
+        const cancellation = http.RequestCancellation.fromToken(context.cancellation);
+        var response = self.executor.execute(a, .{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .headers = &.{.{ .name = auth.header_name, .value = credential }},
+            .body = body,
+            .timeout_ms = @min((try context.remainingTimeoutMs()).?, 1100),
+            .max_response_bytes = limit,
+            .cancellation = &cancellation,
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+            else => return error.ReadUnavailable,
+        };
+        defer response.deinit(a);
+        if (response.status != 200 or response.body.len > limit) return error.ReadUnavailable;
+        const parsed = std.json.parseFromSlice(Response, a, response.body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.StoreRootEnrollmentChanged,
+        };
+        defer parsed.deinit();
+        return parsed.value;
+    }
+};
+
+pub fn setupDeadline(input: Context) !Context {
+    var context = try input.platformDeadline();
+    context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), clock.monotonicNs() +| 15 * std.time.ns_per_s);
+    context.deadline_io = null;
+    return context;
+}
+
+pub const ReservationWriter = struct {
+    ptr: *anyopaque,
+    reserve: *const fn (*anyopaque, A, Context, files.Plan) anyerror!void,
+};
+
+pub fn reserveFiles(a: A, context: Context, transport: ReplicaTransport, work: files.ReservationWork, writer: ReservationWriter) !files.ReservationProgress {
+    var progress: files.ReservationProgress = .{ .reserved = 0, .pending = work.missing.len };
+    for (work.missing) |destination| {
+        try context.ensureActive();
+        const url = destination.api_url orelse continue;
+        const request: files.OfferRequest = .{ .scope = work.scope, .cohort_digest = work.cohort_digest, .slot = destination.slot };
+        const offer = transport.post(a, context, url, routes.managed_file_offer, request, files.ReservationOffer, files.max_offer_bytes) catch |err| switch (err) {
+            error.ReadUnavailable, error.StoreRootEnrollmentChanged => continue,
+            else => return err,
+        };
+        offer.verify(a, request) catch |err| switch (err) {
+            error.Forbidden, error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment, error.InvalidPrimaryKeyPolicyBinding => continue,
+            else => return err,
+        };
+        writer.reserve(writer.ptr, a, context, offer.plan) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => continue,
+            else => return err,
+        };
+        progress.pending -= 1;
+        progress.reserved += 1;
+    }
+    return progress;
+}

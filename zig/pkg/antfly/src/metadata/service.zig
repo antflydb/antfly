@@ -5121,9 +5121,11 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
     };
     const coordinator: @import("managed_cohort_coordinator.zig").Coordinator = .{
         .catalog = .{ .ptr = service, .read_page = Catalog.read, .prepare = Catalog.prepare, .admit = Catalog.admit },
-        .executor = service.raft.host.http_host.request_executor,
-        .secret = service.internal_service_secret,
-        .issuer = service.internal_service_issuer,
+        .transport = .{
+            .executor = service.raft.host.http_host.request_executor,
+            .secret = service.internal_service_secret,
+            .issuer = service.internal_service_issuer,
+        },
     };
     return coordinator.run(a, context, request);
 }
@@ -5150,6 +5152,35 @@ pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     store.managedReplicaCohortControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
+}
+
+pub fn reserveManagedCohortFiles(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_replica_cohort.zig").AssemblyRequest) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const coordinator = @import("managed_cohort_coordinator.zig");
+    const files = @import("managed_table_file.zig");
+    const context = try coordinator.setupDeadline(input);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.managedCohortFileWorkJson(a, service.metadata_group_id, request);
+    defer a.free(bytes);
+    if (bytes.len > files.ReservationWork.max_bytes) return error.InvalidCatalogRecord;
+    const work = try std.json.parseFromSlice(files.ReservationWork, a, bytes, .{});
+    defer work.deinit();
+    if (work.value.missing.len == 0) return std.json.Stringify.valueAlloc(a, files.ReservationProgress{ .reserved = 0, .pending = 0 }, .{});
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_file_work_page_version);
+    const Writer = struct {
+        fn reserve(ptr: *anyopaque, alloc: std.mem.Allocator, active: api_operation.RequestContext, plan: files.Plan) !void {
+            const svc: @TypeOf(service) = @ptrCast(@alignCast(ptr));
+            const response = try mutateManagedTableFile(svc, alloc, active, .{ .reserve = plan });
+            alloc.free(response);
+        }
+    };
+    const progress = try coordinator.reserveFiles(a, context, .{
+        .executor = service.raft.host.http_host.request_executor,
+        .secret = service.internal_service_secret,
+        .issuer = service.internal_service_issuer,
+    }, work.value, .{ .ptr = service, .reserve = Writer.reserve });
+    return std.json.Stringify.valueAlloc(a, progress, .{});
 }
 
 pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_table_file.zig").Command) ![]u8 {

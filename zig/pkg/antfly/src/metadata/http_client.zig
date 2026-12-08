@@ -1488,7 +1488,7 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .store_root_enrollment_status or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            409 => if ((input == .store_root_enrollment_status or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
@@ -5839,6 +5839,8 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .scope_retirement_work => 8192,
         .store_report_basis => 4096,
         .managed_file_work_page => |work| @as(usize, @min(work.limit, @import("managed_table_file.zig").max_work_page_items)) * 512 + 128,
+        .managed_file_offer_assignment => @import("managed_table_file.zig").max_offer_bytes,
+        .reserve_managed_cohort_files => 256,
         .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,

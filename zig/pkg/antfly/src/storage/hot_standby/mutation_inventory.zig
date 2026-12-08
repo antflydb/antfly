@@ -205,6 +205,7 @@ pub fn classify(method: http_common.Method, path: []const u8) ?Classification {
             routes.Routes.matchTableScan(path) != null or
             routes.isPrivacyFindingsPath(path) or
             routes.isInternalDocumentReadPath(path) or
+            std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_file_offer) or
             std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_cohort_attest) or
             std.mem.eql(u8, path, @import("../../internal/routes.zig").managed_point_read) or
             routes.Routes.matchTableArtifactRepair(path) != null or

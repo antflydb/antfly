@@ -129,7 +129,101 @@ pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]c
     return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
 }
 
-pub const TicketPurpose = enum { provision, bootstrap, attest_cohort };
+pub const max_offer_bytes = 4096;
+
+pub const FileSlot = struct {
+    identity: enrollment.Identity,
+    replica_id: u64,
+};
+
+/// Coordinator and store must agree on the exact committed voter slot before
+/// the store derives a reservation proof using its local operator secret.
+pub const OfferRequest = struct {
+    scope: replica_cohort.Scope,
+    cohort_digest: [32]u8,
+    slot: FileSlot,
+
+    fn expectedId(self: OfferRequest) ![16]u8 {
+        const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try self.slot.identity.digest() };
+        const owner = try replica.bindFile(self.scope.range.namespace.table_id, self.scope.field_policy, self.scope.definition_digest);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/reserved-file-id/v1");
+        hash.update(&owner);
+        hash.update(&self.cohort_digest);
+        var result: [16]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: local.storage_db_root_signing_identity.State) !ReservationOffer {
+        const identity = self.slot.identity;
+        if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
+            return error.StoreRootEnrollmentChanged;
+        const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try identity.digest() };
+        const owner = try replica.bindFile(self.scope.range.namespace.table_id, self.scope.field_policy, self.scope.definition_digest);
+        const plan: Plan = .{
+            .identity = identity,
+            .replica_id = self.slot.replica_id,
+            .group = self.scope.range,
+            .primary_policy = self.scope.primary_policy,
+            .policy_id = self.scope.field_policy,
+            .policy_digest = self.scope.definition_digest,
+            .expected = try keys.ManagedFileExpectation.init(secret, owner, try self.expectedId()),
+            .cohort_digest = self.cohort_digest,
+        };
+        try plan.validate();
+        return .{ .plan = plan, .signature = try root.sign(&try ReservationOffer.digest(a, plan)) };
+    }
+};
+
+pub const ReservationOffer = struct {
+    plan: Plan,
+    signature: [64]u8,
+
+    fn digest(a: std.mem.Allocator, plan: Plan) ![32]u8 {
+        const encoded = try std.json.Stringify.valueAlloc(a, plan, .{});
+        defer a.free(encoded);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/managed-table/file-reservation-offer/v1");
+        hash.update(encoded);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn verify(self: ReservationOffer, a: std.mem.Allocator, expected: OfferRequest) !void {
+        const plan = self.plan;
+        try plan.validate();
+        if (!std.meta.eql(plan.group, expected.scope.range) or !std.meta.eql(plan.identity, expected.slot.identity) or
+            plan.replica_id != expected.slot.replica_id or !std.mem.eql(u8, &plan.primary_policy, &expected.scope.primary_policy) or
+            !std.mem.eql(u8, &plan.policy_id, &expected.scope.field_policy) or !std.mem.eql(u8, &plan.policy_digest, &expected.scope.definition_digest) or
+            !std.mem.eql(u8, &(plan.cohort_digest orelse return error.StoreRootEnrollmentChanged), &expected.cohort_digest) or
+            !std.mem.eql(u8, &plan.expected.file_id, &try expected.expectedId())) return error.StoreRootEnrollmentChanged;
+        local.storage_db_root_signing_identity.verify(plan.identity.public_key, &try digest(a, plan), self.signature) catch return error.Forbidden;
+    }
+};
+
+pub const ReservationWork = struct {
+    scope: replica_cohort.Scope,
+    cohort_digest: [32]u8,
+    missing: []const Destination,
+
+    pub const max_bytes = 512 * 1024;
+
+    pub const Destination = struct {
+        slot: FileSlot,
+        api_url: ?[]const u8,
+    };
+};
+
+pub const ReservationProgress = struct { reserved: usize, pending: usize };
+
+pub const OfferPort = struct {
+    ptr: *anyopaque,
+    offer_fn: *const fn (*anyopaque, std.mem.Allocator, OfferRequest, local.api_operation.RequestContext) anyerror!ReservationOffer,
+};
+
+pub const TicketPurpose = enum { provision, bootstrap, attest_cohort, offer_file };
 
 /// Store possession authorizes a read of the exact enrolled root's ticket.
 /// Replays are read-only and still have to match the current reporter.
@@ -147,6 +241,7 @@ pub const TicketRequest = struct {
         hash.update(switch (purpose) {
             .provision => "antfly/managed-table/provision-ticket/v1",
             .attest_cohort => "antfly/managed-table/replica-cohort-attestation/v1",
+            .offer_file => "antfly/managed-table/file-reservation-assignment/v1",
             .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
         });
         hash.update(&try self.identity.digest());

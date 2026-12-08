@@ -661,6 +661,12 @@ reading eligible enrolled roots in bounded pages and requesting their
 attestations. It admits the exact configured voter count in canonical node
 order. A lost admission response can be recovered from the committed cohort
 without asking data nodes to sign again.
+An administrative coordinator can reserve the missing files after cohort
+admission. Each assigned data node confirms its exact voter slot with
+metadata, derives a stable file identity for that slot, and signs an offer
+with its enrolled root. The operator secret stays on the data node. Metadata
+stores the expected proof digest for the file. A retry skips durable
+reservations and resumes with the missing replicas.
 Protocol 271 binds each file reservation to the committed cohort and its
 assigned replica slot. Metadata can record a root-signed installation
 receipt for a hidden range once the same store reports its runtime generation.

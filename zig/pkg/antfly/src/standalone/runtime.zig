@@ -3851,7 +3851,7 @@ const LocalStandaloneMetadata = struct {
                 store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
                 return std.json.Stringify.valueAlloc(alloc, ready.publication(), .{});
             },
-            .assemble_managed_replica_cohort => return error.UnsupportedOperation,
+            .assemble_managed_replica_cohort, .reserve_managed_cohort_files => return error.UnsupportedOperation,
             .admit_managed_replica_cohort => |cohort| {
                 if (!context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
@@ -3891,6 +3891,11 @@ const LocalStandaloneMetadata = struct {
                 try context.ensureActive();
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 return store.managedFileWorkPageJson(alloc, group_ids.main_metadata_group_id, request);
+            },
+            .managed_file_offer_assignment => |request| {
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return std.json.Stringify.valueAlloc(alloc, try store.managedFileOfferAssignment(group_ids.main_metadata_group_id, request), .{});
             },
             .managed_cohort_attestation_scope => |request| {
                 try context.ensureActive();
