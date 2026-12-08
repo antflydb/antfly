@@ -1,0 +1,96 @@
+{
+  "host": "Stinkbug (Apple M4 Max)",
+  "executable_sha256": "58af55591c2d3448cb4458f31bb851553d59d4753e93a43086871d00356a51b0",
+  "build_patch_sha256": "46f2c1abe68ee1ca88ffa89b118c4969db91438d53e3d0bd03c7529e9e44cfb5",
+  "compiler": "Nix Zig 0.17.0 (d06d3fa9b871a8a9ef154cfd0076abaf81c00806)",
+  "model": "Gemma 4 26B-A4B Q4_0",
+  "prompt_tokens": 870,
+  "output_cap": 32,
+  "input_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "frozen_512_ids_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+  "pair_flags": {
+    "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+    "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+  },
+  "named_argument": "--a4b-metal-long-prefill",
+  "protocol": "One fresh process per arm using the same warm-file procedure, F16 KV, default memory limits, and explicit Metal backend selection. All five runs used automatic weight residency and resident decode. No other accelerator or compiler process was observed.",
+  "minimum_prefill_improvement": 0.15,
+  "advances_to_512": false,
+  "runs": [
+    {
+      "screen": "paired_layers",
+      "arm": "default",
+      "prefill_ms": 1259,
+      "decode_ms": 453,
+      "fresh_s": 2.105357834021561,
+      "frozen_prefix": 32,
+      "frozen_positions": 32,
+      "schedule": null,
+      "attention_dispatches": {
+        "paged_1x": 25,
+        "generated_flash_prefill": 0,
+        "generated_flash_prefill_hd512": 5
+      }
+    },
+    {
+      "screen": "paired_layers",
+      "arm": "paired",
+      "prefill_ms": 1193,
+      "decode_ms": 456,
+      "fresh_s": 1.8993351249955595,
+      "frozen_prefix": 32,
+      "frozen_positions": 32,
+      "schedule": null,
+      "attention_dispatches": {
+        "paged_1x": 25,
+        "generated_flash_prefill": 0,
+        "generated_flash_prefill_hd512": 5
+      }
+    },
+    {
+      "screen": "named_870",
+      "arm": "default",
+      "prefill_ms": 1252,
+      "decode_ms": 453,
+      "fresh_s": 1.9858162919990718,
+      "frozen_prefix": 32,
+      "frozen_positions": 32,
+      "schedule": null,
+      "attention_dispatches": {
+        "paged_1x": 25,
+        "generated_flash_prefill": 0,
+        "generated_flash_prefill_hd512": 5
+      }
+    },
+    {
+      "screen": "named_870",
+      "arm": "named",
+      "prefill_ms": 1167,
+      "decode_ms": 452,
+      "fresh_s": 2.0281048340257257,
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "schedule": "metal_a4b_long_prefill: enabled=1 admitted_chunk=870 effective_chunk=870",
+      "attention_dispatches": {
+        "paged_1x": 0,
+        "generated_flash_prefill": 25,
+        "generated_flash_prefill_hd512": 5
+      }
+    },
+    {
+      "screen": "named_870",
+      "arm": "named-paired",
+      "prefill_ms": 1147,
+      "decode_ms": 453,
+      "fresh_s": 1.9872924169758335,
+      "frozen_prefix": 16,
+      "frozen_positions": 16,
+      "schedule": "metal_a4b_long_prefill: enabled=1 admitted_chunk=870 effective_chunk=870",
+      "attention_dispatches": {
+        "paged_1x": 0,
+        "generated_flash_prefill": 25,
+        "generated_flash_prefill_hd512": 5
+      }
+    }
+  ]
+}
