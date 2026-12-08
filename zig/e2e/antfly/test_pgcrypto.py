@@ -167,6 +167,19 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                         )
                     for sql in (encrypt, decrypt):
                         assert dst.execute(sql, (None, "")).fetchone()[0] is None
+            # PostgreSQL emits a UTF-8 literal packet for unicode-mode and
+            # can split large literal and encrypted packets into fragments.
+            unicode_text = ("雪 résumé 🗝️\r\n" + text) * 512
+            unicode_packet = reference.execute(
+                "SELECT pgp_sym_encrypt(%s, %s, 'unicode-mode=1,cipher-algo=aes256')",
+                (unicode_text, password),
+            ).fetchone()[0]
+            assert unicode_packet[15] == 0xD2
+            assert 224 <= unicode_packet[16] < 255
+            assert antfly.execute(
+                "SELECT pgp_sym_decrypt(%s, %s), pgp_sym_decrypt_bytea(%s, %s)",
+                (unicode_packet, password, unicode_packet, password),
+            ).fetchone() == (unicode_text, unicode_text.encode())
             antfly.execute("CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)")
             antfly.execute(
                 "INSERT INTO vault (id, secret) VALUES (1, pgp_sym_encrypt(%s, %s))",

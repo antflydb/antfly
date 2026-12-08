@@ -981,7 +981,10 @@ checked 96 values of 256 KiB in 33.3 ms median, down from 46.3 ms. For
 used nine alternating pairs after warmup, AES-256, SHA-256 and an S2K count
 of 1,024 to isolate message processing. These timings exclude SQL and disk
 I/O. Native and software AES builds each decrypted the same 18 messages
-from PostgreSQL 18.7, covering AES-128, AES-256 and partial packets.
+from PostgreSQL 18.7, covering AES-128, AES-256 and partial packets. A live
+pgwire test also decrypts a fragmented PostgreSQL `unicode-mode=1` message
+as both UTF-8 text and the original bytes.
+[Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
 
