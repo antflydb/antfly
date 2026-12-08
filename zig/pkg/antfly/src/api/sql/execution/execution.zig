@@ -722,6 +722,7 @@ pub const Adapter = struct {
     target: ?system_catalog.Target = null,
     managed_plaintext_projections: []const ast.Projection = &.{},
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
+    managed_operation_ticket: ?http_server.ApiHttpServer.ManagedOperationTicketInput = null,
     outcome_transaction_id: ?[32]u8 = null,
     reports_existing_commit: bool = false,
     durable_http_session: bool = false,

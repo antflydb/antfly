@@ -960,9 +960,11 @@ current SQL write privilege and obtaining this cut. The ticket binds the
 principal instance, enrolled range, exact row key, action and write intent.
 Submissions and receipt lookups check current SQL privileges again.
 Coordinators must use the same managed grant signing secret while tickets
-are outstanding. The SQL transport still needs to derive the intent from
-the original statement and typed parameters and return the ticket before
-the first write.
+are outstanding. The exact-key SQL adapter can derive an intent from the
+original statement bytes and positional JSON scalar values. It looks for
+a terminal receipt before evaluating a retry against a changed row.
+Public SQL ticket negotiation and durable zero-row outcomes still need
+to be connected to that adapter.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

@@ -20,6 +20,8 @@ const catalog = local.sql_catalog;
 const domain = local.system_catalog_domain;
 const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
+const PointRouteRequest = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
+const ManagedOperation = local.storage_managed_operation;
 
 /// Only direct columns in one top-level exact-key SELECT can request
 /// plaintext. Other statements keep the protected column outside their
@@ -38,7 +40,7 @@ pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sq
     return select.columns;
 }
 
-pub const PointWrite = enum { insert, update, delete };
+pub const PointWrite = ManagedOperation.Ticket.Action;
 
 fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
     const comparison = switch ((predicate orelse return false).*) {
@@ -80,6 +82,116 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
         has_key = has_key or std.mem.eql(u8, column, "_id");
     }
     return if (has_key) .insert else null;
+}
+
+pub const TrackedWrite = struct {
+    binding: catalog.Table,
+    lookup: PointRouteRequest,
+    action: PointWrite,
+    intent_digest: [32]u8,
+
+    pub fn prepare(self: TrackedWrite, root: *Adapter, a: A) !ManagedOperation.Ticket.Encoded {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.prepareManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, self.intent_digest, root.context);
+    }
+
+    pub fn observe(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !ManagedOperation.QualifiedObservation {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.readManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, .{
+            .token = token,
+            .intent_digest = self.intent_digest,
+        }, root.context);
+    }
+
+    /// Recover an earlier result before the executor sees a changed preimage.
+    /// Only an operation still inside its retained window can enter execution.
+    pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
+        root.managed_operation_ticket = null;
+        const result = try self.observe(root, a, token);
+        switch (result.observation) {
+            .unknown => root.managed_operation_ticket = .{ .token = token, .intent_digest = self.intent_digest },
+            .expired => return error.ManagedOperationIdExpired,
+            .intent_conflict => return error.ManagedOperationIdConflict,
+            .committed => return result.observation,
+        }
+        return null;
+    }
+};
+
+/// Preparation and receipt lookup resolve the same managed relation and
+/// key without fetching a row or evaluating its mutation expressions.
+pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: []const std.json.Value) !TrackedWrite {
+    if (root.session_id != null or root.connection_id != null or root.active_transaction != null or root.staged != null or root.ddl_search_path != null)
+        return error.UnsupportedSqlExecution;
+    if (parameters.len != compiled.parameter_count) return error.InvalidSqlParameters;
+    const action = pointWrite(compiled.statement) orelse return error.UnsupportedSqlExecution;
+    const name, const value = switch (compiled.statement) {
+        .insert => |insert| blk: {
+            if (insert.expressions.len != 0) for (insert.expressions[0]) |cell| {
+                if (cell) |expression| if (!constantAssignment(expression)) return error.UnsupportedSqlExecution;
+            };
+            for (insert.columns, insert.rows[0], 0..) |column, cell, i| {
+                if (!std.mem.eql(u8, column, "_id")) continue;
+                if (insert.expressions.len != 0 and insert.expressions[0][i] != null) return error.UnsupportedSqlExecution;
+                break :blk .{ insert.table, cell };
+            }
+            return error.UnsupportedSqlExecution;
+        },
+        .update => |update| .{ update.table, update.predicate.?.comparison.value },
+        .delete => |delete| .{ delete.table, delete.predicate.?.comparison.value },
+        else => unreachable,
+    };
+    const key = switch (value) {
+        .string => |key| key,
+        .parameter => |position| blk: {
+            if (position == 0 or position > parameters.len) return error.InvalidSqlParameters;
+            const parameter = parameters[position - 1];
+            if (parameter != .string) return error.InvalidSqlParameters;
+            break :blk parameter.string;
+        },
+        else => return error.UnsupportedSqlExecution,
+    };
+    const target: domain.Target = .{
+        .database = name.database orelse root.database,
+        .namespace = name.namespace orelse root.namespace,
+        .table = name.table,
+    };
+    const intent_digest = try trackedIntent(text, parameters);
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    const previous = root.managed_point_write;
+    root.managed_point_write = action;
+    errdefer root.managed_point_write = previous;
+    const bindings = try root.resolveMany(a, &.{target}, if (action == .insert) .write else .read_write);
+    if (bindings[0].managed_relational == null) return error.UnsupportedSqlExecution;
+    return .{
+        .binding = bindings[0],
+        .lookup = .{ .target = target, .key_hex = key_hex },
+        .action = action,
+        .intent_digest = intent_digest,
+    };
+}
+
+fn trackedIntent(text: []const u8, parameters: []const std.json.Value) ![32]u8 {
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    var size: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size, text.len, .big);
+    try writer.writer.writeAll("antfly/managed-sql-intent/json/v1\x00");
+    try writer.writer.writeAll(&size);
+    try writer.writer.writeAll(text);
+    var json: std.json.Stringify = .{ .writer = &writer.writer };
+    try json.beginArray();
+    for (parameters) |value| {
+        switch (value) {
+            .array, .object => return error.InvalidSqlParameters,
+            else => {},
+        }
+        try json.beginArray();
+        try json.write(@tagName(value));
+        try json.write(value);
+        try json.endArray();
+    }
+    try json.endArray();
+    return writer.hasher.finalResult();
 }
 
 pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedTable, revision: u64, action: catalog.Action) !catalog.Table {
@@ -191,13 +303,13 @@ pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const ca
         .delete => .{ .version = mutation.expected_version },
         .update => if (private_base64 == null) .{ .preserve_private = mutation.expected_version } else .{ .version = mutation.expected_version },
     };
-    _ = root.server.writeManagedRelationalPoint(a, identity, .{
+    _ = root.server.writeManagedRelationalPointWithOperation(a, identity, .{
         .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
         .key_hex = key_hex,
     }, table.id, table.physical_name, version, if (mutation.row != null) .{
         .json = try std.json.Stringify.valueAlloc(temp, std.json.Value{ .object = public }, .{}),
         .private_base64 = @constCast(private),
-    } else null, condition, root.context) catch |err| switch (err) {
+    } else null, condition, root.managed_operation_ticket, root.context) catch |err| switch (err) {
         error.ManagedWriteOutcomeUnknown => return error.SqlMutationOutcomeUnknown,
         error.ManagedWriteTooLarge => return error.SqlProgramLimitExceeded,
         else => return err,

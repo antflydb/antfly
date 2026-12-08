@@ -43209,22 +43209,38 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     try std.testing.expectEqual(delivered + 11, fixture.delivered);
     try std.testing.expectEqual(decrypted_before_writes, fixture.decrypted);
 
-    const digest: [32]u8 = @splat(13);
-    const encoded = try server.prepareManagedRelationalOperation(a, &identity, lookup, 7, "table:7", policy_version, .insert, digest, .{});
-    const ticket: ApiHttpServer.ManagedOperationTicketInput = .{ .token = &encoded, .intent_digest = digest };
-    const initial = try server.readManagedRelationalOperation(a, &identity, lookup, 7, "table:7", policy_version, .insert, ticket, .{});
+    const managed_relation = @import("sql/execution/managed_relation.zig");
+    const sql_statement = "INSERT INTO research.records (_id, visits, notes) VALUES ($1, 3, $2::bytea)";
+    var compiled = try @import("antfly_local_sources").sql_compiler.compile(ra, sql_statement, .{});
+    defer compiled.deinit();
+    var tracked_identity: ?AuthenticatedIdentity = identity;
+    var adapter: @import("sql/execution/execution.zig").Adapter = .{
+        .server = &server,
+        .identity = &tracked_identity,
+        .database = target.database,
+        .namespace = target.namespace,
+        .context = .{},
+    };
+    const bound = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, &.{ .{ .string = "row" }, .{ .string = "\\x6e6f74657300ff" } });
+    try std.testing.expectEqualStrings(lookup.key_hex, bound.lookup.key_hex);
+    const encoded = try bound.prepare(&adapter, ra);
+    const initial = try bound.observe(&adapter, ra, &encoded);
     try std.testing.expectEqual(@as(u64, 8), initial.applied_index);
     try std.testing.expect(initial.observation == .unknown);
+    const changed = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, &.{ .{ .string = "row" }, .{ .string = "\\x00" } });
     const before_ticket_write = fixture.delivered;
-    try std.testing.expectError(error.Forbidden, server.writeManagedRelationalPointWithOperation(a, &identity, lookup, 7, "table:7", policy_version, insert_row, .absent, .{ .token = &encoded, .intent_digest = @splat(14) }, .{}));
+    try std.testing.expectError(error.Forbidden, changed.observe(&adapter, ra, &encoded));
     try std.testing.expectEqual(before_ticket_write, fixture.delivered);
-    const tracked_write = try server.writeManagedRelationalPointWithOperation(a, &identity, lookup, 7, "table:7", policy_version, insert_row, .absent, ticket, .{});
-    try std.testing.expectEqual(@as(u64, 9), tracked_write.index);
-    const observed = try server.readManagedRelationalOperation(a, &identity, lookup, 7, "table:7", policy_version, .insert, ticket, .{});
-    try std.testing.expect(observed.observation == .committed);
-    try std.testing.expectEqual(tracked_write.index, observed.observation.committed.index);
+    try std.testing.expect((try bound.admit(&adapter, ra, &encoded)) == null);
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, ra, "{\"visits\":3,\"notes\":\"bm90ZXMA/w==\"}", .{});
+    const tracked_write = try managed_relation.mutatePoint(&adapter, ra, bound.binding, &.{.{ .key = "row", .expected_version = 0, .unique_absence = true, .row = row }});
+    try std.testing.expect(tracked_write == .committed);
+    const observed = (try bound.admit(&adapter, ra, &encoded)).?;
+    try std.testing.expect(observed == .committed);
+    try std.testing.expectEqual(@as(u64, 9), observed.committed.index);
+    try std.testing.expect(adapter.managed_operation_ticket == null);
     fixture.route.sql_authority.?.roles = &.{reader};
-    try std.testing.expectError(error.Forbidden, server.readManagedRelationalOperation(a, &identity, lookup, 7, "table:7", policy_version, .insert, ticket, .{}));
+    try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &encoded));
 }
 
 test "api http server authenticates trusted principal" {
