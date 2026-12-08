@@ -10723,7 +10723,7 @@ pub const CudaCompute = struct {
             self.resident_training_cache or self.execution_scope != null or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
         self.gemma4_request_replay_disabled = false;
-        const maximum_positions = if (explicit_a4b_replay) kernels_mod.gb10_a4b_global_score_capacity else 4096;
+        const maximum_positions: usize = if (explicit_a4b_replay) kernels_mod.gb10_a4b_global_score_capacity else 4096;
         const capacity = gemma4RequestReplayCapacity(prompt, output, maximum_positions) orelse {
             // Automatic promotion is bounded, including explicit "auto".
             // Only required replay fails closed outside the qualified envelope.
