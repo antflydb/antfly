@@ -3767,6 +3767,19 @@ test "capi SQL hierarchy columns read a document's units in position order" {
     defer window_rows.deinit();
     try std.testing.expectEqual(@as(usize, 120), window_rows.output.rows.len);
 
+    var sources = try sql.compiler.compile(a, "SELECT s._id FROM antfly_search('docs', '{}') s WHERE s._hierarchy_level = 'source'", .{});
+    defer sources.deinit();
+    var source_rows = try sql.runtime.execute(a, adapter.backend(), &sources, &.{}, .{});
+    defer source_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 2), source_rows.output.rows.len);
+
+    var members = try sql.compiler.compile(a, "SELECT s._hierarchy_position FROM antfly_search('docs', '{}', 120) s WHERE s._hierarchy_level = 'member' AND s._hierarchy_artifact = 'document_units_v1' AND s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position", .{});
+    defer members.deinit();
+    var member_rows = try sql.runtime.execute(a, adapter.backend(), &members, &.{}, .{ .result_rows = 512 });
+    defer member_rows.deinit();
+    try std.testing.expectEqual(@as(usize, 120), member_rows.output.rows.len);
+    for (member_rows.output.rows) |row| try std.testing.expect(std.mem.startsWith(u8, row[0].string, "am1:"));
+
     var json_window = try sql.compiler.compile(a,
         \\SELECT s._id FROM antfly_search('docs', '{"limit":7}') s
         \\WHERE s._hierarchy_parent = 'doc:h' ORDER BY s._hierarchy_position LIMIT 200

@@ -5553,8 +5553,12 @@ pub const HierarchyHitColumns = struct {
     position: ?[]const u8 = null,
 };
 
-pub fn hierarchyHitColumns(alloc: std.mem.Allocator, hit: db_mod.types.SearchHit) !HierarchyHitColumns {
+pub fn hierarchyHitColumns(alloc: std.mem.Allocator, hit: db_mod.types.SearchHit, member_scan: bool) !HierarchyHitColumns {
     const artifact_ref = hit.artifact_ref orelse return .{ .level = "source" };
+    if (member_scan) {
+        if (hit.sort_values.len != 2 or hit.sort_values[0] != .string) return error.InvalidQueryRequest;
+        return .{ .level = "member", .parent = artifact_ref.document_id, .artifact = artifact_ref.name, .position = hit.sort_values[0].string };
+    }
     // A chunk (or an embedding over a chunk) nests inside its unit, named by
     // the unit's public artifact id as in the `_hierarchy` graph; an asset's
     // own `unit_id` names itself as that unit, so its parent is the source.

@@ -49,6 +49,7 @@ pub fn Cursor(comptime Provider: type) type {
         lease: ?Provider.Lease,
         needs_document: bool,
         needs_hierarchy: bool,
+        member_scan: bool = false,
         position: usize = 0,
 
         /// Consume result, reader and lease on success only. Projection names,
@@ -112,8 +113,8 @@ pub fn Cursor(comptime Provider: type) type {
                 if (document != .object) return error.InvalidSqlBackendResponse;
                 const source: catalog.Row = .{ .id = hit.id, .version = if (typed) |row| row.version else 0, .value = document, .sql_nulls = if (typed) |row| row.sql_nulls else null, .document = if (self.projection.document_root) document else null };
                 const hierarchy = if (comptime @hasDecl(Provider, "hierarchy")) blk: {
-                    if (self.needs_hierarchy) break :blk try Provider.hierarchy(pa, hit);
-                    break :blk @as(@TypeOf(try Provider.hierarchy(pa, hit)), .{ .level = "source" });
+                    if (self.needs_hierarchy) break :blk try Provider.hierarchy(pa, hit, self.member_scan);
+                    break :blk @as(@TypeOf(try Provider.hierarchy(pa, hit, self.member_scan)), .{ .level = "source" });
                 } else struct {
                     level: []const u8 = "source",
                     parent: ?[]const u8 = null,

@@ -900,7 +900,7 @@ fn isInferenceExpression(value: Value, depth: usize) Error!bool {
             return false;
         },
         .array => |array| {
-            for (array.items) |item| if (isInferenceExpression(item)) return true;
+            for (array.items) |item| if (try isInferenceExpression(item, depth + 1)) return true;
             return false;
         },
         else => return false,
