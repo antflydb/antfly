@@ -17,6 +17,9 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("../storage/db/types.zig");
 const expr = @import("expressions.zig");
+const ec = @import("evaluate_compiler.zig");
+const decision_eval = @import("../sql/decision_eval.zig");
+const sql = @import("../sql/scalar.zig");
 const d = @import("decisions.zig");
 const runtime = @import("runtime.zig");
 const managed = @import("../inference/managed_embedder.zig");
@@ -90,30 +93,53 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     try expr.validatePlanProviders(scratch, plan, provider);
     const documents = try scratch.alloc(Json, count);
     for (result.hits[0..count], documents) |hit, *doc| doc.* = if (hit.stored_data) |bytes| try publicExpressionDocument(scratch, bytes) else .null;
-    const evaluations = try expr.evaluateBatch(scratch, plan, provider, documents);
-    var indexes: std.ArrayList(usize) = .empty;
-    for (evaluations, 0..) |row, i| if (row.accepted) {
-        try indexes.append(scratch, i);
-    };
-    const accepted_documents = try scratch.alloc(Json, indexes.items.len);
-    const accepted_rows = try scratch.alloc(expr.Evaluation, indexes.items.len);
-    for (indexes.items, accepted_documents, accepted_rows) |index, *document, *row| {
-        document.* = documents[index];
-        row.* = evaluations[index];
+    const seeds = try projectionSeeds(scratch, plan, result.hits[0..count], documents);
+    const compiled = plan.compiled;
+    const limits: sql.EvalLimits = .{};
+
+    var field_cache: std.StringHashMapUnmanaged([]const sql.Datum) = .empty;
+    const full_indices = try scratch.alloc(usize, count);
+    for (full_indices, 0..) |*index, i| index.* = i;
+
+    const binding_values = try scratch.alloc([]const sql.Datum, compiled.bindings.len);
+    const computed = try scratch.alloc(Json, count);
+    for (computed, 0..) |*value, i| value.* = if (seeds) |values| values[i] else d.jsonObject();
+    for (compiled.bindings, 0..) |column, index| {
+        const rows = try buildRows(scratch, full_indices, documents, seeds, binding_values, &field_cache, column.dependencies);
+        binding_values[index] = try decision_eval.evaluateBatchWithLimits(scratch, provider, &column.program, rows, compiled.parameters, limits);
+        for (0..count) |k| try d.put(scratch, &computed[k], column.name, try datumJson(binding_values[index][k]));
     }
-    const aggregations = try aggregate(scratch, plan, provider, accepted_documents, accepted_rows);
-    if (plan.order_by) |order_by| {
-        const keys = try scratch.alloc([]const Json, count);
-        @memset(keys, &.{});
-        for (indexes.items) |index| {
-            keys[index] = try scratch.alloc(Json, order_by.array.items.len);
+
+    const accepted_flags = try scratch.alloc(bool, count);
+    @memset(accepted_flags, true);
+    if (compiled.where) |where| {
+        const rows = try buildRows(scratch, full_indices, documents, seeds, binding_values, &field_cache, where.dependencies);
+        const values = try decision_eval.evaluateBatchWithLimits(scratch, provider, &where.program, rows, compiled.parameters, limits);
+        for (values, 0..) |value, k| {
+            const truth = try datumJson(value);
+            accepted_flags[k] = truth == .bool and truth.bool;
         }
-        for (order_by.array.items, 0..) |order, column| {
-            const values = try expr.evaluateExpressions(scratch, provider, order.object.get("expression").?, accepted_documents, accepted_rows);
-            for (indexes.items, values) |index, value| @constCast(keys[index])[column] = value;
+    }
+    var indexes: std.ArrayList(usize) = .empty;
+    for (accepted_flags, 0..) |flag, i| if (flag) try indexes.append(scratch, i);
+
+    const aggregation_indices: []const usize = switch (plan.aggregation_scope) {
+        .accepted => indexes.items,
+        .evaluated => full_indices,
+    };
+    const aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, aggregation_indices, limits);
+
+    if (compiled.order_by.len > 0) {
+        const keys = try scratch.alloc([]Json, count);
+        @memset(keys, &.{});
+        for (indexes.items) |index| keys[index] = try scratch.alloc(Json, compiled.order_by.len);
+        for (compiled.order_by, 0..) |order, column| {
+            const rows = try buildRows(scratch, indexes.items, documents, seeds, binding_values, &field_cache, order.expr.dependencies);
+            const values = try decision_eval.evaluateBatchWithLimits(scratch, provider, &order.expr.program, rows, compiled.parameters, limits);
+            for (indexes.items, values) |index, value| keys[index][column] = try datumJson(value);
         }
         // Validate comparability before entering an infallible sort callback.
-        for (0..order_by.array.items.len) |k| {
+        for (0..compiled.order_by.len) |k| {
             var first: ?Json = null;
             for (indexes.items) |i| {
                 if (keys[i][k] == .null) continue;
@@ -122,19 +148,18 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         }
         const Sort = struct {
             keys: []const []const Json,
-            orders: []const Json,
+            orders: []const ec.OrderEntry,
             fn less(self: @This(), left: usize, right: usize) bool {
                 for (self.orders, 0..) |order, k| {
                     const cmp = expr.compare(self.keys[left][k], self.keys[right][k]) catch unreachable;
                     if (cmp == .eq) continue;
-                    const descending = if (order.object.get("descending")) |v| v.bool else false;
                     if (self.keys[left][k] == .null or self.keys[right][k] == .null) return cmp == .lt;
-                    return cmp == if (descending) std.math.Order.gt else .lt;
+                    return cmp == if (order.descending) std.math.Order.gt else .lt;
                 }
                 return left < right;
             }
         };
-        std.mem.sort(usize, indexes.items, Sort{ .keys = keys, .orders = order_by.array.items }, Sort.less);
+        std.mem.sort(usize, indexes.items, Sort{ .keys = keys, .orders = compiled.order_by }, Sort.less);
     }
     const accepted = indexes.items.len;
     const start = @min(req.offset, accepted);
@@ -151,7 +176,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         hit.computed_json = null;
         if (hit.computed_receipt) |receipt| a.destroy(receipt);
         hit.computed_receipt = null;
-        hit.computed_json = try std.json.Stringify.valueAlloc(a, evaluations[index].computed, .{});
+        hit.computed_json = try std.json.Stringify.valueAlloc(a, computed[index], .{});
     }
     const summary = try std.json.Stringify.valueAlloc(a, .{
         .scope = @tagName(plan.scope),
@@ -195,20 +220,20 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
     };
     for (graph.matches[0..count], hits, 0..) |match, *hit, ordinal| {
         var document = d.jsonObject();
-        for (match.bindings) |binding| {
+        for (match.bindings) |node_binding| {
             var node = d.jsonObject();
-            try d.put(scratch, &node, "key", .{ .string = binding.node.key });
-            try d.put(scratch, &node, "table", if (binding.node.table) |table| .{ .string = table } else .null);
-            try d.put(scratch, &node, "depth", .{ .integer = binding.node.depth });
+            try d.put(scratch, &node, "key", .{ .string = node_binding.node.key });
+            try d.put(scratch, &node, "table", if (node_binding.node.table) |table| .{ .string = table } else .null);
+            try d.put(scratch, &node, "depth", .{ .integer = node_binding.node.depth });
             var payload: Json = .null;
             for (graph.hits) |stored| {
-                if (!std.mem.eql(u8, stored.id, binding.node.key)) continue;
-                if (!std.mem.eql(u8, stored.source_table orelse options.source_table, binding.node.table orelse options.source_table)) continue;
+                if (!std.mem.eql(u8, stored.id, node_binding.node.key)) continue;
+                if (!std.mem.eql(u8, stored.source_table orelse options.source_table, node_binding.node.table orelse options.source_table)) continue;
                 if (stored.stored_data) |bytes| payload = try publicExpressionDocument(scratch, bytes);
                 break;
             }
             try d.put(scratch, &node, "document", payload);
-            try d.put(scratch, &document, binding.alias, node);
+            try d.put(scratch, &document, node_binding.alias, node);
         }
         for (match.null_aliases) |alias| try d.put(scratch, &document, alias, .null);
         hit.* = .{ .id = try std.fmt.allocPrint(a, "{d}", .{ordinal}) };
@@ -249,26 +274,92 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
     graph.truncated = graph.truncated or (plan.scope == .candidates and count < kept.len) or relation.total_hits > matches.len + req.offset;
 }
 
-fn aggregate(a: std.mem.Allocator, plan: expr.Plan, provider: d.DecisionProvider, documents: []const Json, rows: []const expr.Evaluation) !Json {
+/// Pure computed values run on the SQL scalar engine (the `select` program)
+/// before inference, so `where`, orders, aggregations and inference-bearing
+/// `compute` bindings (as `seed` dependencies) can use them.
+fn projectionSeeds(a: std.mem.Allocator, plan: expr.Plan, hits: []const types.SearchHit, documents: []const Json) !?[]const Json {
+    const selected = plan.projection orelse return null;
+    const projection = @import("../api/field_projection.zig");
+    const encoded = try projection.encodePrepared(a, &.{}, selected, .{ .object = .empty });
+    defer {
+        encoded.plan.deinit();
+        a.destroy(encoded.plan);
+    }
+    const seeds = try a.alloc(Json, documents.len);
+    for (hits, documents, seeds) |hit, document, *seed| {
+        var source: projection.JsonSource = .{ .id = hit.id, .root = document };
+        var values = try encoded.plan.evaluate(a, source.source(), null, .{});
+        _ = values.object.orderedRemove(projection.marker);
+        seed.* = values;
+    }
+    return seeds;
+}
+
+/// `Program.resultJson` applies SQL's own `NUMERIC` JSON convention (an exact
+/// decimal `number_string`, to avoid float round-tripping) for any `.number`
+/// kind column, which would silently turn probability/score output like
+/// `0.9` into the text `"0.9"`. Nothing in the evaluate grammar produces an
+/// exact-arithmetic, array, enum, range, temporal or byte-string Datum, so
+/// the plain JSON value already carried by every Datum here is exactly what
+/// the old hand-written interpreter (`d.selectResult`) returned.
+fn datumJson(datum: sql.Datum) !Json {
+    const resolved = try datum.demand();
+    return if (resolved.sql_null) .null else resolved.value;
+}
+
+/// Lazily materialize one field path's column across every candidate
+/// document, shared by every compiled program that depends on it.
+fn fieldCells(scratch: std.mem.Allocator, cache: *std.StringHashMapUnmanaged([]const sql.Datum), documents: []const Json, path: []const u8) ![]const sql.Datum {
+    if (cache.get(path)) |values| return values;
+    const values = try scratch.alloc(sql.Datum, documents.len);
+    for (documents, values) |document, *value| value.* = sql.Datum.fromJson(expr.member(document, path));
+    try cache.put(scratch, path, values);
+    return values;
+}
+
+/// Build one compiled program's row page, column by column: a `field`
+/// dependency reads the stored document, a `seed` dependency reads the
+/// precomputed projection object, and a `binding` dependency reads an
+/// already-evaluated `compute` column. `indices` selects (and reorders)
+/// which candidate rows participate (all candidates, or only accepted ones).
+fn buildRows(scratch: std.mem.Allocator, indices: []const usize, documents: []const Json, seeds: ?[]const Json, binding_values: []const []const sql.Datum, cache: *std.StringHashMapUnmanaged([]const sql.Datum), dependencies: []const ec.Dependency) ![]const []const sql.Datum {
+    const rows = try scratch.alloc([]sql.Datum, indices.len);
+    for (rows) |*row| row.* = try scratch.alloc(sql.Datum, dependencies.len);
+    for (dependencies, 0..) |dependency, column| switch (dependency) {
+        .field => |path| {
+            const values = try fieldCells(scratch, cache, documents, path);
+            for (indices, 0..) |origin, k| rows[k][column] = values[origin];
+        },
+        .seed => |name| {
+            const values = seeds orelse return error.InvalidFunctionExpression;
+            for (indices, 0..) |origin, k| rows[k][column] = sql.Datum.fromJson(values[origin].object.get(name) orelse .null);
+        },
+        .binding => |index| {
+            const values = binding_values[index];
+            for (indices, 0..) |origin, k| rows[k][column] = values[origin];
+        },
+    };
+    return rows;
+}
+
+fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled: ec.Compiled, documents: []const Json, seeds: ?[]const Json, binding_values: []const []const sql.Datum, cache: *std.StringHashMapUnmanaged([]const sql.Datum), indices: []const usize, limits: sql.EvalLimits) !Json {
     var output = d.jsonObject();
-    const configs = plan.aggregations orelse return output;
-    var it = configs.object.iterator();
-    while (it.next()) |entry| {
-        const config = entry.value_ptr.object;
-        const kind = config.get("type").?.string;
+    for (compiled.aggregations) |agg| {
+        const rows = try buildRows(scratch, indices, documents, seeds, binding_values, cache, agg.expr.dependencies);
+        const datums = try decision_eval.evaluateBatchWithLimits(scratch, provider, &agg.expr.program, rows, compiled.parameters, limits);
         var sum: f64 = 0;
         var count: usize = 0;
         var buckets: std.StringArrayHashMapUnmanaged(struct { value: Json, count: usize }) = .empty;
-        const values = try expr.evaluateExpressions(a, provider, config.get("expression").?, documents, rows);
-        for (values) |value| {
+        for (datums) |datum| {
+            const value = try datumJson(datum);
             if (value == .null) continue;
             count += 1;
-            if (std.mem.eql(u8, kind, "terms")) {
-                const key = try std.json.Stringify.valueAlloc(a, value, .{});
-                const bucket = try buckets.getOrPut(a, key);
+            if (std.mem.eql(u8, agg.kind, "terms")) {
+                const key = try std.json.Stringify.valueAlloc(scratch, value, .{});
+                const bucket = try buckets.getOrPut(scratch, key);
                 if (!bucket.found_existing) bucket.value_ptr.* = .{ .value = value, .count = 0 };
                 bucket.value_ptr.count += 1;
-            } else if (!std.mem.eql(u8, kind, "count")) {
+            } else if (!std.mem.eql(u8, agg.kind, "count")) {
                 sum += switch (value) {
                     .integer => @as(f64, @floatFromInt(value.integer)),
                     .float => value.float,
@@ -277,20 +368,20 @@ fn aggregate(a: std.mem.Allocator, plan: expr.Plan, provider: d.DecisionProvider
                 if (!std.math.isFinite(sum)) return error.FunctionTypeMismatch;
             }
         }
-        if (std.mem.eql(u8, kind, "terms")) {
-            var array = std.json.Array.init(a);
+        if (std.mem.eql(u8, agg.kind, "terms")) {
+            var array = std.json.Array.init(scratch);
             for (buckets.values()) |bucket| {
                 var value = d.jsonObject();
-                try d.put(a, &value, "key", bucket.value);
-                try d.put(a, &value, "doc_count", .{ .integer = @intCast(bucket.count) });
+                try d.put(scratch, &value, "key", bucket.value);
+                try d.put(scratch, &value, "doc_count", .{ .integer = @intCast(bucket.count) });
                 try array.append(value);
             }
-            var result = d.jsonObject();
-            try d.put(a, &result, "buckets", .{ .array = array });
-            try d.put(a, &output, entry.key_ptr.*, result);
+            var entry = d.jsonObject();
+            try d.put(scratch, &entry, "buckets", .{ .array = array });
+            try d.put(scratch, &output, agg.name, entry);
         } else {
-            const value: Json = if (std.mem.eql(u8, kind, "count")) .{ .integer = @intCast(count) } else if (std.mem.eql(u8, kind, "avg")) if (count == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(count)) } else .{ .float = sum };
-            try d.put(a, &output, entry.key_ptr.*, value);
+            const value: Json = if (std.mem.eql(u8, agg.kind, "count")) .{ .integer = @intCast(count) } else if (std.mem.eql(u8, agg.kind, "avg")) (if (count == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(count)) }) else .{ .float = sum };
+            try d.put(scratch, &output, agg.name, value);
         }
     }
     return output;
@@ -427,15 +518,21 @@ test "decision functions expression documents hide storage revision markers" {
         \\{"body":"public","_artifact_unit_fingerprint":"private","_hierarchy_unit_revision_token":"private"}
     );
     try std.testing.expect(document.object.contains("body"));
-    var provider: @import("../sql/decision_eval.zig").testing.Provider = .{};
     const stage =
         \\{"scope":"candidates","candidate_count":1,"compute":{"artifact":{"field":"_artifact_unit_fingerprint"},"revision":{"field":"_hierarchy_unit_revision_token"},"public":{"field":"body"}}}
     ;
     const plan = try expr.Plan.parse(a, try std.json.parseFromSliceLeaky(Json, a, stage, .{}));
-    const rows = try expr.evaluateBatch(a, plan, provider.provider(), &.{document});
-    try std.testing.expect(rows[0].computed.object.get("artifact").? == .null);
-    try std.testing.expect(rows[0].computed.object.get("revision").? == .null);
-    try std.testing.expectEqualStrings("public", rows[0].computed.object.get("public").?.string);
+    var field_cache: std.StringHashMapUnmanaged([]const sql.Datum) = .empty;
+    const documents = [_]Json{document};
+    const indices = [_]usize{0};
+    const binding_values = try a.alloc([]const sql.Datum, plan.compiled.bindings.len);
+    for (plan.compiled.bindings, 0..) |binding_entry, i| {
+        const rows = try buildRows(a, &indices, &documents, null, binding_values, &field_cache, binding_entry.dependencies);
+        binding_values[i] = try decision_eval.evaluateBatchWithLimits(a, null, &binding_entry.program, rows, plan.compiled.parameters, .{});
+    }
+    try std.testing.expect(binding_values[0][0].sql_null);
+    try std.testing.expect(binding_values[1][0].sql_null);
+    try std.testing.expectEqualStrings("public", binding_values[2][0].value.string);
 }
 
 test "decision functions query evaluations reuse the supplied provider transport for named embeddings" {

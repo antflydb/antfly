@@ -6,52 +6,34 @@ from typing import Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..types import UNSET, Unset
-
-T = TypeVar("T", bound="Analyses")
+T = TypeVar("T", bound="QueryRequestPostFilter")
 
 
 @_attrs_define
-class Analyses:
-    """
-    Attributes:
-        pca (bool | Unset):
-        tsne (bool | Unset):
+class QueryRequestPostFilter:
+    """Predicate over computed values, applied after ranking and after
+    aggregations, as in Elasticsearch: hits are filtered, facet counts are
+    not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+    grammar.
+
     """
 
-    pca: bool | Unset = UNSET
-    tsne: bool | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        pca = self.pca
-
-        tsne = self.tsne
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
-        field_dict.update({})
-        if pca is not UNSET:
-            field_dict["pca"] = pca
-        if tsne is not UNSET:
-            field_dict["tsne"] = tsne
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        pca = d.pop("pca", UNSET)
+        query_request_post_filter = cls()
 
-        tsne = d.pop("tsne", UNSET)
-
-        analyses = cls(
-            pca=pca,
-            tsne=tsne,
-        )
-
-        analyses.additional_properties = d
-        return analyses
+        query_request_post_filter.additional_properties = d
+        return query_request_post_filter
 
     @property
     def additional_keys(self) -> list[str]:

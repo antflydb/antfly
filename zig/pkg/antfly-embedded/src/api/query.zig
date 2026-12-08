@@ -41,10 +41,16 @@ pub const SemanticResolver = query_contract.SemanticResolver;
 pub const parseQueryRequest = query_contract.parseQueryRequest;
 pub const parseGraphMetricRequestsAlloc = query_contract.parseGraphMetricRequestsAlloc;
 pub const validateStoragePublicQueryRequest = query_contract.validateStoragePublicQueryRequest;
+pub const lowerPublicQueryShapeAlloc = query_contract.lowerPublicQueryShapeAlloc;
 pub const parsePublicQueryRequest = query_contract.parsePublicQueryRequest;
 pub const parsePublicQueryRequestWithDeadline = query_contract.parsePublicQueryRequestWithDeadline;
 pub const isPublicQueryValidationError = query_contract.isPublicQueryValidationError;
 pub const highlightsJsonValue = query_contract.highlightsJsonValue;
+/// The shared IR: typed filters and the stage plan every front end produces.
+pub const predicate = @import("../storage/db/query/predicate.zig");
+pub const plan = @import("query_plan.zig");
+pub const HierarchyHitColumns = query_contract.HierarchyHitColumns;
+pub const hierarchyHitColumns = query_contract.hierarchyHitColumns;
 pub const publicFilterQueryErrorStatus = query_contract.publicFilterQueryErrorStatus;
 pub const encodePublicFilterQueryErrorBodyAlloc = query_contract.encodePublicFilterQueryErrorBodyAlloc;
 pub const parseAggregationRequestsJson = query_contract.parseAggregationRequestsJson;

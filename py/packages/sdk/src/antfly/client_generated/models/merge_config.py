@@ -21,8 +21,9 @@ class MergeConfig:
     """Configuration for result fusion when combining multiple search indexes.
 
     Attributes:
-        strategy (MergeStrategy | Unset): Merge strategy for combining results from the semantic_search and
-            full_text_search.
+        strategy (MergeStrategy | Unset): Strategy for fusing the ranked lists of a query: the full-text list and one
+            list per
+            selected embedding index.
             rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula
             rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
         weights (MergeConfigWeights | Unset): Named weights keyed by index name. `full_text` for the full-text search

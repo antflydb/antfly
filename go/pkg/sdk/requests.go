@@ -126,8 +126,35 @@ type QueryRequest struct {
 	// Table name to query
 	Table string `json:"table,omitempty"`
 
-	// Analyses specifies analysis operations to perform
-	Analyses *oapi.Analyses `json:"analyses,omitempty"`
+	// Query is the canonical query AST. With Retrievers it decides membership
+	// only and never scores.
+	Query json.RawMessage `json:"query,omitempty"`
+
+	// Retrievers are named ranked sources (text, semantic, graph_metric). They
+	// replace FullTextSearch, FullTextIndex, SemanticSearch, Embeddings,
+	// Indexes, SearchEffort, DistanceUnder, DistanceOver and GraphMetric.
+	Retrievers map[string]QueryRetriever `json:"retrievers,omitempty"`
+
+	// Fusion combines retriever lists, with weights keyed by retriever name.
+	// It replaces MergeConfig.
+	Fusion *QueryFusion `json:"fusion,omitempty"`
+
+	// Rerank lists ordered stages over the fused candidates. It replaces
+	// Reranker and GraphMetricRerank.
+	Rerank []QueryRerankStage `json:"rerank,omitempty"`
+
+	// Computed names values returned in each hit's _computed member.
+	Computed map[string]map[string]any `json:"computed,omitempty"`
+
+	// PostFilter filters hits on computed values after ranking and
+	// aggregations. It requires an evaluate rerank stage.
+	PostFilter map[string]any `json:"post_filter,omitempty"`
+
+	// Graph contains named graph operations. It replaces GraphQueries.
+	Graph map[string]GraphQuery `json:"graph,omitempty"`
+
+	// Execution holds execution controls such as timeout_ms and profile.
+	Execution *QueryExecution `json:"execution,omitempty"`
 
 	// Count whether to return only the count of matching documents.
 	// Count-only requests do not support OrderBy, SearchAfter, or SearchBefore.
@@ -153,8 +180,8 @@ type QueryRequest struct {
 	// Fields list of fields to include in the results
 	Fields []string `json:"fields,omitempty"`
 
-	// FilterPrefix for filtering by key prefix
-	FilterPrefix []byte `json:"filter_prefix,omitempty"`
+	// FilterPrefix restricts results to keys starting with this literal text.
+	FilterPrefix string `json:"filter_prefix,omitempty"`
 
 	// FilterQuery strongly-typed Bleve search query for filtering
 	FilterQuery *query.Query `json:"-"`
@@ -203,10 +230,6 @@ type QueryRequest struct {
 	// SemanticSearch text to use for semantic similarity search
 	SemanticSearch string `json:"semantic_search,omitempty"`
 
-	// DocumentRenderer is not supported on queries, which do not generate text;
-	// set document_renderer on a retrieval agent request instead.
-	DocumentRenderer string `json:"document_renderer,omitempty"`
-
 	// GraphQueries contains declarative graph matching, traversal, and path queries.
 	GraphQueries map[string]GraphQuery `json:"graph_queries,omitempty"`
 
@@ -240,32 +263,49 @@ func (q QueryRequest) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 	}
+	if q.Graph != nil {
+		if err := validateNamedGraphQueries(q.Graph); err != nil {
+			return nil, err
+		}
+	}
 	// Convert SDK QueryRequest to oapi.QueryRequest
 	oapiReq := oapi.QueryRequest{
-		Table:            q.Table,
-		Analyses:         q.Analyses,
-		Count:            q.Count,
-		DistanceOver:     q.DistanceOver,
-		DistanceUnder:    q.DistanceUnder,
-		Embeddings:       q.Embeddings,
-		Aggregations:     q.Aggregations,
-		Fields:           nil,
-		FilterPrefix:     q.FilterPrefix,
-		FullTextIndex:    q.FullTextIndex,
-		Indexes:          q.Indexes,
-		Limit:            q.Limit,
-		MergeConfig:      q.MergeConfig,
-		Offset:           q.Offset,
-		OrderBy:          q.OrderBy,
-		SearchAfter:      q.SearchAfter,
-		SearchBefore:     q.SearchBefore,
-		Reranker:         q.Reranker,
-		Pruner:           q.Pruner,
-		SemanticSearch:   q.SemanticSearch,
-		DocumentRenderer: q.DocumentRenderer,
-		GraphQueries:     q.GraphQueries,
-		Hierarchy:        q.Hierarchy,
-		ForeignSources:   q.ForeignSources,
+		Table:          q.Table,
+		Count:          q.Count,
+		DistanceOver:   q.DistanceOver,
+		DistanceUnder:  q.DistanceUnder,
+		Embeddings:     q.Embeddings,
+		Aggregations:   q.Aggregations,
+		Fields:         nil,
+		FilterPrefix:   q.FilterPrefix,
+		FullTextIndex:  q.FullTextIndex,
+		Indexes:        q.Indexes,
+		Limit:          q.Limit,
+		MergeConfig:    q.MergeConfig,
+		Offset:         q.Offset,
+		OrderBy:        q.OrderBy,
+		SearchAfter:    q.SearchAfter,
+		SearchBefore:   q.SearchBefore,
+		Reranker:       q.Reranker,
+		Pruner:         q.Pruner,
+		SemanticSearch: q.SemanticSearch,
+		GraphQueries:   q.GraphQueries,
+		Hierarchy:      q.Hierarchy,
+		ForeignSources: q.ForeignSources,
+		Query:          q.Query,
+		Retrievers:     q.Retrievers,
+		Rerank:         q.Rerank,
+		PostFilter:     q.PostFilter,
+		Graph:          q.Graph,
+	}
+	if q.Fusion != nil {
+		oapiReq.Fusion = *q.Fusion
+	}
+	if q.Computed != nil {
+		oapiReq.Computed = &q.Computed
+	}
+	if q.Execution != nil {
+		oapiReq.Execution = *q.Execution
 	}
 	if q.GraphMetric != nil {
 		oapiReq.GraphMetric = *q.GraphMetric
@@ -338,7 +378,23 @@ func (q *QueryRequest) UnmarshalJSON(data []byte) error {
 
 	// Copy simple fields
 	q.Table = oapiReq.Table
-	q.Analyses = oapiReq.Analyses
+	q.Query = oapiReq.Query
+	q.Retrievers = oapiReq.Retrievers
+	q.Fusion = nil
+	if !reflect.ValueOf(oapiReq.Fusion).IsZero() {
+		q.Fusion = &oapiReq.Fusion
+	}
+	q.Rerank = oapiReq.Rerank
+	q.Computed = nil
+	if oapiReq.Computed != nil {
+		q.Computed = *oapiReq.Computed
+	}
+	q.PostFilter = oapiReq.PostFilter
+	q.Graph = oapiReq.Graph
+	q.Execution = nil
+	if !reflect.ValueOf(oapiReq.Execution).IsZero() {
+		q.Execution = &oapiReq.Execution
+	}
 	q.Count = oapiReq.Count
 	q.DistanceOver = oapiReq.DistanceOver
 	q.DistanceUnder = oapiReq.DistanceUnder
@@ -367,7 +423,6 @@ func (q *QueryRequest) UnmarshalJSON(data []byte) error {
 	q.Reranker = oapiReq.Reranker
 	q.Pruner = oapiReq.Pruner
 	q.SemanticSearch = oapiReq.SemanticSearch
-	q.DocumentRenderer = oapiReq.DocumentRenderer
 	q.GraphMetric = nil
 	if !reflect.ValueOf(oapiReq.GraphMetric).IsZero() {
 		q.GraphMetric = &oapiReq.GraphMetric

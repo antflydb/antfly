@@ -2218,6 +2218,7 @@ pub fn routeQueryRequestToActiveReadIndex(
     table: *const metadata_table_manager.TableRecord,
     req: *db_mod.types.SearchRequest,
 ) !void {
+    try fillDefaultNamedTextIndexes(alloc, table, req);
     try validateNamedFullTextQueryIndexes(alloc, table.indexes_json, req.full_text_queries);
     if (!queryNeedsPrimaryTextIndex(req.*)) return;
 
@@ -2312,6 +2313,27 @@ test "schema validation publication routes exact retained text generation with n
     const named = (try selectActiveFullTextIndexName(a, &missing)).?;
     defer a.free(named);
     try std.testing.expectEqualStrings("title", named);
+}
+
+/// Text lists from `retrievers` without their own index use the table's
+/// active full-text index, as a lone `full_text_search` does.
+fn fillDefaultNamedTextIndexes(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    req: *db_mod.types.SearchRequest,
+) !void {
+    const needs_default = for (req.full_text_queries) |query| {
+        if (query.index_name.len == 0) break true;
+    } else false;
+    if (!needs_default) return;
+    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse return error.InvalidQueryRequest;
+    defer alloc.free(active_name);
+    for (@constCast(req.full_text_queries)) |*query| {
+        if (query.index_name.len != 0) continue;
+        const owned = try alloc.dupe(u8, active_name);
+        alloc.free(query.index_name);
+        query.index_name = owned;
+    }
 }
 
 fn validateNamedFullTextQueryIndexes(

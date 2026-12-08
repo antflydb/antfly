@@ -9975,3 +9975,31 @@ test "SQL constrained partition join preserves every row across shared memory li
         try std.testing.expectEqual(@as(usize, 0), quota.live);
     }
 }
+
+test "SQL search relations receive row-local WHERE conjuncts as scan conditions" {
+    const a = std.testing.allocator;
+    const Native = struct {
+        var seen: usize = 0;
+        fn open(raw: *anyopaque, alloc: std.mem.Allocator, scans: []const catalog.StatementScan) !catalog.StatementRead {
+            try std.testing.expectEqual(@as(usize, 1), scans.len);
+            _ = scans[0].request.search orelse return error.TestExpectedEqual;
+            seen = scans[0].request.conditions.len;
+            for (scans[0].request.conditions) |condition| {
+                try std.testing.expectEqualStrings("id", condition.column);
+                try std.testing.expectEqual(catalog.Condition.Op.gte, condition.op);
+            }
+            return TestBackend.openStatement(raw, alloc, scans);
+        }
+    };
+    var fixture: TestBackend = .{ .row_count = 0 };
+    var backend = fixture.iface();
+    backend.supports_search_relations = true;
+    var vtable = backend.vtable.*;
+    vtable.open_statement = Native.open;
+    backend.vtable = &vtable;
+    var compiled = try compiler.compile(a, "SELECT s._id FROM antfly_search('things','body:alpha',1) s WHERE s.id >= 5", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend, &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Native.seen);
+}

@@ -97,6 +97,7 @@ pub const VTable = struct {
     scanCypherPinnedSnapshot: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, types.ScanOptions) Outcome(types.ScanResult),
     cypherAdjacencyRoutes: *const fn (*DB, Allocator) Outcome([]const @import("cypher").backend.AdjacencyRoute),
     cypherPinnedAdjacencyRoutes: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot) Outcome([]const @import("cypher").backend.AdjacencyRoute),
+    cypherArtifactPayload: *const fn (*DB, Allocator, []const u8, ?*DB.CypherPinnedSnapshot) Outcome(?types.LookupResult),
     graphEdgesForCypherPinnedSnapshot: *const fn (*DB, Allocator, *DB.CypherPinnedSnapshot, []const u8, []const u8, []const []const u8, graph_mod.EdgeDirection, ?graph_mod.CypherEdgeScanCursor, graph_mod.EdgePageLimits) Outcome(graph_mod.CypherEdgePage),
     cypherPinnedSnapshotDeinit: *const fn (*DB.CypherPinnedSnapshot) Outcome(void),
     cypherGraphIndexIdentity: *const fn (self: *const DB, alloc: Allocator, index_name: []const u8) Outcome(?@import("cypher").catalog.IndexIdentity),

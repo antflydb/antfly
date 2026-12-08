@@ -7760,6 +7760,7 @@ pub const AntflyApiHandler = struct {
             error.TableNotFound => textResponse(ctx, 404, "not found"),
             error.InvalidBatchRequest,
             error.InvalidArgument,
+            error.InvalidGraphEdges,
             error.UnsupportedOperation,
             error.RelationalCheckViolation,
             error.UnsupportedTransformOperation,

@@ -86,6 +86,8 @@ fn validateNode(alloc: std.mem.Allocator, value: std.json.Value, depth: u8, rema
     if (value.object.get("geo_distance")) |query| return validateGeoDistance(query);
     if (value.object.get("geo_bbox")) |query| return validateGeoBBox(query);
     if (value.object.get("geo_shape")) |query| return validateGeoShape(query);
+    if (value.object.get("reachable")) |reachable| return validateReachable(reachable);
+    if (value.object.get("similar")) |similar| return validateSimilar(similar);
     return error.UnsupportedQueryRequest;
 }
 
@@ -344,6 +346,71 @@ fn validateGeoShape(value: std.json.Value) !void {
     }
 }
 
+const reachable_max_depth: u8 = 8;
+
+fn validateReachable(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const start = value.object.get("start") orelse return error.InvalidArgument;
+    if (start != .object or start.object.count() != 1) return error.InvalidArgument;
+    const keys = start.object.get("keys") orelse return error.InvalidArgument;
+    if (keys != .array or keys.array.items.len == 0 or keys.array.items.len > max_leaf_values) {
+        return error.InvalidArgument;
+    }
+    for (keys.array.items) |key| if (key != .string or key.string.len == 0) return error.InvalidArgument;
+    if (value.object.get("edge_types")) |edge_types| {
+        if (edge_types != .array or edge_types.array.items.len > max_leaf_values) return error.InvalidArgument;
+        for (edge_types.array.items) |edge_type| {
+            if (edge_type != .string or edge_type.string.len == 0) return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("direction")) |direction| {
+        if (direction != .string) return error.InvalidArgument;
+        if (!std.mem.eql(u8, direction.string, "out") and
+            !std.mem.eql(u8, direction.string, "in") and
+            !std.mem.eql(u8, direction.string, "both"))
+        {
+            return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("max_depth")) |max_depth| {
+        const depth = try jsonU8(max_depth);
+        if (depth < 1 or depth > reachable_max_depth) return error.InvalidArgument;
+    }
+    if (value.object.get("include_start")) |include_start| {
+        if (include_start != .bool) return error.InvalidArgument;
+    }
+    var recognized: usize = 2; // index, start
+    if (value.object.get("edge_types") != null) recognized += 1;
+    if (value.object.get("direction") != null) recognized += 1;
+    if (value.object.get("max_depth") != null) recognized += 1;
+    if (value.object.get("include_start") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+fn validateSimilar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const vector = value.object.get("vector");
+    const text = value.object.get("text");
+    if ((vector == null) == (text == null)) return error.InvalidArgument; // exactly one of the two
+    if (vector) |v| {
+        if (v != .array or v.array.items.len == 0 or v.array.items.len > max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (v.array.items) |item| _ = try finiteNumber(item);
+    }
+    if (text) |t| {
+        if (t != .string or t.string.len == 0) return error.InvalidArgument;
+    }
+    const max_distance = try finiteNumber(value.object.get("max_distance") orelse return error.InvalidArgument);
+    if (max_distance < 0) return error.InvalidArgument;
+    const recognized: usize = 3; // index, vector|text, max_distance
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
 fn rangeObject(value: std.json.Value) !std.json.ObjectMap {
     if (value != .object) return error.InvalidArgument;
     _ = try fieldOrPath(value.object);
@@ -400,6 +467,8 @@ fn jsonU8(value: std.json.Value) !u8 {
             const parsed: i64 = @intFromFloat(number);
             break :blk std.math.cast(u8, parsed) orelse error.InvalidArgument;
         },
+        // Public `query` trees are parsed with `parse_numbers = false`.
+        .number_string => |text| std.fmt.parseInt(u8, text, 10) catch error.InvalidArgument,
         else => error.InvalidArgument,
     };
 }
@@ -415,6 +484,14 @@ test "control structured-filter admission covers canonical compounds and typed l
         ,
         \\{"ref":"published"}
         ,
+        \\{"reachable":{"index":"cites","start":{"keys":["doc:a","doc:b"]},"edge_types":["cites"],"direction":"both","max_depth":3,"include_start":true}}
+        ,
+        \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]}}}
+        ,
+        \\{"similar":{"index":"body_embedding","vector":[0.1,0.2,0.3],"max_distance":0.5}}
+        ,
+        \\{"similar":{"index":"body_embedding","text":"raft snapshots","max_distance":0.5}}
+        ,
     }) |encoded| {
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
         defer parsed.deinit();
@@ -428,6 +505,22 @@ test "control structured-filter admission rejects ambiguous and malformed values
         \\{"range":{"price":{}}}
         ,
         \\{"range":{"price":{"gte":null}}}
+        ,
+        \\{"reachable":{"index":"cites","start":{"keys":[]}}}
+        ,
+        \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"max_depth":9}}
+        ,
+        \\{"reachable":{"index":"cites","start":{"keys":["doc:a"]},"direction":"sideways"}}
+        ,
+        \\{"reachable":{"start":{"keys":["doc:a"]}}}
+        ,
+        \\{"similar":{"index":"body_embedding","max_distance":0.5}}
+        ,
+        \\{"similar":{"index":"body_embedding","vector":[0.1,0.2],"text":"x","max_distance":0.5}}
+        ,
+        \\{"similar":{"index":"body_embedding","vector":[],"max_distance":0.5}}
+        ,
+        \\{"similar":{"index":"body_embedding","vector":[0.1],"max_distance":-1}}
         ,
         \\{"range":{"price":{"gte":10,"gt":11}}}
         ,

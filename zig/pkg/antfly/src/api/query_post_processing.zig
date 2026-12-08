@@ -49,6 +49,9 @@ pub const ManagedReadRuntimeConfig = struct {
     reranker_runtime: ?*reranking_runtime.Runtime = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     remote_capability_cache: ?*remote_capabilities.Cache = null,
+    /// Reads published graph metric scores for a window of hits, for a
+    /// graph metric blend placed after another rerank stage.
+    graph_metric_scores: ?GraphMetricScoreReader = null,
     source_table: []const u8 = "",
 
     pub fn forTable(self: ManagedReadRuntimeConfig, table_name: []const u8) ManagedReadRuntimeConfig {
@@ -56,6 +59,18 @@ pub const ManagedReadRuntimeConfig = struct {
         routed.source_table = table_name;
         return routed;
     }
+};
+
+pub const GraphMetricScoreReader = struct {
+    ctx: *anyopaque,
+    /// Returns one score per id, null when the node has none; also the
+    /// published generation the scores came from.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, ids: []const []const u8) anyerror!GraphMetricScores,
+};
+
+pub const GraphMetricScores = struct {
+    scores: []?f64,
+    published_generation: u64 = 0,
 };
 
 pub fn applyQueryPostProcessing(
@@ -79,18 +94,92 @@ pub fn applyHitPostProcessing(
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !void {
     if (req.evaluation_graph) return;
-    if (req.evaluation_limit > 0) {
-        try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
-        return;
+    // The rerank stages in the request's order; a graph metric blend that
+    // comes first already ran inside retrieval.
+    var stage_buf: [3]db_mod.types.RerankStage = undefined;
+    var stages = req.rerank_order.present(req, &stage_buf);
+    if (stages.len > 0 and stages[0] == .graph_metric) stages = stages[1..];
+    if (stages.len == 0 and (req.pruner == null or result.hits.len == 0)) return;
+    const query_eval = @import("antfly_local_sources").functions_query_eval;
+    // Hits after the last model stage that it did not score stay unpruned.
+    var candidate_count = result.hits.len;
+    for (stages, 0..) |stage, position| {
+        const last = position + 1 == stages.len;
+        switch (stage) {
+            .model => if (result.hits.len > 0) {
+                candidate_count = try applyReranker(alloc, req, result, meta, runtime_cfg);
+            },
+            .graph_metric => if (result.hits.len > 0) {
+                try applyGraphMetricStage(alloc, req, result, runtime_cfg);
+                candidate_count = result.hits.len;
+            },
+            .evaluate => {
+                if (last) {
+                    // Evaluation pages its own output and reports the window.
+                    try query_eval.apply(alloc, req, result, meta, runtime_cfg);
+                    return;
+                }
+                var window = req;
+                window.offset = 0;
+                window.limit = @intCast(@min(result.hits.len, std.math.maxInt(u32)));
+                try query_eval.apply(alloc, window, result, meta, runtime_cfg);
+                candidate_count = result.hits.len;
+            },
+        }
     }
-    if ((req.reranker == null and req.pruner == null) or result.hits.len == 0) return;
-    const candidate_count = if (req.reranker != null)
-        try applyReranker(alloc, req, result, meta, runtime_cfg)
-    else
-        result.hits.len;
-    const pruned_count = pruneSearchHitPrefix(req, result.hits[0..candidate_count]).len;
-    const output_limit = req.limit;
-    try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, output_limit);
+    const pruned_count = pruneSearchHitPrefix(req, result.hits[0..@min(candidate_count, result.hits.len)]).len;
+    try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
+}
+
+/// The graph metric blend at the coordinator: published metric scores for
+/// the current window, blended exactly as retrieval blends them, reordered
+/// without cutting the page (later stages and paging do that).
+fn applyGraphMetricStage(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    const rerank = req.graph_metric_rerank orelse return;
+    const reader = runtime_cfg.graph_metric_scores orelse return error.UnsupportedQueryRequest;
+    const ids = try alloc.alloc([]const u8, result.hits.len);
+    defer alloc.free(ids);
+    for (result.hits, ids) |hit, *id| id.* = hit.id;
+    const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, ids);
+    defer alloc.free(read.scores);
+    const blend = db_mod.graph_metric_rerank;
+    const selected = try blend.selectPageAlloc(alloc, result.hits, read.scores, .{
+        .base_weight = rerank.base_weight,
+        .metric_weight = rerank.weight,
+        .missing_score = rerank.missing_score,
+    }, 0, @intCast(result.hits.len));
+    defer alloc.free(selected);
+    const reordered = try result.alloc.alloc(db_mod.types.SearchHit, selected.len);
+    for (selected, reordered) |selection, *out| {
+        var hit = result.hits[selection.original_index];
+        const index_name = try result.alloc.dupe(u8, rerank.index_name);
+        errdefer result.alloc.free(index_name);
+        const metric_name = try result.alloc.dupe(u8, rerank.metric_name);
+        if (hit.score_details) |*old| old.deinit(result.alloc);
+        hit.score_details = .{
+            .index_name = index_name,
+            .metric_name = metric_name,
+            .base_score = selection.base_score,
+            .base_weight = rerank.base_weight,
+            .metric_score = selection.metric_score,
+            .metric_score_used = selection.metric_score_used,
+            .metric_weight = rerank.weight,
+            .missing_score_used = selection.metric_score == null,
+            .final_score = selection.final_score,
+            .published_generation = read.published_generation,
+        };
+        hit.score = selection.final_score;
+        out.* = hit;
+    }
+    // Every hit is selected (the window is the whole result), so the moved
+    // hits own all the memory the old slice held.
+    result.alloc.free(result.hits);
+    result.hits = reordered;
 }
 
 /// Evaluate graph bindings only after their named graph results exist.

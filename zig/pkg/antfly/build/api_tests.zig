@@ -1394,6 +1394,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .name = "api-table-read-tests",
         .root_module = api_table_reads_docid_test_mod,
         .filters = &.{
+            "global lists rebuild",
+            "requiresCoordinatorFusion gates",
+            "graphRetrieverFusionRequest widens",
+            "distributed reachable collects",
             "retained read owner",
             "retained read RPC",
             "algebraic partial response base64",
