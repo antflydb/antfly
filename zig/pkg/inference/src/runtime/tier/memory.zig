@@ -3809,6 +3809,28 @@ pub fn estimateGptGenerationForKvPolicy(
     prefill_chunk_size: usize,
     kv_capacity_policy: GenerationKvCapacityPolicy,
 ) EstimateError!Estimate {
+    return estimateGptGenerationWithKvLayers(
+        backend,
+        kv_dtype,
+        config,
+        prompt_tokens,
+        max_tokens,
+        prefill_chunk_size,
+        kv_capacity_policy,
+        null,
+    );
+}
+
+fn estimateGptGenerationWithKvLayers(
+    backend: kv_pool.BackendKind,
+    kv_dtype: kv_pool.KvDType,
+    config: gpt_mod.Config,
+    prompt_tokens: usize,
+    max_tokens: usize,
+    prefill_chunk_size: usize,
+    kv_capacity_policy: GenerationKvCapacityPolicy,
+    kv_layer_range: ?[2]u16,
+) EstimateError!Estimate {
     if (config.num_hidden_layers == 0 or
         config.hidden_size == 0 or
         config.num_attention_heads == 0 or
@@ -3837,8 +3859,11 @@ pub fn estimateGptGenerationForKvPolicy(
     if (pool_kv_heads == 0 or pool_head_dim == 0) return error.InvalidModelConfig;
     const kv_pair_bytes = kv_dtype.bytesForTokenPairChecked(pool_kv_heads, pool_head_dim) catch
         return error.ResourceLimitExceeded;
+    const first_layer: usize = if (kv_layer_range) |range| range[0] else 0;
+    const end_layer: usize = if (kv_layer_range) |range| range[1] else config.num_hidden_layers;
+    if (first_layer >= end_layer or end_layer > config.num_hidden_layers) return error.InvalidModelConfig;
     var kv_bytes: usize = 0;
-    for (0..@as(usize, @intCast(config.num_hidden_layers))) |layer| {
+    for (first_layer..end_layer) |layer| {
         if (config.layerSharesKv(layer)) continue;
         if (config.usesCompactQwen35Kv() and config.layerUsesQwen35LinearAttention(layer)) continue;
         var layer_capacity_tokens = if (backend == .metal) metal_capacity_tokens else page_aligned_tokens;
@@ -3951,6 +3976,8 @@ pub const GptGenerationBudgetComponent = struct {
     kv_dtype: kv_pool.KvDType,
     config: gpt_mod.Config,
     kv_capacity_policy: GenerationKvCapacityPolicy = .full_history,
+    /// Logical layer range backed by this request's host KV pool.
+    kv_layer_range: ?[2]u16 = null,
     /// Per-session credit already charged to the resident model lease. These
     /// bounds constrain chunk selection independently of the process envelope.
     /// Null means ordinary admission; zero capacity provides no workspace.
@@ -3983,7 +4010,7 @@ pub const GptGenerationBudgetComponent = struct {
     }
 
     pub fn estimate(self: @This(), prompt_tokens: usize, max_tokens: usize, chunk: usize) !Estimate {
-        var result = try estimateGptGenerationForKvPolicy(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy);
+        var result = try estimateGptGenerationWithKvLayers(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy, self.kv_layer_range);
         if (self.backend == .native and self.backend_owns_kv) result.kv_bytes = 0;
         if (self.prompt_input_copies != 0 or self.host_prompt_input_copies != 0) {
             const input_bytes = checkedProduct(&.{ prompt_tokens, self.config.hidden_size, @sizeOf(f32) }) catch return error.ResourceLimitExceeded;
@@ -4013,6 +4040,25 @@ pub const GptGenerationPrefillAdmission = struct {
     max_chunk_rows: usize,
     max_scratch_bytes: usize,
 };
+
+test "host KV shard admits only its packed layers" {
+    const config: gpt_mod.Config = .{
+        .num_hidden_layers = 30,
+        .hidden_size = 2816,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .attention_head_dim = 256,
+        .vocab_size = 262144,
+    };
+    var component: GptGenerationBudgetComponent = .{ .backend = .metal, .kv_dtype = .f16, .config = config };
+    const whole = try component.estimate(3750, 512, 2048);
+    component.kv_layer_range = .{ 11, 21 };
+    const shard = try component.estimate(3750, 512, 2048);
+    try std.testing.expectEqual(whole.kv_bytes / 3, shard.kv_bytes);
+    try std.testing.expectEqual(whole.scratch_bytes, shard.scratch_bytes);
+    component.kv_layer_range = .{ 21, 31 };
+    try std.testing.expectError(error.InvalidModelConfig, component.estimate(3750, 512, 2048));
+}
 
 /// Reserves target and optional draft generation memory at the largest chunk
 /// that fits. Failed attempts are isolated, so only the selected geometry is

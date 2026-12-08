@@ -207,6 +207,8 @@ pub const KvPoolConfig = struct {
     dtype: KvDType,
     page_size_tokens: u16,
     num_layers_packed: u16 = 1,
+    /// First logical layer stored by a host-only shard.
+    layer_index_base: u16 = 0,
     num_kv_heads: u32,
     head_dim: u32,
     key_values_per_token: ?u32 = null,
@@ -272,6 +274,7 @@ pub const KvPoolConfig = struct {
             self.dtype == other.dtype and
             self.page_size_tokens == other.page_size_tokens and
             self.num_layers_packed == other.num_layers_packed and
+            self.layer_index_base == other.layer_index_base and
             self.num_kv_heads == other.num_kv_heads and
             self.head_dim == other.head_dim and
             self.key_values_per_token == other.key_values_per_token and
@@ -454,7 +457,7 @@ pub const KvPool = struct {
 
     pub fn writeToken(self: *KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize, k_row: []const f32, v_row: []const f32) !void {
         const entry = self.storageMut(id) orelse return error.InvalidBlockId;
-        if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
+        const packed_layer = try self.packedLayerIndex(layer_index);
         if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
 
         const key_width = self.keyValuesPerToken();
@@ -466,8 +469,8 @@ pub const KvPool = struct {
             return;
         }
 
-        const key_byte_start = self.keyTokenByteOffset(layer_index, token_offset);
-        const value_byte_start = self.valueTokenByteOffset(layer_index, token_offset);
+        const key_byte_start = self.keyTokenByteOffset(packed_layer, token_offset);
+        const value_byte_start = self.valueTokenByteOffset(packed_layer, token_offset);
         const key_row_bytes = self.bytesPerKeyTokenRow();
         const value_row_bytes = self.bytesPerValueTokenRow();
 
@@ -514,12 +517,12 @@ pub const KvPool = struct {
 
     pub fn readToken(self: *KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize) !struct { k: []const f32, v: []const f32 } {
         const entry = self.storage(id) orelse return error.InvalidBlockId;
-        if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
+        const packed_layer = try self.packedLayerIndex(layer_index);
         if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
         if (!self.config.store_cpu_bytes) return error.KvBytesUnavailable;
 
-        const key_byte_start = self.keyTokenByteOffset(layer_index, token_offset);
-        const value_byte_start = self.valueTokenByteOffset(layer_index, token_offset);
+        const key_byte_start = self.keyTokenByteOffset(packed_layer, token_offset);
+        const value_byte_start = self.valueTokenByteOffset(packed_layer, token_offset);
         const key_row_bytes = self.bytesPerKeyTokenRow();
         const value_row_bytes = self.bytesPerValueTokenRow();
 
@@ -586,12 +589,12 @@ pub const KvPool = struct {
 
     pub fn readEncodedToken(self: *const KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize) !EncodedTokenRow {
         const entry = self.storage(id) orelse return error.InvalidBlockId;
-        if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
+        const packed_layer = try self.packedLayerIndex(layer_index);
         if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
         if (!self.config.store_cpu_bytes) return error.KvBytesUnavailable;
 
-        const key_byte_start = self.keyTokenByteOffset(layer_index, token_offset);
-        const value_byte_start = self.valueTokenByteOffset(layer_index, token_offset);
+        const key_byte_start = self.keyTokenByteOffset(packed_layer, token_offset);
+        const value_byte_start = self.valueTokenByteOffset(packed_layer, token_offset);
         const key_row_bytes = self.bytesPerKeyTokenRow();
         const value_row_bytes = self.bytesPerValueTokenRow();
         return .{
@@ -602,11 +605,11 @@ pub const KvPool = struct {
 
     pub fn readValueToken(self: *KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize) ![]const f32 {
         const entry = self.storage(id) orelse return error.InvalidBlockId;
-        if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
+        const packed_layer = try self.packedLayerIndex(layer_index);
         if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
         if (!self.config.store_cpu_bytes) return error.KvBytesUnavailable;
 
-        const value_byte_start = self.valueTokenByteOffset(layer_index, token_offset);
+        const value_byte_start = self.valueTokenByteOffset(packed_layer, token_offset);
         const value_row_bytes = self.bytesPerValueTokenRow();
 
         switch (self.config.dtype) {
@@ -679,6 +682,12 @@ pub const KvPool = struct {
 
     pub fn bytesPerBlock(self: *const KvPool) usize {
         return self.bytesPerKeyBlock() + self.bytesPerValueBlock();
+    }
+
+    fn packedLayerIndex(self: *const KvPool, layer_index: usize) !usize {
+        const packed_layer = std.math.sub(usize, layer_index, self.config.layer_index_base) catch return error.InvalidLayerIndex;
+        if (packed_layer >= self.config.num_layers_packed) return error.InvalidLayerIndex;
+        return packed_layer;
     }
 
     fn keyTokenByteOffset(self: *const KvPool, layer_index: usize, token_offset: usize) usize {
@@ -1058,6 +1067,28 @@ test "pool stores kv rows per layer and token" {
     const row = try pool.readToken(block_id, 1, 2);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, row.k);
     try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, row.v);
+}
+
+test "host KV pool packs a suffix without changing logical layer indices" {
+    const allocator = std.testing.allocator;
+    var pool = KvPool.init(.{
+        .backend = .metal,
+        .dtype = .f16,
+        .page_size_tokens = 4,
+        .num_layers_packed = 2,
+        .layer_index_base = 11,
+        .num_kv_heads = 1,
+        .head_dim = 2,
+    });
+    defer pool.deinit(allocator);
+    const block_id = try pool.acquire(allocator);
+    try pool.writeToken(block_id, 11, 0, &.{ 1, 2 }, &.{ 3, 4 });
+    try pool.writeToken(block_id, 12, 0, &.{ 5, 6 }, &.{ 7, 8 });
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, (try pool.readToken(block_id, 11, 0)).k);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 8 }, try pool.readValueToken(block_id, 12, 0));
+    try std.testing.expectEqual(@as(usize, 64), pool.bytesPerBlock());
+    try std.testing.expectError(error.InvalidLayerIndex, pool.readToken(block_id, 10, 0));
+    try std.testing.expectError(error.InvalidLayerIndex, pool.readEncodedToken(block_id, 13, 0));
 }
 
 test "pool f16 round-trip" {

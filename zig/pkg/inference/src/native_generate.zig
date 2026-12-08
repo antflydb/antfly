@@ -841,6 +841,20 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
         config,
         kv_dtype,
     );
+    const stage_uses_device_kv = opts.stage_device_kv != .automatic or pipeline_stage.usesDeviceKv(
+        opts.pipeline_stage,
+        stage_media,
+        kv_dtype == .f16,
+        gpt_config.num_hidden_layers,
+        getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"),
+    );
+    const host_kv_layer_range: ?[2]u16 = if (opts.pipeline_stage) |range| blk: {
+        if (stage_uses_device_kv or !getenvBool("ANTFLY_INFERENCE_METAL_COMPACT_STAGE_HOST_KV") or
+            kv_dtype != .f16 or !gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) or
+            gpt_config.num_kv_shared_layers != 0 or
+            range[0] >= range[1] or range[1] > gpt_config.num_hidden_layers) break :blk null;
+        break :blk range;
+    } else null;
     const draft_kv_dtype = if (draft_model) |loaded| blk: {
         const requested_draft_kv_dtype = if (opts.cache_dtype) |name|
             runtime.kv.pool.parseKvDType(name) orelse return error.InvalidCacheDtype
@@ -865,6 +879,7 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
         .kv_dtype = kv_dtype,
         .config = gpt_config,
         .kv_capacity_policy = kv_capacity_policy,
+        .kv_layer_range = host_kv_layer_range,
         .workspace_capacity = model.session.generationWorkspaceCapacity(),
         .backend_owns_kv = explicit_partition_backend == .pjrt,
         .fixed_prefill_shape = explicit_partition_backend == .pjrt,
@@ -1069,13 +1084,18 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
     defer if (draft_cb) |*backend| backend.deinit();
 
     var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+    if (host_kv_layer_range) |range| {
+        kv_pool_config.layer_index_base = range[0];
+        kv_pool_config.num_layers_packed = range[1] - range[0];
+        std.log.info("a4b_stage_host_kv: layers={d}:{d} packed={d}", .{ range[0], range[1], kv_pool_config.num_layers_packed });
+    }
     if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
     kv_pool_config.demand_paged_host_blocks = backend_kind == .cuda;
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
     if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
-    if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
+    if (stage_uses_device_kv) {
         try cb.provisionKvDeviceWriteHook(&kv_storage);
         if (opts.stage_device_kv != .automatic) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
