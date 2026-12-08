@@ -780,9 +780,15 @@ replicas. A row written by an earlier experimental build keeps its
 stored version until the next write. Field projection applies to the
 redacted JSON. The read requires local
 authentication, permission on the qualified table and its live reader
-role. Unpublished relations stay absent. Public writes, explicit
-decrypting HTTP reads, pgwire routing and typed relational grant issuance
-remain open. A permission change blocks new grants as
+role. Unpublished relations stay absent. Public HTTP document batches
+accept inserts and deletes on one managed shard. Deletes take precedence
+over inserts for the same key. The endpoint waits for one durable Raft
+apply, including when the caller uses the default propose setting. It
+rejects cross-shard requests before proposal and returns HTTP 409 when a
+submitted write's outcome is uncertain. Upgrade all voters serving managed
+document batches before use. Multi-shard transactions, transforms, artifact
+seeding, explicit decrypting HTTP reads, pgwire routing and typed relational
+grant issuance remain open. A permission change blocks new grants as
 soon as the local user manager observes it. An already issued grant can
 remain valid until it expires or the table's grant revision advances.
 Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)

@@ -89905,9 +89905,21 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const owner = try provisioner.ManagedFileOwner.open(a, io, node, latest_ticket, secret, fields.path, .{});
         defer owner.deinit();
         const table = owner.selected.owner.document;
-        try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &.{
+        const writer = try protected.principal_authority.sign(scratch, secret, definition.issuer, .{
+            .principal = "managed-doc-writer",
+            .roles = &.{"author"},
+            .auth_revision = 1,
+        }, definition.policy.principalScope(.write), @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        const document_batch = [_]protected.Table.Mutation{
             .{ .key = "ordered-doc", .document = "{\"notes\":\"original\",\"public\":1}" },
-        });
+            .{ .key = "ordered-doc-two", .document = "{\"notes\":\"second\",\"public\":2}" },
+        };
+        try std.testing.expectError(error.ProtectedFieldRequired, table.authorizeCommitted(writer, &.{
+            document_batch[0],
+            .{ .key = document_batch[1].key, .document = "{}" },
+        }));
+        try table.authorizeCommitted(writer, &document_batch);
+        try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &document_batch);
         try table.applyCommitted(.{ .term = 2, .index = 3, .committed_at_ns = 100 }, &.{
             .{ .key = "ordered-doc", .document = null },
         });
@@ -89947,6 +89959,10 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(u8, 1), row.found);
         try std.testing.expectEqualDeep(abi.ManagedFileReadVersion{ .present = 1, .value = 100 }, version);
         try std.testing.expectEqualStrings("{\"public\":1}", row.json.slice());
+        server_owner.managedFileReadResultDestroy(&row);
+        try std.testing.expectEqual(.ok, server_owner.managedFileReadVersioned(handle, &.{ .token = .fromSlice(proof), .key = .fromSlice("ordered-doc-two") }, &row, &version));
+        try std.testing.expectEqualDeep(abi.ManagedFileReadVersion{ .present = 1, .value = 100 }, version);
+        try std.testing.expectEqualStrings("{\"public\":2}", row.json.slice());
     }
     try tmp.dir.deleteFile(io, relative_file);
     try std.testing.expect(server_owner.managedFilePrepare(&prepare, &output) != .ok);
@@ -90774,8 +90790,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const write_key = std.fmt.bytesToHex("transport-row", .lower);
     var write_input: point_ops.WriteRequest = .{ .lookup = .{ .target = point.target, .key_hex = &write_key }, .expected = point_route.range, .grant = author, .row = null };
     const write_row: row_log.Row = .{ .key = "transport-row", .json = "{\"visits\":9}", .private = private_value };
+    var rejected_index: ?u64 = null;
+    try std.testing.expectError(error.ManagedRowOutsideRange, mounted_ranges[0].proposePointRows(point_route, author, &.{
+        write_row, .{ .key = "7", .json = null },
+    }, &rejected_index));
+    try std.testing.expect(rejected_index == null);
     const earlier_deadline = @import("antfly_platform").time.monotonicNs() + 150 * std.time.ns_per_ms;
-    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, mounted_ranges[0].writePointRow(point_route, author, write_row, .{ .deadline_ns = earlier_deadline }));
+    try std.testing.expectError(error.ManagedWriteOutcomeUnknown, mounted_ranges[0].writePointRows(point_route, author, &.{write_row}, false, .{ .deadline_ns = earlier_deadline }));
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
         defer progress.cancel(io);

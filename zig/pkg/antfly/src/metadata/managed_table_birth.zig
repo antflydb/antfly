@@ -75,6 +75,14 @@ pub const PointRouteRequest = struct {
         try writer.endObject();
     }
 
+    pub fn keyHexAlloc(a: A, bytes: []const u8) ![]u8 {
+        if (bytes.len == 0 or bytes.len > max_key_bytes or bytes[0] == 0) return error.InvalidCatalogMutation;
+        const encoded = try a.alloc(u8, bytes.len * 2);
+        for (bytes, 0..) |byte, index|
+            encoded[index * 2 ..][0..2].* = std.fmt.bytesToHex([1]u8{byte}, .lower);
+        return encoded;
+    }
+
     pub fn key(self: PointRouteRequest, storage: *[max_key_bytes]u8) ![]const u8 {
         if (self.key_hex.len == 0 or self.key_hex.len > 2 * storage.len or self.key_hex.len % 2 != 0)
             return error.InvalidCatalogMutation;

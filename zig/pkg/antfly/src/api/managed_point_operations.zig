@@ -60,6 +60,11 @@ pub fn execute(port: ?Port, a: std.mem.Allocator, body: []const u8, context: Con
     return read.read_fn(read.ptr, a, request.value, context);
 }
 
+pub const DocumentMutation = struct {
+    key_hex: []const u8,
+    json: ?[]u8,
+};
+
 pub const WriteRequest = struct {
     lookup: birth.PointRouteRequest,
     expected: Binding,
@@ -69,13 +74,32 @@ pub const WriteRequest = struct {
         json: []u8,
         private_base64: []u8 = &.{},
     },
+    /// Published document mutations committed in one range and one Raft entry.
+    rows: ?[]const DocumentMutation = null,
+
+    pub fn jsonStringify(self: WriteRequest, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("lookup");
+        try writer.write(self.lookup);
+        try writer.objectField("expected");
+        try writer.write(self.expected);
+        try writer.objectField("grant");
+        try writer.write(self.grant);
+        try writer.objectField("row");
+        try writer.write(self.row);
+        if (self.rows) |rows| {
+            try writer.objectField("rows");
+            try writer.write(rows);
+        }
+        try writer.endObject();
+    }
 };
 
 pub const WriteReceipt = struct { term: u64, index: u64 };
 
 pub const WritePort = struct {
     ptr: *anyopaque,
-    write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, row_log.Row, Context) anyerror!WriteReceipt,
+    write_fn: *const fn (*anyopaque, std.mem.Allocator, WriteRequest, []const row_log.Row, Context) anyerror!WriteReceipt,
 };
 
 fn validateBinding(lookup: birth.PointRouteRequest, expected: Binding, grant: []const u8) !void {
@@ -97,6 +121,9 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
     const input = request.value;
     defer {
         std.crypto.secureZero(u8, input.grant);
+        if (input.rows) |items| for (items) |item| {
+            if (item.json) |json| std.crypto.secureZero(u8, json);
+        };
         if (input.row) |put| {
             std.crypto.secureZero(u8, put.json);
             std.crypto.secureZero(u8, put.private_base64);
@@ -105,7 +132,34 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
     try validateBinding(input.lookup, input.expected, input.grant);
     const write = port orelse return error.ReadUnavailable;
     var key_buf: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
-    var row: row_log.Row = .{ .key = try input.lookup.key(&key_buf), .json = null };
+    const anchor = try input.lookup.key(&key_buf);
+    if (input.rows) |mutations| {
+        if (input.row != null or !input.lookup.require_serving or mutations.len == 0 or mutations.len > row_log.max_rows)
+            return error.InvalidCatalogMutation;
+        var key_bytes: usize = 0;
+        for (mutations) |mutation| {
+            if (mutation.key_hex.len == 0 or mutation.key_hex.len > 2 * key_buf.len or mutation.key_hex.len % 2 != 0)
+                return error.InvalidCatalogMutation;
+            if (mutation.json) |json| if (json.len == 0 or json.len > row_log.max_document)
+                return error.InvalidCatalogMutation;
+            key_bytes += mutation.key_hex.len / 2;
+        }
+        const keys = try a.alloc(u8, key_bytes);
+        defer a.free(keys);
+        const rows = try a.alloc(row_log.Row, mutations.len);
+        defer a.free(rows);
+        var cursor = keys;
+        for (mutations, rows) |mutation, *out| {
+            const key = std.fmt.hexToBytes(cursor[0 .. mutation.key_hex.len / 2], mutation.key_hex) catch return error.InvalidCatalogMutation;
+            if (key[0] == 0) return error.InvalidCatalogMutation;
+            cursor = cursor[key.len..];
+            out.* = .{ .key = key, .json = mutation.json };
+        }
+        if (!std.mem.eql(u8, rows[0].key, anchor)) return error.InvalidCatalogMutation;
+        try context.ensureActive();
+        return write.write_fn(write.ptr, a, input, rows, context);
+    }
+    var row: row_log.Row = .{ .key = anchor, .json = null };
     var private: ?[]u8 = null;
     defer if (private) |owned| {
         std.crypto.secureZero(u8, owned);
@@ -125,7 +179,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         } else if (put.private_base64.len != 0) return error.InvalidCatalogMutation;
     }
     try context.ensureActive();
-    return write.write_fn(write.ptr, a, input, row, context);
+    return write.write_fn(write.ptr, a, input, &.{row}, context);
 }
 
 const magic = "AFMREAD1";

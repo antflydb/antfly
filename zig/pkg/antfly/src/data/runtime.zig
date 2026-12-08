@@ -5166,7 +5166,7 @@ pub const ManagedRaftRanges = struct {
         digest: [32]u8,
     };
 
-    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, row: @import("managed_row_log.zig").Row) !PendingWrite {
+    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool) !PendingWrite {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const group = route.range.group_id;
@@ -5175,7 +5175,9 @@ pub const ManagedRaftRanges = struct {
         const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
         var index: ?u64 = null;
         var digest: [32]u8 = undefined;
-        self.proposeMountedRows(mount, token, &.{row}, &index, &digest) catch |err| {
+        const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
+        if (document_batch and scope.kind != .document) return error.InvalidManagedApplyIdentity;
+        self.proposeMountedRows(mount, token, rows, &index, &digest) catch |err| {
             if (index == null) return err;
             // Local append already assigned a position. Replication can
             // still succeed even if the proposing call returned an error.
@@ -5193,12 +5195,12 @@ pub const ManagedRaftRanges = struct {
         return true;
     }
 
-    pub fn writePointRow(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    pub fn writePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
         const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
-        const pending = try self.beginPointWrite(route, token, row);
+        const pending = try self.beginPointWrite(route, token, rows, document_batch);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
             if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown)
@@ -9723,18 +9725,25 @@ pub const DataServer = struct {
         return try reply.encode(a);
     }
 
-    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+    fn managedPointWriteOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        return writeManagedPoint(ranges, self.status_source, a, request, row, context);
+        return writeManagedRows(ranges, self.status_source, a, request, rows, context);
     }
 
     pub fn writeManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, row: @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        return writeManagedRows(ranges, source, a, request, &.{row}, context);
+    }
+
+    pub fn writeManagedRows(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").WriteRequest, rows: []const @import("managed_row_log.zig").Row, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
         var key_buf: [point_catalog.PointRouteRequest.max_key_bytes]u8 = undefined;
-        if (!std.mem.eql(u8, row.key, try request.lookup.key(&key_buf))) return error.InvalidCatalogMutation;
+        const document_batch = request.rows != null;
+        if (rows.len == 0 or !std.mem.eql(u8, rows[0].key, try request.lookup.key(&key_buf)) or
+            (if (document_batch) !request.lookup.require_serving else rows.len != 1))
+            return error.InvalidCatalogMutation;
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
-        return ranges.writePointRow(selected.value.?, request.grant, row, context);
+        return ranges.writePointRows(selected.value.?, request.grant, rows, document_batch, context);
     }
 
     const point_catalog = @import("../metadata/managed_table_birth.zig");

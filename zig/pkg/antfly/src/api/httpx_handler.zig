@@ -4893,7 +4893,8 @@ pub const AntflyApiHandler = struct {
     fn managedPointFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         const status: u16 = switch (err) {
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
-            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow => 400,
+            error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument => 400,
+            error.ProtectedFieldTooLarge => 413,
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
             error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown => 504,
@@ -10715,8 +10716,11 @@ pub const AntflyApiHandler = struct {
 
     const managed_birth = @import("../metadata/managed_table_birth.zig");
 
-    const PublicLookupSelection = union(enum) {
+    const PublicTableOperation = union(enum) { ordinary, lookup: []const u8, batch };
+
+    const PublicTableSelection = union(enum) {
         ordinary: PublicTableBinding,
+        managed_batch: []u8,
         managed: struct {
             routing: std.json.Parsed(?managed_birth.PointRoute),
             logical: []u8,
@@ -10725,11 +10729,11 @@ pub const AntflyApiHandler = struct {
     };
 
     fn resolvePublicTableBinding(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity) !?PublicTableBinding {
-        const resolved = (try self.resolvePublicTable(ctx, encoded, identity, null)) orelse return null;
+        const resolved = (try self.resolvePublicTable(ctx, encoded, identity, .ordinary)) orelse return null;
         return resolved.ordinary;
     }
 
-    fn resolvePublicTable(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity, lookup_key: ?[]const u8) !?PublicLookupSelection {
+    fn resolvePublicTable(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity, operation: PublicTableOperation) !?PublicTableSelection {
         const alloc = ctx.allocator;
         const name = (try decodePathParamOrBadRequest(ctx, encoded)) orelse {
             _ = try ctx.response.text("invalid path parameter");
@@ -10763,8 +10767,10 @@ pub const AntflyApiHandler = struct {
         const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse {
-            if (lookup_key) |key| {
-                if (self.api_server.cfg.managed_grant_secret != null) {
+            if (self.api_server.cfg.managed_grant_secret != null) switch (operation) {
+                .ordinary => {},
+                .batch => return .{ .managed_batch = try target.resourceNameAlloc(alloc) },
+                .lookup => |key| {
                     const managed = self.resolvePublicManagedDocument(ctx, target, key, identity.*) catch |err| switch (err) {
                         error.InvalidArgument => {
                             _ = try ctx.response.status(400).text("invalid path parameter");
@@ -10781,8 +10787,8 @@ pub const AntflyApiHandler = struct {
                         else => return err,
                     };
                     if (managed) |selection| return selection;
-                }
-            }
+                },
+            };
             _ = try ctx.response.status(404).text("not found");
             return null;
         };
@@ -10799,17 +10805,16 @@ pub const AntflyApiHandler = struct {
         target: system_catalog.Target,
         encoded_key: []const u8,
         identity: ?AuthenticatedIdentity,
-    ) !?PublicLookupSelection {
+    ) !?PublicTableSelection {
         const a = ctx.allocator;
         const key = try http_route_helpers.decodePercentEncodedPathComponentAlloc(a, encoded_key);
         defer a.free(key);
-        if (key.len == 0 or key.len > managed_birth.PointRouteRequest.max_key_bytes or key[0] == 0) return null;
-        const key_hex = try a.alloc(u8, key.len * 2);
+        const key_hex = managed_birth.PointRouteRequest.keyHexAlloc(a, key) catch |err| switch (err) {
+            error.InvalidCatalogMutation => return null,
+            else => return err,
+        };
         var keep_key = false;
         defer if (!keep_key) a.free(key_hex);
-        for (key, 0..) |byte, index| {
-            key_hex[index * 2 ..][0..2].* = std.fmt.bytesToHex([1]u8{byte}, .lower);
-        }
         const request: managed_birth.PointRouteRequest = .{ .target = target, .key_hex = key_hex, .require_serving = true };
         // An ordinary binding has already been ruled out. Failure to obtain
         // an authoritative managed route cannot trigger an ordinary read.
@@ -11844,14 +11849,27 @@ pub const AntflyApiHandler = struct {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
-        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
-        defer ctx.allocator.free(decoded_table_name);
+        const selection = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .batch)) orelse return ctx.response.build();
+        const a = ctx.allocator;
+        defer switch (selection) {
+            .ordinary => |binding| binding.deinit(a),
+            .managed_batch => |logical| a.free(logical),
+            .managed => unreachable,
+        };
         const body_data = (try ctx.body()) orelse {
             _ = ctx.status(400);
             return ctx.text("missing body");
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
+        const decoded_table_name = switch (selection) {
+            .ordinary => |binding| binding.physical,
+            .managed_batch => |logical| {
+                const identity = if (authenticated_identity) |*user| user else return jsonErrorResponse(ctx, 403, "managed document authentication required");
+                return self.batchManagedDocuments(ctx, try system_catalog.Target.parse(logical), identity, body_data);
+            },
+            .managed => unreachable,
+        };
         if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
             else => return err,
@@ -11883,6 +11901,93 @@ pub const AntflyApiHandler = struct {
             self.api_server.tableApi(tableMutationContext(ctx, &authenticated_identity)),
             public_table_http.handleTableBatch,
         );
+    }
+
+    fn batchManagedDocuments(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        target: system_catalog.Target,
+        identity: *const AuthenticatedIdentity,
+        body: []const u8,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        const public_batch = @import("antfly_local_sources").api_batch;
+        const ops = @import("managed_point_operations.zig");
+        const log = @import("../data/managed_row_log.zig");
+        if (body.len > ops.max_write_request_bytes) return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit");
+        var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+        };
+        defer parsed.deinit();
+        var request = public_batch.parseBatchValue(a, parsed.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+        };
+        defer {
+            for (request.writes) |write| std.crypto.secureZero(u8, @constCast(write.value));
+            request.deinit(a);
+        }
+        const root = parsed.value.object;
+        var options = root.iterator();
+        while (options.next()) |field| {
+            const key = field.key_ptr.*;
+            if (field.value_ptr.* == .null or std.mem.eql(u8, key, "inserts") or
+                std.mem.eql(u8, key, "deletes") or std.mem.eql(u8, key, "sync_level") or
+                std.mem.eql(u8, key, "commit_requires") or std.mem.eql(u8, key, "validate_only")) continue;
+            return jsonErrorResponse(ctx, 400, "unsupported managed document batch option");
+        }
+        if ((request.req.sync_level != .propose and request.req.sync_level != .write) or
+            request.req.commit_requires == .direct_enrichments)
+            return jsonErrorResponse(ctx, 400, "managed document batch supports durable writes");
+        if (root.get("inserts")) |inserts| {
+            if (inserts == .object) {
+                var documents = inserts.object.iterator();
+                while (documents.next()) |entry| {
+                    const document = entry.value_ptr.object;
+                    if (document.contains("_artifacts") or document.contains("_chunks") or document.contains("_seed_conflict") or document.contains("_embeddings"))
+                        return jsonErrorResponse(ctx, 400, "managed document artifact seeds are unsupported");
+                }
+            }
+        }
+        const count = request.writes.len + request.deletes.len;
+        if (count > log.max_rows) return jsonErrorResponse(ctx, 413, "managed document batch exceeds row limit");
+        const rows = try a.alloc(log.Row, count);
+        defer a.free(rows);
+        var deletes: std.StringHashMapUnmanaged(void) = .empty;
+        defer deletes.deinit(a);
+        try deletes.ensureTotalCapacity(a, @intCast(request.deletes.len));
+        var next: usize = 0;
+        for (request.deletes) |key| {
+            if (deletes.getOrPutAssumeCapacity(key).found_existing) continue;
+            rows[next] = .{ .key = key, .json = null };
+            next += 1;
+        }
+        const deleted = next;
+        for (request.writes) |write| {
+            if (deletes.contains(write.key)) continue;
+            if (write.value.len > log.max_document) return jsonErrorResponse(ctx, 413, "managed document exceeds byte limit");
+            rows[next] = .{ .key = write.key, .json = write.value };
+            next += 1;
+        }
+        const committed = self.api_server.writeManagedDocumentBatch(a, identity, target, rows[0..next], operationContext(ctx, identity.*)) catch |err| switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyExpired, error.ApiKeyNotFound, error.UserNotFound => return jsonErrorResponse(ctx, 403, "managed document write denied"),
+            error.ManagedWriteOutcomeUnknown => return jsonErrorResponse(ctx, 409, "managed batch outcome unknown; reconcile before replay"),
+            error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return jsonErrorResponse(ctx, 409, "managed document routing changed"),
+            error.InvalidCatalogMutation => return jsonErrorResponse(ctx, 400, "invalid managed document batch"),
+            error.ManagedBatchCrossesRanges => return jsonErrorResponse(ctx, 400, "managed document batch must address one range"),
+            error.ManagedWriteTooLarge => return jsonErrorResponse(ctx, 413, "managed document batch exceeds byte limit"),
+            error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.UnsupportedOperation, error.InvalidResponse => return jsonErrorResponse(ctx, 503, "managed document write unavailable"),
+            error.Timeout, error.DeadlineExceeded => return jsonErrorResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return jsonErrorResponse(ctx, 408, "request canceled"),
+            else => return err,
+        };
+        if (!committed) return jsonErrorResponse(ctx, 404, "not found");
+        try ctx.setHeader("Content-Type", "application/json");
+        const encoded = try public_batch.encodeBatchResponse(a, .{ .inserted = @intCast(next - deleted), .deleted = @intCast(deleted) });
+        _ = ctx.status(201);
+        _ = ctx.response.bodyOwned(a, encoded);
+        return ctx.response.build();
     }
 
     pub fn mutateRelationalRows(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -12741,10 +12846,11 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const alloc = ctx.allocator;
-        const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, key)) orelse return ctx.response.build();
+        const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .{ .lookup = key })) orelse return ctx.response.build();
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
             .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null),
+            .managed_batch => unreachable,
         };
         defer binding.deinit(alloc);
         const decoded_table_name = binding.physical;
@@ -12891,7 +12997,7 @@ pub const AntflyApiHandler = struct {
     fn lookupManagedDocument(
         self: *AntflyApiHandler,
         ctx: *httpx.Context,
-        selection: @FieldType(PublicLookupSelection, "managed"),
+        selection: @FieldType(PublicTableSelection, "managed"),
         identity: ?*const AuthenticatedIdentity,
     ) !httpx.Response {
         const a = ctx.allocator;
@@ -22381,7 +22487,7 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
 }
 
-test "HTTP managed public document lookup projects redacted versioned rows" {
+test "HTTP managed public document lookup and batch use the published encrypted owner" {
     const a = std.testing.allocator;
     const birth = @import("../metadata/managed_table_birth.zig");
     const point = @import("managed_point_operations.zig");
@@ -22394,8 +22500,9 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
         const stored_version = 9007199254740993;
 
         route: birth.PointRoute,
-        state: enum { pending, active, missing_row, old_peer } = .pending,
+        state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
         calls: usize = 0,
+        writes: usize = 0,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -22407,7 +22514,7 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
                 .resolve => |target_request| target_request,
                 .managed_table_point_route => |point_request| blk: {
                     try std.testing.expect(context.setting_admin and point_request.require_serving and point_request.include_data_urls and point_request.include_grant_authority);
-                    try std.testing.expectEqualStrings("646f633a61", point_request.key_hex);
+                    try std.testing.expect(std.mem.eql(u8, point_request.key_hex, "646f633a61") or std.mem.eql(u8, point_request.key_hex, "01"));
                     break :blk point_request.target;
                 },
                 else => return error.UnexpectedTestCall,
@@ -22419,6 +22526,7 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, request.uri, "https://data.invalid" ++ point.write_path)) return self.write(alloc, request);
             self.calls += 1;
             try std.testing.expectEqualStrings("https://data.invalid" ++ point.read_path, request.uri);
             const internal = @import("internal_service_auth.zig");
@@ -22443,6 +22551,48 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
             return .{ .status = 200, .body = try row.encode(alloc) };
         }
 
+        fn write(self: *@This(), alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            self.writes += 1;
+            var input = try std.json.parseFromSlice(point.WriteRequest, alloc, request.body, .{});
+            defer input.deinit();
+            try std.testing.expect(input.value.lookup.require_serving and input.value.row == null);
+            try std.testing.expectEqualStrings("646f633a61", input.value.lookup.key_hex);
+            const rows = input.value.rows.?;
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            try std.testing.expectEqualStrings("646f633a61", rows[0].key_hex);
+            try std.testing.expect(rows[0].json == null);
+            try std.testing.expectEqualStrings("646f633a62", rows[1].key_hex);
+            try std.testing.expectEqualStrings("{\"notes\":\"secret\",\"value\":9007199254740993}", rows[1].json.?);
+            var scope = self.route.scope;
+            scope.access = .write;
+            const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            var token = try usermgr.row_policy_authority.verify(alloc, grant_secret, issuer, scope, now, input.value.grant);
+            defer token.deinit();
+            try std.testing.expectEqualStrings("clinician", token.value.principal);
+            try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
+            try std.testing.expect(request.delivery_tracker != null);
+            const wire = metadata_http_routes.Routes;
+            const failure = self.state == .ambiguous_write;
+            const body = try alloc.dupe(u8, if (failure) "unknown" else "{\"term\":3,\"index\":9}");
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http_common.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, wire.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, if (failure) wire.raft_mutation_outcome_unknown else wire.raft_mutation_outcome_committed) };
+            return .{ .status = if (failure) 504 else 200, .headers = headers, .body = body };
+        }
+
+        fn batch(h: *AntflyApiHandler, authorization: []const u8, body: []const u8) !httpx.Response {
+            var request = try httpx.Request.init(a, .POST, "/db/v1/databases/medical/namespaces/trial/tables/records/batch");
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            request.body = body;
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return h.batchNamespaceTable(&ctx, "medical", "trial", "records");
+        }
+
         fn lookup(h: *AntflyApiHandler, authorization: []const u8, query: []const u8) !httpx.Response {
             const path = try std.fmt.allocPrint(a, "/db/v1/databases/medical/namespaces/trial/tables/records/documents/doc%3Aa{s}", .{query});
             defer a.free(path);
@@ -22462,7 +22612,7 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
     defer auth.store.deinit();
     const logical = try Fixture.target.resourceNameAlloc(a);
     defer a.free(logical);
-    var permission = try usermgr.Permission.initOwned(a, .table, logical, .read);
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .admin);
     defer permission.deinit(a);
     var clinician = try auth.manager.createUser("clinician", "secret", &.{permission});
     defer clinician.deinit(a);
@@ -22521,6 +22671,51 @@ test "HTTP managed public document lookup projects redacted versioned rows" {
         try std.testing.expectEqual(@as(u16, 503), response.status.code);
     }
     try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+
+    fixture.state = .active;
+    const valid_batch =
+        \\{"inserts":{"doc:a":{"value":"ignored"},"doc:b":{"notes":"secret","value":9007199254740993}},"deletes":["doc:a","doc:a"],"sync_level":"write"}
+    ;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
+    try auth.manager.addRoleToUser("clinician", "writer");
+    {
+        var response = try Fixture.batch(&handler, authorization, "{}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+    }
+    fixture.route.publication.ranges = 2;
+    {
+        var response = try Fixture.batch(&handler, authorization,
+            \\{"deletes":["doc:a"],"inserts":{"7":{"notes":"other shard"}}}
+        );
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "must address one range") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.writes);
+    fixture.route.publication.ranges = 1;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 201), response.status.code);
+        const result = try std.json.parseFromSlice(@import("antfly_local_sources").api_batch.BatchResult, a, response.body.?, .{});
+        defer result.deinit();
+        try std.testing.expectEqualStrings("committed", result.value.status);
+        try std.testing.expectEqual(@as(u32, 1), result.value.inserted);
+        try std.testing.expectEqual(@as(u32, 1), result.value.deleted);
+    }
+    fixture.state = .ambiguous_write;
+    {
+        var response = try Fixture.batch(&handler, authorization, valid_batch);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 409), response.status.code);
+        try std.testing.expect(std.mem.indexOf(u8, response.body.?, "outcome unknown") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes);
 }
 
 test "httpx antfly lookup route preserves projection and headers" {
@@ -28795,9 +28990,19 @@ test "managed point read requires a service credential and forwards the scoped g
             const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
             return try row.encode(alloc);
         }
-        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, row: @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
+        fn write(raw: *anyopaque, _: std.mem.Allocator, input: operations.WriteRequest, rows: []const @import("../data/managed_row_log.zig").Row, _: operation_contract.RequestContext) !operations.WriteReceipt {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.writes += 1;
+            if (input.rows != null) {
+                try std.testing.expectEqual(@as(usize, 2), rows.len);
+                try std.testing.expectEqualStrings("\xff", rows[0].key);
+                try std.testing.expectEqualStrings("{}", rows[0].json.?);
+                try std.testing.expectEqualStrings("\xfe", rows[1].key);
+                try std.testing.expect(rows[1].json == null);
+                return .{ .term = 3, .index = 22 };
+            }
+            try std.testing.expectEqual(@as(usize, 1), rows.len);
+            const row = rows[0];
             try std.testing.expectEqualStrings("\xff", row.key);
             if (std.mem.eql(u8, input.grant, "unknown")) return error.ManagedWriteOutcomeUnknown;
             if (!std.mem.eql(u8, input.grant, "writer")) return error.Forbidden;
@@ -28889,4 +29094,32 @@ test "managed point read requires a service credential and forwards the scoped g
         }
     }
     try std.testing.expectEqual(@as(usize, 4), fixture.writes);
+
+    const mutations: []const operations.DocumentMutation = &.{
+        .{ .key_hex = "ff", .json = @constCast("{}") },
+        .{ .key_hex = "fe", .json = null },
+    };
+    write_input.row = null;
+    write_input.rows = mutations;
+    write_input.grant = @constCast("writer");
+    for ([_]u16{ 400, 400, 200 }, 0..) |status, n| {
+        write_input.lookup.require_serving = n != 0;
+        write_input.lookup.key_hex = if (n == 1) "fe" else "ff";
+        const body = try std.json.Stringify.valueAlloc(a, write_input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, operations.write_path);
+        defer request.deinit();
+        try request.headers.set(internal_service_auth.header_name, token);
+        request.body = body;
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointWrite(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        try std.testing.expectEqualStrings(if (status == 200) wire.raft_mutation_outcome_committed else wire.raft_mutation_outcome_not_proposed, response.headers.get(wire.raft_mutation_outcome_header).?);
+    }
+    try std.testing.expectEqual(@as(usize, 5), fixture.writes);
+    const omitted_mutation = try std.json.Stringify.valueAlloc(a, .{ .lookup = write_input.lookup, .expected = write_input.expected, .grant = "writer" }, .{});
+    defer a.free(omitted_mutation);
+    try std.testing.expectError(error.InvalidCatalogMutation, operations.executeWrite(null, a, omitted_mutation, .{}));
 }

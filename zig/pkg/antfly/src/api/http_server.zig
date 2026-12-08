@@ -10231,6 +10231,59 @@ pub const ApiHttpServer = struct {
         }, context);
     }
 
+    /// Resolve one anchor and admit one Raft command. The receiving leader
+    /// checks every key against its enrolled range before proposing.
+    pub fn writeManagedDocumentBatch(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        target: system_catalog.Target,
+        rows: []const @import("../data/managed_row_log.zig").Row,
+        context: api_operation.RequestContext,
+    ) !bool {
+        const log = @import("../data/managed_row_log.zig");
+        if (rows.len > log.max_rows) return error.ManagedWriteTooLarge;
+        const anchor = if (rows.len == 0) "\x01" else rows[0].key;
+        const key_hex = try managed_birth.PointRouteRequest.keyHexAlloc(alloc, anchor);
+        defer alloc.free(key_hex);
+        const lookup: managed_birth.PointRouteRequest = .{ .target = target, .key_hex = key_hex, .require_serving = true };
+        var selected = try self.resolveManagedPointRoute(alloc, lookup, context);
+        defer selected.deinit();
+        const route = selected.value orelse return false;
+        const authority = route.grant_authority orelse return error.ReadUnavailable;
+        if (authority.kind != .document) return false;
+        const grant = try self.signManagedDocumentPointGrant(identity, target, route, .write, false);
+        defer {
+            std.crypto.secureZero(u8, grant);
+            self.alloc.free(grant);
+        }
+        if (rows.len == 0) return true;
+        const shard = try tables_api.initialShardForKey(route.publication.ranges, anchor);
+        const mutations = try alloc.alloc(managed_points.DocumentMutation, rows.len);
+        defer alloc.free(mutations);
+        var filled: usize = 1;
+        mutations[0] = .{ .key_hex = key_hex, .json = @constCast(rows[0].json) };
+        defer for (mutations[1..filled]) |mutation| alloc.free(mutation.key_hex);
+        for (rows[1..], mutations[1..]) |row, *mutation| {
+            if (try tables_api.initialShardForKey(route.publication.ranges, row.key) != shard)
+                return error.ManagedBatchCrossesRanges;
+            mutation.* = .{
+                .key_hex = try managed_birth.PointRouteRequest.keyHexAlloc(alloc, row.key),
+                .json = @constCast(row.json),
+            };
+            filled += 1;
+        }
+        const client = try self.managedPointClient();
+        _ = try client.write(alloc, route, .{
+            .lookup = lookup,
+            .expected = route.range,
+            .grant = grant,
+            .row = null,
+            .rows = mutations,
+        }, context);
+        return true;
+    }
+
     pub fn managedPointClient(self: *const ApiHttpServer) !@import("managed_point_client.zig").Client {
         return .{
             .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,

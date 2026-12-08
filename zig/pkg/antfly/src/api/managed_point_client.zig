@@ -82,7 +82,8 @@ pub const Client = struct {
             std.crypto.secureZero(u8, body);
             a.free(body);
         }
-        if (body.len > (if (is_write) ops.max_write_request_bytes else ops.max_request_bytes)) return error.InvalidCatalogMutation;
+        if (body.len > (if (is_write) ops.max_write_request_bytes else ops.max_request_bytes))
+            return if (is_write) error.ManagedWriteTooLarge else error.InvalidCatalogMutation;
         if (self.secret.len == 0 or self.issuer.len == 0) return error.SettingAuthorityUnavailable;
         const real_ns = self.executor.realtimeNs() orelse @import("antfly_platform").time.realtimeNs();
         const token = try auth.tokenAlloc(a, .{ .secret = self.secret, .issuer = self.issuer }, @intCast(@divFloor(real_ns, std.time.ns_per_s)));
@@ -139,7 +140,8 @@ fn validDataUrl(base: []const u8) bool {
 
 fn responseFailure(status: u16) anyerror {
     return switch (status) {
-        400, 413 => error.InvalidCatalogMutation,
+        400 => error.InvalidCatalogMutation,
+        413 => error.ManagedWriteTooLarge,
         401, 403 => error.Forbidden,
         409 => error.CatalogGenerationChanged,
         503 => error.ReadUnavailable,
