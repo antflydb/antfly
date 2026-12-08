@@ -1,0 +1,342 @@
+{
+  "host": "local M4 Max",
+  "assets": {
+    "host": "local M4 Max",
+    "assets": [
+      {
+        "asset": "generators/diffusiongemma/model.gguf",
+        "size": 50540836096,
+        "sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066"
+      },
+      {
+        "asset": "generators/diffusiongemma/mmproj.gguf",
+        "size": 1194827616,
+        "sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+      },
+      {
+        "asset": "antfly",
+        "size": 68029848,
+        "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4"
+      },
+      {
+        "asset": "antfly-fork-raw-media",
+        "size": 17169960,
+        "sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6"
+      },
+      {
+        "asset": "invoice.png",
+        "size": 29689,
+        "sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e"
+      },
+      {
+        "asset": "invoice-request.json",
+        "size": 2301,
+        "sha256": "fa4a7138155bb16a78908878ada8cff86e7a079b19e9a6439688a4d59d58e9eb"
+      }
+    ]
+  },
+  "fixture": {
+    "name": "blue-green-yellow-red.mp4",
+    "sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+    "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+    "first_pass_sha256": "3072b2a4b8d9f9cc4887d286560bf15736c970048207556b5c12ce035a004564",
+    "output_ids": [
+      100,
+      45518,
+      107,
+      101,
+      818,
+      2390,
+      7913,
+      528,
+      1900,
+      659,
+      236787,
+      108,
+      236770,
+      236761,
+      9595,
+      107,
+      236778,
+      236761,
+      7086,
+      107,
+      236800,
+      236761,
+      24369,
+      107,
+      236812,
+      236761,
+      4855
+    ],
+    "colors": [
+      "blue",
+      "green",
+      "yellow",
+      "red"
+    ]
+  },
+  "scope": "The initial reverse MP4 pair ran the fork first. The repeat ran Antfly first. Both used the same native Vision/Metal path, the same BF16 weights and GPU-offloaded fork, and the same prompt IDs. Both repeat processes started after a clear endpoint census and overlapped unrelated Zig compilation by exit. Compare these timings as observed under contention.",
+  "initial_runs": [
+    {
+      "engine": "fork",
+      "code": 0,
+      "fresh_s": 644.609441667,
+      "ready_s": 364.661069,
+      "first_output_s": 604.53758975,
+      "first_commit_s": 604.53758975,
+      "max_rss_bytes": 14706229248,
+      "warm_s": 7.973504165999998,
+      "other_compute_before": [
+        {
+          "pid": 38446,
+          "cpu_pct": 23.7,
+          "name": "zig"
+        },
+        {
+          "pid": 38867,
+          "cpu_pct": 100.0,
+          "name": "zig"
+        },
+        {
+          "pid": 39175,
+          "cpu_pct": 100.0,
+          "name": "zig"
+        }
+      ],
+      "other_compute_after": [
+        {
+          "pid": 42787,
+          "cpu_pct": 100.0,
+          "name": "zig"
+        },
+        {
+          "pid": 42935,
+          "cpu_pct": 99.3,
+          "name": "zig"
+        },
+        {
+          "pid": 43032,
+          "cpu_pct": 101.1,
+          "name": "zig"
+        },
+        {
+          "pid": 43084,
+          "cpu_pct": 13.6,
+          "name": "antfly"
+        }
+      ],
+      "colors": [
+        "blue",
+        "green",
+        "yellow",
+        "red"
+      ],
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "placement": "31/31",
+      "ready_through_exit_s": 279.94837266700006,
+      "case": "reverse"
+    },
+    {
+      "engine": "native",
+      "code": 0,
+      "fresh_s": 95.84892670800014,
+      "ready_s": null,
+      "first_output_s": 95.35094129100003,
+      "first_commit_s": null,
+      "max_rss_bytes": 9578463232,
+      "warm_s": 7.477001166000036,
+      "other_compute_before": [
+        {
+          "pid": 42787,
+          "cpu_pct": 99.7,
+          "name": "zig"
+        },
+        {
+          "pid": 42935,
+          "cpu_pct": 99.1,
+          "name": "zig"
+        },
+        {
+          "pid": 43032,
+          "cpu_pct": 99.4,
+          "name": "zig"
+        },
+        {
+          "pid": 43084,
+          "cpu_pct": 12.4,
+          "name": "antfly"
+        }
+      ],
+      "other_compute_after": [
+        {
+          "pid": 42787,
+          "cpu_pct": 98.8,
+          "name": "zig"
+        },
+        {
+          "pid": 42935,
+          "cpu_pct": 98.9,
+          "name": "zig"
+        },
+        {
+          "pid": 43443,
+          "cpu_pct": 99.5,
+          "name": "zig"
+        },
+        {
+          "pid": 43526,
+          "cpu_pct": 7.2,
+          "name": "antfly"
+        },
+        {
+          "pid": 43527,
+          "cpu_pct": 26.8,
+          "name": "antfly"
+        },
+        {
+          "pid": 43528,
+          "cpu_pct": 7.0,
+          "name": "antfly"
+        }
+      ],
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "frozen_output": true,
+      "colors": [
+        "blue",
+        "green",
+        "yellow",
+        "red"
+      ],
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 9578463232,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 14844405000,
+        "media_projection_ns": 3707054000,
+        "prompt_prefill_ns": 21332870000,
+        "refinement_ns": 59015396000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 80349540000,
+        "total_ns": 95193945000,
+        "first_commit_ns": 95192858000,
+        "first_visible_ns": 95193433000
+      },
+      "loaded_plus_media_s": 84.056594,
+      "case": "reverse"
+    }
+  ],
+  "repeat_runs": [
+    {
+      "engine": "native",
+      "code": 0,
+      "fresh_s": 83.25030983300007,
+      "ready_s": null,
+      "first_output_s": 82.78189020800005,
+      "first_commit_s": 82.757025,
+      "max_rss_bytes": 10115907584,
+      "warm_s": 8.592198499999995,
+      "other_compute_before": [],
+      "other_compute_after": [
+        {
+          "pid": 96627,
+          "cpu_pct": 99.1,
+          "name": "zig"
+        }
+      ],
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "frozen_output": true,
+      "colors": [
+        "blue",
+        "green",
+        "yellow",
+        "red"
+      ],
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10344485104,
+        "peak_process_rss_bytes": 10115907584,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 3,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 11916158000,
+        "media_projection_ns": 2766156000,
+        "prompt_prefill_ns": 18485235000,
+        "refinement_ns": 52355471000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 70841725000,
+        "total_ns": 82757883000,
+        "first_commit_ns": 82757025000,
+        "first_visible_ns": 82757576000
+      },
+      "loaded_plus_media_s": 73.607881,
+      "case": "reverse",
+      "clear_endpoint_census": false
+    },
+    {
+      "engine": "fork",
+      "code": 0,
+      "fresh_s": 624.973444709,
+      "ready_s": 255.33013866700003,
+      "first_output_s": 584.757507459,
+      "first_commit_s": 584.757507459,
+      "max_rss_bytes": 27379023872,
+      "warm_s": 7.819932375000008,
+      "other_compute_before": [],
+      "other_compute_after": [
+        {
+          "pid": 1763,
+          "cpu_pct": 83.6,
+          "name": "zig"
+        },
+        {
+          "pid": 2095,
+          "cpu_pct": 72.7,
+          "name": "zig"
+        },
+        {
+          "pid": 2465,
+          "cpu_pct": 78.9,
+          "name": "zig"
+        },
+        {
+          "pid": 2586,
+          "cpu_pct": 58.2,
+          "name": "zig"
+        },
+        {
+          "pid": 2706,
+          "cpu_pct": 96.6,
+          "name": "zig"
+        },
+        {
+          "pid": 2968,
+          "cpu_pct": 89.2,
+          "name": "zig"
+        }
+      ],
+      "colors": [
+        "blue",
+        "green",
+        "yellow",
+        "red"
+      ],
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "placement": "31/31",
+      "ready_through_exit_s": 369.64330604199995,
+      "case": "reverse",
+      "clear_endpoint_census": false
+    }
+  ]
+}

@@ -1,6 +1,14 @@
 --- a/tools/mtmd/mtmd-cli.cpp
 +++ b/tools/mtmd/mtmd-cli.cpp
-@@ -215,8 +215,21 @@
+@@ -14,6 +14,7 @@
+ #include <limits.h>
+ #include <cinttypes>
+ #include <clocale>
++#include <fstream>
+
+ #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+ #include <signal.h>
+@@ -215,8 +216,45 @@
      }
  };
 
@@ -15,6 +23,30 @@
 +    return trace;
 +}
  static int generate_response(mtmd_cli_context & ctx, int n_predict) {
++    llama_tokens forced_tokens;
++    if (const auto *path = std::getenv("ANTFLY_LLAMA_BENCH_FORCE_TOKENS")) {
++        std::ifstream file(path);
++        if (!file || n_predict <= 0) {
++            LOG_ERR("A replay requires a readable token file and a positive output cap\n");
++            return 1;
++        }
++        const int32_t vocab_size = llama_vocab_n_tokens(ctx.vocab);
++        for (int i = 0; i < n_predict; ++i) {
++            int64_t id;
++            if (!(file >> id) || id < 0 || id >= vocab_size) {
++                LOG_ERR("Missing or out-of-vocabulary replay token at position %d\n", i);
++                return 1;
++            }
++            forced_tokens.push_back(llama_token(id));
++        }
++        file >> std::ws;
++        if (!file.eof()) {
++            LOG_ERR("Replay file contains data after %d IDs\n", n_predict);
++            return 1;
++        }
++    }
++    const bool replay = !forced_tokens.empty();
++    if (replay) fprintf(qualification_trace(), "qualify forced_tokens=%zu\n", forced_tokens.size());
      llama_tokens generated_tokens;
 +    fprintf(qualification_trace(),"qualify expanded_positions=%d requested=%d\n", ctx.n_past, n_predict);
 +    const int64_t start_us = ggml_time_us();
@@ -22,20 +54,32 @@
      for (int i = 0; i < n_predict; i++) {
          if (i > n_predict || !g_is_generating || g_is_interrupted) {
              LOG("\n");
-@@ -224,10 +237,11 @@
+@@ -224,10 +262,13 @@
          }
 
          llama_token token_id = common_sampler_sample(ctx.smpl, ctx.lctx, -1);
 +        if (generated_tokens.empty()) first_sample_us = ggml_time_us();
++        if (replay) token_id = forced_tokens[i];
          generated_tokens.push_back(token_id);
          common_sampler_accept(ctx.smpl, token_id, true);
 
 -        if (llama_vocab_is_eog(ctx.vocab, token_id) || ctx.check_antiprompt(generated_tokens)) {
-+        if ((!std::getenv("ANTFLY_LLAMA_BENCH_RAW_EOG") && llama_vocab_is_eog(ctx.vocab, token_id)) || ctx.check_antiprompt(generated_tokens)) {
++        if (!replay && ((!std::getenv("ANTFLY_LLAMA_BENCH_RAW_EOG") && llama_vocab_is_eog(ctx.vocab, token_id)) ||
++                        ctx.check_antiprompt(generated_tokens))) {
              LOG("\n");
              break; // end of generation
          }
-@@ -249,6 +263,10 @@
+@@ -239,6 +280,9 @@
+             LOG("\n");
+             break;
+         }
++
++        // Replay measures the same N - 1 decode steps as Antfly.
++        if (replay && i + 1 == n_predict) break;
+
+         // eval the token
+         ctx.batch.clear();
+@@ -249,6 +293,10 @@
          }
      }
 
@@ -46,7 +90,15 @@
      std::string generated_text = common_detokenize(ctx.lctx, generated_tokens);
      common_chat_msg msg;
      msg.role    = "assistant";
-@@ -384,6 +402,33 @@
+@@ -362,6 +410,7 @@
+ }
+
+ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
++    const int64_t prefill_start_us = ggml_time_us();
+     inject_test_response_marker();
+
+     bool add_bos = ctx.chat_history.empty();
+@@ -384,6 +433,34 @@
      }
      segments.push_back(formatted_chat.substr(start));
 
@@ -72,7 +124,8 @@
 +            expanded.emplace_back();
 +            frames.entries.emplace_back(frame);
 +        }
-+        if (frames.entries.size() != 2) return 1;
++        if (frames.entries.empty() || frames.entries.size() > 32) return 1;
++        fprintf(qualification_trace(),"qualify video_frames=%zu\n", frames.entries.size());
 +        expanded.back() += segments.back();
 +        segments.swap(expanded);
 +        ctx.bitmaps.entries.swap(frames.entries);
@@ -80,7 +133,7 @@
      auto bitmaps_c_ptr = ctx.bitmaps.c_ptr();
      if (segments.size() - 1 != bitmaps_c_ptr.size()) {
          LOG_ERR("Number of media markers (%zu) does not match number of loaded media (%zu)\n",
-@@ -427,6 +472,13 @@
+@@ -427,6 +504,13 @@
      for (size_t i = 0; i < n_chunks; i++) {
          auto chunk = mtmd_input_chunks_get(chunks.ptr.get(), i);
          auto chunk_type = mtmd_input_chunk_get_type(chunk);
@@ -94,3 +147,12 @@
 
          if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
              // decode text chunk
+@@ -512,6 +596,8 @@
+         }
+     }
+
++    fprintf(qualification_trace(), "qualify vision_prefill_us=%lld\n",
++            static_cast<long long>(ggml_time_us() - prefill_start_us));
+     LOG("\n");
+
+     return 0;
