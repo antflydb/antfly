@@ -96,6 +96,7 @@ TraceMaxAttempts ==
 TraceMaxFaults ==
     TLCEval(1 + Count(LAMBDA e: \/ e.name \in {"fault.metadata_leader", "fault.data_owner"}
                                 \/ e.name = "split.exec" /\ e.result = "error"
+                                \/ e.name = "split.step" /\ ~e.ok      \* dispatch failed: RpcDrop
                                 \/ e.name = "split.lane_end" /\ ~e.ok))
 TraceMaxAborts ==
     TLCEval(IF Count(LAMBDA e: e.name = "split.observe" /\ e.rollback) > 0 THEN 1 ELSE 0)
@@ -162,6 +163,10 @@ ExecEvent ==
       [] ev.result = "error" ->
             \/ Noop
             \/ RpcDrop /\ act' = "RpcDrop"
+            \* TransitionOperationBusy: the action reached the source while a
+            \* split lane is running (ExecInflight's busy branch).
+            \/ /\ inflight.act = ev.action /\ lane # IdleLane
+               /\ ExecInflight /\ act' = "ExecInflight"
       [] OTHER -> FALSE
 
 ApplyEvent ==
