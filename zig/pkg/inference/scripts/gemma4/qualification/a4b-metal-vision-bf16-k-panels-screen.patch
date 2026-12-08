@@ -1,0 +1,97 @@
+--- base projector replay
++++ K-panel sweep
+@@ -1,6 +1,6 @@
+ // The input and accumulator stay FP32. Each output tile consumes the same
+ // ordered, eight-element K fragments as the frozen projection.
+-template<uint Rows, uint Cols, uint RowGroups>
++template<uint Rows, uint Cols, uint RowGroups, uint Panel>
+ inline void vision_projection_tiles(device const float *input,
+                                     device const ushort *weight,
+                                     device const float *bias,
+@@ -15,23 +15,24 @@
+     const uint sr = (sg / (8u / RowGroups)) * row_fragments;
+     const uint sc = (sg % (8u / RowGroups)) * col_fragments;
+     threadgroup float *a = shared;
+-    threadgroup float *b = shared + Rows * 32u;
++    threadgroup float *b = shared + Rows * Panel;
+     simdgroup_float8x8 acc[row_fragments * col_fragments];
+     #pragma unroll
+     for (uint i = 0; i < row_fragments * col_fragments; ++i)
+         acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+-    for (uint k0 = 0; k0 < p.in_dim; k0 += 32u) {
++    const uint padded_dim = (p.in_dim + 31u) & ~31u;
++    for (uint k0 = 0; k0 < padded_dim; k0 += Panel) {
+         const bool full = (p.in_dim & 3u) == 0u &&
+-            row0 + Rows <= p.rows && col0 + Cols <= p.out_dim && k0 + 32u <= p.in_dim;
++            row0 + Rows <= p.rows && col0 + Cols <= p.out_dim && k0 + Panel <= p.in_dim;
+         if (full) {
+-            for (uint i = tid; i < Rows * 8u; i += 256u) {
+-                const uint row = i / 8u, k = (i % 8u) * 4u;
++            for (uint i = tid; i < Rows * (Panel / 4u); i += 256u) {
++                const uint row = i / (Panel / 4u), k = (i % (Panel / 4u)) * 4u;
+                 const uint offset = (k / 8u * (Rows / 8u) + row / 8u) * 64u + row % 8u * 8u + k % 8u;
+                 *reinterpret_cast<threadgroup float4 *>(a + offset) =
+                     *reinterpret_cast<const device float4 *>(input + (row0 + row) * p.in_dim + k0 + k);
+             }
+-            for (uint i = tid; i < Cols * 8u; i += 256u) {
+-                const uint col = i / 8u, k = (i % 8u) * 4u;
++            for (uint i = tid; i < Cols * (Panel / 4u); i += 256u) {
++                const uint col = i / (Panel / 4u), k = (i % (Panel / 4u)) * 4u;
+                 const uint offset = (k / 8u * (Cols / 8u) + col / 8u) * 64u + k % 8u * 8u + col % 8u;
+                 const ushort4 bits = *reinterpret_cast<const device ushort4 *>(weight + (col0 + col) * p.in_dim + k0 + k);
+                 const float4 values = as_type<float4>(uint4(bits) << 16u);
+@@ -39,13 +40,13 @@
+                 for (uint j = 0; j < 4u; ++j) b[offset + 8u * j] = values[j];
+             }
+         } else {
+-            for (uint i = tid; i < Rows * 32u; i += 256u) {
+-                const uint row = i / 32u, k = i % 32u;
++            for (uint i = tid; i < Rows * Panel; i += 256u) {
++                const uint row = i / Panel, k = i % Panel;
+                 a[(k / 8u * (Rows / 8u) + row / 8u) * 64u + row % 8u * 8u + k % 8u] =
+                     row0 + row < p.rows && k0 + k < p.in_dim ? input[(row0 + row) * p.in_dim + k0 + k] : 0.0f;
+             }
+-            for (uint i = tid; i < Cols * 32u; i += 256u) {
+-                const uint col = i / 32u, k = i % 32u;
++            for (uint i = tid; i < Cols * Panel; i += 256u) {
++                const uint col = i / Panel, k = i % Panel;
+                 b[(k / 8u * (Cols / 8u) + col / 8u) * 64u + k % 8u * 8u + col % 8u] =
+                     col0 + col < p.out_dim && k0 + k < p.in_dim ?
+                     termite_bf16_to_f32(weight[(col0 + col) * p.in_dim + k0 + k]) : 0.0f;
+@@ -53,7 +54,8 @@
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         #pragma unroll
+-        for (uint k = 0; k < 4u; ++k) {
++        for (uint k = 0; k < Panel / 8u; ++k) {
++            if (k0 + k * 8u >= padded_dim) break;
+             simdgroup_float8x8 ma[row_fragments], mb[col_fragments];
+             #pragma unroll
+             for (uint r = 0; r < row_fragments; ++r)
+@@ -85,18 +87,18 @@
+         if (row < p.rows && col < p.out_dim) output[row * p.out_dim + col] = shared[i] + bias[col];
+     }
+ }
+-#define PROJECTION_TILE(NAME, ROWS, COLS, ROW_GROUPS) \
++#define PROJECTION_TILE(NAME, ROWS, COLS, ROW_GROUPS, PANEL) \
+ kernel void NAME(device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]], \
+                  device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], \
+                  constant termite_metal_linear_params &p [[buffer(4)]], \
+                  ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], \
+                  uint2 tg [[threadgroup_position_in_grid]]) { \
+-    threadgroup float4 staging[((ROWS + COLS) * 32u > ROWS * COLS ? (ROWS + COLS) * 32u : ROWS * COLS) / 4u]; \
+-    vision_projection_tiles<ROWS, COLS, ROW_GROUPS>(input, weight, bias, output, p, \
++    threadgroup float4 staging[((ROWS + COLS) * PANEL > ROWS * COLS ? (ROWS + COLS) * PANEL : ROWS * COLS) / 4u]; \
++    vision_projection_tiles<ROWS, COLS, ROW_GROUPS, PANEL>(input, weight, bias, output, p, \
+         reinterpret_cast<threadgroup float *>(staging), tid, sg, tg); \
+ }
+-PROJECTION_TILE(replay_m32_n64, 32u, 64u, 2u)
+-PROJECTION_TILE(replay_m64_n64, 64u, 64u, 4u)
+-PROJECTION_TILE(replay_m64_n64_n16, 64u, 64u, 2u)
+-PROJECTION_TILE(replay_m64_n96, 64u, 96u, 4u)
+-PROJECTION_TILE(replay_m96_n32, 96u, 32u, 4u)
++PROJECTION_TILE(replay_m64_n32_k16, 64u, 32u, 4u, 16u)
++PROJECTION_TILE(replay_m64_n32_k64, 64u, 32u, 4u, 64u)
++PROJECTION_TILE(replay_m32_n64_k16, 32u, 64u, 2u, 16u)
++PROJECTION_TILE(replay_m32_n64_k64, 32u, 64u, 2u, 64u)
++PROJECTION_TILE(replay_m64_n64_k16, 64u, 64u, 4u, 16u)

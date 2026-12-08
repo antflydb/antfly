@@ -1,0 +1,316 @@
+{
+  "scope": "Wolfspider M4 Max, FP32 activations and accumulation, BF16 packed weights. Synthetic deterministic tensors use the same shapes as the 1,140 qualified projector dispatches. Alternating GPU timestamp pairs include reads and writes. Estimates exclude the rest of the frame.",
+  "source_sha256": "6a32388d8d7cda594519c168dd52d53a0b39d86c70991ac9ce6507e9da8e2ef2",
+  "arms": {
+    "replay_m32_n64_k16": {
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "control_ms": 0.788375,
+          "candidate_ms": 0.9470835,
+          "gain": -0.20131092436974773,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "control_ms": 2.6825,
+          "candidate_ms": 3.2835,
+          "gain": -0.22404473438956196,
+          "exact_words": 9761472,
+          "words": 9761472
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "control_ms": 3.1577085,
+          "candidate_ms": 4.1713125,
+          "gain": -0.3209935305934668,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "control_ms": 0.3051665,
+          "candidate_ms": 0.3660415,
+          "gain": -0.19948126678387057,
+          "exact_words": 709632,
+          "words": 709632
+        }
+      ],
+      "projected_ms": {
+        "control": 1893.376776,
+        "candidate": 2355.512982
+      },
+      "pass_shape": false,
+      "pass_full": false
+    },
+    "replay_m32_n64_k64": {
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "control_ms": 0.8034165,
+          "candidate_ms": 1.0294375,
+          "gain": -0.28132481720253444,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "control_ms": 2.773271,
+          "candidate_ms": 3.504354,
+          "gain": -0.26361758371251875,
+          "exact_words": 9761472,
+          "words": 9761472
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "control_ms": 3.213625,
+          "candidate_ms": 4.1451875,
+          "gain": -0.2898790306896417,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "control_ms": 0.3065625,
+          "candidate_ms": 0.33639549999999996,
+          "gain": -0.09731457696228318,
+          "exact_words": 709632,
+          "words": 709632
+        }
+      ],
+      "projected_ms": {
+        "control": 1941.600321,
+        "candidate": 2476.0249440000002
+      },
+      "pass_shape": false,
+      "pass_full": false
+    },
+    "replay_m64_n32_k16": {
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "control_ms": 1.4583125,
+          "candidate_ms": 1.6457705,
+          "gain": -0.12854446492092753,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "control_ms": 2.700042,
+          "candidate_ms": 3.7465,
+          "gain": -0.38757100815468815,
+          "exact_words": 9761472,
+          "words": 9761472
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "control_ms": 3.2066875,
+          "candidate_ms": 3.783792,
+          "gain": -0.17996904905763333,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "control_ms": 0.306083,
+          "candidate_ms": 0.3865415,
+          "gain": -0.26286497453305135,
+          "exact_words": 709632,
+          "words": 709632
+        }
+      ],
+      "projected_ms": {
+        "control": 2341.1199810000003,
+        "candidate": 2895.618837
+      },
+      "pass_shape": false,
+      "pass_full": false
+    },
+    "replay_m64_n32_k64": {
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "control_ms": 0.7658125,
+          "candidate_ms": 0.962375,
+          "gain": -0.25667183546886463,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "control_ms": 2.9350414999999996,
+          "candidate_ms": 4.103562500000001,
+          "gain": -0.3981275903594552,
+          "exact_words": 9761472,
+          "words": 9761472
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "control_ms": 3.1565209999999997,
+          "candidate_ms": 3.8753539999999997,
+          "gain": -0.2277295161350108,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "control_ms": 0.30537499999999995,
+          "candidate_ms": 0.3625835,
+          "gain": -0.18733851821530934,
+          "exact_words": 709632,
+          "words": 709632
+        }
+      ],
+      "projected_ms": {
+        "control": 1960.3885979999998,
+        "candidate": 2583.1560990000003
+      },
+      "pass_shape": false,
+      "pass_full": false
+    },
+    "replay_m64_n64_k16": {
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "control_ms": 0.8075625,
+          "candidate_ms": 0.8601665000000001,
+          "gain": -0.0651392307096974,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "control_ms": 2.699854,
+          "candidate_ms": 2.8062085,
+          "gain": -0.03939268567855869,
+          "exact_words": 9761472,
+          "words": 9761472
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "control_ms": 3.198042,
+          "candidate_ms": 3.201271,
+          "gain": -0.0010096802981325315,
+          "exact_words": 2612736,
+          "words": 2612736
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "control_ms": 0.3017915,
+          "candidate_ms": 0.3226665,
+          "gain": -0.06917027152852229,
+          "exact_words": 709632,
+          "words": 709632
+        }
+      ],
+      "projected_ms": {
+        "control": 1917.946749,
+        "candidate": 1987.1413470000002
+      },
+      "pass_shape": false,
+      "pass_full": false
+    }
+  }
+}
