@@ -269,7 +269,7 @@ endif
 #   SCENARIO=serverless-publication DOMAIN=serverless
 #   SCENARIO=managed-index-readiness DOMAIN=derived
 #   SCENARIO=metadata DOMAIN=raft VOPR_RUN_ARGS="--transitions 64"
-SCENARIO ?= distributed-transaction
+TLA_CONFORMANCE_SCENARIO = $(or $(SCENARIO),distributed-transaction)
 HISTORIES ?= 200
 TRACE_MODEL_CONFORMANCE ?= TraceAntflyDistributedTransactionRecovery
 TLA_CONFORMANCE_DIR ?= .tla-conformance
@@ -277,9 +277,9 @@ TLA_CONFORMANCE_DIR ?= .tla-conformance
 .PHONY: tla-conformance
 tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [DOMAIN=<vopr tla domain>] [TRACE_SECTION=witness] [VOPR_RUN_ARGS=...] [VOPR=<prebuilt vopr>] [JOBS=n] [TIMEOUT=s]. Results in .tla-conformance/<run>/.
 	@if [ -z "$(VOPR)" ]; then python3 tools/run_bounded_zig_build.py --zig "$(ZIG)" -- build vopr-build $(ZIG_BUILD_FLAGS); fi
-	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(SCENARIO)"; \
+	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(TLA_CONFORMANCE_SCENARIO)"; \
 	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \
-	  --scenario "$(SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
+	  --scenario "$(TLA_CONFORMANCE_SCENARIO)" --histories "$(HISTORIES)" --trace-model "$(TRACE_MODEL_CONFORMANCE)" \
 	  $(if $(JOBS),--jobs $(JOBS)) $(if $(DOMAIN),--domain $(DOMAIN)) $(if $(TRACE_SECTION),--section $(TRACE_SECTION)) $(if $(TIMEOUT),--timeout $(TIMEOUT)) \
 	  $(foreach a,$(VOPR_RUN_ARGS),--run-arg=$(a)) --out "$$run"
 
