@@ -407,19 +407,23 @@ OldDeadlineLatch ==
                    snapAge, elapsed, renewedSince>>
     /\ UNCHANGED <<leaseVars, oVars, dataVars, cVars, awVars>>
 
-\* applyDecision(.fence): exclusive mutation barrier (no admitted writer),
-\* then publishExternalAuthority(false) and publishPrimaryFence(true).
+\* applyDecision(.fence): exclusive mutation barrier, then
+\* publishExternalAuthority(false) and publishPrimaryFence(true). The writer's
+\* shared lease covers admission through the HA append only; mutation_commit
+\* releases it before waitForDurabilityAndAuthority, so a fence can land while
+\* an appended write waits for durability (its final recheck then fails).
 ApplyOldFence ==
     /\ oLatched
     /\ oRole # "fenced_primary"
-    /\ wState = "idle"
+    /\ wState # "admitted"
     /\ oRole' = "fenced_primary"
     /\ oGranted' = FALSE
     /\ UNCHANGED <<wState, wLsn, oLog>>
     /\ UNCHANGED <<leaseVars, oWdVars, dataVars, cVars, awVars>>
 
 ----------------------------------------------------------------------------
-\* Old primary write path (one in-flight writer holding the shared barrier)
+\* Old primary write path (one in-flight writer; it holds the shared barrier
+\* from admission through the HA append)
 
 OldAdmit ==
     /\ wState = "idle"
