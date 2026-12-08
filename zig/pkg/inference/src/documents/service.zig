@@ -33,17 +33,18 @@ const durable = @import("durable.zig");
 /// persist these exact bytes before leaf dispatch, just like downloaded sources.
 pub const Attachments = union(enum) {
     images: readers.EncodedRequest,
+    framed_images: readers.EncodedRequest,
     audio: struct { bytes: []const u8, mime_type: []const u8 },
 
     fn bytes(self: @This(), index: usize) []const u8 {
         return switch (self) {
-            .images => |request| request.images[index].bytes,
+            .images, .framed_images => |request| request.images[index].bytes,
             .audio => |value| value.bytes,
         };
     }
     fn pageNumber(self: @This(), index: usize) ?u32 {
         return switch (self) {
-            .images => |request| request.images[index].page_number,
+            .images, .framed_images => |request| request.images[index].page_number,
             .audio => null,
         };
     }
@@ -145,7 +146,7 @@ pub fn Service(comptime Node: type) type {
                     } else {
                         const pinned = self.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                         h.update("antfly:");
-                        h.update(&pinned.identity);
+                        h.update(&(pinned.independence_identity orelse pinned.identity));
                     }
                     var digest: [32]u8 = undefined;
                     h.final(&digest);
@@ -333,8 +334,17 @@ pub fn Service(comptime Node: type) type {
                 if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
                 break :blk try sources.audioInput(a, value);
             } else null;
-            if (attached) |payload| if (payload == .audio and request.audio == null) return error.InvalidDocumentSource;
-            if (request.audio_options != null and request.images != null) return error.UnsupportedAudioReadCapability;
+            if (attached) |payload| switch (payload) {
+                .audio => if (request.audio == null) return error.InvalidDocumentSource,
+                .images => |encoded| if (request.documents == null or request.documents.?.len != encoded.images.len) return error.InvalidDocumentSource,
+                .framed_images => |encoded| if (request.images == null or request.images.?.len != encoded.images.len) return error.InvalidDocumentSource,
+            };
+            if (request.images) |images| {
+                if (@hasDecl(Node, "documentImageRequestMaxItems")) {
+                    if (images.len > node.documentImageRequestMaxItems()) return error.ReadBatchTooLarge;
+                }
+                if (request.audio_options != null) return error.UnsupportedAudioReadCapability;
+            }
             if (request.max_tokens) |tokens| if (tokens < 1 or tokens > readers.max_output_tokens) return error.InvalidMaxTokens;
             const key = Key{ .name = request.model, .operation = definition_operation };
             const known_definition = if (snapshot) |graph| graph.get(key) else null;
@@ -1119,6 +1129,19 @@ pub fn Service(comptime Node: type) type {
             };
             var permit = try run.acquire(ioFor(self.node, self.control), false);
             defer permit.deinit();
+            if (pinned.remote and @hasDecl(Node, "documentReadRemoteImage")) {
+                if (self.control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
+                try run.unmeasuredTokens(pinned.max_total_tokens);
+                const remote = self.node.documentReadRemoteImage(a, pinned.path, request, self.control, run) catch |err| switch (err) {
+                    error.ReadOutputTruncated => return .{ .model = binding.model, .text = "", .status = .truncated, .truncated = true },
+                    error.DocumentUnresolved => return .{ .model = binding.model, .text = "", .status = .unresolved },
+                    else => return err,
+                };
+                const batch = remote orelse return error.DocumentCapabilityMismatch;
+                _ = try self.verifyBinding(a, binding);
+                if (batch.items.len != 1) return error.InvalidDocumentModelResult;
+                return @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
+            }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
                 run.physicalCall();
                 break :direct try self.node.readEncodedImagesReportedDirectWithControl(a, pinned.path, request, self.control);

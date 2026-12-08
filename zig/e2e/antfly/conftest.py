@@ -1874,6 +1874,7 @@ class PdfOcrE2EServer:
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
         self.truncate_reads = False
+        self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
@@ -2126,10 +2127,18 @@ class PdfOcrE2EServer:
                 if outer.truncate_reads:
                     for item in data:
                         item.update(status="truncated", finish_reason="length")
+                document = {}
+                if outer.composed_reader_envelope:
+                    for item in data:
+                        item.update(source_id=f"image-{item.pop('index')}", number=1)
+                        del item["object"]
+                    data.reverse()
+                    document = {"document": {"page_count": len(data)}}
                 body = json.dumps(
                     {
                         "object": "list",
                         "data": data,
+                        **document,
                         "model": payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
