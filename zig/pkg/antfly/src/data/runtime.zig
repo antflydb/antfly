@@ -45434,6 +45434,33 @@ pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "raft proposal binds context artifact output only after the durable activation floor" {
+            const alloc = std.testing.allocator;
+            const floor = @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version;
+            const finalize: antfly.db.types.BatchRequest = .{
+                .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) },
+            };
+            const legacy = try DataServer.requiredRaftBatchProtocolVersion(alloc, finalize);
+            try std.testing.expect(legacy < floor);
+            try std.testing.expectEqual(legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, 0, 0, 100));
+            try std.testing.expectEqual(if (linked_storage) floor else legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, legacy, 0, 100));
+            try std.testing.expectEqual(legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, legacy, 101, 100));
+            const before = try DataServer.raftBatchRequestForActiveProtocol(finalize, floor - 1, 100);
+            try std.testing.expect(!before.bind_context_artifact_output);
+            const after = try DataServer.raftBatchRequestForActiveProtocol(finalize, floor, 100);
+            try std.testing.expectEqual(linked_storage, after.bind_context_artifact_output);
+
+            var explicit = finalize;
+            explicit.bind_context_artifact_output = true;
+            try std.testing.expectEqual(floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, explicit));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(explicit, floor - 1, 100));
+            const raw = try data_raft_batch.encode(alloc, "docs", explicit);
+            defer alloc.free(raw);
+            var decoded = try data_raft_batch.decode(alloc, raw);
+            defer decoded.deinit(alloc);
+            try std.testing.expect(decoded.batch.req.bind_context_artifact_output);
+        }
+
         test "data runtime provisioned cache warmup defers the linked serving owner" {
             if (comptime !linked_storage) return error.SkipZigTest;
             try checkProvisionedCacheWarmup();
@@ -63476,6 +63503,45 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "data raft apply rejects context artifact output before protocol activation" {
+            const alloc = std.testing.allocator;
+            const floor = @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version;
+            const raw = try data_raft_batch.encode(alloc, "docs", .{
+                .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) },
+                .bind_context_artifact_output = true,
+            });
+            defer alloc.free(raw);
+
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/context-binding", .{tmp.sub_path});
+            defer alloc.free(root);
+            var apply_store = try antfly.data.RaftApplyStore.init(alloc, .{ .root_dir = root });
+            defer apply_store.deinit();
+            const group = 1;
+            try std.testing.expect(try apply_store.seedGroupSnapshotIfAbsent(alloc, group, 1, .{ .start = "", .end = "" }, &.{}));
+            const Apply = struct {
+                fn run(a: std.mem.Allocator, store: *antfly.data.RaftApplyStore, index: u64, data: []const u8) !void {
+                    const entries = try antfly.raft.state_machine.encodeCommittedEntries(a, &.{.{
+                        .term = 1,
+                        .index = index,
+                        .entry_type = .normal,
+                        .data = @constCast(data),
+                    }});
+                    defer a.free(entries);
+                    try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
+                }
+            };
+            const old_barrier = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor - 1);
+            defer alloc.free(old_barrier);
+            try Apply.run(alloc, &apply_store, 1, old_barrier);
+            try std.testing.expectError(error.UnsupportedBatchProtocolVersion, Apply.run(alloc, &apply_store, 2, raw));
+            const new_barrier = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
+            defer alloc.free(new_barrier);
+            try Apply.run(alloc, &apply_store, 2, new_barrier);
+            try Apply.run(alloc, &apply_store, 3, raw);
+        }
+
         test "graph endpoint cleanup routing worker requires an attached Raft owner and generation protocol" {
             var server: DataServer = undefined;
             server.data_raft = null;
@@ -73229,64 +73295,6 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
-}
-
-test "raft proposal binds context artifact output only after the durable activation floor" {
-    const alloc = std.testing.allocator;
-    const floor = @import("../common/data_raft_protocol.zig").batch_context_artifact_output_binding_protocol_version;
-    const finalize: antfly.db.types.BatchRequest = .{
-        .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) },
-    };
-    const legacy = try DataServer.requiredRaftBatchProtocolVersion(alloc, finalize);
-    try std.testing.expect(legacy < floor);
-    try std.testing.expectEqual(legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, 0, 0, 100));
-    try std.testing.expectEqual(if (linked_storage) floor else legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, legacy, 0, 100));
-    try std.testing.expectEqual(legacy, DataServer.preferredRaftBatchProtocolVersion(finalize, legacy, legacy, 101, 100));
-    const before = try DataServer.raftBatchRequestForActiveProtocol(finalize, floor - 1, 100);
-    try std.testing.expect(!before.bind_context_artifact_output);
-    const after = try DataServer.raftBatchRequestForActiveProtocol(finalize, floor, 100);
-    try std.testing.expectEqual(linked_storage, after.bind_context_artifact_output);
-
-    var explicit = finalize;
-    explicit.bind_context_artifact_output = true;
-    try std.testing.expectEqual(floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, explicit));
-    try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(explicit, floor - 1, 100));
-    const raw = try data_raft_batch.encode(alloc, "docs", explicit);
-    defer alloc.free(raw);
-    var decoded = try data_raft_batch.decode(alloc, raw);
-    defer decoded.deinit(alloc);
-    try std.testing.expect(decoded.batch.req.bind_context_artifact_output);
-
-    if (comptime !control_only_storage_sources) {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/context-binding", .{tmp.sub_path});
-        defer alloc.free(root);
-        var apply_store = try antfly.data.RaftApplyStore.init(alloc, .{ .root_dir = root });
-        defer apply_store.deinit();
-        const group = 1;
-        try std.testing.expect(try apply_store.seedGroupSnapshotIfAbsent(alloc, group, 1, .{ .start = "", .end = "" }, &.{}));
-        const Apply = struct {
-            fn run(a: std.mem.Allocator, store: *antfly.data.RaftApplyStore, index: u64, data: []const u8) !void {
-                const entries = try antfly.raft.state_machine.encodeCommittedEntries(a, &.{.{
-                    .term = 1,
-                    .index = index,
-                    .entry_type = .normal,
-                    .data = @constCast(data),
-                }});
-                defer a.free(entries);
-                try store.snapshotBuilder().applyBatch(.{ .group_id = group, .commit_index = index, .entries_bytes = entries });
-            }
-        };
-        const old_barrier = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor - 1);
-        defer alloc.free(old_barrier);
-        try Apply.run(alloc, &apply_store, 1, old_barrier);
-        try std.testing.expectError(error.UnsupportedBatchProtocolVersion, Apply.run(alloc, &apply_store, 2, raw));
-        const new_barrier = try data_raft_batch.encodeProtocolBarrier(alloc, "docs", floor);
-        defer alloc.free(new_barrier);
-        try Apply.run(alloc, &apply_store, 2, new_barrier);
-        try Apply.run(alloc, &apply_store, 3, raw);
-    }
 }
 
 test "scalar window retirement ordered catalog requires the all-member protocol" {
