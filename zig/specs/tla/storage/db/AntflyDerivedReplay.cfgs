@@ -1,0 +1,355 @@
+\* All TLC check configs for AntflyDerivedReplay.tla, one section per check.
+\* Sections are verbatim TLC config syntax; scripts/tla-check.sh extracts them.
+\* Section names map to check ids (positive -> AntflyDerivedReplay,
+\* <variant> -> AntflyDerivedReplay-<variant>, Bad* -> AntflyDerivedReplayBad*).
+
+==== positive tier=fast
+\* Base layout (every backend but Lite): per-hint payload lanes and latest
+\* keys, two consumers, a one-record upgraded legacy prefix, ledger capacity
+\* below the journal length so retirement must free credit.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a", "b"}
+    MaxSeq = 3
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    TypeOK
+    NoAppliedSkipsTargetedReplay
+    HintIndexComplete
+    ReplayPublicationOrdered
+    TruncationKeepsNeededReplay
+    LedgerMatchesLiveRows
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
+==== shared tier=fast
+\* Shared-lane layout (Lite): empty hint index entries, no per-hint latest
+\* key, filtered replay-all reads, index floor above the legacy prefix.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a", "b"}
+    MaxSeq = 3
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    TypeOK
+    NoAppliedSkipsTargetedReplay
+    HintIndexComplete
+    ReplayPublicationOrdered
+    TruncationKeepsNeededReplay
+    LedgerMatchesLiveRows
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
+==== heavy-base tier=heavy
+\* Two consumers, longer journal, base layout.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a", "b"}
+    MaxSeq = 4
+    LegacyLen = 1
+    Cap = 3
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    TypeOK
+    NoAppliedSkipsTargetedReplay
+    HintIndexComplete
+    ReplayPublicationOrdered
+    TruncationKeepsNeededReplay
+    LedgerMatchesLiveRows
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
+==== heavy-shared tier=heavy
+\* Two consumers, longer journal, shared-lane layout.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a", "b"}
+    MaxSeq = 4
+    LegacyLen = 1
+    Cap = 3
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    TypeOK
+    NoAppliedSkipsTargetedReplay
+    HintIndexComplete
+    ReplayPublicationOrdered
+    TruncationKeepsNeededReplay
+    LedgerMatchesLiveRows
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
+==== BadMissingHintPublication
+\* Base layout: an append writes the replay-all row and the per-hint latest
+\* key but drops the hint-lane row (the decode-failure path before
+\* writeOriginalReplayHintEntries). A later hint-lane row lets the cursor and
+\* the target-advance check skip the hole.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 0
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = TRUE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    NoAppliedSkipsTargetedReplay
+
+==== BadMissingHintIndexEntry
+\* Shared layout: an append drops a hint index entry at or above the floor.
+\* Pinned to the index completeness contract the one-seek probe relies on.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 0
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = TRUE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    HintIndexComplete
+
+==== BadTrustFrozenHintMarker
+\* Shared layout: the catch-up target is read from the frozen per-hint
+\* latest key left by the upgrade instead of the producer head. Later hinted
+\* records are never targeted, so catch-up stalls.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = TRUE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
+==== BadProbeIgnoresFloor
+\* Shared layout: replayHintRecordBetween answers from the hint index below
+\* replay_hint_index_floor_key, where legacy records have no index entry.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = TRUE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    NoAppliedSkipsTargetedReplay
+
+==== BadBudgetExhaustedMeansEmpty
+\* noMatchingRecordThrough stops at the first filtered batch that exhausted
+\* its scan budget without a match and reports no pending record.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = TRUE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    NoAppliedSkipsTargetedReplay
+
+==== BadRetireUnclamped
+\* Retirement trusts the requested ceiling instead of clamping to
+\* minAppliedSequenceAcrossAllConsumers.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 0
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = TRUE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    TruncationKeepsNeededReplay
+
+==== BadRetireAllLaneFirst
+\* Retirement deletes the replay-all row before the hint-lane rows
+\* (planReplayRetirement keeps hinted lanes ahead of the all-record lane).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 0
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = TRUE
+    BuggyRetireWithoutCredit = FALSE
+
+INVARIANTS
+    ReplayPublicationOrdered
+
+==== BadRetireWithoutCredit
+\* Retirement deletes rows without recrediting the ledger in the same batch.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    Layout = "base"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 0
+    Cap = 2
+    SingleWindowCalls = FALSE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = TRUE
+
+INVARIANTS
+    LedgerMatchesLiveRows
+
+==== BadSingleWindowReopenStall
+\* NOT an injected bug. Every Buggy* constant is FALSE. This is the
+\* cooperative shadow-repair configuration (catchUpShadowReplacement with
+\* max_windows_per_call = 1, cursor reopened at `applied` each call) on a
+\* filtered lane: a window that exhausts its scan budget before a match
+\* persists nothing, the target-advance check then finds the match and
+\* refuses, and the next call rescans the same prefix. Kept as an
+\* expected-failure check documenting a progress lead (see INVENTORY).
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    Layout = "shared"
+    Indexes = {"a"}
+    MaxSeq = 2
+    LegacyLen = 1
+    Cap = 2
+    SingleWindowCalls = TRUE
+    BuggyMissingHintPublication = FALSE
+    BuggyTrustFrozenHintMarker = FALSE
+    BuggyProbeIgnoresFloor = FALSE
+    BuggyBudgetExhaustedMeansEmpty = FALSE
+    BuggyRetireUnclamped = FALSE
+    BuggyRetireAllLaneFirst = FALSE
+    BuggyRetireWithoutCredit = FALSE
+
+PROPERTIES
+    CatchupEventuallyCompletes
+
