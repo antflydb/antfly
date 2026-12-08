@@ -32,7 +32,8 @@ const field_overhead = nonce_len + Cipher.tag_length;
 const max_document = 256 * 1024;
 const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
-const ColumnSchema = @import("protected_column_schema.zig");
+pub const column_schema = @import("protected_column_schema.zig");
+const ColumnSchema = column_schema;
 
 pub const definition = @import("protected_table_definition.zig");
 pub const Policy = definition.Policy;

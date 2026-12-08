@@ -2503,6 +2503,7 @@ const OwnedRead = struct {
         id: u64 = 0,
         schema_version: u32 = 0,
         graph_revision: ?u64 = null,
+        managed_relational: ?@import("antfly_local_sources").system_catalog_domain.ManagedRelationalVersion = null,
         authority_table: ?catalog.Table = null,
         sql_authorization: ?@import("../../transactions.zig").TableCommitRequest.SqlAuthorization = null,
 
@@ -2518,6 +2519,7 @@ const OwnedRead = struct {
                 .filter = try http.resolveEffectiveRowFilterJson(a, identity, table.physical_name),
                 .id = table.id,
                 .schema_version = table.schema_version,
+                .managed_relational = table.managed_relational,
                 .name = if (table.scope) |scope| .{ .database = try a.dupe(u8, scope.database), .namespace = try a.dupe(u8, scope.namespace), .table = try a.dupe(u8, scope.name) } else null,
             };
         }
@@ -2680,7 +2682,7 @@ const OwnedRead = struct {
         const policies = try arena.alloc(Policy, if (binding.relation) |relation| relation.scans.len else if (binding.table != null) 1 else 0);
         for (policies, 0..) |*policy, i| {
             const table = if (binding.relation) |relation| relation.scans[i].table else binding.table.?;
-            if (table.graph != null) {
+            if (table.graph != null or table.managed_relational != null) {
                 policy.* = try Policy.capture(arena, self.identity, table);
                 continue;
             }
@@ -2910,7 +2912,7 @@ const OwnedRead = struct {
         defer if (policies.len > local.len) alloc.free(checks);
         var check_count: usize = 0;
         for (policies) |policy| {
-            if (policy.authority_table != null or policy.sql_authorization != null) continue;
+            if (policy.managed_relational != null or policy.authority_table != null or policy.sql_authorization != null) continue;
             checks[check_count] = .{ .resource_type = if (policy.graph_revision != null) .graph else .table, .resource = policy.resource, .permission_type = .read };
             check_count += 1;
         }
@@ -2918,6 +2920,10 @@ const OwnedRead = struct {
         for (policies) |policy| {
             if (policy.authority_table) |table| {
                 try @import("../execution/read_authority.zig").validateFilters(alloc, table, fresh.*, policy.filter);
+                continue;
+            }
+            if (policy.managed_relational != null) {
+                if (fresh.row_filter.len != 0) return error.Forbidden;
                 continue;
             }
             if (policy.graph_revision != null) continue;
@@ -3115,13 +3121,20 @@ const RetainedRead = struct {
         try collectBindingTables(temp.allocator(), binding, &tables, 0);
         const policies = try out.alloc(OwnedRead.Policy, tables.count());
         const bindings = try out.alloc(Domain.CursorBinding, tables.count());
-        for (tables.values(), policies, bindings) |table, *policy, *target| {
+        var binding_count: usize = 0;
+        for (tables.values(), policies) |table, *policy| {
             policy.* = try OwnedRead.Policy.capture(out, identity, table);
+            if (policy.managed_relational != null) {
+                if (tables.count() != 1) return error.SqlStatementSnapshotRequired;
+                continue;
+            }
+            const target = &bindings[binding_count];
+            binding_count += 1;
             const name = policy.name;
             if (name == null and policy.graph_revision == null) return error.InvalidSqlBackendResponse;
             target.* = .{ .target = if (name) |n| .{ .database = n.database.?, .namespace = n.namespace.?, .table = n.table } else null, .physical = policy.resource, .id = policy.id, .version = policy.graph_revision orelse policy.schema_version };
         }
-        var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings, .validated = admitted, .cut = undefined };
+        var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .cut = undefined };
         result.cut = try result.readCut(temp.allocator(), context, revision, null);
         if (result.cut.policies.protected) result.role_digest = try usermgr.UserManager.roleDigest(temp.allocator(), identity.roles);
         result.validated = try result.validateAccess(temp.allocator(), credential);
@@ -3233,6 +3246,29 @@ const RetainedRead = struct {
         return revision;
     }
 
+    fn validateManaged(self: *RetainedRead, alloc: std.mem.Allocator, credential: *Credential, context: operation.RequestContext) !void {
+        for (self.policies) |policy| {
+            const expected = policy.managed_relational orelse continue;
+            var region = std.heap.ArenaAllocator.init(alloc);
+            defer region.deinit();
+            const a = region.allocator();
+            var fresh: ?http.AuthenticatedIdentity = try credential.identity(a);
+            defer fresh.?.deinit(a);
+            const name = policy.name orelse return error.InvalidSqlBackendResponse;
+            var adapter: execution.Adapter = .{
+                .server = self.adapter.server,
+                .identity = &fresh,
+                .context = context,
+                .database = name.database orelse return error.InvalidSqlBackendResponse,
+                .namespace = name.namespace orelse return error.InvalidSqlBackendResponse,
+            };
+            const backend = adapter.backend();
+            const table = try backend.vtable.resolve(backend.ptr, a, name, .read);
+            if (table.id != policy.id or !std.mem.eql(u8, table.physical_name, policy.resource) or
+                !std.meta.eql(table.managed_relational, @as(?@TypeOf(expected), expected))) return error.CatalogGenerationChanged;
+        }
+    }
+
     fn check(self: *RetainedRead, a: std.mem.Allocator, credential: *Credential, request: wire.Request, materialized: bool) !void {
         try request.check();
         try credential.validate();
@@ -3245,6 +3281,7 @@ const RetainedRead = struct {
         const revision = try self.validateAccess(a, credential);
         var context = try requestContext(credential, &request).platformDeadline();
         if (self.validated_stamp orelse self.cut.stamp) |stamp| context.bound_catalog_incarnation = stamp.relation_epoch.incarnation;
+        try self.validateManaged(a, credential, context);
         const cut = try self.readCut(a, context, if (materialized) self.cut.revision else null, self.validated_stamp orelse self.cut.stamp);
         if (!std.meta.eql(cut.policies, self.cut.policies)) return error.RowPolicyCatalogChanged;
         if (materialized and !std.meta.eql(self.cut.stamp, cut.stamp)) return error.CatalogGenerationChanged;
@@ -4753,6 +4790,14 @@ const GuardedCatalog = struct {
     fn checkRead(self: *GuardedCatalog, table: catalog.Table) !void {
         try checkpoint(self);
         try self.authority.credential.validate();
+        if (table.managed_relational != null) {
+            // The managed owner checks the SQL roles at point admission.
+            // Buffered delivery revalidates that authority in RetainedRead.
+            if (self.authority.importedSnapshot() != null) return error.SqlStatementSnapshotRequired;
+            const identity = self.authority.identity.* orelse return error.Forbidden;
+            if (identity.row_filter.len != 0) return error.Forbidden;
+            return;
+        }
         if (table.read_authority != null) return @import("../execution/read_authority.zig").check(table);
         if (!(try http.tablePermissionCurrentlyAllowed(self.authority.identity.*, table.physical_name, .read))) return error.Forbidden;
     }

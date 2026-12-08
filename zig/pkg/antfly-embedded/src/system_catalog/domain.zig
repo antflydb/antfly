@@ -228,7 +228,31 @@ pub const ResolvedPartitionFamily = struct {
     }
 };
 
+/// Serving managed relations have a separate owner and immutable policy.
+pub const ManagedRelationalVersion = struct {
+    policy_id: [16]u8,
+    generation: u64,
+    catalog_epoch: u64,
+};
+pub const ManagedRelationalDefinition = struct {
+    version: ManagedRelationalVersion,
+    schema_json: []const u8,
+    protected_column: []const u8,
+    reader: [16]u8,
+
+    fn clone(self: @This(), a: std.mem.Allocator) !@This() {
+        const schema = try a.dupe(u8, self.schema_json);
+        errdefer a.free(schema);
+        return .{ .version = self.version, .schema_json = schema, .protected_column = try a.dupe(u8, self.protected_column), .reader = self.reader };
+    }
+    fn deinit(self: @This(), a: std.mem.Allocator) void {
+        a.free(self.schema_json);
+        a.free(self.protected_column);
+    }
+};
+
 pub const ResolvedTable = struct {
+    managed_relational: ?ManagedRelationalDefinition = null,
     partition_family: ?*const ResolvedPartitionFamily = null,
     logical_relation_id: ?u64 = null,
     sql_incoming_foreign_keys: ?QualifiedIncomingForeignKeys = null,
@@ -257,6 +281,12 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.managed_relational) |definition| return jw.write(.{
+            .table_id = self.table_id,
+            .name = self.name,
+            .sql_access = self.sql_access,
+            .managed_relational = definition,
+        });
         if (self.partition_family != null) return jw.write(.{ .partition_family = self.partition_family, .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.logical_relation_id != null) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active, .logical_relation_id = self.logical_relation_id });
         if (self.sql_incoming_foreign_keys != null or self.sql_trigger_functions_active) return jw.write(.{ .table_id = self.table_id, .name = self.name, .native_service = self.native_service, .query_definition = self.query_definition, .sql_access = self.sql_access, .sql_persistence = self.sql_persistence, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_trigger_functions_active = self.sql_trigger_functions_active });
@@ -275,11 +305,13 @@ pub const ResolvedTable = struct {
         errdefer alloc.free(name);
         const definition = if (self.query_definition) |value| try value.clone(alloc) else null;
         errdefer if (definition) |value| value.deinit(alloc);
+        const managed = if (self.managed_relational) |value| try value.clone(alloc) else null;
+        errdefer if (managed) |value| value.deinit(alloc);
         const family = if (self.partition_family) |value| family: {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .managed_relational = managed, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {
@@ -287,6 +319,7 @@ pub const ResolvedTable = struct {
             family.deinit(alloc);
             alloc.destroy(@constCast(family));
         }
+        if (self.managed_relational) |definition| definition.deinit(alloc);
         alloc.free(self.name);
         if (self.query_definition) |definition| definition.deinit(alloc);
     }

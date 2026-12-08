@@ -1837,6 +1837,10 @@ pub const Adapter = struct {
                 self.missing_target_epoch = snapshot.source_epoch;
                 return error.TableNotFound;
             };
+            if (table.managed_relational != null) {
+                binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
+                continue;
+            }
             const logical = try target.resourceNameAlloc(alloc);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;
@@ -1984,7 +1988,7 @@ pub const Adapter = struct {
             }
             return error.TableNotFound;
         };
-        if (!native_allowed) {
+        if (!native_allowed and table.managed_relational == null) {
             const granted = table.sql_access orelse return error.Forbidden;
             if (self.table_privileges != 0) {
                 if (granted.rights & self.table_privileges != self.table_privileges) return error.Forbidden;
@@ -2048,6 +2052,10 @@ pub const Adapter = struct {
     }
 
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
+        if (table.managed_relational != null) {
+            if (action != .read or !capture_prepared or self.copy_input) return error.UnsupportedSqlExecution;
+            return @import("managed_relation.zig").bind(self, alloc, target, table, revision);
+        }
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
         const logical = try target.resourceNameAlloc(alloc);
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
@@ -2538,7 +2546,7 @@ pub const Adapter = struct {
             return .{ .ptr = wrapper, .next = SingleStatementCursor.next, .close = SingleStatementCursor.close };
         }
         if (table.external_base_source != null) return try self.openLakeScan(alloc, table, request);
-        if (table.partition_family != null or self.range_reads != null) {
+        if (table.managed_relational != null or table.partition_family != null or self.range_reads != null) {
             const statement = try openStatement(ptr, alloc, &.{.{ .table = table, .request = request }});
             errdefer statement.close(statement.ptr);
             const wrapper = try alloc.create(SingleStatementCursor);
@@ -2905,6 +2913,8 @@ pub const Adapter = struct {
 
     fn openLakeStatement(self: *Adapter, alloc: std.mem.Allocator, requests: []const catalog.StatementScan) !catalog.StatementRead {
         if (requests.len == 0 or requests.len > 64) return error.SqlProgramLimitExceeded;
+        for (requests) |request| if (request.table.managed_relational != null)
+            return error.SqlStatementSnapshotRequired;
         const owner = try alloc.create(LakeStatement);
         const cursors = alloc.alloc(catalog.Cursor, requests.len) catch |err| {
             alloc.destroy(owner);
@@ -4048,6 +4058,7 @@ pub const Adapter = struct {
         defer generation.release();
         for (requests, result) |request, *estimate| {
             try self.context.ensureActive();
+            if (request.table.managed_relational != null) continue;
             try self.verify(alloc, request.table);
             // Native status cannot price a lake inventory or a ranked search.
             if (request.table.external_base_source != null or request.request.search != null or request.request.graph != null) continue;
@@ -4063,6 +4074,10 @@ pub const Adapter = struct {
 
     pub fn openStatement(ptr: *anyopaque, alloc: std.mem.Allocator, requests: []const catalog.StatementScan) anyerror!catalog.StatementRead {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
+        for (requests) |request| if (request.table.managed_relational != null) {
+            if (requests.len != 1) return error.SqlStatementSnapshotRequired;
+            return @import("managed_relation.zig").open(self, alloc, request);
+        };
         if (try @import("private_relation.zig").openStatement(self, alloc, requests)) |read| return read;
         const has_family = for (requests) |request| {
             if (request.table.partition_family != null) break true;

@@ -32108,6 +32108,46 @@ pub const RaftApplyStore = struct {
         table.sql_incoming_foreign_keys = trigger_state.incoming;
     }
 
+    fn resolveManagedSqlTableTxn(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, target: system_catalog.Target) !?system_catalog.ResolvedTable {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        const namespace = (try resolveSystemCatalogNamespaceTxn(temp, txn, group, target.database, target.namespace)) orelse return null;
+        var registry = try RelationRegistry(docstore.DocStore.Txn).init(temp, txn, group);
+        const entry = (try registry.getEntry(.{ .namespace_id = namespace, .name = target.table })) orelse return null;
+        const active = entry.active orelse return null;
+        if (active.kind != .table) return null;
+        var buffer: [160]u8 = undefined;
+        const raw = (try stagingGet(txn, try managed_birth.keyForTable(&buffer, group, active.table_id))) orelse return null;
+        const pending = try managed_birth.decode(temp, raw);
+        const schema = pending.definition.relational_schema orelse return null;
+        const policy = pending.definition.policy;
+        const binding = policy.proof_binding orelse return error.InvalidCatalogRecord;
+        if (pending.group != group or pending.namespace_id != namespace or pending.serving_installation == null or
+            policy.table_id != active.table_id or !std.mem.eql(u8, policy.database, target.database) or
+            !std.mem.eql(u8, binding.namespace, target.namespace) or !std.mem.eql(u8, policy.table, target.table))
+            return error.InvalidCatalogRecord;
+        const seal = (try managedTableSealRecord(temp, txn, pending)) orelse return error.InvalidCatalogRecord;
+        _ = try requireTopologyActivationWithAllocatorTxn(temp, txn, group, seal.protocolVersion());
+        var reader: [16]u8 = undefined;
+        if (policy.read_role.len != 2 * reader.len) return error.InvalidCatalogRecord;
+        _ = std.fmt.hexToBytes(&reader, policy.read_role) catch return error.InvalidCatalogRecord;
+        const physical = try a.dupe(u8, binding.physical_name);
+        errdefer a.free(physical);
+        const owned_schema = try a.dupe(u8, schema);
+        errdefer a.free(owned_schema);
+        return .{
+            .table_id = active.table_id,
+            .name = physical,
+            .managed_relational = .{
+                .schema_json = owned_schema,
+                .protected_column = try a.dupe(u8, policy.field),
+                .reader = reader,
+                .version = .{ .policy_id = policy.id, .generation = policy.generation, .catalog_epoch = policy.catalog_epoch },
+            },
+        };
+    }
+
     fn resolveSqlSourceTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, meta: system_catalog_storage.Meta, lookup: system_catalog.SqlSourceLookup, include_definition: bool) !?system_catalog.SqlSource {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -32470,6 +32510,8 @@ pub const RaftApplyStore = struct {
             initialized += 1;
             if (request.include_query_definitions) if (table.*) |*identity| {
                 try self.enrichResolvedSqlQueryTxn(alloc, &txn, group_id, identity);
+            } else if (request.sql_principal != null and request.publication_database == null) {
+                table.* = try resolveManagedSqlTableTxn(alloc, &txn, group_id, target);
             };
         }
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -91067,6 +91109,11 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try system_catalog_storage.applyDelta(scratch, &txn, group, .{ .upserts = &roles, .removes = &.{}, .next_id = meta.next_id }, meta, @splat(1));
         var record: sql.Record = .{ .scope = .{ .role = reader.id }, .generation = 1, .owner = .bootstrap, .grants = &.{.{ .grantor = .bootstrap, .grantee = user, .privilege = .membership, .inherit = true }} };
         try sql_rows.write(scratch, &txn, group, record);
+        const resolved_sql = (try RaftApplyStore.resolveManagedSqlTableTxn(scratch, &txn, group, query.target)).?;
+        try std.testing.expectEqual(second_table.table_id, resolved_sql.table_id);
+        try std.testing.expectEqual(reader.instance, resolved_sql.managed_relational.?.reader);
+        try std.testing.expectEqualStrings("notes", resolved_sql.managed_relational.?.protected_column);
+        try std.testing.expectEqualStrings(second_pending.definition.relational_schema.?, resolved_sql.managed_relational.?.schema_json);
         const routed = (try store.managedTablePointRouteTxn(scratch, &txn, group, query, row_key)).?;
         try std.testing.expect(routed.sql_authority.?.principal.eql(user));
         try std.testing.expectEqual(@as(usize, 1), routed.sql_authority.?.roles.len);

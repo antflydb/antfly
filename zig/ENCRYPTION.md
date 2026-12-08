@@ -793,26 +793,28 @@ apply, including when the caller uses the default propose setting. It
 rejects cross-shard requests before proposal and returns HTTP 409 when a
 submitted write's outcome is uncertain. Upgrade all voters serving managed
 document batches before use. Multi-shard transactions, transforms, artifact
-seeding and pgwire routing remain open. A permission change blocks new grants as
-soon as the local user manager observes it. An already issued grant can
+seeding remain open. A permission change blocks new grants as soon as the local user manager observes it. An already issued grant can
 remain valid until it expires or the table's grant revision advances.
 Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
-managed tables remain open. To support managed tables through pgwire, the server
-must record the policy with the SQL catalog’s assigned table ID and physical
-name, then authenticate the storage owner’s enrollment before its CREATE receipt
-reports the table ready. Recovery must resume the same enrollment after an
-interruption. The native relational point coordinator resolves a published
-relation, its enrolled range and the login incarnation's inherited SQL role
-IDs in one metadata read. It signs the read grant against that publication's durable
-grant revision after rechecking the credential and its restrictions. A
-redacted read grant carries the reader role. An explicit decrypting read also
-carries the decrypt role. The coordinator verifies the statement's table ID and
-physical name before contacting storage. pgwire still needs to bind supported
-statement plans to this coordinator and publish its managed CREATE receipts.
-Standalone and cluster servers currently reject managed CREATE
-before publication. [Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [SQL role authorization](pkg/antfly/src/api/sql/execution/authorization_runtime.zig)
+managed tables remain open. The relational point coordinator resolves a
+published relation, its enrolled range and the login incarnation's inherited
+SQL role IDs in one metadata read. It signs the read grant against that
+publication's durable grant revision after rechecking the credential and its
+restrictions. An authorized redacted grant carries the reader role. A native
+decrypting grant also carries the decrypt role.
+
+pgwire resolves the published relational schema for authenticated SQL
+principals. An autocommit read such as
+`SELECT visits FROM research.records WHERE _id = 'visit-42'` uses one exact
+row key and one quorum read. The statement binding pins the table ID, physical
+name and policy generation. Buffered row delivery rechecks reader membership and
+the pinned policy. This SQL path exposes the public columns and the virtual
+`_id`. Protected-column SQL projection, range and multi-source snapshots, and
+SQL mutations remain open. Managed SQL CREATE still needs a receipt that binds
+the SQL table identity to the storage enrollment and resumes after interruption.
+[Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [Managed SQL point reads](pkg/antfly/src/api/sql/execution/managed_relation.zig)
 
 #### Upgrading databases with a previously ignored declaration
 
