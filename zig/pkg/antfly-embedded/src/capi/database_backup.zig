@@ -730,6 +730,52 @@ test "fresh embedded archive staging refuses an occupied physical namespace befo
     try std.testing.expectEqualStrings("preserve", previous);
 }
 
+test "embedded archive staging cannot grant a server table ID from another metadata incarnation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const audiences = @import("../storage/db/enrichment/context_dependency_store.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(folder);
+    const path = try std.fs.path.join(a, &.{ folder, "unpublished.aflite" });
+    defer a.free(path);
+    var backend = try h.lite_backend.Handle.createWithOptions(a, path, .{ .exclusive = true, .io = io, .no_sync = true });
+    defer backend.deinit();
+    var opts: h.db_mod.OpenOptions = .{};
+    try backend.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
+    var store = try store_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
+    defer store.close();
+
+    const prior = audiences.publication_audience_prefix ++ "historical\x00\x00restore:missing";
+    const local = audiences.publication_audience_prefix ++ "local\x00\x00";
+    const omitted = audiences.publication_audience_prefix ++ "omitted\x00\x00lite:42";
+    const recorded = audiences.publication_audience_prefix ++ "summary\x00\x00";
+    var image: std.Io.Writer.Allocating = .init(a);
+    defer image.deinit();
+    for ([_][]const u8{ prior, local, local ++ "lite:3", omitted, recorded ++ "srv:3" }) |key| {
+        try image.writer.writeInt(u32, @intCast(key.len), .little);
+        try image.writer.writeInt(u64, 0, .little);
+        try image.writer.writeAll(key);
+    }
+    try image.writer.writeInt(u32, 0, .little);
+    var reader: Reader = .{ .bytes = image.written() };
+    try h.db_mod.DB.stageFreshEmbeddedStore(a, &store, &reader, .{ .table_id = 3, .shard_id = 3, .range_id = 3 });
+
+    try std.testing.expectError(error.NotFound, store.get(a, recorded ++ "srv:3"));
+    for ([_][]const u8{ prior, local, local ++ "lite:3", omitted, recorded ++ "restore:unbound:srv:3" }) |key| {
+        const value = try store.get(a, key);
+        defer a.free(value);
+        try std.testing.expectEqualStrings("", value);
+    }
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var adapter: audiences.TxnReader(@TypeOf(txn)) = .{ .txn = &txn };
+    try audiences.requirePublicationAudience(a, adapter.reader(), &.{"local"}, &.{ "", "lite:3" });
+    try std.testing.expectError(error.Forbidden, audiences.requirePublicationAudience(a, adapter.reader(), &.{"omitted"}, &.{"lite:3"}));
+    try std.testing.expectError(error.Forbidden, audiences.requirePublicationAudience(a, adapter.reader(), &.{"summary"}, &.{"srv:3"}));
+}
+
 test "streamed embedded archive verifies both footers and key ordering across released batches" {
     const a = std.testing.allocator;
     const io = std.testing.io;

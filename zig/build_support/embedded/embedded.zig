@@ -594,6 +594,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi directory keyring",
         "capi mounted directory import rechecks",
         "streamed embedded archive verifies",
+        "embedded archive staging cannot grant a server table ID",
         "capi directory restore coordinates with open handles and publishes atomically",
         "capi directory restore publishes with derived work drained",
         "capi handle ids are safe to use after close and across slot reuse",
