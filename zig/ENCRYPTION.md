@@ -950,9 +950,13 @@ the signed write grant. It enables the new encrypted Raft command only
 after receiving a capability proof from every voter and persisting the
 new WAL format fence. Outcome lookup uses the same quorum barrier as a
 managed point read, waits for the caller's observed position, and validates
-the principal's current write grant. An observation returns the original
-term, index and outcome, or a status for an unknown, expired or conflicting
-identifier. Public SQL admission still needs to carry this identity.
+the principal's current write grant. It returns the authenticated quorum
+cut alongside the original term, index and outcome or a status for an
+unknown, expired or conflicting identifier. A new operation can use that
+cut as its starting position. A node rejects a claimed cut ahead of its
+durable applied position before appending a row command or activating a new
+WAL format. Public SQL admission still needs to issue the operation identity
+and bind it to the original statement and typed parameters.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

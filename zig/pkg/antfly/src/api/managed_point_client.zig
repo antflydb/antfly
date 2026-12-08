@@ -53,12 +53,15 @@ pub const Client = struct {
         return result;
     }
 
-    pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.Observation {
-        if (request.operation == null) return error.InvalidCatalogMutation;
+    pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+        const operation = request.operation orelse return error.InvalidCatalogMutation;
         var response = try self.exchange(a, route, request, context, false);
         defer response.deinit(a);
         if (response.status != 200) return responseFailure(response.status);
-        return @import("antfly_local_sources").storage_managed_operation.Observation.decode(response.body);
+        const result = try @import("antfly_local_sources").storage_managed_operation.QualifiedObservation.decode(response.body);
+        if (result.applied_index < @max(request.minimum_index, operation.observed_index))
+            return error.InvalidManagedReadResult;
+        return result;
     }
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {

@@ -5221,6 +5221,16 @@ pub const ManagedRaftRanges = struct {
         }
     };
 
+    fn validateOperationCut(mount: *const ManagedCohortMount, operation: ?@import("managed_row_log.zig").Operation) !void {
+        if (operation) |tracked| {
+            // Reject a future cut before appending an activation or a row.
+            // A committed command must follow the operation's observed cut
+            // on every replica, including during recovery.
+            if (tracked.observed_index > mount.host.replica.wal.completedAppliedIndex())
+                return error.InvalidCatalogMutation;
+        }
+    }
+
     fn activateConditionalRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, deadline: i96, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation, stage: RowActivationStage) !void {
         const group = route.range.group_id;
         const retained = acquire: {
@@ -5228,8 +5238,9 @@ pub const ManagedRaftRanges = struct {
             defer self.mutex.unlock(self.io);
             const mount = self.mounts.get(group) orelse return error.UnknownGroup;
             try requirePointMount(mount, route);
-            const protocol = stage.pendingProtocol(&mount.host.replica) orelse return;
             if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+            try validateOperationCut(mount, operation);
+            const protocol = stage.pendingProtocol(&mount.host.replica) orelse return;
             if (mount.activating_conditional_rows) return error.ReadUnavailable;
             const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
             const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
@@ -5344,6 +5355,7 @@ pub const ManagedRaftRanges = struct {
     fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8, operation: ?@import("managed_row_log.zig").Operation) !void {
         const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        try validateOperationCut(mount, operation);
         const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
         const replica = &mount.host.replica;
         const scope = replica.row_scope orelse return error.InvalidManagedApplyIdentity;
@@ -5451,11 +5463,14 @@ pub const ManagedRaftRanges = struct {
         return retained.file.readRow(a, grant, key, decrypt, pending.versioned);
     }
 
-    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, controls: antfly.raft.ReadSafetyBarrier.Controls) !@import("antfly_local_sources").storage_managed_operation.Observation {
+    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, controls: antfly.raft.ReadSafetyBarrier.Controls) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
         const pending = try self.beginPointRead(route, @max(minimum_index, operation.observed_index), key);
         const retained = try self.waitQualifiedRead(pending, key, controls);
         defer self.releaseQualifiedRead(retained);
-        return retained.file.readOperation(grant, operation, retained.applied_index);
+        return .{
+            .observation = try retained.file.readOperation(grant, operation, retained.applied_index),
+            .applied_index = retained.applied_index,
+        };
     }
 
     fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, controls: antfly.raft.ReadSafetyBarrier.Controls) !QualifiedRead {
@@ -9884,7 +9899,7 @@ pub const DataServer = struct {
             .cancellation = context.cancellation,
         };
         if (request.operation) |operation| {
-            const Observation = @import("antfly_local_sources").storage_managed_operation.Observation;
+            const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
             const observation = try ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, controls);
             const bytes = try a.alloc(u8, Observation.wire_len);
             observation.encode(bytes[0..Observation.wire_len]);

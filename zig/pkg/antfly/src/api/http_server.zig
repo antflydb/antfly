@@ -10322,7 +10322,7 @@ pub const ApiHttpServer = struct {
         privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege,
         operation: @import("../data/managed_row_log.zig").Operation,
         context: api_operation.RequestContext,
-    ) !@import("antfly_local_sources").storage_managed_operation.Observation {
+    ) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
         switch (privilege) {
             .insert, .update, .delete => {},
             else => return error.InvalidCatalogMutation,

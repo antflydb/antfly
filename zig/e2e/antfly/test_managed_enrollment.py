@@ -228,7 +228,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ).hex()
             return f"m1:{encoded.decode()}:{mac}"
 
-        def write(*, delete_stale=False, expected_conflict=None, operation=None):
+        def write(
+            *,
+            delete_stale=False,
+            expected_conflict=None,
+            invalid_cut=False,
+            operation=None,
+        ):
             request = {
                 "lookup": lookup,
                 "expected": route["range"],
@@ -256,6 +262,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
                 if response.status_code in (503, 504) and outcome == "not-proposed-v1":
                     continue
+                if invalid_cut:
+                    assert response.status_code == 400, response.text
+                    assert outcome == "not-proposed-v1"
+                    assert response.text == "InvalidCatalogMutation"
+                    return url
                 if expected_conflict:
                     assert response.status_code == 409, response.text
                     assert outcome == "committed-v1"
@@ -287,11 +298,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 if response.status_code in (503, 504):
                     continue
                 response.raise_for_status()
-                magic, state, term, index, outcome = struct.unpack(
-                    ">8sBQQB", response.content
+                magic, state, term, index, outcome, cut = struct.unpack(
+                    ">8sBQQBQ", response.content
                 )
                 assert magic == b"AFMOPR01"
-                return state, term, index, outcome
+                assert cut > 0 and cut >= operation["observed_index"]
+                return (state, term, index, outcome), cut
             return None
 
         committed = wait_until(write, timeout_s=20, interval_s=0.25)
@@ -306,14 +318,26 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             timeout_s=20,
         ), self.debug_logs()
         operation = {
-            "observed_index": receipt["index"],
+            "observed_index": 0,
             "principal": list(secrets.token_bytes(16)),
             "id": list(secrets.token_bytes(16)),
             "intent_digest": list(
                 hashlib.sha256(b"enrollment tracked insert").digest()
             ),
         }
-        assert wait_until(lambda: observe(operation), timeout_s=20) == (1, 0, 0, 0)
+        assert wait_until(
+            lambda: write(
+                operation={**operation, "observed_index": (1 << 64) - 1},
+                invalid_cut=True,
+            ),
+            timeout_s=20,
+        ), self.debug_logs()
+        observed = wait_until(lambda: observe(operation), timeout_s=20)
+        assert observed is not None, self.debug_logs()
+        assert observed[1] >= receipt["index"]
+        operation["observed_index"] = observed[1]
+        initialized = wait_until(lambda: observe(operation), timeout_s=20)
+        assert initialized is not None and initialized[0] == (1, 0, 0, 0)
         tracked = wait_until(lambda: write(operation=operation), timeout_s=20)
         assert tracked is not None, self.debug_logs()
         # The retry uses the original absence predicate after that row exists.
@@ -330,10 +354,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ),
             timeout_s=20,
         ), self.debug_logs()
-        assert wait_until(lambda: observe(different), timeout_s=20) == (3, 0, 0, 0)
+        mismatch = wait_until(lambda: observe(different), timeout_s=20)
+        assert mismatch is not None and mismatch[0] == (3, 0, 0, 0)
 
         def verify_receipt():
-            assert wait_until(lambda: observe(operation), timeout_s=20) == (
+            committed = wait_until(lambda: observe(operation), timeout_s=20)
+            assert committed is not None and committed[0] == (
                 4,
                 tracked[1]["term"],
                 tracked[1]["index"],

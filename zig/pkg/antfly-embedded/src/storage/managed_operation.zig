@@ -115,6 +115,30 @@ pub const Observation = union(Tag) {
     }
 };
 
+/// Carries the durable position established by an authorized quorum read.
+/// The primary transaction may already include a later committed outcome.
+pub const QualifiedObservation = struct {
+    observation: Observation,
+    applied_index: u64,
+
+    pub const wire_len = Observation.wire_len + 8;
+
+    pub fn encode(self: QualifiedObservation, out: *[wire_len]u8) void {
+        self.observation.encode(out[0..Observation.wire_len]);
+        std.mem.writeInt(u64, out[Observation.wire_len..], self.applied_index, .big);
+    }
+
+    pub fn decode(bytes: []const u8) !QualifiedObservation {
+        if (bytes.len != wire_len) return error.InvalidManagedReadResult;
+        const applied_index = std.mem.readInt(u64, bytes[Observation.wire_len..][0..8], .big);
+        if (applied_index == 0) return error.InvalidManagedReadResult;
+        return .{
+            .observation = try Observation.decode(bytes[0..Observation.wire_len]),
+            .applied_index = applied_index,
+        };
+    }
+};
+
 test "operation observations preserve exact Raft positions and reject invalid outcomes" {
     var bytes: [Observation.wire_len]u8 = undefined;
     for ([_]Observation{
@@ -133,4 +157,14 @@ test "operation observations preserve exact Raft positions and reject invalid ou
     unknown.encode(&bytes);
     bytes[bytes.len - 1] = 1;
     try std.testing.expectError(error.InvalidManagedReadResult, Observation.decode(&bytes));
+}
+
+test "quorum observations include the exact authenticated cut" {
+    const observed: QualifiedObservation = .{ .observation = .unknown, .applied_index = (1 << 53) + 19 };
+    var bytes: [QualifiedObservation.wire_len]u8 = undefined;
+    observed.encode(&bytes);
+    try std.testing.expectEqualDeep(observed, try QualifiedObservation.decode(&bytes));
+    try std.testing.expectError(error.InvalidManagedReadResult, QualifiedObservation.decode(bytes[0..Observation.wire_len]));
+    @memset(bytes[Observation.wire_len..], 0);
+    try std.testing.expectError(error.InvalidManagedReadResult, QualifiedObservation.decode(&bytes));
 }
