@@ -544,6 +544,8 @@ pub const Standby = struct {
             self.progress_state.applied_lsn < self.progress_state.received_lsn or
             self.progress_state.applied_lsn < required_lsn;
         if (data_loss_possible and !request.force) return error.PromotionRequiresForce;
+        if (request.force and self.progress_state.applied_lsn < self.progress_state.received_lsn)
+            try self.receive_log.requireNoPendingArtifactJournal(self.alloc, self.progress_state.applied_lsn + 1, self.progress_state.received_lsn);
 
         const old_identity = self.identity_state;
         const new_identity = Identity{
@@ -1636,6 +1638,36 @@ test "storage.hot_standby standby forced promotion records possible data loss" {
     try std.testing.expectEqual(@as(u64, 2), switch_payload.value.required_lsn);
     try std.testing.expect(switch_payload.value.forced);
     try std.testing.expect(switch_payload.value.data_loss_possible);
+}
+
+test "storage.hot_standby forced promotion cannot discard an unapplied artifact journal" {
+    const alloc = std.testing.allocator;
+    const identity = Identity{ .cluster_id = 10, .shard_id = 20, .table_id = 30, .timeline_id = 1, .epoch = 1 };
+    const paths = try testPaths(alloc, "promote-artifact-journal");
+    defer paths.deinit(alloc);
+    {
+        var standby = try Standby.open(alloc, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+        defer standby.close();
+        _ = try standby.receive(baseRecord(identity, 1, "legacy"));
+        var journal = baseRecord(identity, 2, "{\"schema_version\":41}");
+        journal.payload_codec = .json;
+        _ = try standby.receive(journal);
+    }
+
+    var standby = try Standby.open(alloc, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+    defer standby.close();
+    const request: PromotionRequest = .{ .new_timeline_id = 2, .new_epoch = 2, .required_lsn = 2, .force = true };
+    try std.testing.expectError(error.PendingArtifactJournal, standby.promote(request));
+    try std.testing.expectEqual(@as(u64, 1), standby.identity_state.timeline_id);
+    try std.testing.expectEqual(@as(u64, 0), standby.currentProgress().applied_lsn);
+    try std.testing.expectEqual(@as(u64, 2), standby.receive_log.lastLsn());
+
+    var capture = ApplyCapture{ .alloc = alloc };
+    defer capture.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try standby.applyAvailable(&capture, ApplyCapture.apply));
+    const result = try standby.promote(request);
+    try std.testing.expectEqual(@as(u64, 3), result.switch_lsn);
+    try std.testing.expect(!result.data_loss_possible);
 }
 
 test "storage.hot_standby promoted standby reopens on new timeline and rejects old timeline" {

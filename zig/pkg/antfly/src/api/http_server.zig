@@ -10718,6 +10718,7 @@ pub const ApiHttpServer = struct {
         method: contextual_operations.Method,
         target: []const u8,
         authorization: ?[]const u8,
+        artifact_journal_format: ?[]const u8 = null,
         content_type: ?[]const u8,
         body: []const u8,
     };
@@ -10733,6 +10734,7 @@ pub const ApiHttpServer = struct {
             },
             .target = request.target,
             .authorization = request.authorization,
+            .artifact_journal_format = request.artifact_journal_format,
             .content_type = request.content_type,
             .body = request.body,
         };

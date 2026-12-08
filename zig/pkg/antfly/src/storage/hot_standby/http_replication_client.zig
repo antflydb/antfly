@@ -20,6 +20,7 @@
 //! records, and acknowledge receive/apply progress back to the primary slot.
 
 const std = @import("std");
+const replication_api = @import("replication_api.zig");
 const Allocator = std.mem.Allocator;
 const http_common = @import("antfly_local_sources").common_http_http_common;
 const internal_api = @import("../../internal/mod.zig");
@@ -426,6 +427,10 @@ pub const Client = struct {
         var resp = try self.execute(.{
             .method = .POST,
             .uri = uri,
+            .headers = &.{.{
+                .name = replication_api.artifact_journal_header,
+                .value = std.fmt.comptimePrint("{d}", .{replication_api.artifact_journal_format}),
+            }},
             .content_type = "application/json",
             .body = body,
         });
@@ -485,6 +490,10 @@ pub const Client = struct {
         var resp = try self.execute(.{
             .method = .POST,
             .uri = uri,
+            .headers = &.{.{
+                .name = replication_api.artifact_journal_header,
+                .value = std.fmt.comptimePrint("{d}", .{replication_api.artifact_journal_format}),
+            }},
             .content_type = "application/json",
             .body = body,
         });
@@ -809,6 +818,7 @@ fn mapStatus(status: u16, body: []const u8) !void {
         if (std.mem.eql(u8, reason, "SlotInactive")) return error.SlotInactive;
         if (std.mem.eql(u8, reason, "SlotRequiresReseed")) return error.SlotRequiresReseed;
         if (std.mem.eql(u8, reason, "WalNoLongerRetained")) return error.WalNoLongerRetained;
+        if (std.mem.eql(u8, reason, "ArtifactJournalFormatUpgradeRequired")) return error.ArtifactJournalFormatUpgradeRequired;
         return error.InternalReplicationConflict;
     }
     if (status == 503) return error.InternalReplicationEndpointNotReady;
@@ -1420,6 +1430,7 @@ test "storage.hot_standby http replication client pulls applies and acknowledges
     try std.testing.expectEqual(@as(u64, 2), slot.received_lsn);
     try std.testing.expectEqual(@as(u64, 2), slot.applied_lsn);
 
+    try std.testing.expect(primary.slots.supportsArtifactJournalFormat(identity.timeline_id, replication_api.artifact_journal_format));
     const names = [_][]const u8{"standby-a"};
     const decision = try primary.evaluateDurability(2, .{
         .mode = .remote_apply,

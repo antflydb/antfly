@@ -84,11 +84,23 @@ pub const SlotLifecycleResponse = struct {
     dropped: bool = false,
 };
 
+pub const artifact_journal_header = "x-antfly-artifact-journal-format";
+const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
+pub const artifact_journal_format = replication_effects.artifact_journal_format;
+
+pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
+    const text = raw orelse return 0;
+    if (text.len == 0) return error.InvalidArtifactJournalFormat;
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArtifactJournalFormat;
+    return std.fmt.parseInt(u32, text, 10) catch error.InvalidArtifactJournalFormat;
+}
+
 pub const StartReplicationRequest = struct {
     slot_name: []const u8,
     from_lsn: u64,
     max_records: usize = 0,
     max_encoded_bytes: usize = 0,
+    artifact_journal_format: u32 = 0,
 };
 
 pub const ReplicationFrame = struct {
@@ -131,6 +143,7 @@ pub const StandbyStatusUpdateRequest = struct {
     applied_lsn: u64,
     safe_read_lsn: ?u64 = null,
     restore_job_format: u32 = 0,
+    artifact_journal_format: u32 = 0,
 };
 
 pub const StandbyStatusUpdateResponse = struct {
@@ -227,6 +240,8 @@ pub fn startReplication(
     try validateSlotName(request.slot_name);
     if (request.from_lsn == 0) return error.InvalidReplicationStartLsn;
     const slot = primary.slot(request.slot_name) orelse return error.SlotNotFound;
+    if (slot.timeline_id == primary.identity.timeline_id)
+        primary.slots.limitArtifactJournalFormat(request.slot_name, request.artifact_journal_format);
 
     const entries = try primary.streamFrom(alloc, request.slot_name, request.from_lsn);
     defer replication_log.freeEntries(alloc, entries);
@@ -246,6 +261,14 @@ pub fn startReplication(
             frames.items.len > 0 and
             next_encoded_bytes > request.max_encoded_bytes) break;
 
+        if (request.artifact_journal_format < artifact_journal_format and
+            entry.record.kind == .batch_mutation and entry.record.payload_codec == .json)
+        {
+            if (try replication_log.journalVersion(alloc, entry.record) > request.artifact_journal_format) {
+                if (frames.items.len == 0) return error.ArtifactJournalFormatUpgradeRequired;
+                break;
+            }
+        }
         const owned = try alloc.dupe(u8, entry.encoded);
         errdefer alloc.free(owned);
         try frames.append(alloc, .{
@@ -312,6 +335,7 @@ pub fn standbyStatusUpdate(
         request.safe_read_lsn orelse request.applied_lsn,
     );
     primary.slots.observeRestoreJobFormat(request.slot_name, request.restore_job_format);
+    primary.slots.observeArtifactJournalFormat(request.slot_name, request.artifact_journal_format);
     const slot = primary.slot(request.slot_name) orelse return error.SlotNotFound;
     return .{
         .slot_name = slot.name,

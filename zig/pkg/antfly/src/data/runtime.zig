@@ -21109,6 +21109,18 @@ pub const DataServer = struct {
         }
     }
 
+    fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
+        const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
+        const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
+        if (!journaled_upload and !inherited_intent) return;
+        const format = @import("../storage/hot_standby/replication_api.zig").artifact_journal_format;
+        lockAtomic(&self.hot_standby_state_mutex);
+        defer self.hot_standby_state_mutex.unlock();
+        const primary = self.hot_standby_cfg.internal_primary orelse return;
+        if (!primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format))
+            return error.TableTopologyProtocolUpgradeRequired;
+    }
+
     fn proposeRaftBatchGroupAttempt(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -21131,6 +21143,7 @@ pub const DataServer = struct {
         try antfly.db.types.validateContextArtifactOutputBinding(req);
         try @import("antfly_local_sources").storage_db_artifact_publication.validateRequest(alloc, req);
         try @import("antfly_local_sources").storage_db_artifact_publication_transport.validateBatchRequest(req);
+        try self.requireArtifactJournalStandbys(req);
         if (req.logical_publication_control) |control| {
             const context = route.publication_capture_context orelse return error.Forbidden;
             if (route.required_local_term == null or route.allow_remote_forward or group_id != control.binding.owner_group_id)

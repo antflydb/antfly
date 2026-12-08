@@ -2592,6 +2592,7 @@ fn commandErrorStatus(err: anyerror) u16 {
         error.FenceReceiptMissing,
         error.FencingRequired,
         error.PromotionRequiresForce,
+        error.PendingArtifactJournal,
         error.PromotionNotAllowed,
         error.BaseBackupSlotInUse,
         error.BackupSlotNotRetained,

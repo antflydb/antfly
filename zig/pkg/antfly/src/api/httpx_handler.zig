@@ -2485,6 +2485,7 @@ pub const AntflyApiHandler = struct {
             .method = method,
             .target = ctx.request.uri.raw,
             .authorization = ctx.header("authorization"),
+            .artifact_journal_format = ctx.header(@import("../storage/hot_standby/replication_api.zig").artifact_journal_header),
             .content_type = ctx.header("content-type"),
             .body = body,
         })) orelse return textResponse(ctx, 404, "not found");

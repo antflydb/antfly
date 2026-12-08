@@ -106,6 +106,16 @@ const accepted_inherited_publication_version = 38;
 const accepted_inherited_finalize_version = 39;
 pub const artifact_upload_journal_version = 40;
 pub const artifact_upload_finalize_outcome_version = 41;
+pub const first_artifact_journal_format = committed_context_dependency_version;
+pub const artifact_journal_format = artifact_upload_finalize_outcome_version;
+
+/// Inspect the outer batch version without allocating row or artifact data.
+pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
+    const Header = struct { schema_version: u32 = 1 };
+    var parsed = try std.json.parseFromSlice(Header, alloc, payload, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return parsed.value.schema_version;
+}
 
 const ContextDependencyEnvelope = struct {
     schema_version: u32,
