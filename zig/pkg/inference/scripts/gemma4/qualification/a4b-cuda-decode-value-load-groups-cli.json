@@ -1,0 +1,491 @@
+{
+  "host": "Glowworm",
+  "native_package_sha256": "0d53beae9ff3652f23883deae1a256740c91048f3467a4d27d790ced55550353",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "cache_dtype": "f16",
+  "diagnostic_sha256": "31eed69785cd06e475bc9705f0522122aa61327ee75c70c9e17dc66abf22352b",
+  "protocol": "Native CUDA CLI with the same GGUF, default memory limits and warm file. Driver substitution uses two adjacent value columns per lane and a 32-key load group. Graph replay is tested independently and in combination. An exact candidate must cut decode by 5 percent to advance.",
+  "runs": [
+    {
+      "case": 29,
+      "input_tokens": 29,
+      "output_cap": 65,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.5330820130184293,
+      "prefill_ms": 116,
+      "decode_ms": 930,
+      "load_ms": 2091,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "e06faa3454d24aea172f9ab356e5d12a0d693170540a326088336450954196ef",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 29,
+      "input_tokens": 29,
+      "output_cap": 65,
+      "arm": "values",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 3.586903430055827,
+      "prefill_ms": 116,
+      "decode_ms": 928,
+      "load_ms": 2118,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "e06faa3454d24aea172f9ab356e5d12a0d693170540a326088336450954196ef",
+      "output_tokens": 65,
+      "history_prefix": 65,
+      "replacements": {
+        "calls256": 1600,
+        "calls512": 320
+      }
+    },
+    {
+      "case": 29,
+      "input_tokens": 29,
+      "output_cap": 65,
+      "arm": "combined",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 2.5294821518473327,
+      "diagnostics": [
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=162 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=116 decode_ms=45 text_decode_ms=0 decoded_tokens=3",
+        "+2026-12-08T16:01:45Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 29,
+      "input_tokens": 29,
+      "output_cap": 65,
+      "arm": "graph",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 2.68337128078565,
+      "diagnostics": [
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=160 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=116 decode_ms=43 text_decode_ms=0 decoded_tokens=3",
+        "+2026-12-08T16:01:48Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 65,
+      "arm": "values",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 4.1920599970035255,
+      "prefill_ms": 663,
+      "decode_ms": 1114,
+      "load_ms": 1991,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "acffc42f710d644b2cd047054c0111268f1bda15b7dcba223e43f48499575266",
+      "output_tokens": 65,
+      "history_prefix": 65,
+      "replacements": {
+        "calls256": 1600,
+        "calls512": 320
+      }
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 65,
+      "arm": "graph",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 3.386261614970863,
+      "diagnostics": [
+        "+2026-12-08T16:01:56Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=881 capacity=880",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=837 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=663 decode_ms=174 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:01:57Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 65,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 4.247190044727176,
+      "prefill_ms": 662,
+      "decode_ms": 1176,
+      "load_ms": 1981,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "acffc42f710d644b2cd047054c0111268f1bda15b7dcba223e43f48499575266",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 65,
+      "arm": "combined",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 3.384164152201265,
+      "diagnostics": [
+        "+2026-12-08T16:02:06Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=881 capacity=880",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=826 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=663 decode_ms=163 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:02:06Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "values",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 12.026183114852756,
+      "prefill_ms": 664,
+      "decode_ms": 8938,
+      "load_ms": 2005,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512,
+      "replacements": {
+        "calls256": 12775,
+        "calls512": 2555
+      }
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "native",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 12.632497954182327,
+      "prefill_ms": 667,
+      "decode_ms": 9519,
+      "load_ms": 1981,
+      "prefill_calls": 30,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 870,
+      "input_tokens": 870,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 10.137007751967758,
+      "placement": "31/31",
+      "prefill_ms": 434.06,
+      "decode_ms": 6853.88,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "d7a355ec76e6de9b9bb197b30e55ca043503b9446460d1e5b88bbd93eaab5fb5",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "combined",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 5.753045758232474,
+      "diagnostics": [
+        "+2026-12-08T16:02:49Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=3761 capacity=3760",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=3171 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=2986 decode_ms=185 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:02:49Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "graph",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 5.649262968916446,
+      "diagnostics": [
+        "+2026-12-08T16:02:55Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=3761 capacity=3760",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=3194 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=2990 decode_ms=203 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:02:56Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "values",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.66448981128633,
+      "prefill_ms": 2997,
+      "decode_ms": 1225,
+      "load_ms": 1996,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f7c822fc374d179c6108568ae987d89d3b42c1e6b366b8502679595919bdabb7",
+      "output_tokens": 65,
+      "history_prefix": 65,
+      "replacements": {
+        "calls256": 1600,
+        "calls512": 320
+      }
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.749281876720488,
+      "prefill_ms": 2990,
+      "decode_ms": 1336,
+      "load_ms": 2000,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "f7c822fc374d179c6108568ae987d89d3b42c1e6b366b8502679595919bdabb7",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "values",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 15.393317451234907,
+      "prefill_ms": 2971,
+      "decode_ms": 9918,
+      "load_ms": 2018,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512,
+      "replacements": {
+        "calls256": 12775,
+        "calls512": 2555
+      }
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "native",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 16.269919008016586,
+      "prefill_ms": 2977,
+      "decode_ms": 10799,
+      "load_ms": 2009,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": 3750,
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.523714403156191,
+      "placement": "31/31",
+      "prefill_ms": 1240.38,
+      "decode_ms": 7152.04,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "graph",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 5.709848077967763,
+      "diagnostics": [
+        "+2026-12-08T16:04:02Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=3761 capacity=3760",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=3204 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=2989 decode_ms=214 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:04:02Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "native",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.925428770948201,
+      "prefill_ms": 2976,
+      "decode_ms": 1347,
+      "load_ms": 2179,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "dba2d99893e4355d0196b1427d33fa8caf13b9a7c586e047b9e03cf082268cad",
+      "output_tokens": 65,
+      "history_prefix": 65
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "combined",
+      "run": 0,
+      "code": 1,
+      "fresh_s": 5.760157321114093,
+      "diagnostics": [
+        "+2026-12-08T16:04:16Z warn  [default] cuda_graph_capture_probe: persistent_replay_kv_capacity_exceeded slot=0 kv_seq_len=3761 capacity=3760",
+        "generate_failure error=CudaGraphCaptureUnsafeTempAlloc phase=decode total_ms=3158 prompt_format_ms=0 tokenize_ms=0 multimodal_prepare_ms=0 runtime_prepare_ms=0 prefill_ms=2972 decode_ms=186 text_decode_ms=0 decoded_tokens=10",
+        "+2026-12-08T16:04:16Z err   [default] CudaGraphCaptureUnsafeTempAlloc"
+      ]
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 65,
+      "arm": "values",
+      "run": 0,
+      "code": 0,
+      "fresh_s": 6.6544376141391695,
+      "prefill_ms": 2962,
+      "decode_ms": 1228,
+      "load_ms": 1994,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 65,
+        "lm_head_argmax_fused_q6": 65
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "dba2d99893e4355d0196b1427d33fa8caf13b9a7c586e047b9e03cf082268cad",
+      "output_tokens": 65,
+      "history_prefix": 65,
+      "replacements": {
+        "calls256": 1600,
+        "calls512": 320
+      }
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "values",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 15.345736211165786,
+      "prefill_ms": 2973,
+      "decode_ms": 9887,
+      "load_ms": 1999,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512,
+      "replacements": {
+        "calls256": 12775,
+        "calls512": 2555
+      }
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "native",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 16.276751824188977,
+      "prefill_ms": 2971,
+      "decode_ms": 10810,
+      "load_ms": 2035,
+      "prefill_calls": 120,
+      "dispatches": {
+        "launch_argmax": 512,
+        "lm_head_argmax_fused_q6": 512
+      },
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    },
+    {
+      "case": "alternate",
+      "input_tokens": 3750,
+      "output_cap": 512,
+      "arm": "pinned-fixed",
+      "run": 1,
+      "code": 0,
+      "fresh_s": 11.248864223249257,
+      "placement": "31/31",
+      "prefill_ms": 1219.26,
+      "decode_ms": 7151.26,
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+      "output_tokens": 512,
+      "history_prefix": 512
+    }
+  ],
+  "run_scope": "CUDA driver substitution in the already verified package. Eager and graphed launches use independent switches. Graph capture errors also occur with the original value kernel. Runs repeated at 512 only after the 5% eager gate."
+}
