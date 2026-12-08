@@ -260,7 +260,10 @@ exports each with `vopr tla --domain transaction`, and runs TLC on the
 `witness` section of the scenario's Trace module, once per distinct export.
 Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
 checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
-today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+today. `SCENARIO=standby-scaling DOMAIN=split|merge` with
+`TRACE_MODEL_CONFORMANCE=TraceAntflyShardSplit|TraceAntflyShardMerge` is wired
+(events from `pkg/antfly/src/topology_trace.zig`), but that scenario currently
+stalls in metadata elections before its split, so it yields no events. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
 <file.ndjson>...` checks existing exports without the simulator.
