@@ -381,6 +381,7 @@ pub const BatchRequest = struct {
     artifact_publication_transport: ?@import("artifact_publication_transport.zig").Request = null,
     /// Ordered publication semantics selected after data-Raft activation.
     bind_context_artifact_output: bool = false,
+    record_context_artifact_audience: bool = false,
     /// Leader-planned LEANN graph record (see storage/leann_replica.zig).
     /// Only the owner leader proposes it; replicas persist the committed
     /// bytes and apply them verbatim in log order. Never public JSON.
@@ -574,8 +575,10 @@ pub const BatchRequest = struct {
             if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
             // Old typed readers expect this field to be absent from legacy
             // batches. The versioned envelopes carry it only when selected.
-            if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output")) {
-                if (self.bind_context_artifact_output) {
+            if (comptime std.mem.eql(u8, reflected_name, "bind_context_artifact_output") or
+                std.mem.eql(u8, reflected_name, "record_context_artifact_audience"))
+            {
+                if (@field(self, reflected_name)) {
                     try jw.objectField(reflected_name);
                     try jw.write(true);
                 }
@@ -5085,6 +5088,7 @@ pub fn canBindContextArtifactOutput(req: BatchRequest) bool {
 }
 
 pub fn validateContextArtifactOutputBinding(req: BatchRequest) !void {
+    if (req.record_context_artifact_audience and !req.bind_context_artifact_output) return error.InvalidBatchRequest;
     if (req.bind_context_artifact_output and !canBindContextArtifactOutput(req)) return error.InvalidBatchRequest;
 }
 

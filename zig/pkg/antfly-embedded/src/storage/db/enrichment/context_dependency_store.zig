@@ -79,6 +79,8 @@ pub const impact_family: u8 = 0x02;
 pub const debounce_family: u8 = 0x03;
 /// Per-spec pivot vectors for cosine `similar` subscriptions (append-only).
 pub const pivot_family: u8 = 0x06;
+/// Cumulative source identities of successfully published context assets.
+pub const publication_audience_family: u8 = 0x0b;
 
 pub const max_reasons: usize = 8;
 pub const default_retain_versions: u32 = 16;
@@ -1066,6 +1068,7 @@ pub const PublishInput = struct {
     frontier: []const u8 = "",
     producer_recipe: []const u8 = "",
     output_digest: ?Digest = null,
+    record_publication_audience: bool = false,
     published_at_ms: i64 = 0,
     inputs: []const ManifestInput = &.{},
     queries: []const ManifestQuery = &.{},
@@ -1211,7 +1214,7 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
 /// exactly `output_digest` (inside the publication's apply). A superseded
 /// generation drops the intent without publishing: the invalidation that
 /// superseded it already re-queued the document. Returns whether published.
-pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, bind_output: bool) !bool {
+pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, bind_output: bool, record_audience: bool) !bool {
     const key = try intentKeyAlloc(alloc, doc_key, artifact);
     defer alloc.free(key);
     const raw = (try reader.get(alloc, key)) orelse return false;
@@ -1248,6 +1251,7 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         .absent = try Conv.inputs(a, intent.absent),
         .retain_versions = intent.retain_versions,
         .output_digest = if (bind_output) output_digest else null,
+        .record_publication_audience = record_audience,
         .snapshot = intent.snapshot,
         .refresh_due_ms = intent.refresh_due_ms,
     }) catch |err| switch (err) {
@@ -1294,6 +1298,10 @@ pub fn planPublish(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []con
 
     var version = state.published_version;
     if (input.new_version or version == 0) {
+        if (input.record_publication_audience) {
+            if (input.output_digest == null) return error.InvalidDependencyState;
+            try planPublicationAudience(alloc, reader, plan, artifact, input.frontier);
+        }
         version += 1;
         const manifest = try encodeManifestAlloc(alloc, .{
             .version = version,
@@ -1786,6 +1794,63 @@ test "document-scoped kinds follow the escaped document key" {
     try testing.expectEqual(@as(?u8, null), docScopedKind(&familyPrefix(subscription_family)));
 }
 
+fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 {
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer key.deinit(alloc);
+    try key.appendSlice(alloc, &familyPrefix(publication_audience_family));
+    try appendComponent(&key, alloc, artifact);
+    return key.toOwnedSlice(alloc);
+}
+
+/// The frontier includes every declared source, even an empty result.
+/// Keep one row per source table and artifact across replacements. Old
+/// index entries can still contain effects of earlier publications.
+fn planPublicationAudience(alloc: Allocator, reader: Reader, plan: *Plan, artifact: []const u8, frontier: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frontier, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidDependencyState;
+    const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
+    defer alloc.free(prefix);
+    for (parsed.value.object.keys(), parsed.value.object.values()) |table_id, position| {
+        if (position != .string) return error.InvalidDependencyState;
+        const key = try std.mem.concat(alloc, u8, &.{ prefix, table_id });
+        defer alloc.free(key);
+        if (try reader.get(alloc, key)) |existing| {
+            alloc.free(existing);
+            continue;
+        }
+        try plan.put(key, "");
+    }
+}
+
+/// Read the historical source identities known to this owner. The result
+/// covers publications that recorded their audience in this storage image.
+pub fn publicationAudienceAlloc(alloc: Allocator, reader: Reader, artifact: []const u8) ![][]u8 {
+    const prefix = try publicationAudiencePrefixAlloc(alloc, artifact);
+    defer alloc.free(prefix);
+    const Collect = struct {
+        alloc: Allocator,
+        prefix_len: usize,
+        tables: std.ArrayListUnmanaged([]u8) = .empty,
+
+        fn visit(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (key.len < self.prefix_len or value.len != 0) return error.InvalidDependencyState;
+            const table = try self.alloc.dupe(u8, key[self.prefix_len..]);
+            errdefer self.alloc.free(table);
+            try self.tables.append(self.alloc, table);
+            return true;
+        }
+    };
+    var collect: Collect = .{ .alloc = alloc, .prefix_len = prefix.len };
+    errdefer {
+        for (collect.tables.items) |table| alloc.free(table);
+        collect.tables.deinit(alloc);
+    }
+    try reader.scanPrefix(alloc, prefix, .{ .ptr = &collect, .visit_fn = Collect.visit });
+    return collect.tables.toOwnedSlice(alloc);
+}
+
 /// Copy subscription and impact hints for documents in `[lower, upper)` from
 /// `source` into `plan` (for a split destination or restore target). Hints
 /// are a pure function of document-scoped state, so copying the subset of
@@ -1814,10 +1879,12 @@ pub fn copyHintsForRange(alloc: Allocator, source: Reader, plan: *Plan, lower: [
                     const entry = (try parseDebounceKeyAlloc(self.alloc, key)) orelse return true;
                     self.alloc.free(entry.artifact);
                     break :blk entry.doc_key;
-                } else if (key.len >= 4 and (key[3] == pivot_family or key[3] == 0x07)) {
+                } else if (key.len >= 4 and (key[3] == pivot_family or key[3] == 0x07 or key[3] == publication_audience_family)) {
                     // Spec-wide pivots, and delivered notices not yet applied
                     // (inbox): every group applies a notice to the dependents
                     // in its own range, so each destination needs them all.
+                    // Historical audiences also follow every child because
+                    // index effects may outlive the original document.
                     try self.plan.put(key, value);
                     self.copied += 1;
                     return true;
@@ -2418,9 +2485,9 @@ test "publish intents promote only for the recorded output and generation" {
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 5 });
     try commit(&s, &plan);
     // Another output (or none) leaves the intent pending.
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), false, false));
     try testing.expectEqual(@as(usize, 1), s.countPrefix(&familyPrefix(intent_family)));
-    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), false));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xaa), false, false));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
     var state = (try loadState(alloc, s.reader(), null, "doc", "summary")).?;
@@ -2435,8 +2502,8 @@ test "publish intents promote only for the recorded output and generation" {
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", digest, .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .inputs = &inputs, .published_at_ms = 6 });
     try commit(&s, &plan);
     try testing.expect((try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)) == null);
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), true));
-    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", digest, true));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xbb), true, false));
+    try testing.expect(try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", digest, true, false));
     try commit(&s, &plan);
     const bound = (try loadBoundManifest(alloc, s.reader(), "doc", "summary", output)).?;
     defer alloc.free(bound);
@@ -2447,9 +2514,56 @@ test "publish intents promote only for the recorded output and generation" {
     try commit(&s, &plan);
     try planPublishIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), .{ .capture = capture, .tuples = &.{t1}, .input_fingerprint = @splat(9), .published_at_ms = 6 });
     try commit(&s, &plan);
-    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), true));
+    try testing.expect(!try planPromoteIntent(alloc, s.reader(), &plan, "doc", "summary", @splat(0xcc), true, false));
     try commit(&s, &plan);
     try testing.expectEqual(@as(usize, 0), s.countPrefix(&familyPrefix(intent_family)));
+}
+
+test "publication audience survives replacement and split without recording rejected intents" {
+    const alloc = testing.allocator;
+    var source = MemoryStore{ .alloc = alloc };
+    defer source.deinit();
+    var plan = Plan.init(alloc);
+    defer plan.deinit();
+    const capture = try planRegister(alloc, source.reader(), &plan, "a", "summary", &.{}, @splat(3));
+    try commit(&source, &plan);
+
+    const first: Digest = @splat(9);
+    const second: Digest = @splat(10);
+    var input: PublishInput = .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = @splat(11),
+        .frontier = "{\"t:1\":\"\",\"t:2\":\"42\"}",
+    };
+    try planPublishIntent(alloc, source.reader(), &plan, "a", "summary", first, input);
+    try commit(&source, &plan);
+    try testing.expect(!try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true));
+    try testing.expectEqual(@as(usize, 0), source.countPrefix(&familyPrefix(publication_audience_family)));
+    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", first, true, true));
+    try commit(&source, &plan);
+
+    input.frontier = "{\"t:3\":\"43\"}";
+    input.retain_versions = 1;
+    try planPublishIntent(alloc, source.reader(), &plan, "a", "summary", second, input);
+    try commit(&source, &plan);
+    try testing.expect(try planPromoteIntent(alloc, source.reader(), &plan, "a", "summary", second, true, true));
+    try commit(&source, &plan);
+    const pruned = try historyKeyAlloc(alloc, "a", "summary", 1);
+    defer alloc.free(pruned);
+    try testing.expect((try source.reader().get(alloc, pruned)) == null);
+
+    var child = MemoryStore{ .alloc = alloc };
+    defer child.deinit();
+    _ = try copyHintsForRange(alloc, source.reader(), &plan, "m", "z");
+    try commit(&child, &plan);
+    const audience = try publicationAudienceAlloc(alloc, child.reader(), "summary");
+    defer {
+        for (audience) |table| alloc.free(table);
+        alloc.free(audience);
+    }
+    try testing.expectEqual(@as(usize, 3), audience.len);
+    for (audience, &[_][]const u8{ "t:1", "t:2", "t:3" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

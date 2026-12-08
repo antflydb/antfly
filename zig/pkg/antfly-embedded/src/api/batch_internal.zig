@@ -236,6 +236,21 @@ test "artifact publication upload control is private, bounded, and single purpos
     defer recovered.deinit(alloc);
     try std.testing.expectEqualDeep(recovery.request(), recovered.req.artifact_publication_transport.?);
     try std.testing.expect(!recovered.req.bind_context_artifact_output);
+    try std.testing.expect(!recovered.req.record_context_artifact_audience);
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(alloc, .{
+        .artifact_publication_transport = recovery.request(),
+        .record_context_artifact_audience = true,
+    }));
+    const recorded_finalize = try encodeBatchRequest(alloc, .{
+        .artifact_publication_transport = recovery.request(),
+        .bind_context_artifact_output = true,
+        .record_context_artifact_audience = true,
+    });
+    defer alloc.free(recorded_finalize);
+    var recorded = try parseInternalBatchRequest(alloc, recorded_finalize);
+    defer recorded.deinit(alloc);
+    try std.testing.expect(recorded.req.bind_context_artifact_output and recorded.req.record_context_artifact_audience);
+
     const bound_finalize = try encodeBatchRequest(alloc, .{
         .artifact_publication_transport = recovery.request(),
         .bind_context_artifact_output = true,
@@ -2410,8 +2425,12 @@ noinline fn finishBatchRequest(root: std.json.ObjectMap, allow_internal: bool, l
     if (root.get("_bind_context_artifact_output")) |binding| {
         if (!allow_internal or binding != .bool or !binding.bool) return error.InvalidBatchRequest;
         out.req.bind_context_artifact_output = true;
-        try db_types.validateContextArtifactOutputBinding(out.req);
     }
+    if (root.get("_record_context_artifact_audience")) |audience| {
+        if (!allow_internal or audience != .bool or !audience.bool) return error.InvalidBatchRequest;
+        out.req.record_context_artifact_audience = true;
+    }
+    try db_types.validateContextArtifactOutputBinding(out.req);
     out.req.leann_record = if (out.leann_record_index) |name| .{ .index_name = name, .record = out.leann_record_bytes.? } else null;
     out.req.merge_proof_adoption = if (out.merge_proof_adoption) |control| control.value else null;
     out.req.writes = out.writes;
@@ -3055,6 +3074,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
         try writer.writeAll(encoded);
     }
     if (req.bind_context_artifact_output) try writer.writeAll(",\"_bind_context_artifact_output\":true");
+    if (req.record_context_artifact_audience) try writer.writeAll(",\"_record_context_artifact_audience\":true");
     if (req.leann_record) |command| {
         try writer.writeAll(",\"_merge_checkpoint\":{\"kind\":\"leann_record_v1\"},\"_leann_record\":{\"index_name\":");
         try std.json.Stringify.value(command.index_name, .{}, writer);

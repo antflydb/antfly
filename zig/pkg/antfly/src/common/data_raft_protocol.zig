@@ -79,7 +79,15 @@ pub const batch_document_reader_provenance_protocol_version: u16 = 79;
 /// Version 80 binds an ordered context artifact's exact bytes to its
 /// lineage in the same write transaction.
 pub const batch_context_artifact_output_binding_protocol_version: u16 = 80;
-pub const batch_protocol_version: u16 = batch_context_artifact_output_binding_protocol_version;
+/// Version 81 retains the historical source audience alongside the output.
+pub const batch_context_artifact_audience_protocol_version: u16 = 81;
+pub const batch_protocol_version: u16 = batch_context_artifact_audience_protocol_version;
+
+pub fn contextArtifactPublicationProtocol(req: anytype) ?u16 {
+    if (req.record_context_artifact_audience) return batch_context_artifact_audience_protocol_version;
+    if (req.bind_context_artifact_output) return batch_context_artifact_output_binding_protocol_version;
+    return null;
+}
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

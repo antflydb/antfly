@@ -36289,6 +36289,18 @@ pub const DB = struct {
                         stream.endWriteRaw();
                     },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
+                    .artifact_publication_audience => {
+                        if (read.key.len != 0 or read.names.len != 1 or read.names[0].len == 0) return error.InvalidArgument;
+                        var read_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+                        defer read_txn.abort();
+                        var txn_reader: context_dependency_store.TxnReader(@TypeOf(read_txn)) = .{ .txn = &read_txn };
+                        const audience = try context_dependency_store.publicationAudienceAlloc(alloc, txn_reader.reader(), read.names[0]);
+                        defer {
+                            for (audience) |identity| alloc.free(identity);
+                            alloc.free(audience);
+                        }
+                        try stream.write(audience);
+                    },
                     .dependencies => {
                         if (read.names.len != 1) return error.InvalidArgument;
                         const report = try @import("context_api.zig").dependenciesJsonAlloc(alloc, self, read.key, read.names[0], context_dependency_store.default_retain_versions);
@@ -37521,6 +37533,7 @@ pub const DB = struct {
                 publication_opts.artifact_upload_finalize = .{ .control = control, .created_index = manifest.created_index };
                 var publication_request: types.BatchRequest = .{ .artifact_publication = decoded.command, .sync_level = req.sync_level };
                 publication_request.bind_context_artifact_output = req.bind_context_artifact_output and types.canBindContextArtifactOutput(publication_request);
+                publication_request.record_context_artifact_audience = publication_request.bind_context_artifact_output and req.record_context_artifact_audience;
                 return self.applyArtifactPublicationBatch(publication_request, publication_opts);
             }
         }
@@ -37662,6 +37675,7 @@ pub const DB = struct {
                 try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, .{
                     .artifact_publication_transport = upload.control,
                     .bind_context_artifact_output = req.bind_context_artifact_output,
+                    .record_context_artifact_audience = req.record_context_artifact_audience,
                     .sync_level = req.sync_level,
                 }, entry)
             else
@@ -38117,6 +38131,7 @@ pub const DB = struct {
             replication_payload: ?[]const u8,
             command: publication.Command,
             bind_context_artifact_output: bool,
+            record_context_artifact_audience: bool,
             sequence: u64,
             prepared: *publication.PreparedEffects,
             coverage: []const publication.Coverage,
@@ -38146,7 +38161,7 @@ pub const DB = struct {
                 try guard.prepared.bindDagPublication(txn, guard.command);
                 try guard.stageMetadata(alloc, txn);
                 if (guard.command.producer_kind == .resolver) try @import("artifact_publication_resolution.zig").stageHandoff(alloc, txn, guard.command);
-                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output);
+                try guard.db.promoteContextIntentsTxn(alloc, txn, guard.command, guard.bind_context_artifact_output, guard.record_context_artifact_audience);
                 try DB.completeArtifactUpload(txn, guard.upload, .{ .term = guard.position.raft.term, .index = guard.position.raft.index });
                 try guard.db.stageRestoreStagingReplicationOutbox(txn, guard.replication_payload);
             }
@@ -38166,7 +38181,7 @@ pub const DB = struct {
                 try publication.stageArtifactRevisions(alloc, txn, guard.command, guard.position);
             }
         };
-        var guard: Guard = .{ .db = self, .replication_payload = replication_payload, .command = command, .bind_context_artifact_output = req.bind_context_artifact_output, .sequence = sequence, .prepared = prepared_value, .coverage = prepared_value.coverage, .chunk_fence = prepared_value.chunk_fence, .chunk_vector_fence = prepared_value.chunk_vector_fence, .asset_upstream_fences = prepared_value.asset_upstream_fences, .position = .{ .raft = .{ .term = entry.term, .index = entry.index } }, .proof = prepared_proof orelse return error.ArtifactCatalogCorrupt, .document_references = if (prepared_document_refs) |*value| value else return error.ArtifactCatalogCorrupt, .upload = opts.artifact_upload_finalize };
+        var guard: Guard = .{ .db = self, .replication_payload = replication_payload, .command = command, .bind_context_artifact_output = req.bind_context_artifact_output, .record_context_artifact_audience = req.record_context_artifact_audience, .sequence = sequence, .prepared = prepared_value, .coverage = prepared_value.coverage, .chunk_fence = prepared_value.chunk_fence, .chunk_vector_fence = prepared_value.chunk_vector_fence, .asset_upstream_fences = prepared_value.asset_upstream_fences, .position = .{ .raft = .{ .term = entry.term, .index = entry.index } }, .proof = prepared_proof orelse return error.ArtifactCatalogCorrupt, .document_references = if (prepared_document_refs) |*value| value else return error.ArtifactCatalogCorrupt, .upload = opts.artifact_upload_finalize };
         if (opts.dag_publication_resolution) |generated| {
             var manager = try transactions_mod.TxnManager.init(self.alloc, self.core.store);
             defer manager.deinit();
@@ -38317,7 +38332,7 @@ pub const DB = struct {
     /// Inside an ordered publication's commit, on every replica: promote the
     /// context publish intent recorded for each published asset output (by
     /// exact output digest), so dependency state lands with the artifact.
-    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype, bind_output: bool) !void {
+    fn promoteContextIntentsTxn(self: *DB, alloc: Allocator, txn: anytype, command: anytype, bind_output: bool, record_audience: bool) !void {
         if (!self.core.index_manager.hasAssetContextSources()) return;
         // Only context-bound enrichment outputs carry an execution identity
         // (their rendered context). Their dependency state must land with
@@ -38334,7 +38349,7 @@ pub const DB = struct {
             var reader = context_dependency_store.TxnReader(@TypeOf(txn.*)){ .txn = txn };
             var plan = context_dependency_store.Plan.init(alloc);
             defer plan.deinit();
-            const promoted = try context_dependency_store.planPromoteIntent(alloc, reader.reader(), &plan, ref.document_id, ref.name, output_digest, bind_output and context_bound);
+            const promoted = try context_dependency_store.planPromoteIntent(alloc, reader.reader(), &plan, ref.document_id, ref.name, output_digest, bind_output and context_bound, record_audience and context_bound);
             if (context_bound and !promoted) return error.EnrichmentSourceChanged;
             try context_dependency_store.applyPlanToTxn(txn, &plan);
         }
@@ -174857,9 +174872,17 @@ test "db context sources evaluate antfly filter trees with storage row filters" 
     try std.testing.expect(publication.payload.len != 0);
     try std.testing.expectEqualStrings(manifest, publication.manifest);
     const wire = @import("context_host_wire.zig");
+    const audience_control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_publication_audience\",\"key\":\"\",\"names\":[\"summary\"]}}";
+    try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, audience_control));
+    var recorded = (try db.lookupRelationalTopology(alloc, audience_control, .{})).?;
+    defer recorded.deinit(alloc);
+    var recorded_tables = try std.json.parseFromSlice([]const []const u8, alloc, recorded.json, .{});
+    defer recorded_tables.deinit();
+    try std.testing.expectEqual(@as(usize, 1), recorded_tables.value.len);
+
     const control = "{\"mode\":\"context_read\",\"context\":{\"op\":\"artifact_projection_evidence\",\"key\":\"doc:a\",\"names\":[\"summary\",\"missing\"],\"fields\":[\"_artifacts\"],\"include_all_fields\":false}}";
-    try std.testing.expect(try wire.isPrivateArtifactProjectionRead(alloc, control));
-    try std.testing.expect(!try wire.isPrivateArtifactProjectionRead(alloc, "{\"mode\":\"context_read\",\"context\":{\"op\":\"dependencies\"}}"));
+    try std.testing.expect(try wire.isPrivateArtifactEvidenceRead(alloc, control));
+    try std.testing.expect(!try wire.isPrivateArtifactEvidenceRead(alloc, "{\"mode\":\"context_read\",\"context\":{\"op\":\"dependencies\"}}"));
     const attested = (try db.lookupRelationalTopology(alloc, control, .{})).?;
     defer alloc.free(attested.json);
     var evidence = try std.json.parseFromSlice([]const wire.ArtifactProjectionEvidence, alloc, attested.json, .{});
@@ -177139,10 +177162,10 @@ test "db ordered context-bound publication requires its promoted dependency inte
     // Context-bound output with no intent for these bytes (superseded or
     // never recorded): the publication must not commit.
     command.execution_identity = @splat(3);
-    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false));
+    try std.testing.expectError(error.EnrichmentSourceChanged, db.promoteContextIntentsTxn(alloc, &txn, command, false, false));
     // Outputs that are not context-bound keep the old, optional promotion.
     command.execution_identity = null;
-    try db.promoteContextIntentsTxn(alloc, &txn, command, false);
+    try db.promoteContextIntentsTxn(alloc, &txn, command, false, false);
 }
 
 test "db replicated inbox apply splits high fan-out notices across bounded commands" {

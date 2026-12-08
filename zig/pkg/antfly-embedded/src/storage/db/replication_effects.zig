@@ -117,16 +117,22 @@ fn hasSqlLocks(request: db_types.BatchRequest) bool {
 // the additional publication semantics.
 const bound_artifact_publication_version = 26;
 const bound_artifact_finalize_version = 27;
+const audience_artifact_publication_version = 28;
+const audience_artifact_finalize_version = 29;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (hasSqlLocks(request)) return 24;
     if (request.resolver_review != null) return 22;
     if (request.graph_endpoint_cleanup) return 18;
     if (request.merge_proof_adoption != null) return 17;
-    if (request.artifact_publication_transport != null)
+    if (request.artifact_publication_transport != null) {
+        if (request.record_context_artifact_audience) return audience_artifact_finalize_version;
         return if (request.bind_context_artifact_output) bound_artifact_finalize_version else 16;
-    if (request.artifact_publication != null)
+    }
+    if (request.artifact_publication != null) {
+        if (request.record_context_artifact_audience) return audience_artifact_publication_version;
         return if (request.bind_context_artifact_output) bound_artifact_publication_version else 14;
+    }
     if (request.artifact_catalog != null) return 12;
     if (request.restore_staging) |command| if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
     if (request.restore_staging) |command| if (command == .install_generation_admissions) return 10;
@@ -719,6 +725,21 @@ test "storage.hot_standby context artifact finalization preserves the binding ac
     defer alloc.free(downgraded);
     record.payload = downgraded;
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+
+    var recorded = request;
+    recorded.record_context_artifact_audience = true;
+    const audience = try encodeArtifactPublicationTransportMutationRequestAlloc(alloc, recorded, entry);
+    defer alloc.free(audience);
+    record.payload = audience;
+    var with_audience = try decodeBatchMutationRequest(alloc, record);
+    defer with_audience.deinit();
+    try std.testing.expectEqual(@as(u32, audience_artifact_finalize_version), with_audience.value.schema_version);
+    try std.testing.expectEqualDeep(recorded, with_audience.value.request);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+    const v80 = try encodeBatchPayloadAlloc(alloc, .{ .schema_version = bound_artifact_finalize_version, .request = recorded, .artifact_publication_transport_raft_entry = entry });
+    defer alloc.free(v80);
+    record.payload = v80;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
 }
 
 test "storage.hot_standby ordered artifact inventory standby baseline keeps discovery and apply cuts distinct" {
@@ -901,13 +922,13 @@ pub fn decodeBatchMutationRequest(
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("merge_proof_adoption.zig").validateRequest(parsed.value.request);
     }
-    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version;
+    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version;
     if (finalize_envelope != (parsed.value.artifact_publication_transport_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.artifact_publication_transport_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("artifact_publication_transport.zig").validateBatchRequest(parsed.value.request);
     }
-    const publication_envelope = parsed.value.schema_version == 14 or parsed.value.schema_version == bound_artifact_publication_version;
+    const publication_envelope = parsed.value.schema_version == 14 or parsed.value.schema_version == bound_artifact_publication_version or parsed.value.schema_version == audience_artifact_publication_version;
     if (publication_envelope != (parsed.value.artifact_publication_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.artifact_publication_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
@@ -1025,7 +1046,9 @@ pub fn decodeRestoreFinishForReplay(
         defer control.deinit();
         return null;
     }
-    if (parsed.value.schema_version == bound_artifact_publication_version or parsed.value.schema_version == bound_artifact_finalize_version) {
+    if (parsed.value.schema_version == bound_artifact_publication_version or parsed.value.schema_version == bound_artifact_finalize_version or
+        parsed.value.schema_version == audience_artifact_publication_version or parsed.value.schema_version == audience_artifact_finalize_version)
+    {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

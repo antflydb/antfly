@@ -3969,7 +3969,7 @@ pub const AntflyApiHandler = struct {
             lookup_options.opts.row_policy_principal_proof = token;
             lookup_options.opts.row_policy_database = decoded_policy_database.?;
         }
-        const private_artifact_evidence = try @import("antfly_local_sources").storage_db_context_host_wire.isPrivateArtifactProjectionRead(ctx.allocator, lookup_options.opts.relational_topology_json);
+        const private_artifact_evidence = try @import("antfly_local_sources").storage_db_context_host_wire.isPrivateArtifactEvidenceRead(ctx.allocator, lookup_options.opts.relational_topology_json);
         if (private_artifact_evidence or lookup_options.opts.include_json_null_fields or lookup_options.opts.privacy_original or lookup_options.opts.privacy_policy_version != null or @import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(lookup_options.opts.relational_topology_json) or std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_install\"}") or
             std.mem.eql(u8, lookup_options.opts.relational_topology_json, "{\"mode\":\"generation_handoff_identity\"}"))
         {

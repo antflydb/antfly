@@ -56,7 +56,7 @@ pub const Op = enum(u32) {
 /// `impact`: this group's reverse lineage rows for input `key` of
 /// `input_table_id`, reported under `own_table_id`.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence },
+    op: enum { edges, artifacts, dependencies, outbox_pending, impact, artifact_projection_evidence, artifact_publication_audience },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -96,7 +96,7 @@ pub fn artifactProjectionDigest(alloc: Allocator, value: std.json.Value) ![32]u8
 
 /// Unlike the older context controls, this read returns publication evidence
 /// for a projected payload and is available only to authenticated services.
-pub fn isPrivateArtifactProjectionRead(alloc: Allocator, raw: []const u8) !bool {
+pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     if (raw.len == 0) return false;
     const Header = struct {
         mode: ?[]const u8 = null,
@@ -110,7 +110,8 @@ pub fn isPrivateArtifactProjectionRead(alloc: Allocator, raw: []const u8) !bool 
     const mode = header.value.mode orelse return false;
     const context = header.value.context orelse return false;
     const op = context.op orelse return false;
-    return std.mem.eql(u8, mode, "context_read") and std.mem.eql(u8, op, "artifact_projection_evidence");
+    return std.mem.eql(u8, mode, "context_read") and
+        (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience"));
 }
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.
