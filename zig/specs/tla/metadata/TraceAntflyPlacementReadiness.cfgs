@@ -12,10 +12,26 @@
 \* See the License for the specific language governing permissions and
 \* limitations under the License.
 
-\* Trace validation config; awaiting simulator export (see the module header).
+\* TLC config for TraceAntflyPlacementReadiness.tla (JSON env var names the
+\* NDJSON export). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, group>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished, whose counterexample labels
+\*   each step. Used by scripts/tla-conformance.py.
 
 ==== positive
-SPECIFICATION Spec
+SPECIFICATION TraceSpec
 CHECK_DEADLOCK FALSE
-INVARIANT TypeOK
-PROPERTY TraceMatched
+INVARIANTS
+    MarkAccepted
+    TypeOK
+POSTCONDITION TraceAccepted
+
+==== witness
+SPECIFICATION TraceSpec
+CHECK_DEADLOCK FALSE
+INVARIANTS
+    MarkAccepted
+    TraceNotFinished
+    TypeOK
+POSTCONDITION TraceAccepted

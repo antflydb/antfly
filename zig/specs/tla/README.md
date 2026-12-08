@@ -152,16 +152,16 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator histories (three models so far).** `make tla-conformance` records
+4. **Simulator histories.** `make tla-conformance` records
    VOPR histories, exports each one, and replays it through a Trace module:
    `distributed-transaction-lifecycle` through
    `storage/db/TraceAntflyDistributedTransactionRecovery.tla`,
    `transaction-occ-recovery` through `storage/db/TraceAntflyTransaction.tla`,
    and the metadata scenario's Raft group through
    `TraceetcdraftConformance.tla`; see
-   [Trace conformance](#trace-conformance). Other `Trace*` modules (for
-   example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
-   vocabulary but have no producer yet. No hand-written fixtures are checked
+   [Trace conformance](#trace-conformance). The same runner checks
+   `metadata/TraceAntflyPlacementReadiness.tla` (domain `placement`) and
+   `metadata/TraceAntflyNodeDrainLifecycle.tla` (domain `drain`). No hand-written fixtures are checked
    in as implementation evidence.
 
 Model headers state their correspondence tier: trace-backed (layer 3),
@@ -268,6 +268,8 @@ Wired today:
 | `distributed-transaction-lifecycle` | (default) | `storage/db/TraceAntflyDistributedTransactionRecovery.tla` |
 | `transaction-occ-recovery` (production `TxnManager`: OCC predicates, intent conflicts, client crash, `recoverTransactions`) | `SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction` | `storage/db/TraceAntflyTransaction.tla` |
 | `metadata-vopr` Raft group (`vopr tla --domain raft`) | `SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance VOPR_RUN_ARGS="--transitions 64"` | `TraceetcdraftConformance.tla` (labels and network duplicates over `Traceetcdraft.tla`) |
+| `placement-evidence` (production `mergeHealthyGroupStatuses` over generated store reports), `metadata` | `SCENARIO=placement-evidence DOMAIN=placement TRACE_MODEL_CONFORMANCE=TraceAntflyPlacementReadiness` | `metadata/TraceAntflyPlacementReadiness.tla` |
+| `node-drain` (commands through the production `RaftApplyStore`) | `SCENARIO=node-drain DOMAIN=drain TRACE_MODEL_CONFORMANCE=TraceAntflyNodeDrainLifecycle` | `metadata/TraceAntflyNodeDrainLifecycle.tla` |
 
 Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
 The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`

@@ -18,6 +18,7 @@ const group_ids = @import("antfly_local_sources").common_group_ids;
 const placement_planner = @import("placement_planner.zig");
 const raft_reconciler = @import("../raft/reconciler.zig");
 const table_manager = @import("table_manager.zig");
+const placement_trace = @import("placement_trace.zig");
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 const reallocation_request = @import("reallocation_request.zig");
@@ -3191,6 +3192,7 @@ fn mergeHealthyGroupStatusFallback(
     var cutover_ready = false;
     var reads_ready_after_cutover = false;
     var joint_consensus = false;
+    placement_trace.beginAggregation(.reconciler);
 
     for (stores) |store| {
         if (!store.live) continue;
@@ -3218,6 +3220,7 @@ fn mergeHealthyGroupStatusFallback(
             }
             leader_evidence.observe(store.store_id, status);
             voter_set_evidence.observe(status);
+            placement_trace.observeReport(.reconciler, store.store_id, status);
             transition_pending = transition_pending or status.transition_pending;
             replay_required = replay_required or status.replay_required;
             replay_caught_up = replay_caught_up or status.replay_caught_up;
@@ -3268,6 +3271,18 @@ fn mergeHealthyGroupStatusFallback(
         merged.cutover_ready = leader.report.cutover_ready;
         merged.reads_ready_after_cutover = leader.report.reads_ready_after_cutover;
     }
+    placement_trace.resolveEvidence(.reconciler, .{
+        .group_id = merged.group_id,
+        .voter_count_known = merged.voter_count_known,
+        .voter_count = merged.voter_count,
+        .voter_set_known = merged.voter_set_known,
+        .voter_set_fingerprint = merged.voter_set_fingerprint,
+        .leader_known = merged.leader_known,
+        .leader_store_id = merged.leader_store_id,
+        .healthy_voter_reports = merged.healthy_voter_reports,
+        .joint_consensus = merged.joint_consensus,
+        .leader = if (authoritative_leader) |leader| leader.report else null,
+    });
     return merged;
 }
 

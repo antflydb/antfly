@@ -33,6 +33,7 @@ pub const store_observer = @import("store_observer.zig");
 pub const reconcile_lease = @import("reconcile_lease.zig");
 pub const reallocation_request = @import("reallocation_request.zig");
 pub const reconciler = @import("reconciler.zig");
+pub const placement_trace = @import("placement_trace.zig");
 pub const control_loop = @import("control_loop.zig");
 pub const transition_state = @import("transition_state.zig");
 pub const topology_protocol = @import("topology_protocol.zig");

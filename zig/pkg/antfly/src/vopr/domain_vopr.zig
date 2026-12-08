@@ -1048,6 +1048,10 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, @import("transaction_occ.zig").Scenario.name))
         return vopr.replay.exact(@import("transaction_occ.zig").Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("node_drain.zig").Scenario.name))
+        return vopr.replay.exact(@import("node_drain.zig").Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("placement_evidence.zig").Scenario.name))
+        return vopr.replay.exact(@import("placement_evidence.zig").Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1061,6 +1065,8 @@ pub const Kind = enum {
     backup_restore,
     clock_fault,
     transaction_occ,
+    node_drain,
+    placement_evidence,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1073,6 +1079,8 @@ pub const Kind = enum {
             .index_ownership => "index-ownership",
             .secrets => "secrets",
             .transaction_occ => "transaction-occ",
+            .node_drain => "node-drain",
+            .placement_evidence => "placement-evidence",
         };
     }
 
@@ -1087,6 +1095,8 @@ pub const Kind = enum {
             .index_ownership => @import("index_maintenance.zig").OwnerScenario,
             .secrets => @import("secrets.zig").Scenario,
             .transaction_occ => @import("transaction_occ.zig").Scenario,
+            .node_drain => @import("node_drain.zig").Scenario,
+            .placement_evidence => @import("placement_evidence.zig").Scenario,
         };
     }
 
@@ -1111,6 +1121,8 @@ pub const Kind = enum {
             .index_ownership => 8,
             .secrets => 32,
             .transaction_occ => @import("transaction_occ.zig").Scenario.transition_budget,
+            .node_drain => 24,
+            .placement_evidence => 20,
         };
     }
 };
@@ -1140,6 +1152,8 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
         .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
         .transaction_occ => record(@import("transaction_occ.zig").Scenario, allocator, seed, @import("transaction_occ.zig").Scenario.transition_budget),
+        .node_drain => record(@import("node_drain.zig").Scenario, allocator, seed, 24),
+        .placement_evidence => record(@import("placement_evidence.zig").Scenario, allocator, seed, 20),
     };
 }
 
@@ -1191,6 +1205,8 @@ pub fn runKnownWithChoicesAndRecorder(
         .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
         .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
         .transaction_occ => runWithChoices(@import("transaction_occ.zig").Scenario, allocator, artifact, source, recorder),
+        .node_drain => runWithChoices(@import("node_drain.zig").Scenario, allocator, artifact, source, recorder),
+        .placement_evidence => runWithChoices(@import("placement_evidence.zig").Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1205,6 +1221,8 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
         .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
         .transaction_occ => vopr.reducer.reduce(@import("transaction_occ.zig").Scenario, allocator, artifact, target, config),
+        .node_drain => vopr.reducer.reduce(@import("node_drain.zig").Scenario, allocator, artifact, target, config),
+        .placement_evidence => vopr.reducer.reduce(@import("placement_evidence.zig").Scenario, allocator, artifact, target, config),
     };
 }
 
