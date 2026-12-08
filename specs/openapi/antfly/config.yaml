@@ -1403,8 +1403,10 @@ components:
           type: string
           minLength: 1
           description: >-
-            Absolute path to the separate managed row-grant verification
-            secret. Requires managed_field_keyring and managed_operator_secret_file.
+            Absolute path to the separate managed row-grant secret. Configure
+            the same secret on API servers that issue grants and data nodes that
+            verify them. Metadata-only API servers can load it independently
+            of the field keyring and enrollment operator secret.
 
     StorageEngine:
       type: string

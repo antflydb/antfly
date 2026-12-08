@@ -1979,7 +1979,7 @@ pub const LocalStorageConfig = struct {
     managed_field_keyring: ?[]const u8 = null,
     /// Absolute path to a local file containing the exact operator-secret bytes for managed range enrollment. Requires managed_field_keyring.
     managed_operator_secret_file: ?[]const u8 = null,
-    /// Absolute path to the separate managed row-grant verification secret. Requires managed_field_keyring and managed_operator_secret_file.
+    /// Absolute path to the separate managed row-grant secret. Configure the same secret on API servers that issue grants and data nodes that verify them. Metadata-only API servers can load it independently of the field keyring and enrollment operator secret.
     managed_grant_secret_file: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

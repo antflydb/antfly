@@ -857,8 +857,12 @@ values. If replicas still need to install files, pgwire returns SQLSTATE
 enrollment ID. The same SQL principal can repeat the exact statement,
 including the enrollment ID, to resume. For locally bootstrapped accounts,
 the durable principal includes the account instance, which can differ
-across nodes with the same login. A ready receipt includes
-`managed_installation_digest` for the published set of encrypted replicas.
+across nodes with the same login. Metadata-hosted pgwire needs local Raft
+leadership to register the durable SQL connection, including after a
+former leader rejoins as a follower. Operators can use the administrative
+status lookup to observe publication during that interval. A ready
+receipt includes `managed_installation_digest` for the published set of
+encrypted replicas.
 
 The metadata leader advances committed SQL enrollments after the
 client disconnects. It uses the local reservation index to find work
