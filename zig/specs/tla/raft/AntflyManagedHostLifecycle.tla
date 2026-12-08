@@ -95,7 +95,12 @@
   RestoreIgnoresTombstone, AcceptMismatchedArtifact, AbortKeepsPreparing,
   StaleQuarantineResume, EnsureResumesQuarantine, FinishSkipsLiveTeardown}.
 
-  Correspondence tier: hand-modeled from the anchors above.
+  Correspondence tier: trace-backed for the paths the metadata VOPR campaign
+  reaches (host start from the catalog, the phased reconcile admitting
+  groups); hand-modeled otherwise. TraceAntflyManagedHostLifecycle.tla checks
+  exported production events (vopr tla --domain host-lifecycle) against this
+  model; its header has the implemented event mapping. The vocabulary below
+  is the original proposal.
 
   Trace event vocabulary (simulator export; fields in parentheses):
     desired_update(group, identity, epoch)          -> SetDesired / AckFk
@@ -227,18 +232,17 @@ SetDesired(g, v) ==
 \* ---------------------------------------------------------------------------
 \* Phased reconciliation (Reconciler.prepare + PreparedReconcile stages)
 
-Plan ==
-    /\ pc = "idle"
-    /\ ~fkLock
+PlanWith(reEnsure, reUpsert) ==
     /\ pc' = "planned"
     /\ planEpoch' = epoch
     /\ planRec' = desired
-    /\ planEnsure' =
+    /\ planEnsure' = reEnsure \cup
         {g \in Groups:
             /\ desired[g] # None
             /\ \/ live[g] # desired[g]
                \/ BuggyEnsureResumesQuarantine /\ q[g] # 0}
-    /\ planUpsert' = {g \in Groups: desired[g] # None /\ cat[g] # desired[g]}
+    /\ planUpsert' = reUpsert \cup
+        {g \in Groups: desired[g] # None /\ cat[g] # desired[g]}
     /\ planRemove' = {g \in Groups: desired[g] = None /\
                                     (live[g] # None \/ cat[g] # None)}
     /\ prepErr' = {}
@@ -250,6 +254,17 @@ Plan ==
                     THEN "preparing" ELSE status[g]]
     /\ UNCHANGED <<desiredVars, durableVars, live, q, nextInc, opAck, qclear,
                    fkVars, envVars>>
+
+\* Reconciler.prepare also re-ensures a group that is already live with the
+\* desired identity (its intent hash changed, or its lifecycle is incomplete)
+\* and rewrites a catalog record whose identity is unchanged (other record
+\* fields differ): reEnsure and reUpsert. Neither changes identities.
+Plan ==
+    /\ pc = "idle"
+    /\ ~fkLock
+    /\ \E reEnsure \in SUBSET {g \in Groups: desired[g] # None /\ live[g] = desired[g]},
+          reUpsert \in SUBSET {g \in Groups: desired[g] # None /\ cat[g] = desired[g]}:
+         PlanWith(reEnsure, reUpsert)
 
 \* prepareDurable -> prepareReplicaUnpublished (unlocked): acceptsRecord
 \* (retirement tombstone), restore bootstrap with artifact verification,
