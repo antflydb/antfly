@@ -1,0 +1,75 @@
+{
+  "package_sha256": "10699719bf88e89548aca2e55f07ecc5c0fd4d1468a7a5571b54dc13bdabc1e3",
+  "backend": "metal",
+  "default_memory_limits": true,
+  "default_source_arithmetic": true,
+  "stream": {
+    "case": "stream",
+    "text": "Paris",
+    "usage": {
+      "prompt_tokens": 22,
+      "completion_tokens": 5,
+      "total_tokens": 27
+    },
+    "gpu_stream": true,
+    "sse_chunks": [
+      "Paris"
+    ],
+    "first_visible_s": 188.30065537500195,
+    "first_block_passes_before_first_content": 2,
+    "seconds": 188.30170070799068,
+    "max_worker_physical_bytes": 12349578872
+  },
+  "cancelled": {
+    "before": {
+      "antfly_admission_inference_in_flight_requests": 0,
+      "antfly_admission_inference_in_flight_units": 0,
+      "antfly_inference_generation_active_requests": 0
+    },
+    "active": {
+      "antfly_admission_inference_in_flight_requests": 1,
+      "antfly_admission_inference_in_flight_units": 4,
+      "antfly_inference_generation_active_requests": 1
+    },
+    "after": {
+      "antfly_admission_inference_in_flight_requests": 0,
+      "antfly_admission_inference_in_flight_units": 0,
+      "antfly_inference_generation_active_requests": 0
+    },
+    "drain_seconds": 0.6426307919900864,
+    "disconnect_before_visible_content": true
+  },
+  "limit": {
+    "case": "limited-retry",
+    "text": "",
+    "usage": {
+      "prompt_tokens": 22,
+      "completion_tokens": 1,
+      "total_tokens": 23
+    },
+    "gpu_stream": false,
+    "sse_chunks": [],
+    "first_visible_s": null,
+    "first_block_passes_before_first_content": null,
+    "seconds": 121.87282291590236,
+    "max_worker_physical_bytes": 10996735968
+  },
+  "retry": {
+    "case": "retry",
+    "text": "Paris",
+    "usage": {
+      "prompt_tokens": 22,
+      "completion_tokens": 5,
+      "total_tokens": 27
+    },
+    "gpu_stream": false,
+    "sse_chunks": [],
+    "first_visible_s": null,
+    "first_block_passes_before_first_content": null,
+    "seconds": 122.36498637497425,
+    "max_worker_physical_bytes": 10933444528
+  },
+  "host": "Wolfspider",
+  "compiler": "Nix Zig 0.17.0 (d06d3fa9b871a8a9ef154cfd0076abaf81c00806)",
+  "scope": "One persistent Metal development server, default memory limits and source arithmetic. The stream includes model load. The capped request and the final retry use the already-loaded model."
+}

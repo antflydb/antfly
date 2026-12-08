@@ -1,0 +1,216 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "10699719bf88e89548aca2e55f07ecc5c0fd4d1468a7a5571b54dc13bdabc1e3",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "6b8eafd2ecec386f07debcfe4e145f010b2678573a3fe2043dab7819c58acbf3"
+  },
+  "workload": {
+    "input_tokens": 870,
+    "model": "Gemma 4 26B A4B Q4_0",
+    "kv_dtype": "f16",
+    "sampling": "greedy, raw prompt, ignore EOS",
+    "prompt_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+    "frozen_output_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+  },
+  "scope": "The Nix Zig development CLI ran with default memory limits and warmed checkpoint bytes. In the route comparison the only command-line difference was explicit Metal selection. Candidate switches were measured on the explicit Metal route.",
+  "route_comparison": [
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 6.6586337079061195,
+      "settings": {},
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 5660,
+      "decode_ms": 620,
+      "dispatch": []
+    },
+    {
+      "case": "metal",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 2.1505542079685256,
+      "settings": {},
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1257,
+      "decode_ms": 455,
+      "dispatch": []
+    },
+    {
+      "case": "metal",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.9898725000675768,
+      "settings": {},
+      "phase": "confirm",
+      "exact": true,
+      "prefill_ms": 1253,
+      "decode_ms": 459,
+      "dispatch": []
+    },
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 6.543499458930455,
+      "settings": {},
+      "phase": "confirm",
+      "exact": true,
+      "prefill_ms": 5666,
+      "decode_ms": 611,
+      "dispatch": []
+    },
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 4,
+      "wall_s": 6.009445916977711,
+      "settings": {},
+      "phase": "route",
+      "exact": true,
+      "prefill_ms": 5656,
+      "decode_ms": 58,
+      "dispatch": [
+        "generate-setup: load model begin dir=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/single/model/gemma-4-26B_q4_0-it.gguf",
+        "generate-setup: load model done backend=metal",
+        "generate-setup: live whole-model executor probe begin",
+        "generate-setup: live whole-model executor skipped",
+        "generate-setup: compute backend begin",
+        "generate-setup: compute backend done"
+      ]
+    },
+    {
+      "case": "metal",
+      "code": 0,
+      "cap": 4,
+      "wall_s": 1.6548660420812666,
+      "settings": {},
+      "phase": "route",
+      "exact": true,
+      "prefill_ms": 1251,
+      "decode_ms": 77,
+      "dispatch": [
+        "generate-setup: load model begin dir=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/single/model/gemma-4-26B_q4_0-it.gguf",
+        "generate-setup: load model done backend=metal",
+        "generate-setup: live whole-model executor probe begin",
+        "generate-setup: live prefill prompt_token_count=870",
+        "generate-setup: live whole-model executor handled request"
+      ]
+    },
+    {
+      "case": "metal",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 8.309347291942686,
+      "settings": {},
+      "phase": "gate",
+      "exact": true,
+      "prefill_ms": 1259,
+      "decode_ms": 6752,
+      "dispatch": []
+    }
+  ],
+  "live_executor_screen": [
+    {
+      "case": "metal-control",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 2.1017072499962524,
+      "settings": {},
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1255,
+      "decode_ms": 456,
+      "dispatch": [],
+      "backend_selector": "metal"
+    },
+    {
+      "case": "window-f32",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.9848102080868557,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_COMPACT_PREFILL_WINDOW": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1262,
+      "decode_ms": 456,
+      "dispatch": [],
+      "backend_selector": "metal"
+    },
+    {
+      "case": "window-tile",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.7859541659709066,
+      "settings": {
+        "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256": "1",
+        "ANTFLY_INFERENCE_METAL_HD256_FLASH": "k64"
+      },
+      "phase": "screen",
+      "exact": false,
+      "prefill_ms": 1069,
+      "decode_ms": 456,
+      "dispatch": [
+        "metal_hd256_flash_variant: query_tile=8 key_tile=64 skip_rescale=0 scratch_bytes=9824"
+      ],
+      "backend_selector": "metal",
+      "frozen_prefix": 16,
+      "frozen_matching_positions": 16,
+      "first_changed_token": 17
+    },
+    {
+      "case": "q4-pair",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 2.077506290981546,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1251,
+      "decode_ms": 453,
+      "dispatch": [],
+      "backend_selector": "metal"
+    },
+    {
+      "case": "q4-gate-product",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 2.012143125059083,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ROUTED_GATE_PRODUCT": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1250,
+      "decode_ms": 456,
+      "dispatch": [],
+      "backend_selector": "metal"
+    },
+    {
+      "case": "q4-decode",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 2.112504957942292,
+      "settings": {
+        "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR8_NSG1": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1259,
+      "decode_ms": 457,
+      "dispatch": [
+        "metal_a4b_lm_head_nr8_nsg1: enabled=1 rows_per_tg=8 class=B rollback=TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR8_NSG1"
+      ],
+      "backend_selector": "metal"
+    }
+  ],
+  "advance_rule": "Confirm an exact 32-output candidate only if it cuts its target phase by at least 10%. Require 512 frozen output IDs to advance to repeated pinned comparisons."
+}
