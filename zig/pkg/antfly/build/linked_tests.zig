@@ -184,6 +184,22 @@ fn buildArguments(b: *std.Build) ?[]const []const u8 {
     };
 }
 
+/// Test executables whose native macOS Debug image is linked by the system
+/// linker. Zig's AArch64 Mach-O linker closes a branch-thunk group only after
+/// the atom that crosses its 123 MiB budget, so a multi-MiB Debug function at
+/// a group boundary leaves that group's thunk out of branch range of its
+/// first callers ("failed to resolve relocations and write atoms: Overflow").
+/// Values are the entry object's compile reservation.
+var system_linked_tests: std.AutoArrayHashMapUnmanaged(*std.Build.Step.Compile, u64) = .empty;
+
+/// Link `artifact` with the system linker on native macOS Debug. Its run and
+/// install steps are rewired by finalizeNativeLinks once every owner has
+/// attached its provider archives; other targets keep the authored artifact.
+pub fn linkWithSystemLinker(b: *std.Build, artifact: *std.Build.Step.Compile, object_max_rss: u64) void {
+    std.debug.assert(artifact.kind == .@"test");
+    system_linked_tests.put(b.allocator, artifact, object_max_rss) catch @panic("OOM");
+}
+
 /// Resolve final native links after owners have attached their metadata and
 /// runtime archives, and after ownership/inventory audits have identified the
 /// test objects. Preserve the authored run arguments and prerequisites.
@@ -206,18 +222,7 @@ fn finalizeStep(
             if (arg.* != .artifact) continue;
             const authored = arg.artifact;
             const facade = authored.artifact;
-            if (facade.kind != .exe or facade.root_module.root_source_file != null) continue;
-            const target = facade.root_module.resolved_target.?.result;
-            if (target.os.tag != .macos or target.cpu.arch != b.graph.host.result.cpu.arch) continue;
-            const object = @import("unit_test_inventory.zig").testObject(facade) orelse continue;
-            if (object.kind != .test_obj) continue;
-            const entry = images.getOrPut(facade) catch @panic("OOM");
-            if (!entry.found_existing) {
-                const native = @import("../../../build_support/embedded/shared_library.zig");
-                entry.value_ptr.* = native.nativeExecutableLink(b, object, facade.name);
-                native.addNativeExecutableLinks(b, entry.value_ptr.*, object, facade.root_module);
-            }
-            const image = entry.value_ptr.*;
+            const image = nativeImage(b, facade, images) orelse continue;
             arg.* = .{ .lazy_path = .{ .prefix = authored.prefix, .suffix = authored.suffix, .make_absolute = authored.make_absolute, .lazy_path = image.binary } };
             // addRunArtifact authored this dependency. Replace just the final
             // linker, retaining every other ordering and audit dependency.
@@ -228,5 +233,51 @@ fn finalizeStep(
             image.binary.addStepDependencies(step);
         }
     }
+    // An install step always installs its compile dependency's own output, so
+    // replace the whole edge with an install of the native image.
+    for (step.dependencies.items) |*dependency| {
+        const install = dependency.*.cast(std.Build.Step.InstallArtifact) orelse continue;
+        if (!system_linked_tests.contains(install.artifact)) continue;
+        const image = nativeImage(b, install.artifact, images) orelse continue;
+        const dest_dir = install.dest_dir orelse continue;
+        dependency.* = &b.addInstallFileWithDir(image.binary, dest_dir, install.dest_sub_path orelse install.artifact.out_filename).step;
+    }
     for (step.dependencies.items) |dependency| finalizeStep(b, dependency, visited, images);
+}
+
+fn nativeImage(
+    b: *std.Build,
+    artifact: *std.Build.Step.Compile,
+    images: *std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable),
+) ?@import("../../../build_support/embedded/shared_library.zig").NativeExecutable {
+    const target = artifact.root_module.resolved_target.?.result;
+    if (target.os.tag != .macos or target.cpu.arch != b.graph.host.result.cpu.arch) return null;
+    if (images.get(artifact)) |image| return image;
+    const native = @import("../../../build_support/embedded/shared_library.zig");
+    const object = if (system_linked_tests.get(artifact)) |object_max_rss| object: {
+        if (artifact.root_module.optimize != .debug) return null;
+        // Same compilation as the authored test, emitted as an entry object.
+        // Its provider archives and frameworks join at the native final link.
+        const object = b.addTest(.{
+            .name = artifact.name,
+            .root_module = native.nativeExecutableEntryModule(b, artifact.root_module),
+            .max_rss = object_max_rss,
+            .filters = artifact.filters,
+            .test_runner = artifact.test_runner,
+            .use_llvm = true,
+            .emit_object = true,
+        });
+        object.bundle_compiler_rt = false;
+        object.bundle_ubsan_rt = false;
+        break :object object;
+    } else object: {
+        if (artifact.kind != .exe or artifact.root_module.root_source_file != null) return null;
+        const object = @import("unit_test_inventory.zig").testObject(artifact) orelse return null;
+        if (object.kind != .test_obj) return null;
+        break :object object;
+    };
+    const image = native.nativeExecutableLink(b, object, artifact.name);
+    native.addNativeExecutableLinks(b, image, object, artifact.root_module);
+    images.put(artifact, image) catch @panic("OOM");
+    return image;
 }

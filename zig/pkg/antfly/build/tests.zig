@@ -5240,6 +5240,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             .mode = .simple,
         },
     });
+    // The Debug campaign image (~750 MB of text) exceeds the Zig Mach-O
+    // linker's branch-thunk range, like the Debug server. Link it natively.
+    // Its Debug entry object peaked at 24.63 GB on native macOS arm64.
+    @import("linked_tests.zig").linkWithSystemLinker(b, vopr_cli, 28 * 1024 * 1024 * 1024);
     const vopr_cli_meta_tests = b.addTest(.{
         .root_module = vopr_cli_mod,
         .filters = &.{"Antfly injected bug is discovered replayed reduced and promoted"},
