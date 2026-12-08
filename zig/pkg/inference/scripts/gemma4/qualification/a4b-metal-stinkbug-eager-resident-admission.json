@@ -1,0 +1,99 @@
+{
+  "host": "Stinkbug",
+  "short": [
+    {
+      "mode": "default",
+      "tokens": 16,
+      "fresh_s": 4.466083624982275,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "streamed",
+      "timing_ms": {
+        "load_model": 169,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4196,
+        "total": 4366,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 2130,
+        "decode_inner": 2066,
+        "text_decode_inner": 0,
+        "total_inner": 4196
+      },
+      "resident_decode": false
+    },
+    {
+      "mode": "resident",
+      "tokens": 16,
+      "fresh_s": 1.8090940419351682,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "resident",
+      "timing_ms": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1505,
+        "total": 1677,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1257,
+        "decode_inner": 248,
+        "text_decode_inner": 0,
+        "total_inner": 1677
+      },
+      "resident_decode": true
+    }
+  ],
+  "advance": true,
+  "long": [
+    {
+      "mode": "resident",
+      "tokens": 512,
+      "fresh_s": 8.23409741697833,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "resident",
+      "timing_ms": {
+        "load_model": 168,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 7968,
+        "total": 8138,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1250,
+        "decode_inner": 6717,
+        "text_decode_inner": 0,
+        "total_inner": 8138
+      },
+      "resident_decode": true
+    }
+  ],
+  "scope": "Same binary with F16 KV, raw greedy text and default global memory limits. The resident arm explicitly set eager mode and a 16 GiB A4B envelope. Each row is one launch.",
+  "prompt_tokens": 870,
+  "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "frozen_512_ids_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+  "package": {
+    "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+  }
+}

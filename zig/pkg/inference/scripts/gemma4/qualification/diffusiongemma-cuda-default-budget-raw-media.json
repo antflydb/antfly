@@ -1,0 +1,68 @@
+{
+  "host": "Glowworm",
+  "scope": "One instrumented launch per raw input through the packaged CUDA CLI using the default memory limits and automatic arithmetic. Timings include first-pass capture.",
+  "package_and_projectors": {
+    "antfly": "2179d63dd9dc0f9876bd13a9272d1cdd3c7d8cd2aa16bc4e305bcb0774b831a9",
+    "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+    "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "source_default": true,
+  "default_memory_limits": true,
+  "runs": [
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "forward",
+      "fresh_s": 9.567733847,
+      "first_commit_s": 8.751247938,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "peak_rss_bytes": 2294980608,
+      "sampled_gpu_peak_bytes": 53096660992,
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "media_projection_s": 1.214393835,
+      "loaded_text_s": 1.419556749,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": 67108864
+    },
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "invoice",
+      "fresh_s": 19.695777558,
+      "first_commit_s": 18.883128353,
+      "output_tokens": 15,
+      "passes": 2,
+      "answer": "The invoice number is 12345.",
+      "peak_rss_bytes": 2320453632,
+      "sampled_gpu_peak_bytes": 53241888768,
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "media_projection_s": 1.516833567,
+      "loaded_text_s": 1.132878046,
+      "matching_output_ids": 15,
+      "exact_first_pass_words": 67108864
+    },
+    {
+      "arm": "default",
+      "engine": "native",
+      "rep": 0,
+      "case": "reverse",
+      "fresh_s": 9.477610791,
+      "first_commit_s": 8.679629375,
+      "output_tokens": 27,
+      "passes": 3,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "peak_rss_bytes": 2301325312,
+      "sampled_gpu_peak_bytes": 53026668544,
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "media_projection_s": 1.119948759,
+      "loaded_text_s": 1.401308465,
+      "matching_output_ids": 27,
+      "exact_first_pass_words": 67108864
+    }
+  ]
+}
