@@ -1,0 +1,126 @@
+{
+  "host": "Stinkbug",
+  "binary": "58af55591c2d3448cb4458f31bb851553d59d4753e93a43086871d00356a51b0",
+  "short": [
+    {
+      "mode": "explicit-streamed",
+      "tokens": 16,
+      "fresh_s": 9.307536832988262,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "streamed",
+      "timing_ms": {
+        "load_model": 4119,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4213,
+        "total": 8334,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 2133,
+        "decode_inner": 2080,
+        "text_decode_inner": 0,
+        "total_inner": 4213
+      },
+      "resident_decode": false
+    },
+    {
+      "mode": "default",
+      "tokens": 16,
+      "fresh_s": 1.89628783299122,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "resident",
+      "timing_ms": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1499,
+        "total": 1674,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1251,
+        "decode_inner": 247,
+        "text_decode_inner": 0,
+        "total_inner": 1674
+      },
+      "resident_decode": true
+    },
+    {
+      "mode": "limited",
+      "tokens": 16,
+      "fresh_s": 4.627216499997303,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "streamed",
+      "timing_ms": {
+        "load_model": 290,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4186,
+        "total": 4477,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 2133,
+        "decode_inner": 2053,
+        "text_decode_inner": 0,
+        "total_inner": 4186
+      },
+      "resident_decode": false
+    }
+  ],
+  "advance": true,
+  "long": [
+    {
+      "mode": "default",
+      "tokens": 512,
+      "fresh_s": 8.373729166924022,
+      "returncode": 0,
+      "peers": [],
+      "exact": true,
+      "residency": "resident",
+      "timing_ms": {
+        "load_model": 167,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 7985,
+        "total": 8154,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 1255,
+        "decode_inner": 6730,
+        "text_decode_inner": 0,
+        "total_inner": 8154
+      },
+      "resident_decode": true
+    }
+  ],
+  "pressure_fallback": true,
+  "package": {
+    "sha256": "58af55591c2d3448cb4458f31bb851553d59d4753e93a43086871d00356a51b0",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "46f2c1abe68ee1ca88ffa89b118c4969db91438d53e3d0bd03c7529e9e44cfb5"
+  },
+  "scope": "One launch per arm. The default arms forced only the Metal backend and F16 KV. The limited arm set an 8 GiB backend cap. Exactness refers to the frozen Stinkbug trajectory.",
+  "prompt_tokens": 870
+}

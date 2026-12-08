@@ -1,0 +1,150 @@
+{
+  "raw_media_pairs": {
+    "package_and_projectors": {
+      "antfly": "2179d63dd9dc0f9876bd13a9272d1cdd3c7d8cd2aa16bc4e305bcb0774b831a9",
+      "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+      "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+    },
+    "runs": [
+      {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 10.26718028,
+        "first_commit_s": 9.453345045,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 2066055168,
+        "sampled_gpu_peak_bytes": 53096660992,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_projection_s": 1.120119357,
+        "loaded_text_s": 1.260188843,
+        "matching_output_ids": 27,
+        "exact_first_pass_words": null
+      },
+      {
+        "arm": "fork",
+        "engine": "fork",
+        "rep": 0,
+        "case": "forward",
+        "fresh_s": 10.729638317,
+        "first_commit_s": 9.771591473,
+        "output_tokens": 27,
+        "passes": 3,
+        "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "peak_rss_bytes": 4873674752,
+        "sampled_gpu_peak_bytes": 53876539392,
+        "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "media_plus_generation_s": 2.172079
+      },
+      {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 18.493714133,
+        "first_commit_s": 17.696203557,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2073456640,
+        "sampled_gpu_peak_bytes": 53241888768,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.46914823,
+        "loaded_text_s": 0.944795286,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null
+      },
+      {
+        "arm": "fork",
+        "engine": "fork",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 9.066922142,
+        "first_commit_s": 8.131432704,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+        "peak_rss_bytes": 4873740288,
+        "sampled_gpu_peak_bytes": 54016196608,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_plus_generation_s": 1.728827
+      }
+    ]
+  },
+  "invoice_loader_screen": {
+    "package_and_projectors": {
+      "antfly": "2179d63dd9dc0f9876bd13a9272d1cdd3c7d8cd2aa16bc4e305bcb0774b831a9",
+      "generate": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481",
+      "goal-diffusion-mmproj-bf16-verified.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "mmproj.gguf": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+    },
+    "runs": [
+      {
+        "arm": "default",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 9.591779389,
+        "first_commit_s": 8.80434877,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2073788416,
+        "sampled_gpu_peak_bytes": 53241888768,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.378035075,
+        "loaded_text_s": 0.923489151,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null,
+        "resident_pages_before_launch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "storage_read_bytes": 1522470912,
+        "process_read_bytes": 50683970176,
+        "weight_load_s": 5.878981126
+      },
+      {
+        "arm": "mapped-copy",
+        "engine": "native",
+        "rep": 0,
+        "case": "invoice",
+        "fresh_s": 37.661313344,
+        "first_commit_s": 36.862186974,
+        "output_tokens": 15,
+        "passes": 2,
+        "answer": "The invoice number is 12345.",
+        "peak_rss_bytes": 2205282304,
+        "sampled_gpu_peak_bytes": 53241888768,
+        "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "media_projection_s": 1.471006003,
+        "loaded_text_s": 0.954903903,
+        "matching_output_ids": 15,
+        "exact_first_pass_words": null,
+        "resident_pages_before_launch": {
+          "text-bf16.gguf": [
+            12339072,
+            12339072
+          ],
+          "goal-diffusion-mmproj-bf16-verified.gguf": [
+            291706,
+            291706
+          ]
+        },
+        "storage_read_bytes": 1518538752,
+        "process_read_bytes": 205030013,
+        "weight_load_s": 33.807856275
+      }
+    ]
+  }
+}
