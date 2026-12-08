@@ -103,7 +103,7 @@ validate_one() {
     if env JSON="${preprocessed}" "${TLA_JAVA}" -XX:+UseParallelGC \
         -cp "${TLA2TOOLS}:${COMMUNITY_MODULES}" \
         tlc2.TLC -config "${CONFIG}" "${SPEC}" \
-        -lncheck final -metadir "${state_dir}" -fpmem 0.9 \
+        -lncheck final -metadir "${state_dir}" -fpmem 0.9 -noGenerateSpecTE \
         > "${state_dir}/tlc.log" 2>&1; then
         echo "PASS ${trace}"
         rm -f "${preprocessed}"

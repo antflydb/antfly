@@ -1,9 +1,6 @@
-\* TLC config for AntflyLsmLifecycle.tla
-\*
-\* Run from zig/:
-\*   java -cp /path/to/tla2tools.jar tlc2.TLC \
-\*     -config specs/tla/AntflyLsmLifecycle.cfg \
-\*     specs/tla/AntflyLsmLifecycle.tla -deadlock
+==== positive tier=core
+\* TLC config for AntflyLsmLifecycle.tla.
+\* Run from zig/: bash ../scripts/tla-check.sh run AntflyLsmLifecycle
 
 CONSTANTS
     ReadCache = ReadCache

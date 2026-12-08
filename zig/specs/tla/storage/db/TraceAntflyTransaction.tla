@@ -16,9 +16,12 @@
 (*
   Trace validation spec for Antfly's distributed transaction protocol.
 
-  Validates that ndjson trace files produced by instrumented Go code
-  (built with -tags with_tla) constitute valid behaviors of the
-  AntflyTransaction specification.
+  Validates that NDJSON traces emitted by the Zig TxnManager (built with
+  -Dwith_tla=true; writer: pkg/antfly-embedded/src/tracing/antfly_trace_writer.zig)
+  are behaviors of the AntflyTransaction specification. CI runs it through
+  `make tla-trace-txn`, which first applies scripts/tla-filter-txn-trace.py
+  (drops lifecycles the spec does not model, plus key-connected transactions)
+  and scripts/tla-segment-txn-trace.py.
 
   All TLA+ constants (Txns, Shards, Keys, TxnShards, TxnKeys, TxnReadSet,
   TxnCoord, MaxTimestamp, StalePendingThreshold) are derived from the trace
@@ -26,10 +29,9 @@
 
   Modeled after etcd/raft's Traceetcdraft.tla.
 
-  Usage:
-    env JSON=trace.ndjson java -cp tla2tools.jar:CommunityModules-deps.jar \
-      tlc2.TLC TraceAntflyTransaction -config TraceAntflyTransaction.cfg \
-      -workers 1 -lncheck final
+  Usage (from zig/):
+    make tla-trace-txn TRACE_FILES=<raw trace files>
+    make tla-trace TRACE_MODEL=TraceAntflyTransaction TRACE_FILES=<segments>
 
   The trace file must be ndjson where each line has:
     {"tag":"antfly-trace","event":{"name":"...","txnId":"...","shardId":"...","state":{...}}}

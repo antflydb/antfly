@@ -12,12 +12,10 @@
 \* See the License for the specific language governing permissions and
 \* limitations under the License.
 
-\* TLC model checking configuration for AntflyTransaction
-\* Run: java -cp tla2tools.jar tlc2.TLC MC.tla -config AntflyTransaction.cfg -workers auto -deadlock
+\* TLC checks for AntflyTransaction.tla, one section per check, run through
+\* MC.tla (concrete constants). See specs/tla/README.md for the format.
 
-\* Use the MC module which extends AntflyTransaction with concrete constants
-\* Note: run TLC against MC.tla, not AntflyTransaction.tla directly
-
+==== positive tier=core spec=MC
 CONSTANTS
     t1 = t1
     t2 = t2
@@ -34,6 +32,7 @@ CONSTANTS
     TxnCoord    <- MCTxnCoord
     MaxTimestamp <- MCMaxTimestamp
     StalePendingThreshold <- MCStalePendingThreshold
+    BuggySkipIntentConflict = FALSE
 
 SPECIFICATION Spec
 
@@ -54,3 +53,31 @@ PROPERTIES
     EventualCleanup
     EventualDecision
     EventualPendingResolution
+
+==== BadSkipIntentConflict spec=MC expect=OCCSerializationInvariant
+\* Committed-version predicates pass, but conflicting pending intents are
+\* ignored: two transactions acquire conflicting intents on one shard.
+
+CONSTANTS
+    t1 = t1
+    t2 = t2
+    s1 = s1
+    s2 = s2
+    k1 = k1
+    k2 = k2
+    Txns        <- MCTxns
+    Shards      <- MCShards
+    Keys        <- MCKeys
+    TxnShards   <- MCTxnShards
+    TxnKeys     <- MCTxnKeys
+    TxnReadSet  <- MCTxnReadSet
+    TxnCoord    <- MCTxnCoord
+    MaxTimestamp <- MCMaxTimestamp
+    StalePendingThreshold <- MCStalePendingThreshold
+    BuggySkipIntentConflict = TRUE
+
+SPECIFICATION Spec
+
+CONSTRAINT StateConstraint
+
+INVARIANT OCCSerializationInvariant

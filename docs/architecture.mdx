@@ -117,7 +117,7 @@ Standalone runs inference in-process, and managed enrichments call it directly i
 - **Optimistic concurrency.** `POST /transactions/commit` is stateless OCC: the client submits read versions (from `X-Antfly-Version`) with its writes, and a changed version aborts with `409`. Server-managed sessions under `/transactions/begin` add staged reads and writes, plus savepoints.
 - **Timestamps.** A committed key's visible version is the transaction's commit timestamp, not its intent timestamp. Batch predicates and transactional predicates compare against the same versioning model.
 
-Design: [DB.md: Transaction / HLC Contract](https://github.com/antflydb/antfly/blob/main/zig/DB.md#transaction--hlc-contract), [AntflyTransaction.tla](https://github.com/antflydb/antfly/blob/main/zig/specs/tla/AntflyTransaction.tla).
+Design: [DB.md: Transaction / HLC Contract](https://github.com/antflydb/antfly/blob/main/zig/DB.md#transaction--hlc-contract), [AntflyTransaction.tla](https://github.com/antflydb/antfly/blob/main/zig/specs/tla/storage/db/AntflyTransaction.tla).
 
 ## Runtime and Resources
 

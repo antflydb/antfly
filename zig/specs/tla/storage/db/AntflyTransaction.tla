@@ -14,58 +14,87 @@
 
 ----------------------------- MODULE AntflyTransaction -----------------------------
 (*
-  TLA+ Formal Specification of Antfly's Distributed Transaction Protocol.
+  TLA+ specification of Antfly's local Zig TxnManager contract.
 
-  Models the full 2PC + OCC + recovery + cleanup protocol as implemented in:
-    - src/metadata/transaction.go   (orchestrator: ExecuteTransaction)
-    - src/store/db/db.go            (storage: InitTransaction, WriteIntent,
-                                     ResolveIntents, transactionRecoveryLoop,
-                                     notifyPendingResolutions, checkVersionPredicates,
-                                     shouldWriteValue, hasConflictingIntentForKey)
-    - src/store/db/helpers.go       (finalizeTransaction)
+  Code anchors (paths relative to zig/):
+    - pkg/antfly-embedded/src/storage/transactions.zig, TxnManager:
+      initTransactionWithParticipants (pending record + participants),
+      writeIntents -> checkVersionPredicates + checkIntentConflicts /
+      hasPendingIntentForKey (OCC snapshot check, then intent-lock check),
+      resolveIntents (durable commit/abort decision, intent resolution, LWW),
+      recoverTransactions -> recoverTransactionSummariesWithExtraBatchHooksAndOptions
+      (stale-pending auto-abort, orphan resolution, record cleanup),
+      getUnresolvedParticipants (cleanup waits for participants).
+    - pkg/antfly/src/storage/server_transaction_recovery.zig
+      runRecoveryWithConfig (periodic recovery driver).
+    - pkg/antfly/src/api/distributed_txn.zig (coordinator CommitTransaction
+      trace event; ParticipantWorker.resolveGroup delivers decisions).
+    - Live trace emitter: pkg/antfly-embedded/src/tracing/antfly_trace_writer.zig.
 
-  Previous model checking found three real bugs:
-    1. Orphaned intents from premature txn record cleanup
-    2. HLC timestamp collisions during concurrent commits
-    3. OCC lost update: two txns reading the same version could both commit
-       because checkVersionPredicates only checked committed versions, not
-       pending intents (fixed by hasConflictingIntentForKey in PR #381)
+  This module deliberately does not claim the API-level distributed
+  coordinator protocol. AntflyDistributedTransactionRecovery.tla models that
+  durable cross-group outcome and retry contract.
 
-  This spec models the OCC predicate check faithfully as two separate steps
-  with a window between them (CheckPredicates snapshots committed versions,
-  WriteIntentOnShard validates and writes). This structure is what allowed
-  the Piledriver spec to catch bug #3 -- the window between snapshot and
-  write is where concurrent transactions can interleave.
+  Known drift (the code does these; this model does not cover them):
+    - Read guards and SQL range guards in OCC. Predicates outside the write set
+      persist durable shared read guards (stageReadGuards), writers and ordinary
+      non-transactional writes conflict with them (checkIntentConflicts,
+      checkOrdinaryWriteConflicts), and SQL range/index-span guards
+      (checkIndexSpanGuardConflicts, range_protection.zig) add more conflicts.
+      The model only has committed-version predicates and write intents.
+    - Externally decided records are never auto-aborted by recovery. Records
+      with an external_decision_owner, a source_purpose, or dag_prepared are
+      skipped by the stale-pending path, and prepared followers are kept for
+      their coordinator. The model's RecoveryAutoAbort has neither exemption.
+    - Pessimistic-lock cleanup gate. Record cleanup also waits for
+      nativeLockCleanupReady (storage/pessimistic_lock), terminal retention
+      (terminalRetentionElapsed), the intents_resolved marker, and an empty
+      replication outbox (hasReplicationOutbox). The model gates cleanup only
+      on resolved participants.
+  These are deliberately not modeled here; extending OCC with read guards is
+  the most valuable follow-up.
 
-  Protocol summary:
-    Phase 1 (Prepare):
-      1. Orchestrator allocates HLC timestamp, creates txn record on coordinator
-         shard with status=Pending and participant list.
-      2. Orchestrator snapshots committed key versions (OCC read set).
-      3. Orchestrator writes intents to all participant shards in parallel.
-         Each shard validates OCC predicates (committed version unchanged AND
-         no conflicting intents from other txns) before accepting intents.
-      4. If any shard rejects (OCC conflict), orchestrator aborts.
-    Phase 2 (Commit/Abort):
-      5. Orchestrator atomically sets txn record to Committed (or Aborted).
-      6. Orchestrator notifies participants to resolve intents (apply or discard).
-      7. Each participant resolves intents and reports back.
-    Recovery:
-      8. Coordinator's recovery loop retries unresolved participants.
-      9. Txn record is only deleted when all participants have resolved.
+  Bounds (MC.tla): 2 transactions, 2 shards, 2 keys (t1 on s1+s2, t2 on s1,
+  shared read key k1), MaxTimestamp = 4, StalePendingThreshold = 1.
+
+  Checks: AntflyTransaction (core; safety + liveness) and
+  AntflyTransactionBadSkipIntentConflict (fails OCCSerializationInvariant).
+  SerializableReads has no mutant: it ignores version-0 snapshots, and with
+  two transactions neither can read a nonzero version the other also read,
+  so it cannot fail at these bounds (the mutant above leaves it passing).
+
+  Correspondence: trace-backed. CI builds antfly-storage-db-txn-test with
+  -Dwith_tla=true and replays the filtered NDJSON through
+  TraceAntflyTransaction.tla (make tla-trace-txn). The filter drops
+  transactions with recovery events, so recovery and cleanup rest on this
+  model and on Zig tests, not on live traces.
+
+  The local protocol modeled here is:
+    1. Create a pending TxnManager record with its participant set.
+    2. Snapshot committed versions for the OCC read set.
+    3. Validate the snapshot and reject conflicting pending intents before
+       writing local intents.
+    4. Persist a committed or aborted decision.
+    5. Resolve committed intents into visible values or discard aborted ones.
+    6. Recover stale pending records and finalized orphan intents.
+    7. Retain the transaction record until every prepared participant resolves.
+
+  The predicate check remains split into snapshot and intent-write actions.
+  That interleaving is the local lost-update boundary: checking committed
+  versions without checking pending intents would let two transactions that
+  read the same version both acquire conflicting intents.
 
   Safety properties:
-    - Atomicity:  Aborted txn writes never appear in the data store.
-    - No orphaned intents: Txn records not deleted while intents exist.
-    - OCC serialization: Conflicting OCC txns can't both have intents written.
-    - LWW consistency: Higher-timestamp writes win during intent resolution.
-    - Serializable reads: Two txns that read the same version of a key
-      cannot both commit (catches the lost update bug).
+    - Atomicity: aborted transaction writes never become visible.
+    - No orphaned intents: cleanup cannot delete a record while intents remain.
+    - OCC serialization: conflicting local OCC transactions cannot both hold
+      intents.
+    - LWW/read consistency: resolution respects commit versions and snapshots.
 
   Liveness properties (under weak fairness):
-    - Committed intents are eventually all resolved.
-    - Fully resolved txn records are eventually cleaned up.
-    - Every transaction eventually reaches a terminal decision.
+    - Committed local intents are eventually resolved.
+    - Fully resolved terminal records are eventually cleaned up.
+    - Stale pending local records eventually reach an abort/cleanup path.
 *)
 
 EXTENDS Naturals, FiniteSets, Sequences, TLC
@@ -81,8 +110,10 @@ CONSTANTS
     TxnReadSet,    \* Function: Txns -> SUBSET Keys (OCC read set)
     TxnCoord,      \* Function: Txns -> Shards (coordinator shard per txn)
     MaxTimestamp,   \* Nat: upper bound on clock for state space bounding
-    StalePendingThreshold  \* Nat: minimum clock ticks before a Pending txn is
+    StalePendingThreshold, \* Nat: minimum clock ticks before a Pending txn is
                            \* considered stale and auto-aborted by recovery
+    BuggySkipIntentConflict \* BOOLEAN: expected-failure mutant that checks only
+                            \* committed versions and ignores pending intents
 
 ASSUME \A t \in Txns : TxnCoord[t] \in TxnShards[t]
 ASSUME \A t \in Txns : TxnShards[t] \subseteq Shards
@@ -156,20 +187,23 @@ OCCConflict(t1, t2) ==
 \* Whether committed-version predicates still hold for txn t on shard s.
 \* This checks that the committed dataStore timestamps haven't changed since
 \* the predicate snapshot was taken.
-\* Maps to: checkVersionPredicates checking GetTimestamp() (the :t suffix).
+\* Maps to: TxnManager.checkVersionPredicates (committed version per key).
 CommittedVersionPredicatesPass(t, s) ==
     \A k \in TxnKeys[t, s] \intersect TxnReadSet[t] :
         predicateSnapshot[t, k] = dataStore[k].ts
 
 \* Whether there are conflicting pending intents from another transaction.
-\* Maps to: hasConflictingIntentForKey() added in PR #381.
+\* Maps to: TxnManager.checkIntentConflicts -> hasPendingIntentForKey.
 NoConflictingIntents(t, s) ==
-    ~\E t2 \in Txns :
-        /\ t2 /= t
-        /\ intents[t2, s] = "written"
-        /\ txnRecords[t2] /= "aborted"
-        /\ \E k \in TxnKeys[t, s] \intersect TxnReadSet[t] :
-            k \in TxnKeys[t2, s]
+    IF BuggySkipIntentConflict
+    THEN TRUE
+    ELSE
+        ~\E t2 \in Txns :
+            /\ t2 /= t
+            /\ intents[t2, s] = "written"
+            /\ txnRecords[t2] /= "aborted"
+            /\ \E k \in TxnKeys[t, s] \intersect TxnReadSet[t] :
+                k \in TxnKeys[t2, s]
 
 \* --- Initial state ---
 
@@ -189,8 +223,8 @@ Init ==
 (*
   Action 1: InitTransaction(t)
   Orchestrator allocates HLC timestamp and creates txn record on coordinator.
-  Maps to: metadata/transaction.go:217 (initTransaction) +
-           store/db/db.go:3883 (InitTransaction)
+  Maps to: antfly-embedded storage/transactions.zig
+           TxnManager.initTransactionWithParticipants.
 *)
 InitTransaction(t) ==
     /\ txnStatus[t] = "idle"
@@ -226,9 +260,10 @@ CheckPredicates(t) ==
   Action 3: WriteIntentOnShard(t, s)
   Validates OCC predicates and writes intents on shard s.
   Checks BOTH committed version predicates AND conflicting intents.
-  This models the FIXED code (post-PR #381) which includes
-  hasConflictingIntentForKey() in checkVersionPredicates().
-  Maps to: store/db/db.go:3942 (WriteIntent) with both predicate checks.
+  The intent-conflict check is the fix for the historical OCC lost-update
+  bug; BuggySkipIntentConflict removes it.
+  Maps to: antfly-embedded storage/transactions.zig TxnManager.writeIntents,
+           which runs checkVersionPredicates then checkIntentConflicts.
 *)
 WriteIntentOnShard(t, s) ==
     /\ txnStatus[t] = "predicatesChecked"
@@ -245,7 +280,8 @@ WriteIntentOnShard(t, s) ==
   Action 4: WriteIntentFails(t, s)
   OCC predicate check fails on shard s; txn transitions to aborting.
   Fails if committed version changed OR a conflicting intent exists.
-  Maps to: store/db/db.go:3962-3967 (ErrVersionConflict or ErrIntentConflict)
+  Maps to: TxnManager.writeIntents predicate or intent-conflict failure
+           (traceWriteIntentFails with VersionConflict / IntentConflict).
 *)
 WriteIntentFails(t, s) ==
     /\ txnStatus[t] = "predicatesChecked"
@@ -260,7 +296,9 @@ WriteIntentFails(t, s) ==
   Action 5: CommitTransaction(t)
   All intents written on all shards; orchestrator commits on coordinator.
   This is the atomic commit point.
-  Maps to: store/db/helpers.go:148 (finalizeTransaction with status=1)
+  Maps to: TxnManager.resolveIntents(.committed) persisting the coordinator
+           decision; driven from api/distributed_txn.zig
+           (ParticipantWorker.resolveGroup).
 *)
 CommitTransaction(t) ==
     /\ txnStatus[t] = "predicatesChecked"
@@ -273,7 +311,9 @@ CommitTransaction(t) ==
 (*
   Action 6: AbortTransaction(t)
   Orchestrator aborts on coordinator (either from OCC failure or crash).
-  Maps to: store/db/helpers.go:148 (finalizeTransaction with status=2)
+  Maps to: TxnManager.resolveIntents(.aborted) persisting the coordinator
+           decision; driven from api/distributed_txn.zig
+           (ParticipantWorker.resolveGroup).
 *)
 AbortTransaction(t) ==
     /\ txnStatus[t] = "aborting"
@@ -305,7 +345,7 @@ DirectAbort(t) ==
   discards if aborted. Updates resolved_participants on coordinator.
   Also handles no-op resolution when intents were never written (the
   recovery loop sends ResolveIntents to all participants regardless).
-  Maps to: store/db/db.go:4039 (ResolveIntents)
+  Maps to: antfly-embedded storage/transactions.zig TxnManager.resolveIntents.
 *)
 ResolveIntentsOnShard(t, s) ==
     /\ intents[t, s] \in {"written", "none"}
@@ -352,8 +392,8 @@ OrchestratorCrash(t) ==
 (*
   Action 10: RecoveryResolve(t, s)
   Recovery loop on coordinator retries resolving intents on shard s.
-  Maps to: store/db/db.go:661 (transactionRecoveryLoop) ->
-           db.go:679 (notifyPendingResolutions)
+  Maps to: pkg/antfly/src/storage/server_transaction_recovery.zig
+           runRecoveryWithConfig -> TxnManager.recoverTransactions.
 *)
 RecoveryResolve(t, s) ==
     /\ intents[t, s] \in {"written", "none"}
@@ -377,7 +417,8 @@ RecoveryResolve(t, s) ==
 (*
   Action 11: CleanupTxnRecord(t)
   Recovery loop deletes the txn record only when ALL participants have resolved.
-  Maps to: store/db/db.go:724-743 (allResolved check in notifyPendingResolutions)
+  Maps to: TxnManager.recoverTransactionSummariesWithExtraBatchHooksAndOptions
+           record cleanup after getUnresolvedParticipants is empty.
 *)
 CleanupTxnRecord(t) ==
     /\ txnRecords[t] \in {"committed", "aborted"}
@@ -408,7 +449,7 @@ TickClock ==
   This models the bug: commitTransaction/abortTransaction fails (network
   error, context timeout) and the orchestrator gives up, but the txn record
   stays Pending forever because the recovery loop only processes status != 0.
-  Maps to: metadata/transaction.go:54 (abort fails silently after intent write error)
+  Maps to: api/distributed_txn.zig error exits before a durable decision.
 *)
 OrchestratorCrashPrepare(t) ==
     /\ txnStatus[t] \in {"preparing", "predicatesChecked"}
@@ -423,8 +464,8 @@ OrchestratorCrashPrepare(t) ==
   (created_at older than StalePendingThreshold) and auto-aborts it.
   After this, the existing RecoveryResolve and CleanupTxnRecord actions
   handle intent resolution and cleanup since they accept txnRecords = "aborted".
-  Maps to: store/db/db.go notifyPendingResolutions (new code that checks
-           status=0 && created_at < cutoff and proposes AbortTransaction)
+  Maps to: TxnManager.recoverTransactionSummariesWithExtraBatchHooksAndOptions
+           stale-pending auto-abort (reason "auto-abort-stale").
 *)
 RecoveryAutoAbort(t) ==
     /\ txnRecords[t] = "pending"
@@ -537,10 +578,12 @@ LWWConsistency ==
 (*
   SerializableReads:
   Two committed transactions that both checked the same version of a key
-  in their predicate snapshots cannot both have committed. This catches
-  the OCC lost update bug (#3) where checkVersionPredicates only checked
-  committed versions and not pending intents.
-  Adapted from the Piledriver spec (occ-2pc.tla).
+  in their predicate snapshots cannot both have committed. This targets
+  the historical OCC lost update, where checkVersionPredicates only checked
+  committed versions and not pending intents. Adapted from the Go-era
+  Piledriver spec (occ-2pc.tla, since removed). Snapshots of version 0 are
+  exempt, so at MC.tla's two-transaction bound this cannot fail; see the
+  header.
 *)
 SerializableReads ==
     \A t1, t2 \in Txns :

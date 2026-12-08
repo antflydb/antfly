@@ -22,7 +22,7 @@
     - OCC conflict on shared key k1
     - LWW timestamp ordering
 
-  Expected state space: ~10^5-10^6 distinct states.
+  State space: about 11k distinct states, depth 18 (safety + liveness).
 *)
 
 EXTENDS AntflyTransaction

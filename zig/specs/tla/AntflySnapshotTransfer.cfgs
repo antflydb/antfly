@@ -12,11 +12,39 @@
 \* See the License for the specific language governing permissions and
 \* limitations under the License.
 
-\* TLC model checking configuration for AntflySnapshotTransfer
-\* Run: java -cp tla2tools.jar tlc2.TLC SnapshotTransferMC.tla -config AntflySnapshotTransfer.cfg -workers auto -deadlock
+\* TLC checks for AntflySnapshotTransfer.tla, one section per check (see README.md).
+\* Check ids: AntflySnapshotTransfer-safety, AntflySnapshotTransfer-liveness.
 
-\* Use the SnapshotTransferMC module which extends AntflySnapshotTransfer with concrete constants
-\* Note: run TLC against SnapshotTransferMC.tla, not AntflySnapshotTransfer.tla directly
+==== safety tier=core spec=SnapshotTransferMC
+\* Safety only: invariants without temporal properties (fast).
+
+CONSTANTS
+    n1 = n1
+    n2 = n2
+    n3 = n3
+    Nodes       <- MCNodes
+    MaxRetries  <- MCMaxRetries
+    MaxSnapshots <- MCMaxSnapshots
+
+SPECIFICATION Spec
+
+\* Nodes are model values with symmetric initial state and transitions. TLC
+\* checks one canonical representative for each node-id permutation.
+SYMMETRY MCSymmetry
+
+\* Safety invariants checked at every reachable state
+INVARIANTS
+    TypeOK
+    AppliedSnapshotIsValid
+    GCSafety
+    RetryBound
+    NoFetchingWithoutNeed
+    SnapshotIDsMonotonic
+
+==== liveness tier=manual spec=SnapshotTransferMC
+\* Liveness needs reduced constants in SnapshotTransferMC.tla
+\* (MCMaxRetries == 1, MCMaxSnapshots == 1); see README.md.
+\* Safety plus liveness under fairness.
 
 CONSTANTS
     n1 = n1
