@@ -886,6 +886,68 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).fetchall() == [(24, notes)]
 
             verify_http_retry()
+            pg_managed_key = "pgwire-managed-retry"
+            pg_managed_delete = "DELETE FROM enrolled_records WHERE _id = %s"
+            pg_prepared = select(
+                writer_conn,
+                "MANAGED WRITE PREPARE " + pg_managed_delete,
+                (pg_managed_key,),
+                prepare=True,
+            )
+            assert pg_prepared.description[0].name == "managed_write"
+            pg_ticket = json.loads(pg_prepared.fetchone()[0])["ticket"]
+            pg_execute = f"MANAGED WRITE EXECUTE '{pg_ticket}' " + pg_managed_delete
+            pg_observe = f"MANAGED WRITE OBSERVE '{pg_ticket}' " + pg_managed_delete
+            assert json.loads(
+                select(
+                    writer_conn, pg_observe, (pg_managed_key,), prepare=True
+                ).fetchone()[0]
+            ) == {"state": "unknown"}
+            assert (
+                select(
+                    writer_conn, pg_execute, (pg_managed_key,), prepare=True
+                ).statusmessage
+                == "DELETE 0"
+            )
+            pg_receipt = json.loads(
+                select(
+                    writer_conn, pg_observe, (pg_managed_key,), prepare=True
+                ).fetchone()[0]
+            )
+            assert (
+                pg_receipt["state"] == "committed"
+                and pg_receipt["outcome"] == "no_match"
+            )
+            assert (
+                writer_conn.execute(
+                    pg_insert, (pg_managed_key, 27, notes), prepare=True
+                ).statusmessage
+                == "INSERT 0 1"
+            )
+
+            def verify_pgwire_retry():
+                with connect(origin, writer, password) as reconnected:
+                    assert (
+                        select(
+                            reconnected, pg_execute, (pg_managed_key,), prepare=True
+                        ).statusmessage
+                        == "DELETE 0"
+                    )
+                    assert (
+                        json.loads(
+                            select(
+                                reconnected, pg_observe, (pg_managed_key,), prepare=True
+                            ).fetchone()[0]
+                        )
+                        == pg_receipt
+                    )
+                assert select(
+                    reader_conn,
+                    "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                    (pg_managed_key,),
+                ).fetchall() == [(27, notes)]
+
+            verify_pgwire_retry()
             assert (
                 writer_conn.execute(
                     pg_update, (12, "pgwire-visit"), prepare=True
@@ -946,6 +1008,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             committed_writer.wait(timeout=10)
             verify_tracked_receipt()
             verify_http_retry()
+            verify_pgwire_retry()
             # The same prepared statement must serve the committed value from
             # another enrolled voter while the admitting process is offline.
             assert select(
@@ -965,6 +1028,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             cluster.restart_crashed_node(metadata=False, index=data_writer)
             verify_tracked_receipt()
             verify_http_retry()
+            verify_pgwire_retry()
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[1]} FROM {writer}"
@@ -972,6 +1036,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 == "REVOKE ROLE"
             )
             managed_sql("observe", http_delete, [http_key], delete_ticket, expected=403)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(writer_conn, pg_observe, (pg_managed_key,), prepare=True)
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[2]} FROM {reader}"

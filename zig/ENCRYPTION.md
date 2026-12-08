@@ -990,8 +990,23 @@ means the write may still commit. Recovery ends when the ticket leaves
 the retained Raft window.
 
 This HTTP option uses a one-shot request with no connection handle,
-transaction handle or custom read requirements. Ticket support for pgwire
-and durable prepared SQL resources remains open.
+transaction handle or custom read requirements. Pgwire clients can use
+the same protocol through explicit autocommit commands.
+
+```sql
+MANAGED WRITE PREPARE DELETE FROM public.records WHERE _id = $1
+MANAGED WRITE EXECUTE '<ticket>' DELETE FROM public.records WHERE _id = $1
+MANAGED WRITE OBSERVE '<ticket>' DELETE FROM public.records WHERE _id = $1
+```
+
+Send each command separately. Bind the same positional parameters with
+their original pgwire types on each request. Preparation and observation
+return a single JSON text column named `managed_write`. Execution returns
+the ordinary PostgreSQL completion tag with the original affected-row
+count. A ticket can be used after reconnecting with the same authenticated
+principal and relation binding. HTTP and pgwire tickets use separate
+input encodings. The durable HTTP prepared-resource endpoint still needs
+ticket support.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

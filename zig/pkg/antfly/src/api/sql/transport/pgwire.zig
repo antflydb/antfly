@@ -1853,6 +1853,7 @@ pub const Adapter = struct {
 
     fn openStream(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !?wire.ReadStream {
         const self: *Adapter = @ptrCast(@alignCast(raw));
+        if (try @import("../../../pgwire/session_commands.zig").managedWrite(alloc, request.statement) != null) return null;
         if (self.replicationFactory() != null) {
             if (try wire.replication_commands.parsePublication(alloc, request.statement, publication_control.max_tables)) |publication| {
                 var parsed = publication;
@@ -3912,6 +3913,11 @@ const Job = struct {
             self.catalog_stamp = try catalogStamp(self.adapter.server, self.alloc, self.credential, self.request);
             return;
         }
+        const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
+        const statement = if (managed_write) |request| request.statement else self.request.statement;
+        if (managed_write != null and (self.request.session_id != null or self.request.copy_input or
+            self.request.capture_cursor_authority == .require_select or !std.meta.eql(self.request.read_requirements, .{})))
+            return error.UnsupportedSqlExecution;
         // A full rollback releases an existing transaction. Reserve bounded
         // execution capacity for it even when ordinary statements fill both pools.
         const cleanup = isTransactionCleanup(self.request);
@@ -3947,12 +3953,17 @@ const Job = struct {
             return;
         }
         var lease = preparePlan(self.adapter.server, &self.request, .{
-            .statement = self.request.statement,
+            .statement = statement,
             .principal = self.credential.principal,
             .database = self.request.database orelse "default",
             .namespace = self.request.namespace orelse "public",
         }, &self.compile_diagnostic) catch |err| {
             self.compile_diagnostic_valid = err != error.SqlPlanCacheBusy and err != error.InvalidSqlPlanCacheConfig and err != error.QueryCanceled and err != error.Canceled;
+            if (self.compile_diagnostic_valid and managed_write != null) {
+                const prefix_len = @intFromPtr(statement.ptr) - @intFromPtr(self.request.statement.ptr);
+                self.compile_diagnostic.start += prefix_len;
+                self.compile_diagnostic.end += prefix_len;
+            }
             return err;
         };
         defer lease.release(self.adapter.server.sqlPlanCacheIo());
@@ -3976,8 +3987,11 @@ const Job = struct {
             effective.uses_advisory = effective.uses_advisory or source.uses_advisory;
         };
         const compiled = &effective;
+        const managed_relation = @import("../execution/managed_relation.zig");
+        if (managed_write != null and managed_relation.pointWrite(compiled.statement) == null)
+            return error.UnsupportedSqlExecution;
         if (self.request.capture_cursor_authority == .require_select and compiled.statement != .select) return error.UnsupportedSqlExecution;
-        const write = self.kind == .execute and compiled.requiresWriteAdmission();
+        const write = self.kind == .execute and if (managed_write) |request| request.action == .execute else compiled.requiresWriteAdmission();
         const server = self.adapter.server;
         if (cleanup and compiled.statement != .rollback) return error.InvalidSqlParameters;
         var admission: ?http.RequestAdmission.Lease = if (cleanup) null else try server.acquireSqlExecution(write);
@@ -4033,13 +4047,13 @@ const Job = struct {
             .expected_setting_epoch = self.request.setting_epoch,
         };
         if (self.request.session_id == null and self.request.capture_cursor_authority == .none) {
-            const managed_relation = @import("../execution/managed_relation.zig");
             if (self.request.retained_result_allocator == null)
                 native_adapter.managed_plaintext_projections = managed_relation.plaintextProjections(compiled.statement);
             // Execute uses the portal allocator even for a mutation that
             // produces only a completion tag. No protected rows are retained.
             native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         }
+        if (managed_write != null) native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
         if (native_connection) |id| {
             var connection = try @import("../session/connections.zig").loadWithCommand(server.txn_sessions.durable.?, server.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context.sql_command_fence);
@@ -4103,6 +4117,8 @@ const Job = struct {
             const copy_input = if (compiled.statement == .copy_from) try describe_sql.copyWrite(self.alloc, describe_backend, compiled) else null;
             var description = try describe_sql.describe(self.request.scratch_allocator orelse self.alloc, if (copy_input) |input| input.binding_backend else describe_backend, if (copy_input) |*input| &input.compiled else compiled, if (copy_input != null) &.{} else hints);
             defer description.deinit();
+            if (managed_write != null and (description.binding.table == null or description.binding.table.?.managed_relational == null))
+                return error.UnsupportedSqlExecution;
             // COPY lowers to a one-target INSERT. Its binding already carries
             // the catalog revision even when no general read snapshot was pinned.
             const copy_revision = if (copy_input != null)
@@ -4158,7 +4174,12 @@ const Job = struct {
                 .cursor_readable = compiled.statement == .select and (description.binding.table == null or description.binding.table.?.managed_private_projection == null),
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
-                .columns = if (@import("../copy/server.zig").target(compiled.statement) != null) &.{} else columns,
+                .columns = if (managed_write != null and managed_write.?.returnsReceipt())
+                    &managed_write_columns
+                else if (@import("../copy/server.zig").target(compiled.statement) != null)
+                    &.{}
+                else
+                    columns,
                 .parameter_types = if (copy_input != null) filter_types else parameter_types,
                 .parameter_descriptors = if (copy_input != null) filter_descriptors else owned_descriptors,
                 .binding_guard = bound_guard,
@@ -4182,11 +4203,22 @@ const Job = struct {
         }
         execution_backend.parameter_descriptor_hints = self.request.parameter_descriptors;
         execution_backend.setting_capture = setting_capture;
+        if (managed_write) |request| {
+            if (try self.admitManagedWrite(&native_adapter, compiled, request)) |managed_result| {
+                try command_scope.finish();
+                command_finished = true;
+                self.result = managed_result;
+                return;
+            }
+        }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
         var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
-                diagnostic.set("40003", "transaction outcome is unknown; do not replay this statement", native_adapter.outcome_transaction_id, false);
+                diagnostic.set("40003", if (managed_write != null)
+                    "write outcome is unknown; observe or retry with the same managed write ticket"
+                else
+                    "transaction outcome is unknown; do not replay this statement", native_adapter.outcome_transaction_id, false);
             return err;
         };
         var transferred = false;
@@ -4257,6 +4289,61 @@ const Job = struct {
             .owner = .{ .context = result.state, .release = releaseResult },
         };
         transferred = true;
+    }
+
+    const managed_write_columns = [_]wire.Column{.{ .name = "managed_write", .type = .string }};
+
+    fn admitManagedWrite(self: *Job, adapter: *execution.Adapter, compiled: *const compiler.Compiled, request: @import("../../../pgwire/session_commands.zig").ManagedWrite) !?wire.Result {
+        const managed_relation = @import("../execution/managed_relation.zig");
+        const bound = try managed_relation.bindTrackedWrite(adapter, self.alloc, compiled, request.statement, .{ .typed = .{
+            .values = self.request.parameter_cells orelse &.{},
+            .types = self.request.parameter_types,
+        } });
+        switch (request.action) {
+            .prepare => {
+                const ticket = try bound.prepare(adapter, self.alloc);
+                return try self.managedWriteResult(.{ .state = "prepared", .ticket = &ticket });
+            },
+            .observe => {
+                const observed = try bound.observe(adapter, self.alloc, request.ticket.?);
+                return try switch (observed.observation) {
+                    .unknown => self.managedWriteResult(.{ .state = "unknown" }),
+                    .expired => self.managedWriteResult(.{ .state = "expired" }),
+                    .intent_conflict => self.managedWriteResult(.{ .state = "intent_conflict" }),
+                    .committed => |receipt| result: {
+                        var term: [20]u8 = undefined;
+                        var index: [20]u8 = undefined;
+                        break :result self.managedWriteResult(.{
+                            .state = "committed",
+                            .term = std.fmt.bufPrint(&term, "{d}", .{receipt.term}) catch unreachable,
+                            .index = std.fmt.bufPrint(&index, "{d}", .{receipt.index}) catch unreachable,
+                            .outcome = @tagName(receipt.outcome),
+                        });
+                    },
+                };
+            },
+            .execute => {
+                const existing = (try bound.admit(adapter, self.alloc, request.ticket.?)) orelse return null;
+                const count = try managed_relation.TrackedWrite.resultCount(existing);
+                const tag = switch (bound.action) {
+                    .insert => "INSERT",
+                    .update => "UPDATE",
+                    .delete => "DELETE",
+                };
+                return .{
+                    .command_tag = try commandTag(self.alloc, tag, count, count),
+                    .rows_affected = count,
+                    .mutation_outcome = .committed,
+                };
+            },
+        }
+    }
+
+    fn managedWriteResult(self: *Job, receipt: @import("antfly_metadata_openapi").types.SQLManagedWriteResult) !wire.Result {
+        const value = try std.json.Stringify.valueAlloc(self.alloc, receipt, .{});
+        const row = try self.alloc.dupe(std.json.Value, &.{.{ .string = value }});
+        const rows = try self.alloc.dupe([]const std.json.Value, &.{row});
+        return .{ .command_tag = "SELECT 1", .columns = &managed_write_columns, .rows = rows };
     }
 };
 
