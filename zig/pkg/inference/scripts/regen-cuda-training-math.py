@@ -21,6 +21,7 @@ import ctypes as c
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 
@@ -115,6 +116,40 @@ def artifacts(
     }
 
 
+def loader_entries():
+    # The loader resolves every entry when the module initializes, so a
+    # regenerated image must export exactly the names training_math.zig maps.
+    loader = (ARTIFACTS.parent / "training_math.zig").read_text()
+    constants = dict(
+        re.findall(r'const (\w+) = @embedFile\("artifacts/(\w+)\.ptx"\);', loader)
+    )
+    entries = {}
+    for image, names in re.findall(
+        r"EmbeddedModule\(struct \{\s*pub const image = (.*?);\s*\}, \.\{(.*?)\}\);",
+        loader,
+        re.S,
+    ):
+        embedded = re.fullmatch(r'@embedFile\("artifacts/(\w+)\.ptx"\)', image)
+        stem = embedded.group(1) if embedded else constants.get(image)
+        entries[stem] = re.findall(r'"(\w+)"', names)
+    if set(entries) != {
+        "gliner25_training_math",
+        "reduce_contiguous_rows_f32",
+    } or not all(entries.values()):
+        raise RuntimeError("cannot read the training math loader entry map")
+    return entries
+
+
+def validate_entries(stem, ptx, entries):
+    missing = [
+        name for name in entries[stem] if f".visible .entry {name}(".encode() not in ptx
+    ]
+    if missing:
+        raise RuntimeError(
+            f"{stem}.ptx is missing loader entries: {', '.join(missing)}"
+        )
+
+
 def publish(directory, outputs, write):
     # Compile and validate everything before touching any artifact. Each file
     # is replaced atomically; --check detects a partial/interrupted pair.
@@ -152,12 +187,16 @@ def main():
         help="CUDA 12.8 include directory containing cuda_bf16.h",
     )
     args = parser.parse_args()
+    entries = loader_entries()
     source = source_bytes()
-    outputs = artifacts(source, compile_ptx(args.nvrtc, source, args.include))
+    ptx = compile_ptx(args.nvrtc, source, args.include)
+    validate_entries("gliner25_training_math", ptx, entries)
+    outputs = artifacts(source, ptx)
     # The original image is part of durable GLiNER checkpoint identity.
     # Compile the new schedule separately and load it only when selected.
     row_source = b"#define ANTFLY_DESCENDING_ROW_ONLY\n" + source
     row_ptx = compile_ptx(args.nvrtc, row_source, args.include)
+    validate_entries("reduce_contiguous_rows_f32", row_ptx, entries)
     outputs.update(
         artifacts(
             row_source,
