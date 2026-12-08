@@ -72,31 +72,3 @@ pub fn replayToTrace(recorded: *const vopr.trace.Trace, writer: *std.Io.Writer) 
     defer tracing.protocol_sink = null;
     return vopr.replay.exact(Scenario, allocator(), recorded);
 }
-
-/// `vopr tla --domain derived --trace <history> --out <ndjson>`.
-pub fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, input: []const u8, output: []const u8) !void {
-    const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(2 * 1024 * 1024 * 1024));
-    defer alloc.free(encoded);
-    var recorded = try vopr.trace.parseAlloc(alloc, encoded);
-    defer recorded.deinit();
-    var ndjson: std.Io.Writer.Allocating = .init(alloc);
-    defer ndjson.deinit();
-    var replayed = try replayToTrace(&recorded, &ndjson.writer);
-    defer replayed.deinit();
-    var events: usize = 0;
-    var lines = std.mem.splitScalar(u8, ndjson.written(), '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
-        defer parsed.deinit();
-        const event = parsed.value.object.get("event") orelse return error.InvalidTlaTraceRecord;
-        if (event.object.get("name") == null) return error.InvalidTlaTraceRecord;
-        events += 1;
-    }
-    if (events == 0) return error.EmptyTlaTrace;
-    if (std.fs.path.dirname(output)) |parent| {
-        if (!std.fs.path.isAbsolute(parent)) try std.Io.Dir.cwd().createDirPath(io, parent);
-    }
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = ndjson.written() });
-    std.debug.print("VOPR TLA export domain=derived events={d} trace={s} out={s}\n", .{ events, input, output });
-}

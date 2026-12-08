@@ -259,17 +259,23 @@ endif
 	fi
 
 # Trace conformance: simulator histories replayed through a Trace* module.
-# Wired: SCENARIO=distributed-transaction (default),
-# SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction, and
-# SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance
-# VOPR_RUN_ARGS="--transitions 64".
+# SCENARIO=distributed-transaction is the default. Other wired runs (each also
+# sets TRACE_MODEL_CONFORMANCE to its Trace* module; see specs/tla):
+#   SCENARIO=transaction-occ (DOMAIN=transaction, the default)
+#   SCENARIO=placement-evidence DOMAIN=placement
+#   SCENARIO=node-drain DOMAIN=drain
+#   SCENARIO=metadata DOMAIN=raft-ready | host-lifecycle
+#   SCENARIO=ha-handoff DOMAIN=ha-handoff
+#   SCENARIO=serverless-publication DOMAIN=serverless
+#   SCENARIO=managed-index-readiness DOMAIN=derived
+#   SCENARIO=metadata DOMAIN=raft VOPR_RUN_ARGS="--transitions 64"
 SCENARIO ?= distributed-transaction
 HISTORIES ?= 200
 TRACE_MODEL_CONFORMANCE ?= TraceAntflyDistributedTransactionRecovery
 TLA_CONFORMANCE_DIR ?= .tla-conformance
 
 .PHONY: tla-conformance
-tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [DOMAIN=derived] [VOPR=<prebuilt vopr>] [JOBS=n] [TIMEOUT=s]. Results in .tla-conformance/<run>/.
+tla-conformance: tla-tools ## Record VOPR histories, export, and validate each with TLC: SCENARIO=distributed-transaction HISTORIES=200 [DOMAIN=<vopr tla domain>] [TRACE_SECTION=witness] [VOPR_RUN_ARGS=...] [VOPR=<prebuilt vopr>] [JOBS=n] [TIMEOUT=s]. Results in .tla-conformance/<run>/.
 	@if [ -z "$(VOPR)" ]; then python3 tools/run_bounded_zig_build.py --zig "$(ZIG)" -- build vopr-build $(ZIG_BUILD_FLAGS); fi
 	@run="$(TLA_CONFORMANCE_DIR)/$$(date +%Y%m%d-%H%M%S)-$(SCENARIO)"; \
 	python3 ../scripts/tla-conformance.py --vopr "$(or $(VOPR),zig-out/bin/vopr)" \

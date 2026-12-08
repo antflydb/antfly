@@ -200,13 +200,17 @@ pub fn linkWithSystemLinker(b: *std.Build, artifact: *std.Build.Step.Compile, ob
     system_linked_tests.put(b.allocator, artifact, object_max_rss) catch @panic("OOM");
 }
 
+const NativeExecutable = @import("../../../build_support/embedded/shared_library.zig").NativeExecutable;
+/// Native final-link image per test artifact (see finalizeNativeLinks).
+const NativeImages = std.AutoHashMap(*std.Build.Step.Compile, NativeExecutable);
+
 /// Resolve final native links after owners have attached their metadata and
 /// runtime archives, and after ownership/inventory audits have identified the
 /// test objects. Preserve the authored run arguments and prerequisites.
 pub fn finalizeNativeLinks(b: *std.Build) void {
     if (b.graph.host.result.os.tag != .macos) return;
     var visited = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-    var images = std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable).init(b.allocator);
+    var images = NativeImages.init(b.allocator);
     for (b.top_level_steps.values()) |root| finalizeStep(b, &root.step, &visited, &images);
 }
 
@@ -214,7 +218,7 @@ fn finalizeStep(
     b: *std.Build,
     step: *std.Build.Step,
     visited: *std.AutoHashMap(*std.Build.Step, void),
-    images: *std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable),
+    images: *NativeImages,
 ) void {
     if ((visited.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Run)) |run| {
@@ -248,8 +252,8 @@ fn finalizeStep(
 fn nativeImage(
     b: *std.Build,
     artifact: *std.Build.Step.Compile,
-    images: *std.AutoHashMap(*std.Build.Step.Compile, @import("../../../build_support/embedded/shared_library.zig").NativeExecutable),
-) ?@import("../../../build_support/embedded/shared_library.zig").NativeExecutable {
+    images: *NativeImages,
+) ?NativeExecutable {
     const target = artifact.root_module.resolved_target.?.result;
     if (target.os.tag != .macos or target.cpu.arch != b.graph.host.result.cpu.arch) return null;
     if (images.get(artifact)) |image| return image;

@@ -28,7 +28,13 @@ const tracing = @import("antfly_local_sources").tracing_antfly_trace_writer;
 const background_runtime = @import("antfly_local_sources").storage_background_runtime;
 const durable_job_lane = @import("../storage/vopr_durable_job_lane.zig");
 const backup_manifest = @import("../storage/hot_standby/backup_manifest.zig");
+const index_maintenance = @import("index_maintenance.zig");
+const secrets = @import("secrets.zig");
+const node_drain = @import("node_drain.zig");
+const placement_evidence = @import("placement_evidence.zig");
+pub const transaction_occ = @import("transaction_occ.zig");
 pub const ha_lease_handoff = @import("ha_lease_handoff.zig");
+pub const serverless_publication = @import("serverless_publication.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1015,11 +1021,6 @@ pub fn replayDistributedTransactionToTrace(allocator: Allocator, artifact: *cons
     var context = DistributedTransactionScenario.TraceContext{ .writer = writer };
     return vopr.replay.exactWithContext(DistributedTransactionScenario, allocator, artifact, &context);
 }
-pub const transaction_occ = @import("transaction_occ.zig");
-
-pub fn replayServerlessPublicationToTrace(allocator: Allocator, artifact: *const vopr.trace.Trace, writer: *std.Io.Writer) !vopr.trace.Trace {
-    return @import("serverless_publication.zig").replayToTrace(allocator, artifact, writer);
-}
 pub fn recordDataPlane(allocator: Allocator, seed: u64) !vopr.trace.Trace {
     return record(DataPlaneScenario, allocator, seed, 16);
 }
@@ -1034,12 +1035,12 @@ pub fn recordClockLeaseTtl(allocator: Allocator, seed: u64) !vopr.trace.Trace {
 }
 
 pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vopr.trace.Trace {
-    if (std.mem.eql(u8, artifact.header.scenario, @import("secrets.zig").Scenario.name))
-        return vopr.replay.exact(@import("secrets.zig").Scenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("index_maintenance.zig").OwnerScenario.name))
-        return vopr.replay.exact(@import("index_maintenance.zig").OwnerScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("index_maintenance.zig").Scenario.name))
-        return vopr.replay.exact(@import("index_maintenance.zig").Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, secrets.Scenario.name))
+        return vopr.replay.exact(secrets.Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, index_maintenance.OwnerScenario.name))
+        return vopr.replay.exact(index_maintenance.OwnerScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, index_maintenance.Scenario.name))
+        return vopr.replay.exact(index_maintenance.Scenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, DistributedTransactionScenario.name))
         return vopr.replay.exact(DistributedTransactionScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, DataPlaneScenario.name))
@@ -1050,18 +1051,18 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("transaction_occ.zig").Scenario.name))
-        return vopr.replay.exact(@import("transaction_occ.zig").Scenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("node_drain.zig").Scenario.name))
-        return vopr.replay.exact(@import("node_drain.zig").Scenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("placement_evidence.zig").Scenario.name))
-        return vopr.replay.exact(@import("placement_evidence.zig").Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, transaction_occ.Scenario.name))
+        return vopr.replay.exact(transaction_occ.Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, node_drain.Scenario.name))
+        return vopr.replay.exact(node_drain.Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, placement_evidence.Scenario.name))
+        return vopr.replay.exact(placement_evidence.Scenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ha_lease_handoff.Scenario.name))
         return vopr.replay.exact(ha_lease_handoff.Scenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ha_lease_handoff.ColonyWaitScenario.name))
         return vopr.replay.exact(ha_lease_handoff.ColonyWaitScenario, allocator, artifact);
-    if (std.mem.eql(u8, artifact.header.scenario, @import("serverless_publication.zig").Scenario.name))
-        return vopr.replay.exact(@import("serverless_publication.zig").Scenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, serverless_publication.Scenario.name))
+        return vopr.replay.exact(serverless_publication.Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1109,13 +1110,13 @@ pub const Kind = enum {
             .clock_fault => ClockLeaseTtlScenario,
             .ha_handoff => ha_lease_handoff.Scenario,
             .ha_handoff_colony_wait => ha_lease_handoff.ColonyWaitScenario,
-            .index_maintenance => @import("index_maintenance.zig").Scenario,
-            .index_ownership => @import("index_maintenance.zig").OwnerScenario,
-            .secrets => @import("secrets.zig").Scenario,
-            .transaction_occ => @import("transaction_occ.zig").Scenario,
-            .node_drain => @import("node_drain.zig").Scenario,
-            .placement_evidence => @import("placement_evidence.zig").Scenario,
-            .serverless_publication => @import("serverless_publication.zig").Scenario,
+            .index_maintenance => index_maintenance.Scenario,
+            .index_ownership => index_maintenance.OwnerScenario,
+            .secrets => secrets.Scenario,
+            .transaction_occ => transaction_occ.Scenario,
+            .node_drain => node_drain.Scenario,
+            .placement_evidence => placement_evidence.Scenario,
+            .serverless_publication => serverless_publication.Scenario,
         };
     }
 
@@ -1140,7 +1141,7 @@ pub const Kind = enum {
             .index_maintenance => 256,
             .index_ownership => 8,
             .secrets => 32,
-            .transaction_occ => @import("transaction_occ.zig").Scenario.transition_budget,
+            .transaction_occ => transaction_occ.Scenario.transition_budget,
             .node_drain => 24,
             .placement_evidence => 20,
             .serverless_publication => 1024,
@@ -1171,13 +1172,13 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .clock_fault => recordClockLeaseTtl(allocator, seed),
         .ha_handoff => record(ha_lease_handoff.Scenario, allocator, seed, ha_lease_handoff.transition_budget),
         .ha_handoff_colony_wait => record(ha_lease_handoff.ColonyWaitScenario, allocator, seed, ha_lease_handoff.transition_budget),
-        .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
-        .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
-        .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
-        .transaction_occ => record(@import("transaction_occ.zig").Scenario, allocator, seed, @import("transaction_occ.zig").Scenario.transition_budget),
-        .node_drain => record(@import("node_drain.zig").Scenario, allocator, seed, 24),
-        .placement_evidence => record(@import("placement_evidence.zig").Scenario, allocator, seed, 20),
-        .serverless_publication => record(@import("serverless_publication.zig").Scenario, allocator, seed, 1024),
+        .index_maintenance => record(index_maintenance.Scenario, allocator, seed, 256),
+        .index_ownership => record(index_maintenance.OwnerScenario, allocator, seed, 8),
+        .secrets => record(secrets.Scenario, allocator, seed, 32),
+        .transaction_occ => record(transaction_occ.Scenario, allocator, seed, transaction_occ.Scenario.transition_budget),
+        .node_drain => record(node_drain.Scenario, allocator, seed, 24),
+        .placement_evidence => record(placement_evidence.Scenario, allocator, seed, 20),
+        .serverless_publication => record(serverless_publication.Scenario, allocator, seed, 1024),
     };
 }
 
@@ -1227,13 +1228,13 @@ pub fn runKnownWithChoicesAndRecorder(
         .clock_fault => runWithChoices(ClockLeaseTtlScenario, allocator, artifact, source, recorder),
         .ha_handoff => runWithChoices(ha_lease_handoff.Scenario, allocator, artifact, source, recorder),
         .ha_handoff_colony_wait => runWithChoices(ha_lease_handoff.ColonyWaitScenario, allocator, artifact, source, recorder),
-        .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
-        .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
-        .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
-        .transaction_occ => runWithChoices(@import("transaction_occ.zig").Scenario, allocator, artifact, source, recorder),
-        .node_drain => runWithChoices(@import("node_drain.zig").Scenario, allocator, artifact, source, recorder),
-        .placement_evidence => runWithChoices(@import("placement_evidence.zig").Scenario, allocator, artifact, source, recorder),
-        .serverless_publication => runWithChoices(@import("serverless_publication.zig").Scenario, allocator, artifact, source, recorder),
+        .index_maintenance => runWithChoices(index_maintenance.Scenario, allocator, artifact, source, recorder),
+        .index_ownership => runWithChoices(index_maintenance.OwnerScenario, allocator, artifact, source, recorder),
+        .secrets => runWithChoices(secrets.Scenario, allocator, artifact, source, recorder),
+        .transaction_occ => runWithChoices(transaction_occ.Scenario, allocator, artifact, source, recorder),
+        .node_drain => runWithChoices(node_drain.Scenario, allocator, artifact, source, recorder),
+        .placement_evidence => runWithChoices(placement_evidence.Scenario, allocator, artifact, source, recorder),
+        .serverless_publication => runWithChoices(serverless_publication.Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1246,13 +1247,13 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .clock_fault => vopr.reducer.reduce(ClockLeaseTtlScenario, allocator, artifact, target, config),
         .ha_handoff => vopr.reducer.reduce(ha_lease_handoff.Scenario, allocator, artifact, target, config),
         .ha_handoff_colony_wait => vopr.reducer.reduce(ha_lease_handoff.ColonyWaitScenario, allocator, artifact, target, config),
-        .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
-        .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
-        .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
-        .transaction_occ => vopr.reducer.reduce(@import("transaction_occ.zig").Scenario, allocator, artifact, target, config),
-        .node_drain => vopr.reducer.reduce(@import("node_drain.zig").Scenario, allocator, artifact, target, config),
-        .placement_evidence => vopr.reducer.reduce(@import("placement_evidence.zig").Scenario, allocator, artifact, target, config),
-        .serverless_publication => vopr.reducer.reduce(@import("serverless_publication.zig").Scenario, allocator, artifact, target, config),
+        .index_maintenance => vopr.reducer.reduce(index_maintenance.Scenario, allocator, artifact, target, config),
+        .index_ownership => vopr.reducer.reduce(index_maintenance.OwnerScenario, allocator, artifact, target, config),
+        .secrets => vopr.reducer.reduce(secrets.Scenario, allocator, artifact, target, config),
+        .transaction_occ => vopr.reducer.reduce(transaction_occ.Scenario, allocator, artifact, target, config),
+        .node_drain => vopr.reducer.reduce(node_drain.Scenario, allocator, artifact, target, config),
+        .placement_evidence => vopr.reducer.reduce(placement_evidence.Scenario, allocator, artifact, target, config),
+        .serverless_publication => vopr.reducer.reduce(serverless_publication.Scenario, allocator, artifact, target, config),
     };
 }
 

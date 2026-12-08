@@ -62,9 +62,9 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 ZIG_DIR = SCRIPT_DIR.parent / "zig"
 UNMATCHED_RE = re.compile(r'^<<"TraceUnmatched", (\d+), "([^"]*)", "([^"]*)">>', re.M)
-WITNESS_MAX_BYTES = 4 << 20
 COUNTS_RE = re.compile(r"^(\d+) states generated, (\d+) distinct states found", re.M)
 DEPTH_RE = re.compile(r"^The depth of the complete state graph search is (\d+)", re.M)
+WITNESS_MAX_BYTES = 4 << 20
 
 
 def run(cmd, **kw):
@@ -74,6 +74,10 @@ def run(cmd, **kw):
 def module_actions(spec: Path):
     """Action labels the Trace module assigns (act' = "X"), in source order."""
     return list(dict.fromkeys(re.findall(r"act' = \"([A-Za-z]+)\"", spec.read_text())))
+
+
+def file_hash(path: Path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
 def read_events(path: Path, tag="antfly-trace"):
@@ -173,7 +177,7 @@ def main():
                      "transaction-occ-recovery": "transaction-occ",
                      "metadata-vopr": "metadata"}.get(args.scenario, args.scenario)
     tag = args.event_tag or ("trace" if args.domain == "raft" else "antfly-trace")
-    segment = args.segment
+    segmented = args.segment == "raft"
 
     java = os.environ.get("TLA_JAVA", "java")
     tools = Path(os.environ.get("TLA_TOOLS_DIR", Path.home() / ".tla-tools"))
@@ -224,12 +228,12 @@ def main():
         if "error" in it:
             continue
         trace = Path(it["trace_file"])
-        it["trace_hash"] = hashlib.sha256(trace.read_bytes()).hexdigest()[:16]
+        it["trace_hash"] = file_hash(trace)
         events = read_events(trace, tag)
         it["events"] = len(events)
         for e in events:
             event_names[e["name"]] = event_names.get(e["name"], 0) + 1
-        if segment == "raft":
+        if segmented:
             try:
                 segs, skipped = segment_raft(trace, out / "segments" / trace.stem)
             except RuntimeError as err:
@@ -241,7 +245,7 @@ def main():
             segs = [it["trace_file"]]
         it["segment_hashes"] = []
         for f in segs:
-            h = hashlib.sha256(Path(f).read_bytes()).hexdigest()[:16]
+            h = it["trace_hash"] if f == it["trace_file"] else file_hash(Path(f))
             it["segment_hashes"].append(h)
             by_hash.setdefault(h, f)
     with cf.ThreadPoolExecutor(args.jobs) as pool:
@@ -274,7 +278,7 @@ def main():
                                               "log", "witness")})
                 rec.update(ok=v["outcome"] == "pass", events=it["events"], trace_hash=it["trace_hash"],
                            tlc_cached=it["trace_hash"] in first_of_hash, message=v.get("message"))
-                if segment != "none":
+                if segmented:
                     failing = next((by_hash[h] for h, x in zip(hashes, vs) if x["outcome"] != "pass"), None)
                     rec.update(segments=len(hashes), skipped_segments=it.get("skipped_segments", []),
                                failing_segment=failing)
@@ -299,14 +303,14 @@ def main():
         "never_matched": [a for a in actions if cover[a]["observed"] == 0],
         "never_used": [a for a in actions if cover[a]["observed"] + cover[a]["silent"] == 0],
         "event_names": event_names,
-        "segments_checked": len(by_hash) if segment != "none" else None,
-        "segments_skipped": skipped_segments if segment != "none" else None,
+        "segments_checked": len(by_hash) if segmented else None,
+        "segments_skipped": skipped_segments if segmented else None,
         "note": "Counts come from one shortest witness per distinct export (BFS); another "
                 "explanation could use different silent actions.",
     }
     (out / "coverage.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"tla-conformance: {len(items)} histories, {distinct} distinct exports"
-          + (f" ({len(by_hash)} distinct segments checked, {skipped_segments} skipped)" if segment != "none" else "")
+          + (f" ({len(by_hash)} distinct segments checked, {skipped_segments} skipped)" if segmented else "")
           + ": "
           f"{counts['pass']} pass, {counts['rejected']} rejected, {counts['error']} error")
     for it in items:
