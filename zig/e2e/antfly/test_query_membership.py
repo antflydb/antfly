@@ -20,6 +20,7 @@ import time
 import pytest
 
 from conftest import finish_create_table
+from helpers import wait_until
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -260,8 +261,18 @@ def test_similar_membership_predicate(stateful_api, num_shards):
             "order_by": [{"field": "_id"}],
             "query": {"bool": {"filter": [{"similar": spec}]}},
         }
-        result = stateful_api.query_table(name, request)["responses"][0]
-        assert result["status"] == 200, result
+
+        # A new multi-shard dense index answers 503 index_rebuilding until
+        # every shard has built it; that response is retryable.
+        def attempt():
+            response = stateful_api._request("POST", f"/tables/{name}/query", request)
+            if response.status_code == 503 and response.json().get("retryable"):
+                return None
+            response.raise_for_status()
+            return response.json()["responses"][0]
+
+        result = wait_until(attempt, timeout_s=60, interval_s=0.25)
+        assert result is not None and result["status"] == 200, result
         return {hit["_id"] for hit in result["hits"]["hits"]}
 
     assert similar_ids(

@@ -4053,8 +4053,7 @@ const DistributedEdgeReader = struct {
     fn hierarchyEdgesAlloc(
         self: @This(),
         a: std.mem.Allocator,
-        table_name: []const u8,
-        topology_epoch: u64,
+        state: anytype,
         key: []const u8,
         edge_types: []const []const u8,
         direction: graph_mod.EdgeDirection,
@@ -4065,18 +4064,30 @@ const DistributedEdgeReader = struct {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const owner = if (try artifact_ids.decodeArtifactPublicIdAlloc(scratch.allocator(), key)) |artifact| artifact.document_id else key;
-        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, table_name, owner, topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
             return error.TableNotFound;
-        var response = try self.worker.executeGraphGetEdges(a, group_id, table_name, .{
+        try self.admission.preparedEdges();
+        const prepared = self.admission.prepared_edges.?;
+        const keys = [_][]const u8{key};
+        var response = try self.worker.executeGraphGetEdgesBatch(a, group_id, state.table_name, .{
             .index_name = @constCast(self.index_name),
             .key = @constCast(key),
+            .keys = @constCast(&keys),
             .edge_types = @constCast(edge_types),
             .direction = direction,
+            .tensor_access_path = prepared.path,
+            .tensor_program = prepared.program,
+            .topology_epoch = state.topology_epoch,
+            .identity_read_generation = try state.generationForGroup(group_id),
             .ttl_now_ns = self.ttl_now_ns,
             .max_edges = @intCast(@min(max_edges, graph_pattern_mod.default_max_explored_edges)),
             .max_owned_bytes = @intCast(@min(max_owned_bytes, graph_pattern_mod.default_max_explored_edge_bytes)),
+            .max_scanned_rows = graph_pattern_mod.default_max_explored_edges,
+            .scratch_allocator = scratch.allocator(),
         }, self.consistency);
         defer response.deinit(a);
+        // One key, read whole: an incomplete key is over the edge budget.
+        if (response.partial_key != null or response.key_offsets.len != 2) return error.GraphExploredEdgesBudgetExceeded;
         const edges = response.edges;
         response.edges = &.{};
         return edges;
@@ -4107,7 +4118,7 @@ const DistributedEdgeReader = struct {
         if (std.mem.eql(u8, self.index_name, hierarchy_graph_index_name)) {
             // `_hierarchy` stays inside the queried table.
             if (!std.mem.eql(u8, table_name, self.source_table)) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
-            return .{ .edges = try self.hierarchyEdgesAlloc(a, table_state.table_name, table_state.topology_epoch, key, edge_types, direction, max_edges, max_owned_bytes) };
+            return .{ .edges = try self.hierarchyEdgesAlloc(a, table_state, key, edge_types, direction, max_edges, max_owned_bytes) };
         }
         // Cross-table endpoints remain useful result nodes even when their table
         // does not expose the same graph index. Treat those nodes as terminals

@@ -146,7 +146,7 @@ def test_hierarchy_graph_and_cypher_read_units_in_order(storage_engine, num_shar
                 result = checked(
                     "POST",
                     "/tables/docs/query",
-                    {"graph_queries": {name: spec}, "limit": 0},
+                    {"graph_queries": {name: spec}},
                 )["responses"][0]
                 return [node["key"] for node in result["graph_results"][name]["nodes"]]
 
