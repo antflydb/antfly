@@ -25,6 +25,8 @@ from pathlib import Path
 import numpy as np
 from gguf import GGUFReader
 
+CUDA_ERROR_NOT_FOUND = 500
+
 
 class Cuda:
     def __init__(self):
@@ -95,7 +97,14 @@ class Cuda:
         self.call("cuModuleLoadDataEx", c.byref(module), data, 0, None, None)
         self.modules.append(module)
         fn = c.c_void_p()
-        self.call("cuModuleGetFunction", c.byref(fn), module, name.encode())
+        # Images built before the rename export termite_ entry points.
+        # Resolve the spelling separately for each image.
+        code = self.lib.cuModuleGetFunction(c.byref(fn), module, name.encode())
+        if code == CUDA_ERROR_NOT_FOUND and name.startswith("antfly_"):
+            legacy = "termite_" + name[len("antfly_") :]
+            self.call("cuModuleGetFunction", c.byref(fn), module, legacy.encode())
+        elif code:
+            raise RuntimeError(f"cuModuleGetFunction: CUDA error {code}")
         return fn
 
     def launch(self, fn, args, blocks, threads):

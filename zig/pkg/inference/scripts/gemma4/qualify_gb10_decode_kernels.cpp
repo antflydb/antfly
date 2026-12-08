@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <string>
 #include <vector>
 
 static void check(CUresult result) {
@@ -44,10 +45,23 @@ struct Buffer {
     Buffer& operator=(const Buffer&) = delete;
 };
 
+// Images built before the rename export termite_ entry points. Resolve the
+// spelling separately for each module.
+static CUfunction resolve(CUmodule module, const char* name) {
+    CUfunction function;
+    const CUresult current = cuModuleGetFunction(&function, module, name);
+    if (current != CUDA_ERROR_NOT_FOUND || std::strncmp(name, "antfly_", 7) != 0) {
+        check(current);
+        return function;
+    }
+    const std::string legacy = std::string("termite_") + (name + 7);
+    check(cuModuleGetFunction(&function, module, legacy.c_str()));
+    return function;
+}
+
 template<class... Args>
 static void launch(CUmodule module, const char* name, unsigned grid, unsigned threads, Args... args) {
-    CUfunction function;
-    check(cuModuleGetFunction(&function, module, name));
+    CUfunction function = resolve(module, name);
     void* params[] = {static_cast<void*>(&args)...};
     check(cuLaunchKernel(function, grid, 1, 1, threads, 1, 1, 0, nullptr, params, nullptr));
 }
