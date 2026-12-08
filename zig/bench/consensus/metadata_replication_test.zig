@@ -12,6 +12,76 @@ fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
 }
 
+test "QuePaxa HTTP metadata recovers the table and range lifecycle on a surviving quorum" {
+    const fixture = @import("http_cluster.zig");
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(fixture.Group);
+    const group = 41;
+    const incarnation: antfly.metadata.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
+    const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs", .min_ranges = 1 };
+    const range_id = 301;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(group, catalog.application_id, true, fixture.members, null, null, incarnation);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const source_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog-source", .{cluster.dir.sub_path});
+    const path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/catalog", .{cluster.dir.sub_path});
+
+    const create: antfly.metadata.TransitionCommand = .{ .apply_table_topology = .{ .create = .{
+        .expected_transition_generation = 0,
+        .table = table,
+        .ranges = &.{.{ .group_id = range_id, .range_id = range_id, .table_id = table.table_id, .start_key = "" }},
+    } } };
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = source_path });
+        defer store.deinit();
+        const proposer = &cluster.peers[0];
+        try std.testing.expectError(error.MissingMetadataCheckpoint, Catalog.open(proposer, &store, .recover));
+        var mounted = try Catalog.open(proposer, &store, .enroll);
+        try std.testing.expectError(error.CatalogGenerationChanged, mounted.submit(.committed, 1, create));
+        try mounted.activate();
+        try mounted.activate();
+        try std.testing.expectError(error.ReservedCatalogActivation, mounted.submit(.committed, 0, create));
+        try std.testing.expectEqual(2, (try mounted.submit(.committed, 1, create)).committed_index);
+        try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
+    }
+    cluster.stop(0);
+
+    const peer = &cluster.peers[1];
+    var drop: antfly.metadata.TransitionCommand = undefined;
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = path });
+        defer store.deinit();
+        var mounted = try Catalog.open(peer, &store, .enroll);
+        try std.testing.expectEqual(2, try mounted.readBarrier());
+        try std.testing.expectEqualDeep(incarnation, (try store.getMetadataIncarnation(group)).?);
+        const created = (try store.getTable(tmp, group, table.table_id)) orelse return error.MissingTable;
+        try std.testing.expectEqualStrings(table.name, created.name);
+        const range = (try store.getRange(tmp, group, range_id)) orelse return error.MissingRange;
+        try std.testing.expectEqual(table.table_id, range.table_id);
+        const fence = try store.getTableTransitionFence(group, table.table_id);
+        drop = .{ .apply_table_topology = .{ .drop = .{
+            .table_id = table.table_id,
+            .expected_name = table.name,
+            .expected_transition_generation = fence.generation,
+            .range_contract = .{ .membership = fence.membership(table.table_id) },
+        } } };
+        try std.testing.expectEqual(3, (try mounted.submit(.applied, 2, drop)).applied_index);
+    }
+    cluster.stop(1);
+    try cluster.recover(1);
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var mounted = try Catalog.open(peer, &store, .recover);
+    try std.testing.expectEqual(3, (try mounted.submit(.applied, 2, drop)).applied_index);
+    try std.testing.expectError(error.RequestConflict, mounted.submit(.applied, 2, create));
+    try std.testing.expectEqual(3, (try store.latestCheckpoint(group)).?.commit_index);
+    try std.testing.expectEqual(null, try store.getTable(tmp, group, table.table_id));
+    try std.testing.expectEqual(null, try store.getRange(tmp, group, range_id));
+}
+
 // Match the document worker's persisted outer job and inner run record.
 // The billing principal stays fixed while successive attempts hold the lease.
 fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {

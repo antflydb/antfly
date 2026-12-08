@@ -21,6 +21,7 @@
 const std = @import("std");
 const jobs = @import("job_state.zig");
 const storage = @import("storage/mod.zig");
+const catalog = @import("quepaxa_catalog.zig");
 const sm = @import("../raft/state_machine/mod.zig");
 const A = std.mem.Allocator;
 
@@ -135,13 +136,9 @@ pub fn Group(comptime Peer: type) type {
         // delivers the next entry. The log and its prefix anchors are stable.
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
             if (group != self.peer.log.config.group) return error.WrongApplicationCheckpoint;
-            const history = verifiedHistory(self.peer.log.config.application);
-            const cp = try self.store.latestCheckpoint(group) orelse return if (history) error.MissingMetadataCheckpoint else 0;
-            if (history) {
-                const prefix = cp.quepaxa_prefix orelse return error.WrongApplicationHistory;
-                const expected = try self.peer.log.prefixHash(cp.commit_index);
-                if (!std.meta.eql(prefix, expected)) return error.WrongApplicationHistory;
-            } else if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
+            if (verifiedHistory(self.peer.log.config.application)) return catalog.verifiedAppliedIndex(self.peer.log, self.store, group);
+            const cp = try self.store.latestCheckpoint(group) orelse return 0;
+            if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
             return cp.commit_index;
         }
 
@@ -169,10 +166,7 @@ pub fn Group(comptime Peer: type) type {
 
         fn applyVerifiedBatch(raw: *anyopaque, batch: sm.ApplyBatch) !void {
             const self: *Self = @ptrCast(@alignCast(raw));
-            const log = self.peer.log;
-            const prior = try log.prefixHash(batch.commit_index - 1);
-            const next = try log.prefixHash(batch.commit_index);
-            try self.store.applyQuePaxaEntry(batch.group_id, batch.commit_index, batch.entries_bytes, prior, next);
+            try catalog.applyVerifiedBatch(self.peer.log, self.store, batch);
         }
 
         fn buildSnapshot(raw: *anyopaque, a: A, group: u64) ![]u8 {
