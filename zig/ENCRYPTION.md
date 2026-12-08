@@ -577,13 +577,15 @@ manifest's SHA-256 digest. Staged cluster restore copies those
 memberships into the destination in bounded pages before importing
 primary rows. A native snapshot with unscoped memberships uses the
 verified source artifact digest. Re-export preserves an earlier archive
-scope. Native search denies use of a selected artifact while its
-restored sources remain unqualified. Upgrade every data voter to
-protocol 84 and standby readers to mutation format 33 before starting
-these restores. Restart unfinished staged restores of these backups
-that began on an older writer. Installing
-destination bindings for those sources and qualifying older archives
-without audience records remain open.
+scope. Staged restore can bind an artifact's own-table source to the
+destination owner after verifying the source namespace and, for a
+portable decoder, the current manifest scope. An earlier archive scope
+or a cross-table source remains unresolved and continues to block use
+of that artifact. Upgrade every data voter to protocol 85 and standby
+readers to mutation format 34 before starting these restores. Restart
+unfinished staged restores of these backups that began on older
+writers. Cross-table destination bindings and qualification of older
+archives without audience records remain open.
 
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no

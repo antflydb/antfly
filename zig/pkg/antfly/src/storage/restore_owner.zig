@@ -937,6 +937,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     try source.setSchemaJson(alloc, row_schema);
     try source.addIndex(dense_index);
     try source.batch(.{ .sync_level = .full_index, .writes = &.{ .{ .key = "a", .value = "{\"v\":1,\"embedding\":[1,0]}" }, .{ .key = "b", .value = "{\"v\":2,\"embedding\":[0,1]}" }, .{ .key = "c", .value = "{\"v\":3,\"embedding\":[1,1]}" } } });
+    const audience = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    if (repository) {
+        try source.core.store.put(audience.publication_audience_prefix ++ "own\x00\x00srv:11", "");
+        try source.core.store.put(audience.publication_audience_prefix ++ "external\x00\x00srv:12", "");
+    }
     const seal: ?@import("antfly_local_sources").storage_db_native_backup_seal.Handle = if (repository) null else seal: {
         const source_identity = try source.relationalTopologyIdentity();
         const source_fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 101, .owner_group_id = 101, .admission_epoch = source_identity.next_epoch, .namespace = source_identity.namespace, .catalog_digest = source_identity.catalog_digest };
@@ -968,7 +973,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     try target.addIndex(dense_index);
     const schema = try @import("antfly_local_sources").storage_schema.serializeSchema(alloc, target.core.schema orelse .{});
     defer alloc.free(schema);
-    var scope: staging.Scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = artifact_digest, .source_namespace = source_namespace, .target_namespace = target_namespace, .target_schema_digest = staging.digest(schema) };
+    var scope: staging.Scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = artifact_digest, .source_namespace = source_namespace, .target_namespace = target_namespace, .target_schema_digest = staging.digest(schema), .preserve_artifacts = repository };
     const Apply = struct {
         target: *db.DB,
         index: u64 = 0,
@@ -977,7 +982,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.index += 1;
             if (self.index == 2) {
-                // The prepared first row is in flight. A concurrent pressure
+                // The first prepared page is in flight. A concurrent pressure
                 // callback must not close its source generation until this
                 // proposal returns and the page pin is released.
                 try std.testing.expectEqual(@as(u32, 1), self.target.restore_decoder_cache.active_pages);
@@ -1081,7 +1086,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     const first = blk: {
         var request_arena = std.heap.ArenaAllocator.init(alloc);
         defer request_arena.deinit();
-        break :blk try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+        for (0..16) |_| {
+            const page = try executeResident(request_arena.allocator(), &target, env, .{ .scope = scope, .action = .import_page, .source = staged_source, .max_rows = 1 }, .{});
+            if (page.rows != 0) break :blk page;
+        }
+        return error.TestUnexpectedResult;
     };
     // The request arena is gone before the next cached page; only the
     // resident target allocator may own the decoder and its cache key.
@@ -1142,6 +1151,14 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool)
     defer nearest.deinit();
     try std.testing.expectEqual(@as(usize, 1), nearest.hits.len);
     try std.testing.expectEqualStrings("b", nearest.hits[0].id);
+    if (repository) {
+        var snapshot = try target.core.store.beginReadTxn();
+        defer snapshot.abort();
+        var txn_reader: audience.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        try audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"own"}, &.{"srv:12"});
+        try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"own"}, &.{"srv:11"}));
+        try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(alloc, txn_reader.reader(), &.{"external"}, &.{"srv:12"}));
+    }
 }
 
 test "restore owner SQL population commits bounded typed rows and completion through native replay and reopen" {

@@ -2592,6 +2592,22 @@ const CohortImportCheckpoint = struct {
     }
 };
 
+/// Only the verified staged decoder may establish the current archive scope.
+/// A native snapshot might contain an earlier decoder checkpoint, which is
+/// independent of the current restore plan.
+pub fn restoredAudienceArchiveScope(alloc: Allocator, store: *DocStore, scope: [32]u8) !?[32]u8 {
+    const bytes = store.get(alloc, cohort_import_checkpoint_key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(CohortImportCheckpoint, alloc, bytes, .{});
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, &parsed.value.scope, &scope)) return null;
+    if (parsed.value.phase != .done) return error.InvalidRestoreSourceCheckpoint;
+    return parsed.value.audience_archive_scope;
+}
+
 const CohortObject = struct {
     kind: backup_codec.BlockType,
     blob: backup_bundle.BlobDescriptor,

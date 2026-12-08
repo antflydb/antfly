@@ -190,6 +190,7 @@ pub const ImportPage = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
             (std.mem.eql(u8, name, "artifact_audience_page") and !self.artifact_audience_page) or
+            (std.mem.eql(u8, name, "artifact_owner_audience_page") and !self.artifact_owner_audience_page) or
             (std.mem.eql(u8, name, "document_timestamps") and self.document_timestamps == null);
     }
     expected: Digest,
@@ -205,6 +206,8 @@ pub const ImportPage = struct {
     artifact_page: bool = false,
     /// Admission and progress for a source with unresolved publication audiences.
     artifact_audience_page: bool = false,
+    /// The verified source may bind own-table memberships to this target.
+    artifact_owner_audience_page: bool = false,
     /// Replay explicit vectors/edges only after all target primary identities
     /// exist. Reuses the ordinary artifact journal and projection consumers.
     projection_page: bool = false,
