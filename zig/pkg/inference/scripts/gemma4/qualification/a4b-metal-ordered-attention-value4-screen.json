@@ -1,0 +1,160 @@
+{
+  "host": "stinkbug-ordered-value4-shuffle",
+  "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+  "results": [
+    {
+      "name": "value4-public",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 2.1070174999767914,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_CONTROL": "1"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:13Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1255,
+      "decode_ms": 451
+    },
+    {
+      "name": "value4-ordered",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 1.9666307079605758,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_PATH": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/goal-metal-prefill-gqa2-ordered.metal"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:16Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "attention ordered GQA2 replay hook: rows=870 kv=870 scratch=12496"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1117,
+      "decode_ms": 454
+    },
+    {
+      "name": "value4-shuffle",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 3.848659166949801,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_PATH": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-ordered-prefill-shuffle/value4-shuffle.metal"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:19Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "attention ordered GQA2 replay hook: rows=870 kv=870 scratch=12496"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1033,
+      "decode_ms": 455
+    },
+    {
+      "name": "value4-shuffle-reverse",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 1.9199171250220388,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_PATH": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-ordered-prefill-shuffle/value4-shuffle.metal"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:23Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "attention ordered GQA2 replay hook: rows=870 kv=870 scratch=12496"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1035,
+      "decode_ms": 454
+    },
+    {
+      "name": "value4-ordered-reverse",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 1.9218701249919832,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_PATH": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/goal-metal-prefill-gqa2-ordered.metal"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:25Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf",
+        "attention ordered GQA2 replay hook: rows=870 kv=870 scratch=12496"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1116,
+      "decode_ms": 454
+    },
+    {
+      "name": "value4-public-reverse",
+      "returncode": 0,
+      "cap": 32,
+      "wall_s": 2.0450523749459535,
+      "case": "medium",
+      "env": {
+        "DYLD_INSERT_LIBRARIES": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-prefill-live-qkv/ordered-gqa-hook.dylib",
+        "A4B_ATTENTION_TEST_ORDERED_GQA2_CONTROL": "1"
+      },
+      "flags": [],
+      "sha256": "2042cec624c2a58c527d925baf73fa849c5d33e8ae6039757665fbca4809ed91",
+      "dispatch": [
+        "+2026-12-08T08:13:28Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b-rpc/gemma-4-26B_q4_0-it.gguf"
+      ],
+      "prompt_tokens": 870,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "prompt_exact": true,
+      "prefix": 32,
+      "exact": true,
+      "prefill_ms": 1253,
+      "decode_ms": 456
+    }
+  ],
+  "public_median_prefill_ms": 1254.0,
+  "ordered_median_prefill_ms": 1116.5,
+  "combined_median_prefill_ms": 1034.0,
+  "scope": "Two opposite orders on one Stinkbug CLI binary with warm checkpoint bytes. Diagnostic interposer used in all arms. Both ordered arms used layer pairing and shared slots. Each natural run matched 32 frozen IDs."
+}

@@ -16,8 +16,65 @@
 #pragma once
 
 // Paged F16 K/V with shared loads and independent ordered FP32 attention heads.
-#define ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE \
-    "kernel void paged_attention_f16_gqa2_fp32_ordered(\n" \
+#define ANTFLY_MSL_PAGED_GQA2_TREE \
+    "    for (uint stride = width >> 1u; stride > 0u; stride >>= 1u) {\n" \
+    "        if (tid < stride) {\n" \
+    "            partial_a[tid] += partial_a[tid + stride];\n" \
+    "            partial_b[tid] += partial_b[tid + stride];\n" \
+    "        }\n" \
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    }\n" \
+    "    const float inv_a = partial_a[0] > 0.0f ? 1.0f / partial_a[0] : 0.0f;\n" \
+    "    const float inv_b = partial_b[0] > 0.0f ? 1.0f / partial_b[0] : 0.0f;\n"
+
+#define ANTFLY_MSL_PAGED_GQA2_SHUFFLE \
+    "    for (uint stride = width >> 1u; stride >= lanes; stride >>= 1u) {\n" \
+    "        if (tid < stride) {\n" \
+    "            partial_a[tid] += partial_a[tid + stride];\n" \
+    "            partial_b[tid] += partial_b[tid + stride];\n" \
+    "        }\n" \
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    }\n" \
+    "    if (subgroup == 0u) {\n" \
+    "        float a = partial_a[lane], b = partial_b[lane];\n" \
+    "        for (ushort stride = 16u; stride != 0u; stride >>= 1u) {\n" \
+    "            a += simd_shuffle_down(a, stride);\n" \
+    "            b += simd_shuffle_down(b, stride);\n" \
+    "        }\n" \
+    "        if (lane == 0u) { partial_a[0] = a; partial_b[0] = b; }\n" \
+    "    }\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    const float inv_a = partial_a[0] > 0.0f ? 1.0f / partial_a[0] : 0.0f;\n" \
+    "    const float inv_b = partial_b[0] > 0.0f ? 1.0f / partial_b[0] : 0.0f;\n"
+
+#define ANTFLY_MSL_PAGED_GQA2_VALUE1 \
+    "    for (uint key = begin - aligned; key < span; ++key) {\n" \
+    "        const float value = float(v[physical[key] * p.v_row_stride]);\n" \
+    "        const float wa = weights_a[key], wb = weights_b[key];\n" \
+    "        a += wa * select(value, 0.0f, wa == 0.0f);\n" \
+    "        b += wb * select(value, 0.0f, wb == 0.0f);\n" \
+    "    }\n"
+
+#define ANTFLY_MSL_PAGED_GQA2_VALUE4 \
+    "    uint key = begin - aligned;\n" \
+    "    for (; key + 4u <= span; key += 4u) {\n" \
+    "        float values[4];\n" \
+    "        for (uint j = 0; j < 4u; ++j) values[j] = float(v[physical[key + j] * p.v_row_stride]);\n" \
+    "        for (uint j = 0; j < 4u; ++j) {\n" \
+    "            const float wa = weights_a[key + j], wb = weights_b[key + j];\n" \
+    "            a += wa * select(values[j], 0.0f, wa == 0.0f);\n" \
+    "            b += wb * select(values[j], 0.0f, wb == 0.0f);\n" \
+    "        }\n" \
+    "    }\n" \
+    "    for (; key < span; ++key) {\n" \
+    "        const float value = float(v[physical[key] * p.v_row_stride]);\n" \
+    "        const float wa = weights_a[key], wb = weights_b[key];\n" \
+    "        a += wa * select(value, 0.0f, wa == 0.0f);\n" \
+    "        b += wb * select(value, 0.0f, wb == 0.0f);\n" \
+    "    }\n"
+
+#define ANTFLY_MSL_PAGED_GQA2_ORDERED(NAME, SUM_PHASE, VALUE_PHASE) \
+    "kernel void " NAME "(\n" \
     "    device const float *query [[buffer(0)]],\n" \
     "    device const uchar *encoded_key [[buffer(1)]],\n" \
     "    device const uchar *value_bytes [[buffer(2)]],\n" \
@@ -115,15 +172,7 @@
     "    partial_a[tid] = sum_a;\n" \
     "    partial_b[tid] = sum_b;\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "    for (uint stride = width >> 1u; stride > 0u; stride >>= 1u) {\n" \
-    "        if (tid < stride) {\n" \
-    "            partial_a[tid] += partial_a[tid + stride];\n" \
-    "            partial_b[tid] += partial_b[tid + stride];\n" \
-    "        }\n" \
-    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "    }\n" \
-    "    const float inv_a = partial_a[0] > 0.0f ? 1.0f / partial_a[0] : 0.0f;\n" \
-    "    const float inv_b = partial_b[0] > 0.0f ? 1.0f / partial_b[0] : 0.0f;\n" \
+    SUM_PHASE \
     "    for (uint key = tid; key < span; key += width) {\n" \
     "        weights_a[key] *= inv_a;\n" \
     "        weights_b[key] *= inv_b;\n" \
@@ -134,12 +183,15 @@
     "    // accumulation of each head, reusing the same V load in both products.\n" \
     "    const device half *v = reinterpret_cast<const device half *>(value_bytes) + kv_head + tid;\n" \
     "    float a = 0.0f, b = 0.0f;\n" \
-    "    for (uint key = begin - aligned; key < span; ++key) {\n" \
-    "        const float value = float(v[physical[key] * p.v_row_stride]);\n" \
-    "        const float wa = weights_a[key], wb = weights_b[key];\n" \
-    "        a += wa * select(value, 0.0f, wa == 0.0f);\n" \
-    "        b += wb * select(value, 0.0f, wb == 0.0f);\n" \
-    "    }\n" \
+    VALUE_PHASE \
     "    output[q_base + tid] = a;\n" \
     "    output[q_base + width + tid] = b;\n" \
     "}\n"
+
+#define ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE \
+    ANTFLY_MSL_PAGED_GQA2_ORDERED("paged_attention_f16_gqa2_fp32_ordered", \
+        ANTFLY_MSL_PAGED_GQA2_TREE, ANTFLY_MSL_PAGED_GQA2_VALUE1)
+
+#define ANTFLY_METAL_PAGED_GQA2_VALUE4_SHUFFLE_SOURCE \
+    ANTFLY_MSL_PAGED_GQA2_ORDERED("paged_attention_f16_gqa2_fp32_ordered_value4", \
+        ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)

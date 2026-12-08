@@ -69,60 +69,6 @@ static double dispatch(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pi
 
 #include "a4b-metal-prefill-residual.h"
 
-// Keep the dispatch footprint and arithmetic identical to the ordered control.
-// These substitutions are replay experiments until a CLI run qualifies them.
-static NSString *ordered_variant(NSString *name, BOOL shuffle, BOOL pipelined_value) {
-  NSString *source = @ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE;
-  source = [source stringByReplacingOccurrencesOfString:@"paged_attention_f16_gqa2_fp32_ordered"
-                                            withString:name];
-  if (shuffle) {
-    NSString *start = @"    for (uint stride = width >> 1u;";
-    NSString *end = @"    for (uint key = tid; key < span; key += width) {\n        weights_a[key] *= inv_a;";
-    NSRange first = [source rangeOfString:start], last = [source rangeOfString:end];
-    if (first.location == NSNotFound || last.location == NSNotFound || first.location >= last.location) return nil;
-    NSString *replacement =
-        @"    for (uint stride = width >> 1u; stride >= lanes; stride >>= 1u) {\n"
-         "        if (tid < stride) {\n"
-         "            partial_a[tid] += partial_a[tid + stride];\n"
-         "            partial_b[tid] += partial_b[tid + stride];\n"
-         "        }\n"
-         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-         "    }\n"
-         "    if (subgroup == 0u) {\n"
-         "        float a = partial_a[lane], b = partial_b[lane];\n"
-         "        for (ushort stride = 16u; stride != 0u; stride >>= 1u) {\n"
-         "            a += simd_shuffle_down(a, stride);\n"
-         "            b += simd_shuffle_down(b, stride);\n"
-         "        }\n"
-         "        if (lane == 0u) { partial_a[0] = a; partial_b[0] = b; }\n"
-         "    }\n"
-         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-         "    const float inv_a = partial_a[0] > 0.0f ? 1.0f / partial_a[0] : 0.0f;\n"
-         "    const float inv_b = partial_b[0] > 0.0f ? 1.0f / partial_b[0] : 0.0f;\n";
-    source = [source stringByReplacingCharactersInRange:NSMakeRange(first.location, last.location - first.location)
-                                              withString:replacement];
-  }
-  if (pipelined_value) {
-    NSString *loop = @"    for (uint key = begin - aligned; key < span; ++key) {";
-    NSRange range = [source rangeOfString:loop];
-    if (range.location == NSNotFound) return nil;
-    NSString *replacement =
-        @"    uint key = begin - aligned;\n"
-         "    for (; key + 4u <= span; key += 4u) {\n"
-         "        float values[4];\n"
-         "        for (uint j = 0; j < 4u; ++j) values[j] = float(v[physical[key + j] * p.v_row_stride]);\n"
-         "        for (uint j = 0; j < 4u; ++j) {\n"
-         "            const float wa = weights_a[key + j], wb = weights_b[key + j];\n"
-         "            a += wa * select(values[j], 0.0f, wa == 0.0f);\n"
-         "            b += wb * select(values[j], 0.0f, wb == 0.0f);\n"
-         "        }\n"
-         "    }\n"
-         "    for (; key < span; ++key) {";
-    source = [source stringByReplacingCharactersInRange:range withString:replacement];
-  }
-  return source;
-}
-
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc != 2) return 1;
@@ -131,9 +77,8 @@ int main(int argc, const char **argv) {
       return 0;
     }
     if (strcmp(argv[1], "--dump-ordered-value4-shuffle-source") == 0) {
-      NSString *source = ordered_variant(@"paged_attention_f16_gqa2_fp32_ordered", YES, YES);
-      if (!source) return 1;
-      fputs(source.UTF8String, stdout);
+      fputs(ANTFLY_MSL_PAGED_GQA2_ORDERED("paged_attention_f16_gqa2_fp32_ordered",
+          ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4), stdout);
       return 0;
     }
     NSString *directory = @(argv[1]);
@@ -155,11 +100,10 @@ int main(int argc, const char **argv) {
         residual_variant(kernel, @"replay_k64_query_probability_residual", YES, YES)];
     if (![source containsString:@"kernel void paged_attention_f16_gqa2_fp32_ordered("])
       source = [source stringByAppendingFormat:@"\n%s", ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE];
-    NSString *shuffle = ordered_variant(@"replay_gqa2_shuffle", YES, NO);
-    NSString *value4 = ordered_variant(@"replay_gqa2_value4", NO, YES);
-    NSString *combined = ordered_variant(@"replay_gqa2_shuffle_value4", YES, YES);
-    if (!shuffle || !value4 || !combined) return 1;
-    source = [source stringByAppendingFormat:@"\n%@\n%@\n%@", shuffle, value4, combined];
+    source = [source stringByAppendingFormat:@"\n%s\n%s\n%s",
+        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE1),
+        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_value4", ANTFLY_MSL_PAGED_GQA2_TREE, ANTFLY_MSL_PAGED_GQA2_VALUE4),
+        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle_value4", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)];
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = [NSJSONSerialization JSONObjectWithData:read_input(directory, @"macros.json")
