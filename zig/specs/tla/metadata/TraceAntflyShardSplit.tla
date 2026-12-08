@@ -37,6 +37,7 @@
                    (prepare/start/ack/finalize/rollback/delta), first replica
                    to apply only
     split.fold     metadata/table_manager.zig applyProjectedTerminalTransitions
+                   and applyFinalizedSplit (control-loop fold from observation)
     fault.*        vopr/production_cluster.zig (scripted restarts)
 
   Delta sequences are raft indexes in the code and consecutive counts in the
@@ -218,9 +219,12 @@ LaneEndEvent ==
          \/ lane = IdleLane /\ Noop
 
 FoldEvent ==
-    /\ metaRec.phase = ev.outcome
-    /\ \/ MetaFold /\ act' = "MetaFold"
-       \/ ~intent /\ Noop                     \* already folded by a leader seed
+    \/ /\ metaRec.phase = ev.outcome
+       /\ \/ MetaFold /\ act' = "MetaFold"
+          \/ ~intent /\ Noop                  \* already folded by a leader seed
+    \* control loop fold from a finalized source observation, ahead of the record
+    \/ /\ ev.outcome = "finalized" /\ srcTerminal.outcome = "finalized"
+       /\ MetaFoldObserved /\ act' = "MetaFoldObserved"
 
 Observed ==
     CASE ev.name = "split.observe" -> ObserveStep
@@ -247,6 +251,8 @@ Silent ==
     \/ RpcDrop /\ act' = "RpcDrop"
     \/ OperatorAbort /\ act' = "OperatorAbort"
     \/ MetaRetry /\ act' = "MetaRetry"
+    \* applyRolledBackSplit removes the intent without emitting split.fold
+    \/ srcTerminal.outcome = "rolled_back" /\ MetaFoldObserved /\ act' = "MetaFoldObserved"
 
 TraceInit == l = 1 /\ act = "(init)" /\ Init
 
