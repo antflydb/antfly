@@ -5,9 +5,10 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
 import tempfile
 import time
+from itertools import product
+from pathlib import Path
 
 from durable_comparison import raft_leader
 from process_recovery import Replica, expect
@@ -22,20 +23,45 @@ def start(nodes, indexes):
         nodes[i].check(endpoints, "configured")
 
 
-def write(node, payload):
+def batch_body(payload):
     body = json.dumps({"sync_level": "write", **payload}, separators=(",", ":"))
-    command = "batch docs " + body
-    if len(command) >= 8192:
+    if len("batch docs " + body) >= 8192:
         raise ValueError("batch exceeds the replica fixture input buffer")
+    return body
+
+
+def write(node, payload):
+    command = "batch docs " + batch_body(payload)
     begin = time.monotonic_ns()
     node.check(command, "ok")
     return time.monotonic_ns() - begin
 
 
-def measure(node, batches, rows_per_batch):
-    begin = time.monotonic_ns()
-    timings = sorted(write(node, batch) for batch in batches)
-    duration = time.monotonic_ns() - begin
+def measure(node, batches, rows_per_batch, clients):
+    if clients is None:
+        begin = time.monotonic_ns()
+        timings = [write(node, batch) for batch in batches]
+        duration = time.monotonic_ns() - begin
+    else:
+        bodies = [batch_body(batch) for batch in batches]
+        node.send(f"batch-stream docs {clients} {len(bodies)}")
+        for body in bodies:
+            node.send(body)
+        response = node.receive()
+        if response.startswith("error "):
+            raise RuntimeError(f"batch stream failed: {response}")
+        run = json.loads(response)
+        samples = run["samples"]
+        expect(len(samples), len(bodies))
+        failures = [sample["failure"] for sample in samples if sample["failure"]]
+        if failures:
+            raise AssertionError(
+                f"{len(failures)}/{len(bodies)} writes failed with {clients} clients: "
+                f"{sorted(set(failures))}"
+            )
+        timings = [sample["ns"] for sample in samples]
+        duration = run["wall_ns"]
+    timings.sort()
     return {
         "rows_per_s": round(len(timings) * rows_per_batch * 1e9 / duration, 2),
         "batch_p50_ms": round(timings[math.ceil(len(timings) * 0.50) - 1] / 1e6, 3),
@@ -65,6 +91,7 @@ def trial(
     rows_per_batch,
     require_paired_wal,
     require_follower_wal,
+    clients=None,
 ):
     nodes = [Replica(binary, root, i) for i in range(3)]
     values = {
@@ -105,12 +132,17 @@ def trial(
             if require_follower_wal
             else None
         )
-        inserts_result = measure(nodes[0], inserts, rows_per_batch)
-        updates_result = measure(nodes[0], updates, rows_per_batch)
+        inserts_result = measure(nodes[0], inserts, rows_per_batch, clients)
+        updates_result = measure(nodes[0], updates, rows_per_batch, clients)
         timed_wal_pairs = None
         if pairs_before is not None:
             timed_wal_pairs = wal_pair_count(nodes[0]) - pairs_before
-            expect(timed_wal_pairs, 2 * count)
+            if clients is None or clients == 1:
+                expect(timed_wal_pairs, 2 * count)
+            elif timed_wal_pairs <= 0:
+                raise AssertionError(
+                    "the timed writes did not exercise grouped proposer WAL commits"
+                )
 
         timed_wal_triples = None
         if triples_before is not None:
@@ -181,9 +213,24 @@ def main():
     parser.add_argument("--require-follower-wal", action="store_true")
     parser.add_argument("--batches", type=int, default=96)
     parser.add_argument("--rows-per-batch", type=int, nargs="+", default=[1, 8])
+    parser.add_argument(
+        "--clients",
+        type=int,
+        nargs="+",
+        help="measure independent same-shard requests with these client counts",
+    )
     args = parser.parse_args()
     if min(args.pairs, args.batches, *args.rows_per_batch) < 1:
         parser.error("all workload sizes must be positive")
+    if args.clients and (
+        args.batches > 1024
+        or any(
+            clients < 1 or clients > min(args.batches, 64) for clients in args.clients
+        )
+    ):
+        parser.error(
+            "--clients requires 1 to 64 clients and between client count and 1024 batches"
+        )
     candidate = args.binary.resolve()
     executables = [(candidate, "quepaxa")]
     if args.previous:
@@ -201,7 +248,7 @@ def main():
         parser.error("the previous and candidate executables must differ")
     for pair in range(args.pairs):
         order = executables if pair % 2 == 0 else list(reversed(executables))
-        for size in args.rows_per_batch:
+        for size, clients in product(args.rows_per_batch, args.clients or [None]):
             for binary, protocol in order:
                 with tempfile.TemporaryDirectory(
                     prefix="antfly-native-row-"
@@ -214,6 +261,7 @@ def main():
                         size,
                         args.require_paired_wal and binary == candidate,
                         args.require_follower_wal and binary == candidate,
+                        clients,
                     )
                 print(
                     json.dumps(
@@ -221,6 +269,7 @@ def main():
                             "pair": pair + 1,
                             "binary_sha256": digests[binary],
                             "protocol": protocol,
+                            **({"clients": clients} if clients is not None else {}),
                             **result,
                         }
                     ),

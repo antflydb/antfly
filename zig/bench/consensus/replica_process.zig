@@ -281,10 +281,25 @@ const Control = struct {
         }
     };
 
+    pub fn writeNativeBatch(self: *Control, table: []const u8, body: []const u8) !void {
+        const source = self.table_source orelse return error.MissingTableMount;
+        var parsed = try doc.parseBatch(body);
+        defer parsed.deinit(a);
+        var req = antfly.db.types.fromPublicMutation(parsed.req);
+        req.source_producer = .ordinary;
+        _ = (try source.source().batch(a, table, req)) orelse return error.TableNotFound;
+    }
+
     fn command(self: *Control, line: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const op = args.next() orelse return error.MissingCommand;
         const group = self.peer.log.config.group;
+        if (std.mem.eql(u8, op, "batch-stream")) {
+            const table = args.next() orelse return error.MissingTable;
+            const clients = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
+            const count = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
+            return doc.runBatchStream(self.peer.io, self, table, clients, count, input, out);
+        }
         if (std.mem.eql(u8, op, "lookup")) {
             const reads = self.table_reads orelse return error.MissingTableMount;
             const consistency = std.meta.stringToEnum(antfly.raft.ReadConsistency, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
@@ -327,23 +342,24 @@ const Control = struct {
             const race = std.mem.eql(u8, op, "batch-race") or std.mem.eql(u8, op, "batch-timed-race");
             if (race) self.sink.fault.routed_input.store(input, .release);
             defer if (race) self.sink.fault.routed_input.store(null, .release);
-            var parsed = try antfly.public_api.batch.parseBatchRequest(a, body);
+            if (!timed_batch and !std.mem.eql(u8, op, "batch-captured")) {
+                try self.writeNativeBatch(table, body);
+                return out.writeAll("ok\n");
+            }
+            var parsed = try doc.parseBatch(body);
             defer parsed.deinit(a);
-            if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0) return error.UnsupportedTableCommand;
             var req = antfly.db.types.fromPublicMutation(parsed.req);
             req.source_producer = .ordinary;
-            if (timed_batch or std.mem.eql(u8, op, "batch-captured")) {
-                var fence = self.captured orelse return error.MissingRoute;
-                if (timed_batch) {
-                    fence.admission_deadline_ns = source.catalog.budget(null).nowNs() +| @as(u64, timeout_ms) * std.time.ns_per_ms;
-                    fence.admission_deadline_io = source.catalog.io;
-                }
-                if (timed_batch and race) {
-                    self.sink.fault.request_canceled.store(false, .release);
-                    fence.admission_cancellation = .{ .ptr = self.sink.fault, .check_fn = Fault.checkWriteAdmission };
-                }
-                try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, fence, table, req, .none);
-            } else _ = (try source.source().batch(a, table, req)) orelse return error.TableNotFound;
+            var fence = self.captured orelse return error.MissingRoute;
+            if (timed_batch) {
+                fence.admission_deadline_ns = source.catalog.budget(null).nowNs() +| @as(u64, timeout_ms) * std.time.ns_per_ms;
+                fence.admission_deadline_io = source.catalog.io;
+            }
+            if (timed_batch and race) {
+                self.sink.fault.request_canceled.store(false, .release);
+                fence.admission_cancellation = .{ .ptr = self.sink.fault, .check_fn = Fault.checkWriteAdmission };
+            }
+            try source.raft_batcher.?.batchGroupRoutedWithCancellation(a, fence, table, req, .none);
             return out.writeAll("ok\n");
         }
         if (std.mem.eql(u8, op, "recover")) {

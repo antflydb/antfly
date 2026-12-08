@@ -9,6 +9,64 @@ const sm = antfly.raft.state_machine;
 const a = std.heap.c_allocator;
 pub const fixture_incarnation: antfly.metadata_api.MetadataClusterIncarnation = "11111111111111111111111111111111".*;
 pub const Cut = enum { projection, document };
+
+pub fn parseBatch(body: []const u8) !antfly.public_api.batch.OwnedBatchRequest {
+    var parsed = try antfly.public_api.batch.parseBatchRequest(a, body);
+    errdefer parsed.deinit(a);
+    if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0)
+        return error.UnsupportedTableCommand;
+    return parsed;
+}
+
+pub fn runBatchStream(
+    io: std.Io,
+    endpoint: anytype,
+    table: []const u8,
+    clients: usize,
+    count: usize,
+    input: *std.Io.Reader,
+    out: *std.Io.Writer,
+) !void {
+    if (clients == 0 or clients > 64 or count < clients or count > 1024) return error.InvalidBatchStreamSize;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const table_name = try alloc.dupe(u8, table);
+    const bodies = try alloc.alloc([]const u8, count);
+    for (bodies) |*body| body.* = try alloc.dupe(u8, try input.takeDelimiter('\n') orelse return error.EndOfStream);
+
+    const Sample = struct { ns: u64, failure: ?[]const u8 = null };
+    const samples = try alloc.alloc(Sample, count);
+    const Run = struct {
+        io: std.Io,
+        target: @TypeOf(endpoint),
+        table: []const u8,
+        start: std.Io.Event = .unset,
+        bodies: []const []const u8,
+        samples: []Sample,
+
+        fn drive(self: *@This(), lane: usize, client_count: usize) std.Io.Cancelable!void {
+            try self.start.wait(self.io);
+            var index = lane;
+            while (index < self.bodies.len) : (index += client_count) {
+                const began = std.Io.Clock.awake.now(self.io);
+                const failure: ?[]const u8 = if (self.target.writeNativeBatch(self.table, self.bodies[index])) |_| null else |err| @errorName(err);
+                self.samples[index] = .{ .ns = @intCast(began.durationTo(std.Io.Clock.awake.now(self.io)).nanoseconds), .failure = failure };
+            }
+        }
+    };
+    var run = Run{ .io = io, .target = endpoint, .table = table_name, .bodies = bodies, .samples = samples };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    for (0..clients) |lane| try tasks.concurrent(io, Run.drive, .{ &run, lane, clients });
+    const began = std.Io.Clock.awake.now(io);
+    run.start.set(io);
+    try tasks.await(io);
+    const wall_ns: u64 = @intCast(began.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+    try std.json.Stringify.value(.{ .wall_ns = wall_ns, .samples = samples }, .{}, out);
+    try out.writeByte('\n');
+}
+
 pub const Documents = struct {
     catalog_replaced: std.atomic.Value(bool),
     partitioned: bool,

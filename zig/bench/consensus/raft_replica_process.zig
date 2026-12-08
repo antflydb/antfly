@@ -86,7 +86,43 @@ const Node = struct {
             try self.changed.waitTimeout(self.io, &self.mutex, deadline);
         }
     }
-    fn command(self: *@This(), line: []const u8, out: *std.Io.Writer) !void {
+    pub fn writeNativeBatch(self: *@This(), table: []const u8, body: []const u8) !void {
+        const documents = self.documents orelse return error.MissingTableMount;
+        if (!std.mem.eql(u8, table, documents.table)) return error.InvalidCommand;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        var parsed = try document.parseBatch(body);
+        defer parsed.deinit(a);
+        var req = antfly.db.types.fromPublicMutation(parsed.req);
+        if (req.sync_level != .write) return error.UnsupportedTableCommand;
+        req.source_producer = .ordinary;
+        if (try self.store.raftBatchProtocolVersionForRequest(group) != row_protocol) {
+            const barrier = try std.json.Stringify.valueAlloc(a, .{ .table = table, .protocol_barrier = row_protocol, .batch = null }, .{});
+            defer a.free(barrier);
+            _ = try self.write(.applied, .{ .request_id = 0, .bytes = barrier });
+        }
+        const timestamp: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.io).nanoseconds));
+        var proposal = try antfly.data.runtime.DataServer.raftBatchRequestForActiveProtocol(req, row_protocol, timestamp);
+        proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
+        const encoded = try antfly.data.runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, timestamp, null);
+        defer a.free(encoded);
+        _ = try self.write(.applied, .{ .request_id = 0, .bytes = encoded });
+    }
+
+    fn command(self: *@This(), line: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+        var args = std.mem.tokenizeScalar(u8, line, ' ');
+        const operation = args.next() orelse "";
+        if (std.mem.eql(u8, operation, "batch-stream")) {
+            const table = args.next() orelse return error.MissingTable;
+            const clients = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
+            const count = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
+            return document.runBatchStream(self.io, self, table, clients, count, input, out);
+        }
+        if (std.mem.eql(u8, operation, "batch")) {
+            const table = args.next() orelse return error.MissingTable;
+            try self.writeNativeBatch(table, args.rest());
+            return out.writeAll("ok\n");
+        }
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const host = self.host.http_host.host;
@@ -109,8 +145,6 @@ const Node = struct {
             try std.json.Stringify.value(.{ .cursor = try self.applied(), .rows = rows }, .{}, out);
             return out.writeByte('\n');
         }
-        var args = std.mem.tokenizeScalar(u8, line, ' ');
-        const operation = args.next() orelse "";
         if (std.mem.eql(u8, operation, "export")) {
             const bytes = try self.store.snapshotBuilder().buildSnapshot(a, group);
             defer a.free(bytes);
@@ -125,30 +159,6 @@ const Node = struct {
             const row = (try documents.rowByKey(key)) orelse return out.writeAll("null\n");
             defer a.free(row);
             return out.print("{s}\n", .{row});
-        }
-        if (std.mem.eql(u8, operation, "batch")) {
-            const documents = self.documents orelse return error.MissingTableMount;
-            const table = args.next() orelse return error.InvalidCommand;
-            if (!std.mem.eql(u8, table, documents.table)) return error.InvalidCommand;
-            var parsed = try antfly.public_api.batch.parseBatchRequest(a, args.rest());
-            defer parsed.deinit(a);
-            if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0)
-                return error.UnsupportedTableCommand;
-            var req = antfly.db.types.fromPublicMutation(parsed.req);
-            if (req.sync_level != .write) return error.UnsupportedTableCommand;
-            req.source_producer = .ordinary;
-            if (try self.store.raftBatchProtocolVersionForRequest(group) != row_protocol) {
-                const barrier = try std.json.Stringify.valueAlloc(a, .{ .table = table, .protocol_barrier = row_protocol, .batch = null }, .{});
-                defer a.free(barrier);
-                _ = try self.write(.applied, .{ .request_id = 0, .bytes = barrier });
-            }
-            const timestamp: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.io).nanoseconds));
-            var proposal = try antfly.data.runtime.DataServer.raftBatchRequestForActiveProtocol(req, row_protocol, timestamp);
-            proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
-            const encoded = try antfly.data.runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, timestamp, null);
-            defer a.free(encoded);
-            _ = try self.write(.applied, .{ .request_id = 0, .bytes = encoded });
-            return out.writeAll("ok\n");
         }
         const is_write = std.mem.eql(u8, operation, "write");
         const is_commit = std.mem.eql(u8, operation, "commit");
@@ -264,7 +274,7 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
         try driver.checkFailure();
-        node.command(line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        node.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
 }

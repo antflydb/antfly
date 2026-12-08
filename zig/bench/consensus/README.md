@@ -303,6 +303,8 @@ Run `zig build shard-consensus-native-row-bench -Doptimize=ReleaseSafe` from `zi
 
 Both fixtures apply the production native document commands through Antfly's table state machine. QuePaxa runs the routed table admission path. Raft uses a fixed shard and sends its encoded native batch to the elected local leader. The measurements include process control and local durable application.
 
+Pass `-- --rows-per-batch 1 --clients 1 2 4 8 16` to vary the number of concurrent clients targeting one shard. Both fixtures send independent requests to the same replica. Each client sends its next request after the previous one returns. The fixture loads the request bodies before timing and measures through durable local application. Results include per-request p50 and p99 latency, and the trial fails if any request is rejected or any acknowledged document is absent or differs after cold recovery. Use executables with batch-stream support when comparing previous builds in this mode.
+
 Four matched pairs at each batch size compared Raft with the optimistic QuePaxa write path on one shared Apple M4 Max. Each trial measured 96 insert batches followed by 96 update batches. The cold majority recovered all 6,912 documents across the 16 trials. Each table entry is the median of four trial summaries. [Per-cluster results](results/native-rows-applied-predecessor-vs-raft-macos-arm64.jsonl)
 
 | Rows per batch | Engine | Inserts/s | Updates/s | Insert batch p50 | Update batch p50 |
@@ -402,3 +404,19 @@ Two interleaved, three-replica runs compared the candidate, the grouped follower
 | 32 | | | +1.0% | −0.7% |
 
 Changes are medians of matched throughput ratios against the grouped follower WAL baseline. In the repeat, baseline and Raft median throughput was 282 and 412 rows per second for single-row inserts, and 282 and 406 rows per second for single-row updates. The experiment was reverted after these measurements.
+
+#### Independent clients on one shard
+
+Two ReleaseSafe pairs at each concurrency ran 96 independent single-row inserts followed by 96 single-row increment transforms per cluster. All 20 trials verified the exact values of 1,920 documents on cold majorities. The workload ran on one shared Apple M4 Max while other builds were active. The table reports the median of the two trial summaries. [Per-trial results and executable digests](results/native-rows-concurrent-clients-macos-arm64.jsonl)
+
+| Clients | QuePaxa inserts/s | QuePaxa updates/s | QuePaxa insert p99 | QuePaxa update p99 | Raft inserts/s | Raft updates/s | Raft insert p99 | Raft update p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 116.1 | 126.2 | 56.8 ms | 25.8 ms | 197.3 | 169.2 | 26.6 ms | 36.7 ms |
+| 2 | 101.5 | 93.0 | 177.5 ms | 148.4 ms | 247.9 | 281.1 | 30.4 ms | 19.1 ms |
+| 4 | 99.8 | 103.3 | 246.6 ms | 274.8 ms | 312.4 | 375.1 | 34.7 ms | 23.4 ms |
+| 8 | 112.7 | 105.4 | 319.6 ms | 436.1 ms | 428.5 | 424.9 | 38.4 ms | 41.8 ms |
+| 16 | 87.8 | 90.8 | 894.2 ms | 676.2 ms | 485.4 | 470.3 | 59.3 ms | 69.8 ms |
+
+QuePaxa throughput peaked at one client, and both write tails grew as clients increased. Each QuePaxa trial recorded 192 grouped proposer appends and 384 grouped follower appends. The counters measure the grouped appends that reached the WAL. Measuring competition before a slot is chosen requires instrumentation at proposal admission. The fixtures still differ in routed admission, so the measured gap covers the two fixture paths as a whole.
+
+A four-pair repeat at one, eight, and sixteen clients verified another 2,304 documents with the same executables. QuePaxa peaked at one client again. At sixteen clients, it handled 113 inserts/s and 137 updates/s, with p99 at 488 ms and 479 ms. The corresponding one-client results were 155 inserts/s and 165 updates/s, with p99 at 59 ms and 20 ms. Raft reached 725 inserts/s and 737 updates/s at sixteen clients. All QuePaxa trials again recorded 192 grouped proposer appends. The follower count was 384 in eleven trials and 381 in one. [Repeat results and executable digests](results/native-rows-concurrent-clients-repeat-macos-arm64.jsonl)
