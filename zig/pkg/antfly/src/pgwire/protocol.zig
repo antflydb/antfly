@@ -913,7 +913,10 @@ pub const Session = struct {
         req.expected_stream_columns = expected_columns;
         portal.stream = try open(self.source.context, self.retainedAllocator(), self.identity orelse return error.AuthenticationFailed, req);
         if (portal.stream) |stream| {
-            if (stream.validate == null or stream.detach == null) return error.UnsupportedSqlExecution;
+            // A SELECT barred from SQL cursors can serve this portal without
+            // detaching. Execution closes it at exhaustion.
+            const close_at_exhaustion = portal.description.is_select and !portal.description.cursor_readable;
+            if (stream.validate == null or (stream.detach == null and !close_at_exhaustion)) return error.UnsupportedSqlExecution;
             self.snapshot_import_allowed = false;
         }
         try req.check();

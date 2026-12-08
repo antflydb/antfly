@@ -831,8 +831,10 @@ and the SQL roles used by the read.
 A direct projection such as
 `SELECT notes, visits FROM research.records WHERE _id = 'visit-42'` returns
 the protected column as `BYTEA` when the caller holds the table's reader and
-decrypt roles. This path disables SQL spill and excludes SQL cursors that can
-materialize results to disk. A wildcard projection returns the public columns.
+decrypt roles. Literal and parameterized prepared statements recheck those
+roles on each execution. Protected reads disable SQL spill, close their
+pgwire stream at exhaustion, and exclude SQL cursors that can materialize
+results to disk. A wildcard projection returns the public columns.
 Protected predicates and expressions, range and multi-source snapshots, and
 SQL row mutations remain open. Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

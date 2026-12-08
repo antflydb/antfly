@@ -539,10 +539,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         public_query = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
         private_query = "SELECT notes FROM enrolled_records WHERE _id = 'visit-1'"
 
-        def select(conn, query):
+        def select(conn, query, params=None, *, prepare=None):
             def run():
                 try:
-                    return conn.execute(query)
+                    return conn.execute(query, params, prepare=prepare)
                 except psycopg.errors.InsufficientResources as error:
                     if (
                         json.loads(error.diag.message_detail or "{}").get("retryable")
@@ -575,6 +575,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             result = select(reader_conn, private_query)
             assert result.description[0].type_code == 17
             assert result.fetchall() == [(notes,)]
+            assert select(reader_conn, private_query, prepare=True).fetchall() == [
+                (notes,)
+            ]
+            prepared_query = "SELECT notes FROM enrolled_records WHERE _id = %s"
+            assert select(
+                reader_conn, prepared_query, ("visit-1",), prepare=True
+            ).fetchall() == [(notes,)]
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[2]} FROM {reader}"
@@ -584,6 +591,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert select(reader_conn, public_query).fetchall() == [(7,)]
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 select(reader_conn, private_query)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, private_query, prepare=True)
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                select(reader_conn, prepared_query, ("visit-1",), prepare=True)
     else:
         document_notes = "protected-note-" + secrets.token_hex(12)
         cluster.exercise_document_access(role_names, document_notes)
