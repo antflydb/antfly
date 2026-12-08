@@ -478,6 +478,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
                     },
+                    // The caller's row has not been dispatched. Reconcile a
+                    // cold quorum within the original admission budget.
+                    error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable => {
+                        try self.peer.io.sleep(.fromMilliseconds(25), .awake);
+                        continue;
+                    },
+                    error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.StorageReadTemporarilyUnavailable,
+                    error.ConfigurationSealed => return error.TopologyChanged,
                     else => return err,
                 };
                 // Hold the local structural admission only through the chosen
@@ -494,8 +502,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // cold follower enforces it before executing a producer row.
                         try checkActive(source, fence, cancellation, deadline);
                         _ = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), barrier, random, self.max_rounds }) catch |err| {
-                            if (err == error.PrefixChanged) continue;
-                            return err;
+                            switch (err) {
+                                error.PrefixChanged => continue,
+                                error.QuorumUnavailable, error.ProposalBudgetExhausted => return error.StorageReadTemporarilyUnavailable,
+                                error.ConfigurationSealed => return error.TopologyChanged,
+                                else => return err,
+                            }
                         };
                         continue;
                     }

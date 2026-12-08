@@ -13674,14 +13674,12 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         var deadline = GraphReadDeadline.init(self, cancellation, timeout_ms);
         const bounded_cancellation = deadline.token();
-        // ReadIndex is the base-state quorum barrier. Derived indexes are
-        // maintained outside Raft apply, so a newly elected leader must also
-        // catch its local graph/full-text state up before serving the phase.
-        self.waitDataReadSafeWithCancellation(
+        // Establish base-state quorum safety, then wait for the local
+        // graph/full-text indexes to catch up before serving the phase.
+        self.dataReadSafetyBarrier().waitReadSafeControlled(
             group_id,
-            "distributed-graph:read-index",
-            timeout_ms,
-            bounded_cancellation,
+            "distributed-graph:quorum-read",
+            .{ .timeout_ms = timeout_ms, .cancellation = bounded_cancellation },
         ) catch |err| return deadline.classify(err);
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         if (comptime linked_storage) {

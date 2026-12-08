@@ -88,6 +88,28 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
     processes = {}
     logs = {}
     ids = (100, 101, 102)
+    scan_path = "/db/v1/tables/placed/documents"
+    scan = {"fields": ["count"]}
+    query_path = "/db/v1/tables/placed/query"
+    query = {
+        "query": {"match_all": {}},
+        "fields": ["count"],
+        "limit": 10,
+    }
+
+    def assert_scan_and_query(scan_node, query_node, count):
+        status, body = json_request(scan_node + scan_path, "POST", scan)
+        assert status == 200, (status, body)
+        assert [json.loads(line) for line in body.splitlines()] == [
+            {"_id": "first", "count": count}
+        ], body
+        status, body = json_request(query_node + query_path, "POST", query)
+        assert status == 200, (status, body)
+        result = json.loads(body)["responses"][0]
+        assert result["status"] == 200, result
+        hits = result["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == ["first"], result
+        assert hits[0]["_source"]["count"] == count, result
 
     def start_data(node_id):
         home = cluster.root / f"data-{node_id}"
@@ -265,6 +287,7 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                             status,
                             body,
                         )
+                        assert_scan_and_query(left, right, 2)
                         status, body = json_request(
                             left + batch_path,
                             "POST",
@@ -281,6 +304,13 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                         processes[102].wait(timeout=15)
                         status, body = json_request(left + read_path, "GET")
                         assert status == 503, (status, body)
+                        status, body = json_request(left + scan_path, "POST", scan)
+                        assert status == 503, (status, body)
+                        status, body = json_request(left + query_path, "POST", query)
+                        assert status == 503 or (
+                            status == 200
+                            and json.loads(body)["responses"][0]["status"] == 503
+                        ), (status, body)
                         return intents
                     time.sleep(0.2)
                     continue
@@ -327,6 +357,9 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                     assert status == 200 and json.loads(body)["count"] == 1, (
                         status,
                         body,
+                    )
+                    assert_scan_and_query(
+                        stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )
                     return intents
             time.sleep(0.2)
@@ -522,9 +555,9 @@ if __name__ == "__main__":
     )
     if args.quepaxa_data:
         print(
-            "Three production QuePaxa data voters verified an insert, a cold quorum read, an update, a delete, and a quorum-loss rejection."
+            "Production QuePaxa data voters verified cold quorum recovery, row mutations, point reads, scans, queries, and rejection of strong reads after quorum loss."
         )
     elif args.data_binary:
         print(
-            "Three data nodes bootstrapped the shard placed by QuePaxa metadata and verified a replicated insert."
+            "Production Raft data voters verified a replicated insert, a follower point read, a scan, and a query on a shard placed by QuePaxa metadata."
         )
