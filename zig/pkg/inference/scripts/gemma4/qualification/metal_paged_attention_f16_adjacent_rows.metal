@@ -205,6 +205,65 @@ kernel void replay_paged_f16_adjacent_rows(
     for (uint key = tid; key < span; key += width) weights[key] *= reciprocal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#if defined(A4B_REPLAY_VECTOR_VALUE_DIMENSIONS)
+    // One lane walks the same chronological weights for neighboring value
+    // dimensions. The vector load shares the address and score reads, while
+    // each dimension retains its own FP32 multiply/add chain.
+    constexpr uint dimensions = A4B_REPLAY_VECTOR_VALUE_DIMENSIONS;
+#if A4B_REPLAY_VECTOR_VALUE_DIMENSIONS == 2
+    using ValueVector = half2;
+#elif A4B_REPLAY_VECTOR_VALUE_DIMENSIONS == 4
+    using ValueVector = half4;
+#else
+#error Unsupported value vector
+#endif
+    if (tid >= width / dimensions) return;
+    const uint d = tid * dimensions;
+    const device ValueVector *v = reinterpret_cast<const device ValueVector *>(
+        reinterpret_cast<const device half *>(value_bytes) + kv_head + d);
+#if defined(A4B_REPLAY_VALUE_OFFSETS)
+    const uint value_stride = 1u;
+#else
+    const uint value_stride = p.v_row_stride;
+#endif
+#if defined(A4B_REPLAY_LOAD_EIGHT_VALUES)
+    constexpr uint value_batch = 8u;
+#else
+    constexpr uint value_batch = 4u;
+#endif
+    float4 result[dimensions];
+    for (uint part = 0u; part < dimensions; ++part) result[part] = 0.0f;
+    uint key = begin.x - aligned;
+    for (; key + value_batch <= span; key += value_batch) {
+        ValueVector values[value_batch];
+        #pragma unroll
+        for (uint j = 0u; j < value_batch; ++j)
+            values[j] = v[(physical[key + j] * value_stride) / dimensions];
+        #pragma unroll
+        for (uint j = 0u; j < value_batch; ++j) {
+            const float4 w = weights[key + j];
+            #pragma unroll
+            for (uint part = 0u; part < dimensions; ++part)
+                result[part] += w * select(float4(float(values[j][part])), float4(0.0f), w == 0.0f);
+        }
+    }
+    for (; key < span; ++key) {
+        const ValueVector values = v[(physical[key] * value_stride) / dimensions];
+        const float4 w = weights[key];
+        #pragma unroll
+        for (uint part = 0u; part < dimensions; ++part)
+            result[part] += w * select(float4(float(values[part])), float4(0.0f), w == 0.0f);
+    }
+    #pragma unroll
+    for (uint part = 0u; part < dimensions; ++part) {
+        output[q0 + d + part] = result[part].x;
+        output[q0 + width + d + part] = result[part].y;
+        if (next != row) {
+            output[q1 + d + part] = result[part].z;
+            output[q1 + width + d + part] = result[part].w;
+        }
+    }
+#else
     const device half *v = reinterpret_cast<const device half *>(value_bytes) + kv_head + tid;
     float4 result = 0.0f;
 #if defined(A4B_REPLAY_PAGE_VALUES)
@@ -263,4 +322,5 @@ kernel void replay_paged_f16_adjacent_rows(
         output[q1 + tid] = result.z;
         output[q1 + width + tid] = result.w;
     }
+#endif
 }
