@@ -1,0 +1,173 @@
+{
+  "hardware": "Glowworm, CUDA SM121",
+  "scope": "saved profile from the first-pass raw-media oracle runs",
+  "note": "Stage timers synchronize GPU work. These are instrumented wall intervals, distinct from the ordinary-memory paired timings.",
+  "oracle_receipt": "diffusiongemma-cuda-vision-workspace-screen.json",
+  "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "profile": {
+    "invoice": {
+      "default": {
+        "totals_ns": {
+          "attention_pre_norm": 8666818,
+          "attn_q": 180842954,
+          "attn_k": 168162602,
+          "attn_v": 98435774,
+          "attention": 408702252,
+          "attention_post_norm_residual": 106636882,
+          "ffn": 661444098,
+          "ffn_post_norm_residual": 13429909
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      },
+      "scratch": {
+        "totals_ns": {
+          "attention_pre_norm": 7879952,
+          "attn_q": 127366550,
+          "attn_k": 103428758,
+          "attn_v": 21165890,
+          "attention": 455423285,
+          "attention_post_norm_residual": 26329708,
+          "ffn": 361015219,
+          "ffn_post_norm_residual": 8539548
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      }
+    },
+    "forward": {
+      "default": {
+        "totals_ns": {
+          "attention_pre_norm": 9659399,
+          "attn_q": 155420445,
+          "attn_k": 148203083,
+          "attn_v": 88085212,
+          "attention": 144616501,
+          "attention_post_norm_residual": 94399717,
+          "ffn": 613521612,
+          "ffn_post_norm_residual": 12853814
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      },
+      "scratch": {
+        "totals_ns": {
+          "attention_pre_norm": 9516895,
+          "attn_q": 92760106,
+          "attn_k": 78619573,
+          "attn_v": 21012172,
+          "attention": 152802769,
+          "attention_post_norm_residual": 24518266,
+          "ffn": 340732729,
+          "ffn_post_norm_residual": 7891031
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      }
+    },
+    "reverse": {
+      "default": {
+        "totals_ns": {
+          "attention_pre_norm": 9656997,
+          "attn_q": 157597696,
+          "attn_k": 155320182,
+          "attn_v": 89282588,
+          "attention": 145687391,
+          "attention_post_norm_residual": 96703290,
+          "ffn": 616086291,
+          "ffn_post_norm_residual": 12669656
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      },
+      "scratch": {
+        "totals_ns": {
+          "attention_pre_norm": 9488602,
+          "attn_q": 99166222,
+          "attn_k": 74508866,
+          "attn_v": 22230656,
+          "attention": 145606527,
+          "attention_post_norm_residual": 24098879,
+          "ffn": 323833370,
+          "ffn_post_norm_residual": 7831445
+        },
+        "counts": {
+          "attention_pre_norm": 27,
+          "attn_q": 27,
+          "attn_k": 27,
+          "attn_v": 27,
+          "attention": 27,
+          "attention_post_norm_residual": 27,
+          "ffn": 27,
+          "ffn_post_norm_residual": 27
+        }
+      }
+    }
+  },
+  "native_projector": {
+    "model": "mmproj.gguf",
+    "input_bounds_equal_by_pair": {
+      "ffn_gate/ffn_up": 27,
+      "attn_q/attn_k": 27,
+      "attn_q/attn_v": 27,
+      "attn_k/attn_v": 27
+    },
+    "weight_types": {
+      "attn_k": [
+        30
+      ],
+      "attn_q": [
+        30
+      ],
+      "attn_v": [
+        30
+      ],
+      "ffn_gate": [
+        30
+      ],
+      "ffn_up": [
+        30
+      ]
+    }
+  }
+}
