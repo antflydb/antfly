@@ -5511,7 +5511,7 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
         var managed = try compute_provider.acquire(session, a, null, .{ .native_call_policy = .in_process });
         defer managed.deinit();
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(managed.backend.ptr));
-        compute.embedding_gemma2_policy.media_batch = true;
+        compute.embedding_gemma2.policy.media_batch = true;
     }
     const groups = [_]Group{
         .{ .content = &.{ .{ .audio = .{ .bytes = audio_bytes } }, .{ .text = "first <|image|> then <|audio|> last" }, .{ .image = image_bytes } } },
@@ -5536,7 +5536,7 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
         var managed = try compute_provider.acquire(session, a, null, .{ .native_call_policy = .in_process });
         defer managed.deinit();
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(managed.backend.ptr));
-        try std.testing.expect(compute.embedding_gemma2_media_batches > 0);
+        try std.testing.expect(compute.embedding_gemma2.media_batches > 0);
     }
     // The same public factory also supports the original synchronous-exclusive
     // raw library entry without publishing a gate or borrowing any quota.
@@ -5548,7 +5548,7 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
         var raw_backend = try compute_provider.acquire(raw_session, a, null, .{ .native_call_policy = .in_process });
         defer raw_backend.deinit();
         const raw_compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(raw_backend.backend.ptr));
-        raw_compute.embedding_gemma2_policy.media_batch = true;
+        raw_compute.embedding_gemma2.policy.media_batch = true;
     }
     var raw_errors: [4]?anyerror = @splat(null);
     try std.testing.expectError(error.Cancelled, embedGroupCohort(a, raw_session, hf.tokenizer(), &groups, .{}, null, .{ .check_fn = Abort.check, .native_call_policy = .in_process }, &raw_errors));
@@ -6744,8 +6744,8 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
             if (target != .cuda) return error.MissingActualCudaTarget;
             const cuda = @import("../ops/cuda/cuda_compute.zig");
             const compute: *cuda.CudaCompute = @ptrCast(@alignCast(target.cuda.implementation_context));
-            const previous = compute.embedding_gemma2_policy.audio_graph;
-            compute.embedding_gemma2_policy.audio_graph = enabled;
+            const previous = compute.embedding_gemma2.policy.audio_graph;
+            compute.embedding_gemma2.policy.audio_graph = enabled;
             return previous;
         }
         fn requireReplaySample(actual: Session, supplied: Control) !void {
@@ -6758,7 +6758,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
             const compute: *cuda.CudaCompute = @ptrCast(@alignCast(target.cuda.implementation_context));
             // Request the existing replay sampling route even when timing
             // selected ordinary execution on this particular device.
-            for (&compute.embedding_gemma2_execution.arenas) |*arena| {
+            for (&compute.embedding_gemma2.execution.arenas) |*arena| {
                 if (arena.kind == .audio and arena.graph != null) arena.replay_samples = 0;
             }
         }
@@ -6792,7 +6792,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
                         result.max_repacked_scratch_savings_bytes = @max(result.max_repacked_scratch_savings_bytes, entry.owner.?.plan.external_scratch_savings_bytes);
                 }
             };
-            for (compute.embedding_gemma2_execution.arenas) |arena| if (arena.kind == .audio and arena.graph != null) {
+            for (compute.embedding_gemma2.execution.arenas) |arena| if (arena.kind == .audio and arena.graph != null) {
                 result.graphs += 1;
                 result.max_captured_arena_bytes = @max(result.max_captured_arena_bytes, arena.buffers[0].len);
             };
@@ -6934,8 +6934,8 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
             try std.testing.expect(compute.ctx.video_cache_budget.quota == .prepared);
             const sequence = try std.math.mul(usize, grid_x, grid_y);
             const rows_limit = @import("../backends/embedding_gemma2_cuda.zig").graph_rows_limit;
-            var result = @This(){ .decoder = @intFromPtr(decoder), .full_row_eligible = sequence != 0 and 4 <= rows_limit / sequence, .batching_graph = compute.embedding_gemma2_policy.image_batch and compute.embedding_gemma2_policy.graph_replay, .native_supported = compute.embedding_gemma2_policy.native_vision and @import("../ops/cuda/artifact.zig").hasBf16WmmaCodeFor(compute.ctx.info.compute_major, compute.ctx.info.compute_minor), .native_launches = compute.embedding_gemma2_native_vision_launches, .fused_launches = if (compute.embedding_gemma2) |*module| module.stats().fused_vision_launches else 0, .replays = compute.embedding_gemma2_vision_graph_replays };
-            for (compute.embedding_gemma2_execution.arenas) |arena| if (arena.kind == .vision and arena.quota == .prepared and arena.grid_x == grid_x and arena.grid_y == grid_y and arena.sequence == sequence) {
+            var result = @This(){ .decoder = @intFromPtr(decoder), .full_row_eligible = sequence != 0 and 4 <= rows_limit / sequence, .batching_graph = compute.embedding_gemma2.policy.image_batch and compute.embedding_gemma2.policy.graph_replay, .native_supported = compute.embedding_gemma2.policy.native_vision and @import("../ops/cuda/artifact.zig").hasBf16WmmaCodeFor(compute.ctx.info.compute_major, compute.ctx.info.compute_minor), .native_launches = compute.embedding_gemma2.native_vision_launches, .fused_launches = if (compute.embedding_gemma2.module) |*module| module.stats().fused_vision_launches else 0, .replays = compute.embedding_gemma2.vision_graph_replays };
+            for (compute.embedding_gemma2.execution.arenas) |arena| if (arena.kind == .vision and arena.quota == .prepared and arena.grid_x == grid_x and arena.grid_y == grid_y and arena.sequence == sequence) {
                 if (arena.batch == 4) {
                     result.full += 1;
                     result.full_buffer = arena.buffers[0].ptr;

@@ -31,13 +31,13 @@ test "GLiNER BF16 norm cache denial preserves full BF16 math" {
     if (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9) return error.SkipZigTest;
     compute.kernels = try Kernels.load(&compute.ctx);
     defer compute.kernels.unload(&compute.ctx);
-    compute.gliner_deberta_bf16 = true;
-    compute.gliner_bf16_reference = true;
-    compute.gliner_bf16_full = .{ .flags = 0 };
-    try compute.gliner_bf16_full.init(&compute.ctx);
-    defer compute.gliner_bf16_full.deinit(&compute.ctx);
-    compute.gliner_relative_cache = .{};
-    defer compute.gliner_relative_cache.deinit(std.testing.allocator, &compute.ctx);
+    compute.gliner.deberta_bf16 = true;
+    compute.gliner.bf16_reference = true;
+    compute.gliner.bf16_full = .{ .flags = 0 };
+    try compute.gliner.bf16_full.init(&compute.ctx);
+    defer compute.gliner.bf16_full.deinit(&compute.ctx);
+    compute.gliner.relative_cache = .{};
+    defer compute.gliner.relative_cache.deinit(std.testing.allocator, &compute.ctx);
     compute.stats = .{};
     var controller = Memory.AdmissionController{};
     compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = .{ .backend_limit_bytes = 1 }, .check_live_memory = false };
@@ -56,7 +56,7 @@ test "GLiNER BF16 norm cache denial preserves full BF16 math" {
     for (0..4) |flavor| {
         const result = (try Cuda.gliner25NormMirror(&compute, output, inputs, 1, 64, 1e-5, @intCast(flavor))).?;
         try std.testing.expect(result.generation == null);
-        try compute.gliner_bf16_full.norm(&compute.ctx, reference, .{}, .{ inputs[0], if (flavor == 1 or flavor == 2) inputs[1] else .{}, inputs[2], inputs[3] }, 1, 64, 1e-5);
+        try compute.gliner.bf16_full.norm(&compute.ctx, reference, .{}, .{ inputs[0], if (flavor == 1 or flavor == 2) inputs[1] else .{}, inputs[2], inputs[3] }, 1, 64, 1e-5);
         var expected: [64]f32 = undefined;
         try output.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&host));
         try reference.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&expected));
@@ -64,7 +64,7 @@ test "GLiNER BF16 norm cache denial preserves full BF16 math" {
         try std.testing.expectEqualSlices(f32, &expected, &host);
     }
     try std.testing.expectEqual(@as(u64, 0), controller.snapshot().backend_weight_bytes);
-    compute.gliner_bf16_reference = false;
+    compute.gliner.bf16_reference = false;
     try std.testing.expect((try Cuda.gliner25NormMirror(&compute, output, inputs, 1, 64, 1e-5, 0)) == null);
 }
 

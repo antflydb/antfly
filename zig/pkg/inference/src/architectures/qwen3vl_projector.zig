@@ -4183,7 +4183,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
             compute.resident_training_cache = false;
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
-        try std.testing.expectEqual(@as(usize, 3), compute.lighton_vision_fused.position_calls);
+        try std.testing.expectEqual(@as(usize, 3), compute.lighton.vision_fused.position_calls);
     };
 }
 

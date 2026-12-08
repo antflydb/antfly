@@ -58080,7 +58080,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const compute = request.preparation.expectedCudaCompute();
                 const source = try @import("../architectures/gpt.zig").getModelWeight(&backend, self.config, "model.layers.0.post_attention_layernorm.weight");
                 defer backend.free(source);
-                const roots_before = compute.embedding_gemma2_constant_count.load(.acquire);
+                const roots_before = compute.embedding_gemma2.constant_count.load(.acquire);
                 const supplier_calls = self.calls;
                 request.preparation.unbind(&backend);
                 defer {
@@ -58095,7 +58095,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
                 const host = try backend.toFloat32(ordinary, std.testing.allocator);
                 defer std.testing.allocator.free(host);
                 for (host) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-                try std.testing.expectEqual(roots_before, compute.embedding_gemma2_constant_count.load(.acquire));
+                try std.testing.expectEqual(roots_before, compute.embedding_gemma2.constant_count.load(.acquire));
                 try std.testing.expectEqual(supplier_calls, self.calls);
                 self.legacy_peer_proved = true;
             }
@@ -58211,7 +58211,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         }
     }
     try std.testing.expectEqual(expected_retention, compute.ocr_retained_cache_bytes);
-    if (compute.lighton_norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
+    if (compute.lighton.norm_weight_cache_enabled and compute.lazy_host_store == null) try std.testing.expectEqual(@as(usize, 3), norm_count);
     std.debug.print("LIGHTON_COLD_PAGE_TEST page_bytes={d} norm_count={d} configured_retention={d} actual_retention={d}\n", .{ 700 * 1024 * 1024, norm_count, initial_retention, compute.ocr_retained_cache_bytes });
     if (initial_retention == 512 * 1024 * 1024) try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), expected_retention);
     const cb = &ctx.cb.?;
@@ -58274,10 +58274,10 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
     const values = try cb.toFloat32(adjusted, a);
     defer a.free(values);
     for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
-    const managed_hits_before = compute.lighton_norm_weight_cache_hits;
+    const managed_hits_before = compute.lighton.norm_weight_cache_hits;
     const warm_adjusted = try @import("../architectures/gpt.zig").maybeAdjustNormWeight(cb, a, cfg, weight, 1024);
     cb.free(warm_adjusted);
-    if (norm_count != 0) try std.testing.expect(compute.lighton_norm_weight_cache_hits > managed_hits_before);
+    if (norm_count != 0) try std.testing.expect(compute.lighton.norm_weight_cache_hits > managed_hits_before);
     cb.free(adjusted);
     adjusted_live = false;
     // Release the borrowed model weight before its real provider/model close.
@@ -59155,7 +59155,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, embedding) != null);
                 try std.testing.expect(C.lightOnGraphWeightPointer(cb, head) != null);
             }
-            compute.lighton_decode_graph_enabled = graph_enabled;
+            compute.lighton.decode_graph_enabled = graph_enabled;
             if (graph_enabled and !C.lightOnDecodeGraphEnabled(cb)) return error.ActualReaderGraphPolicyUnavailable;
             if (scalar and graph_enabled) {
                 try actual.lockStep(factory.control, .foreground_step);
@@ -59197,7 +59197,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             const replays_before = compute.bounded_decode_graph.replays;
             // BEGIN OPTIONAL_DSO138_COUNTER_BEFORE
             const optional_dso_before = if (resident_text_prefix)
-                (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
+                (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
             else
                 0;
             const packed_host_before = executor.packed_host_preparations;
@@ -59377,7 +59377,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             result.worker_reentries = probe.worker_reentries;
             // BEGIN OPTIONAL_DSO138_COUNTER_AFTER
             if (resident_text_prefix) {
-                result.optional_dso_calls = (if (compute.lighton_recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
+                result.optional_dso_calls = (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
                 result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
                 try std.testing.expect(result.packed_host_preparations > 0);
                 // Module.calls increments ONLY after external execute succeeds;
@@ -59830,7 +59830,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             defer if (locked) |request| request.closeBackend(&cb) else cb.deinitWithCleanup(.{ .boundary = raw_cleanup.epoch() });
             const current = Cleanup{ .boundary = if (locked) |request| request.cleanupOwner().epoch() else raw_cleanup.epoch(), .operation = cb.operationToken() };
             const compute: *Cuda = @ptrCast(@alignCast(cb.ptr)); // actual canonical factory-produced CUDA backend
-            const before_calls = if (compute.lighton_recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
+            const before_calls = if (compute.lighton.recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
             var manager = runtime.kv.manager.KvManager.init(allocator);
             defer manager.deinit();
             const pool_config = decoder_storage.poolPlan(.cuda, dtype, &cfg, .{});
@@ -59865,7 +59865,7 @@ test "CUDA actual standalone generation original admission and optional attentio
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             try std.testing.expectEqual(@as(usize, cfg.vocab_size), rows[0].len);
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
-            const calls = compute.lighton_recurrent.bf16_prefill.?.attention.?.calls - before_calls;
+            const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
             try std.testing.expect(calls > 0);
             if (managed) for (state.qwen35_linear_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);

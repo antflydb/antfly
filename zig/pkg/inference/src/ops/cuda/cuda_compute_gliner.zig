@@ -24,6 +24,7 @@ const ops = @import("../ops.zig");
 const platform = @import("antfly_platform");
 const std = @import("std");
 const cuda_compute = @import("cuda_compute.zig");
+const driver_mod = @import("driver.zig");
 const CudaCompute = cuda_compute.CudaCompute;
 const CT = cuda_compute.CT;
 const CudaTensor = cuda_compute.CudaTensor;
@@ -52,6 +53,31 @@ const trainingBlas = cuda_compute.trainingBlas;
 const tryGliner25Bf16Attention = cuda_compute.tryGliner25Bf16Attention;
 const uploadTempI64 = cuda_compute.uploadTempI64;
 const uploadTempU32Pair = cuda_compute.uploadTempU32Pair;
+
+/// GLiNER state carried by `CudaCompute.gliner`.
+pub const State = struct {
+    // Explicit offline candidate; managed precision policy still rejects BF16.
+    deberta_bf16: bool = false,
+    bf16_reference: bool = false,
+    bf16_full: @import("gliner25_bf16_full.zig").Module = .{},
+    relative_generation: u64 = 0,
+    relative_cache: @import("gliner25_relative_cache.zig").Cache = .{},
+    gliner25_fast_f32_enabled: bool = false,
+    gliner25_fast_f32_unavailable: bool = false,
+    gliner25_fast_f32: @import("gliner25_fast_f32.zig").Module = .{},
+    encoder_attention: bool = false,
+    mixed_attention: bool = false,
+    boundary_inference: bool = false,
+    /// Diagnostic boundary compute mirrors. Original artifact tensors retain
+    /// their FP32 identity; these buffers are owned for the model lifetime.
+    boundary_f16_mirrors: std.AutoHashMapUnmanaged(driver_mod.CUdeviceptr, buffer_mod.DeviceBuffer) = .{},
+    /// Opt-in decoded Q8 projection mirrors for the authenticated Decide-1B
+    /// bundle. Raw Q8 embeddings/weights and all F32 heads remain resident.
+    q8_f16_mirrors: bool = false,
+    /// Long-context attention for the opt-in Q8 mirror profile. Kept separate
+    /// from dense mixed precision and disabled without all 112 mirrors.
+    q8_f16_attention: bool = false,
+};
 
 pub fn glinerWordEmbeddings(ctx: *anyopaque, request: *const ops.GlinerWordEmbeddingsRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
@@ -207,7 +233,7 @@ test "GLiNER BF16 optional FP32 softmax is required before upload and dispatch" 
     compute.kernels.gliner25_attention_softmax_f32 = null;
     defer compute.kernels.gliner25_attention_softmax_f32 = saved;
     try std.testing.expect(!compute.prepareQualifiedGlinerBf16());
-    compute.gliner_deberta_bf16 = true;
+    compute.gliner.deberta_bf16 = true;
     try std.testing.expect(!gliner25Bf16FfnAvailable(&compute));
     try std.testing.expect(!compactDebertaRelativeProjectionEnabled(&compute, 128));
     // The projections must decline before reading or allocating operands:
@@ -239,18 +265,18 @@ pub fn gliner25DenseFfnLayerNorm(ctx: *anyopaque, request: *const ops.DenseFfnLa
     // The fused bias epilogue rounds once at the PyTorch Linear boundary.
     // If the immutable BF16 bias cache is denied, retain those semantics using
     // the F32 dot temporary and the subsequent bias/cast/GELU kernel instead.
-    var reference = self.gliner_bf16_full;
+    var reference = self.gliner.bf16_full;
     var first_bias_bf16: buffer_mod.DeviceBuffer = .{};
-    if (self.gliner_bf16_reference and reference.flags & 2097152 != 0) {
+    if (self.gliner.bf16_reference and reference.flags & 2097152 != 0) {
         first_bias_bf16 = try gliner25ProjectionBias(self, values[3], request.intermediate_size);
         if (first_bias_bf16.ptr == 0) {
             reference.flags = (reference.flags & ~@as(u32, 2097152)) | 131072;
         }
     }
-    const p = ffn.planWithFloatDot(request.rows, request.hidden_size, request.intermediate_size, self.gliner_bf16_reference and reference.flags & 131072 != 0 and reference.flags & 2097152 == 0) orelse return null;
+    const p = ffn.planWithFloatDot(request.rows, request.hidden_size, request.intermediate_size, self.gliner.bf16_reference and reference.flags & 131072 != 0 and reference.flags & 2097152 == 0) orelse return null;
     const shape = try allocShape2(self.allocator, request.rows, request.hidden_size);
     errdefer self.allocator.free(shape);
-    const output_mirror = if (self.kernels.gliner25_norm_bf16_mirror != null) try self.gliner_relative_cache.reserveNorm(&self.ctx, request.rows * request.hidden_size) else null;
+    const output_mirror = if (self.kernels.gliner25_norm_bf16_mirror != null) try self.gliner.relative_cache.reserveNorm(&self.ctx, request.rows * request.hidden_size) else null;
     const input_mirror = gliner25NormInput(self, values[0]);
     var bank = try allocOperationScratch(self, p.temporary_bytes);
     defer releaseDeviceBuffer(self, &bank);
@@ -260,8 +286,8 @@ pub fn gliner25DenseFfnLayerNorm(ctx: *anyopaque, request: *const ops.DenseFfnLa
     const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("gliner25_bf16_attention.zig").workspace_limit);
     var inputs: [8]buffer_mod.DeviceBuffer = undefined;
     for (&inputs, values) |*buffer, value| buffer.* = value.buffer;
-    if (output_mirror != null) self.gliner_relative_cache.invalidateNorm();
-    const classic_down = try ffn.runWithReference(&self.ctx, &self.cublaslt.?, &self.kernels, workspace, output, temporary, inputs, input_mirror != null, output_mirror orelse .{}, request.rows, request.hidden_size, request.intermediate_size, request.eps, request.activation == .gelu_exact, if (self.gliner_bf16_reference) &reference else null, first_bias_bf16, if (self.gliner_bf16_reference and reference.flags & @import("gliner25_bf16_full.zig").separate_output_bias_flag != 0) try trainingBlas(self) else null);
+    if (output_mirror != null) self.gliner.relative_cache.invalidateNorm();
+    const classic_down = try ffn.runWithReference(&self.ctx, &self.cublaslt.?, &self.kernels, workspace, output, temporary, inputs, input_mirror != null, output_mirror orelse .{}, request.rows, request.hidden_size, request.intermediate_size, request.eps, request.activation == .gelu_exact, if (self.gliner.bf16_reference) &reference else null, first_bias_bf16, if (self.gliner.bf16_reference and reference.flags & @import("gliner25_bf16_full.zig").separate_output_bias_flag != 0) try trainingBlas(self) else null);
     self.stats.gliner25_bf16_ffn_calls += 1;
     self.stats.gliner25_bf16_classic_linear_calls += @intFromBool(classic_down);
     self.stats.bf16_cublaslt_linear_calls += if (classic_down) @as(usize, 1) else 2;
@@ -272,9 +298,9 @@ pub fn gliner25DenseFfnLayerNorm(ctx: *anyopaque, request: *const ops.DenseFfnLa
     self.stats.launch_norm_add_layer += 1;
     const result = try createTensor(self, output, shape, request.rows * request.hidden_size);
     if (output_mirror != null) {
-        tensorFromCt(result).gliner_norm_generation = self.gliner_relative_cache.publishNorm(output.ptr, request.rows * request.hidden_size);
+        tensorFromCt(result).gliner_norm_generation = self.gliner.relative_cache.publishNorm(output.ptr, request.rows * request.hidden_size);
         self.stats.gliner25_bf16_norm_mirror_calls += 1;
-        self.stats.gliner25_bf16_relative_cache_bytes = self.gliner_relative_cache.bytes;
+        self.stats.gliner25_bf16_relative_cache_bytes = self.gliner.relative_cache.bytes;
     }
     return result;
 }
@@ -289,10 +315,10 @@ fn gliner25RelativeKey(self: *CudaCompute, request: *const ops.DebertaBf16Projec
     var sources: [7]u64 = .{ table.buffer.ptr, norm_weight.buffer.ptr, norm_bias.buffer.ptr, 0, 0, 0, 0 };
     const handles = [_]CT{ request.weights[0], request.biases[0], request.weights[1], request.biases[1] };
     for (handles, 3..) |handle, i| sources[i] = tensorFromCt(handle).buffer.ptr;
-    const key: @import("gliner25_relative_cache.zig").Key = .{ .sources = sources, .generation = self.gliner_relative_generation, .sequence = request.sequence, .rows = request.rows, .hidden = request.hidden, .layout = @backingInt(policy.layout), .eps_bits = @bitCast(policy.normalization_eps), .buckets = policy.position_buckets, .positions = policy.max_position };
+    const key: @import("gliner25_relative_cache.zig").Key = .{ .sources = sources, .generation = self.gliner.relative_generation, .sequence = request.sequence, .rows = request.rows, .hidden = request.hidden, .layout = @backingInt(policy.layout), .eps_bits = @bitCast(policy.normalization_eps), .buckets = policy.position_buckets, .positions = policy.max_position };
     // A hit was already proved to reference resident immutable model weights
     // at publication. Keep the O(weight-count) membership scan cold-only.
-    if (self.gliner_relative_cache.contains(key)) return key;
+    if (self.gliner.relative_cache.contains(key)) return key;
     for (handles) |handle| {
         const source = tensorFromCt(handle);
         var resident = self.resident_weights.valueIterator();
@@ -307,8 +333,8 @@ fn gliner25RelativeKey(self: *CudaCompute, request: *const ops.DebertaBf16Projec
 }
 
 fn gliner25ProjectionBias(self: *CudaCompute, tensor: *const CudaTensor, hidden: usize) !buffer_mod.DeviceBuffer {
-    const cache = &self.gliner_relative_cache;
-    const key = @import("gliner25_relative_cache.zig").BiasKey{ .source = tensor.buffer.ptr, .generation = self.gliner_relative_generation, .count = hidden };
+    const cache = &self.gliner.relative_cache;
+    const key = @import("gliner25_relative_cache.zig").BiasKey{ .source = tensor.buffer.ptr, .generation = self.gliner.relative_generation, .count = hidden };
     if (cache.getBias(key)) |value| {
         self.stats.gliner25_bf16_bias_cache_hits += 1;
         return value;
@@ -346,8 +372,8 @@ fn gliner25BorrowRelative(self: *CudaCompute, buffers: [2]buffer_mod.DeviceBuffe
 pub fn gliner25Bf16Projections(ctx: *anyopaque, request: *const ops.DebertaBf16ProjectionsRequest) anyerror!?ops.DebertaBf16ProjectionsResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const helper = @import("gliner25_bf16_projections.zig");
-    if (!self.gliner_deberta_bf16 or !self.gliner25Bf16CapabilitiesAvailable() or
-        request.batch == 0 or request.batch > 8 or request.sequence == 0 or request.sequence > 512 or (!self.gliner_bf16_reference and request.sequence % 8 != 0) or
+    if (!self.gliner.deberta_bf16 or !self.gliner25Bf16CapabilitiesAvailable() or
+        request.batch == 0 or request.batch > 8 or request.sequence == 0 or request.sequence > 512 or (!self.gliner.bf16_reference and request.sequence % 8 != 0) or
         helper.plan(request.rows, request.hidden, request.count) == null) return null;
     const blas = trainingBlas(self) catch return null;
     if (!blas.supportsWorkspace() or !blas.supportsBf16PointerBatches()) return null;
@@ -371,7 +397,7 @@ pub fn gliner25Bf16Projections(ctx: *anyopaque, request: *const ops.DebertaBf16P
     // operands private even if the driver capture was started externally.
     const cache_key = if (request.relative_policy != null and !try self.ctx.streamCaptureActive()) gliner25RelativeKey(self, request) else null;
     if (cache_key) |key| {
-        if (self.gliner_relative_cache.get(key)) |cached| {
+        if (self.gliner.relative_cache.get(key)) |cached| {
             self.stats.gliner25_bf16_relative_cache_hits += 1;
             return try gliner25BorrowRelative(self, cached, request.rows, request.hidden);
         }
@@ -402,8 +428,8 @@ pub fn gliner25Bf16Projections(ctx: *anyopaque, request: *const ops.DebertaBf16P
         tensorFromCt(result[i].?).strict_resident_training = true;
     }
     if (cache_key) |key| {
-        _ = try self.gliner_relative_cache.publish(self.allocator, &self.ctx, key, .{ tensorFromCt(result[0].?).buffer, tensorFromCt(result[1].?).buffer });
-        self.stats.gliner25_bf16_relative_cache_bytes = self.gliner_relative_cache.bytes;
+        _ = try self.gliner.relative_cache.publish(self.allocator, &self.ctx, key, .{ tensorFromCt(result[0].?).buffer, tensorFromCt(result[1].?).buffer });
+        self.stats.gliner25_bf16_relative_cache_bytes = self.gliner.relative_cache.bytes;
     }
     self.stats.gliner25_bf16_projection_calls += 1;
     return result;

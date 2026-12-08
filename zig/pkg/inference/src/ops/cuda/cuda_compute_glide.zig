@@ -46,12 +46,21 @@ const sliceRows2DOp = cuda_compute.sliceRows2DOp;
 const tensorFromCt = cuda_compute.tensorFromCt;
 const uploadTempU32 = cuda_compute.uploadTempU32;
 
+/// GLiDE state carried by `CudaCompute.glide`.
+pub const State = struct {
+    cuda: bool = false,
+    attention: @import("glide_attention.zig").Module = .{},
+    delta: @import("glide_delta.zig").Module = .{},
+    activation: @import("glide_activation.zig").Module = .{},
+    request_shape: ?[3]usize = null,
+};
+
 /// GLiDE's four independent DeltaNet projections consume the same input.
 /// Stage it once without concatenating weights or changing GEMM arithmetic.
 pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, hidden: usize) !?[4]CT {
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (!self.glide_cuda or self.strict_f32_weights or self.cublaslt == null or
+    if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         rows < 256 or rows > 16384 or (hidden != 1024 and hidden != 2048) or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_SHARED_PROJECTIONS")) return null;
@@ -83,7 +92,7 @@ pub fn glideDeltaProjections(cb: *const ops.ComputeBackend, input_ct: CT, weight
 }
 
 pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasRequest) !?CT {
-    if (!self.glide_cuda or self.strict_f32_weights or self.cublaslt == null or
+    if (!self.glide.cuda or self.strict_f32_weights or self.cublaslt == null or
         platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_TILED_FFN") or
         request.activation != .silu or request.rows == 0 or request.rows > 40000 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
@@ -131,7 +140,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
         try self.kernels.launchF32ToF16(&self.ctx, staged, source, count * hidden);
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, gate_values, staged, gate.buffer, workspace, count, hidden, intermediate);
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, workspace, count, hidden, intermediate);
-        try self.glide_activation.run(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(count * intermediate));
+        try self.glide.activation.run(&self.ctx, .{ activated.ptr, gate_values.ptr, up_values.ptr }, @intCast(count * intermediate));
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, target, activated, down.buffer, workspace, count, intermediate, hidden);
         self.stats.f16_cublaslt_activation_staging_calls += 1;
         self.stats.f16_cublaslt_linear_calls += 3;
@@ -145,7 +154,7 @@ pub fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBia
 /// its original position, preserving the same local-window semantics.
 pub fn glideEncoderSegmentAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttention) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!self.glide_cuda or request.head_dim != 64) return null;
+    if (!self.glide.cuda or request.head_dim != 64) return null;
     const r = request.*;
     if (r.queries == 0 or r.keys == 0 or r.num_heads == 0 or
         r.ranges.len != try checkedMul(r.queries, 6) or
@@ -296,14 +305,14 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
             .scale = request.score_scale,
             .padded_keys = @intCast(layout.padded_keys),
         };
-        try self.glide_attention.dense(&self.ctx, 0, p);
+        try self.glide.attention.dense(&self.ctx, 0, p);
         var start = row;
         while (start < end) : (start += layout.tile) {
             if (request.control) |control| try control.check();
             const count = @min(layout.tile, end - start);
             p.query_start = @intCast(start);
             p.queries = @intCast(count);
-            try self.glide_attention.dense(&self.ctx, 1, p);
+            try self.glide.attention.dense(&self.ctx, 1, p);
             // Query heads sharing one KV head are adjacent in the packed
             // layout. Flatten them into GEMM rows so each KV matrix is stored
             // once; score/output rows retain their original head order.
@@ -319,14 +328,14 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
                 const scores = try buffers[3].borrowRange(head * score_bytes, score_bytes);
                 try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, scores, query, key, cublasLtWorkspace(self), group_rows, 256, layout.padded_keys);
             }
-            try self.glide_attention.dense(&self.ctx, 2, p);
+            try self.glide.attention.dense(&self.ctx, 2, p);
             for (0..request.num_kv_heads) |head| {
                 const probabilities = try buffers[4].borrowRange(head * probability_bytes, probability_bytes);
                 const value = try buffers[2].borrowRange(head * kv_bytes, kv_bytes);
                 const destination = try buffers[5].borrowRange(head * output_bytes, output_bytes);
                 try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, destination, probabilities, value, cublasLtWorkspace(self), group_rows, layout.padded_keys, 256);
             }
-            try self.glide_attention.dense(&self.ctx, 3, p);
+            try self.glide.attention.dense(&self.ctx, 3, p);
         }
         row = end;
     }
@@ -336,7 +345,7 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
 pub fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.SegmentAttentionGrouped) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const a = request.visibility;
-    if (!self.glide_cuda) return null;
+    if (!self.glide.cuda) return null;
     // This kernel implements global packed ranges, never causal or local masks.
     if (a.head_dim != 256 or a.window != std.math.maxInt(u32) or request.metadata != null) return null;
     if (a.queries == 0 or a.keys == 0 or a.num_heads == 0 or request.num_kv_heads == 0 or
@@ -374,7 +383,7 @@ pub fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, reques
         return output;
     }
     const ranges = try uploadTempU32(self, a.ranges);
-    try self.glide_attention.run(&self.ctx, .{
+    try self.glide.attention.run(&self.ctx, .{
         .q = tensorFromCt(q).buffer.ptr,
         .k = tensorFromCt(k).buffer.ptr,
         .v = tensorFromCt(v).buffer.ptr,
@@ -395,7 +404,7 @@ test "GLiDE CUDA shared projection staging matches independent projections" {
     const a = std.testing.allocator;
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
-    compute.glide_cuda = true;
+    compute.glide.cuda = true;
     const cb = compute.computeBackend();
     const rows = 257;
     const widths = [_]usize{ 6144, 2048, 16, 16 };
@@ -453,8 +462,8 @@ test "GLiDE CUDA packed encoder preserves local global and pruned row attention"
     const a = std.testing.allocator;
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
-    compute.glide_cuda = true;
-    compute.gliner_encoder_attention = true;
+    compute.glide.cuda = true;
+    compute.gliner.encoder_attention = true;
     const cb = compute.computeBackend();
     const keys = 38;
     const heads = 2;
@@ -501,7 +510,7 @@ test "GLiDE CUDA packed encoder preserves local global and pruned row attention"
             const expected = try linalg.segmentAttentionHost(a, q_data, &k, &v, request.ranges, request.query_positions, &positions, window, queries, keys, heads, 64);
             defer a.free(expected);
             for ([_]bool{ false, true }) |mixed| {
-                compute.gliner_mixed_attention = mixed;
+                compute.gliner.mixed_attention = mixed;
                 const output = (try glideEncoderSegmentAttention(&compute, qc, kc, vc, &request)).?;
                 defer cb.free(output);
                 const actual = try cb.toFloat32(output, a);
@@ -515,9 +524,9 @@ test "GLiDE CUDA packed encoder preserves local global and pruned row attention"
             var truncated = tensorFromCt(kc).*;
             truncated.buffer.len -= 4;
             try std.testing.expectError(error.InvalidShape, glideEncoderSegmentAttention(&compute, qc, @ptrCast(&truncated), vc, &request));
-            compute.glide_cuda = false;
+            compute.glide.cuda = false;
             try std.testing.expect((try glideEncoderSegmentAttention(&compute, qc, kc, vc, &request)) == null);
-            compute.glide_cuda = true;
+            compute.glide.cuda = true;
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
     }
@@ -547,7 +556,7 @@ test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
     const a = std.testing.allocator;
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
-    compute.glide_cuda = true;
+    compute.glide.cuda = true;
     const cb = compute.computeBackend();
     const queries = 259;
     const keys = 257;
@@ -606,7 +615,7 @@ test "GLiDE CUDA grouped attention matches dense oracle and rejects invalid work
     const a = std.testing.allocator;
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
-    compute.glide_cuda = true;
+    compute.glide.cuda = true;
     const cb = compute.computeBackend();
     const queries = 3;
     const keys = 36;

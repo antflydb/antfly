@@ -111,8 +111,8 @@ pub fn main(init: std.process.Init) !void {
             var cb = try factory.getComputeBackend(session, a);
             defer cb.deinit();
             const compute: *internal.native_compute.cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            if (compute.bf16_blas == null or compute.embedding_gemma2_policy.matmul_arithmetic != .bf16_reduced) return error.CudaReductionUnavailable;
-            compute.embedding_gemma2_policy.matmul_arithmetic = .bf16_f32_accumulate;
+            if (compute.bf16_blas == null or compute.embedding_gemma2.policy.matmul_arithmetic != .bf16_reduced) return error.CudaReductionUnavailable;
+            compute.embedding_gemma2.policy.matmul_arithmetic = .bf16_f32_accumulate;
         } else return error.CudaNotEnabled;
     }
     if (!metal) factory.attachIo(session, init.io);

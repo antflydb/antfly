@@ -48,25 +48,25 @@ test "Gemma4 CUDA host PLE preserves prefill device tokens and captured fused de
     };
     // One binary, identical bytes and kernels; only weight placement changes.
     const key = "model.per_layer_input.per_layer_token_embd.weight";
-    compute.gemma4_ple_host_enabled = false;
+    compute.gemma4.ple_host_enabled = false;
     try compute.insertWeightFromLoaded(try a.dupe(u8, "per_layer_token_embd.weight"), &loaded);
     const baseline_bytes = compute.stats.resident_weight_bytes;
     const physical_before = compute.ctx.device_allocations.snapshot().live;
-    compute.gemma4_ple_host_enabled = true;
+    compute.gemma4.ple_host_enabled = true;
     // Exercise malformed storage before any host owner exists, rather than
     // accidentally testing the duplicate-owner guard instead of validation.
     loaded.quantized_storage.?.raw_bytes = raw[0 .. raw.len - 1];
     // Insertion consumes its owned key on both success and failure.
     const invalid_key = try a.dupe(u8, key);
     try std.testing.expectError(error.InvalidShape, compute.insertWeightFromLoaded(invalid_key, &loaded));
-    try std.testing.expect(compute.gemma4_ple_host.owner == null);
+    try std.testing.expect(compute.gemma4.ple_host.owner == null);
     try std.testing.expectEqual(physical_before, compute.ctx.device_allocations.snapshot().live);
     loaded.quantized_storage.?.raw_bytes = raw;
     try compute.insertWeightFromLoaded(try a.dupe(u8, key), &loaded);
     try std.testing.expectEqual(physical_before, compute.ctx.device_allocations.snapshot().live);
     try std.testing.expectEqual(baseline_bytes, compute.stats.resident_weight_bytes);
     try std.testing.expectEqual(raw.len, compute.stats.gemma4_ple_host_weight_bytes);
-    try std.testing.expectEqualSlices(u8, raw, compute.gemma4_ple_host.host.constBytes());
+    try std.testing.expectEqualSlices(u8, raw, compute.gemma4.ple_host.host.constBytes());
     // The source can close/change without invalidating retained host storage.
     @memset(raw, 0);
     const device_weight = try cb.getWeight("per_layer_token_embd.weight");
@@ -139,10 +139,10 @@ test "Gemma4 CUDA host PLE preserves prefill device tokens and captured fused de
     }
     // The shared insertion owner rejects duplicates before constructing a
     // second host owner. Both rejected keys above are consumed by insertion.
-    const retained_owner = compute.gemma4_ple_host.owner;
+    const retained_owner = compute.gemma4.ple_host.owner;
     const retained_address = tensorFromCt(host_weight).buffer.ptr;
     try std.testing.expectError(error.DuplicateWeight, compute.insertWeightFromLoaded(try a.dupe(u8, key), &loaded));
-    try std.testing.expect(compute.gemma4_ple_host.owner == retained_owner);
+    try std.testing.expect(compute.gemma4.ple_host.owner == retained_owner);
     try std.testing.expectEqual(retained_address, tensorFromCt(try cb.getWeight(key)).buffer.ptr);
 }
 
@@ -165,9 +165,9 @@ test "Gemma4 CUDA host PLE failed physical free survives complete compute teardo
     var compute = try CudaCompute.init(std.testing.allocator);
     var alive = true;
     defer if (alive) compute.deinit();
-    compute.gemma4_ple_host = try buffer_mod.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &lease);
+    compute.gemma4.ple_host = try buffer_mod.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &lease);
     try std.testing.expect(lease == null);
-    const owner = compute.gemma4_ple_host.owner.?;
+    const owner = compute.gemma4.ple_host.owner.?;
     FailOnce.original = owner.driver.fns.cuMemFreeHost.?;
     FailOnce.calls = 0;
     owner.driver.fns.cuMemFreeHost = FailOnce.free;
@@ -175,7 +175,7 @@ test "Gemma4 CUDA host PLE failed physical free survives complete compute teardo
     compute.deinit(); // Exercise the complete production destructor, not just clear().
     alive = false;
     try std.testing.expect(compute.ctx.ctx == null);
-    try std.testing.expect(compute.gemma4_ple_host.owner == null);
+    try std.testing.expect(compute.gemma4.ple_host.owner == null);
     try std.testing.expect(retirement.process.head == owner);
     try std.testing.expectEqual(@as(usize, 1), FailOnce.calls);
     try std.testing.expectEqual(@as(usize, 4096), controller.snapshot().host_weight_bytes);

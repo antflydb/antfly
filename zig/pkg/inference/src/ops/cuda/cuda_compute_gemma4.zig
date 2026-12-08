@@ -92,6 +92,35 @@ const unsetenv = cuda_compute.unsetenv;
 const a4bApplyPreparedPack = CudaCompute.a4bApplyPreparedPack;
 const loadA4bPreparedPackForConfig = CudaCompute.loadA4bPreparedPackForConfig;
 
+/// Gemma 4 state carried by `CudaCompute.gemma4`.
+pub const State = struct {
+    native_plan: ?@import("../../execution/gemma4_native_plan.zig").Plan = null,
+    raw_q4_prefill: bool = false,
+    ple_host_lease: ?@import("../../runtime/tier/memory.zig").AdmissionLease = null,
+    ple_host_enabled: bool = false,
+    ple_host: buffer_mod.MappedHostBuffer = .{},
+    request_replay_capacity: ?usize = null,
+    request_replay_disabled: bool = false,
+    dense_qualified: bool = false,
+    e4b_sm89_qualified: bool = false,
+    chunked_upload: bool = false,
+    temp_lru: bool = false,
+    projector_cache_enabled: bool = false,
+    projector_lossless_f16: bool = false,
+    projector_precision: enum { standard, qualified, range_safe } = .standard,
+    projector_residual_terms: usize = 3,
+    projector_weights: std.StringHashMapUnmanaged(*CudaTensor) = .empty,
+    projector_weight_bytes: usize = 0,
+    projector_weight_count: usize = 0,
+    projector_weight_hits: usize = 0,
+    projector_weight_misses: usize = 0,
+    /// Frozen load-time contract for the qualified resident Gemma 4 A4B path.
+    /// A non-null value is fail-closed: generic MoE fallback is not permitted.
+    a4b_inference: ?backend_contracts.A4bInferenceConfig = null,
+    a4b_runtime: ?CudaA4bRuntime = null,
+    ple_gate_prefill_profile: PleGatePrefillProfile = .off,
+};
+
 const max_a4b_layers = 256;
 
 const CudaA4bProjection = struct {
@@ -569,8 +598,8 @@ test "CUDA PLE gate mirror-first profile is typed default-safe and E2B bounded" 
 /// allocator ownership escapes. The map and each borrower hold a reference;
 /// the last reference retires the allocation and its independent weight lease.
 pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: CT) void {
-    if (!self.gemma4_projector_cache_enabled or key.len > 384 or
-        self.gemma4_projector_weights.contains(key) or
+    if (!self.gemma4.projector_cache_enabled or key.len > 384 or
+        self.gemma4.projector_weights.contains(key) or
         self.ctx.prepared_cache_funding != null or self.managed_derived_weight_publication or
         self.shared_operation_owner != null or
         self.resident_training_cache or self.execution_scope != null or
@@ -588,8 +617,8 @@ pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: C
     const bytes = std.math.mul(usize, source.elem_count, source.dtype.byteSize()) catch return;
     const ceiling = 1024 * 1024 * 1024;
     if (bytes == 0 or bytes != source.buffer.len or bytes != source.buffer.allocation_bytes or
-        source.buffer.allocation_token == null or self.gemma4_projector_weight_bytes > ceiling or
-        bytes > ceiling - self.gemma4_projector_weight_bytes or self.gemma4_projector_weight_count >= 2048) return;
+        source.buffer.allocation_token == null or self.gemma4.projector_weight_bytes > ceiling or
+        bytes > ceiling - self.gemma4.projector_weight_bytes or self.gemma4.projector_weight_count >= 2048) return;
     var lease: ?@import("../../runtime/tier/memory.zig").AdmissionLease = null;
     if (self.ctx.video_cache_budget.admission) |admission| {
         lease = admission.controller.tryAcquire(.gpu, admission.limits, .{ .backend_weight_bytes = bytes }, admission.check_live_memory) catch return;
@@ -598,7 +627,7 @@ pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: C
     defer if (!published) if (lease) |*held| held.release();
     const name = self.allocator.dupe(u8, key) catch return;
     defer if (!published) self.allocator.free(name);
-    self.gemma4_projector_weights.ensureUnusedCapacity(self.allocator, 1) catch return;
+    self.gemma4.projector_weights.ensureUnusedCapacity(self.allocator, 1) catch return;
     // Upload paths are already synchronous; keep the publication boundary
     // explicit for transposes and future callers as well.
     self.ctx.synchronize() catch return;
@@ -609,9 +638,9 @@ pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: C
     // they must never acquire raw quota inside an execution boundary.
     source.retained_quota = CacheQuota.fromRawAdmission(lease);
     _ = source.resident_references.fetchAdd(1, .acq_rel);
-    self.gemma4_projector_weight_bytes += bytes;
-    self.gemma4_projector_weight_count += 1;
-    self.gemma4_projector_weights.putAssumeCapacityNoClobber(name, source);
+    self.gemma4.projector_weight_bytes += bytes;
+    self.gemma4.projector_weight_count += 1;
+    self.gemma4.projector_weights.putAssumeCapacityNoClobber(name, source);
     published = true;
     // A retained media tower replaces temporary weight storage. Bound the
     // remaining idle pool too, rather than accumulating both full caches.
@@ -627,20 +656,20 @@ pub fn retainGemma4ProjectorWeight(self: *CudaCompute, key: []const u8, value: C
 }
 
 pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !void {
-    self.gemma4_dense_qualified = qualified;
-    self.gemma4_ple_host_enabled = qualified and e4b and @import("ple_host.zig").requested();
-    self.gemma4_e4b_sm89_qualified = qualified and e4b and self.ctx.info.compute_major == 8 and self.ctx.info.compute_minor == 9;
-    self.kernels.small_q4_q8_decode = self.gemma4_e4b_sm89_qualified and !self.resident_training_cache and
+    self.gemma4.dense_qualified = qualified;
+    self.gemma4.ple_host_enabled = qualified and e4b and @import("ple_host.zig").requested();
+    self.gemma4.e4b_sm89_qualified = qualified and e4b and self.ctx.info.compute_major == 8 and self.ctx.info.compute_minor == 9;
+    self.kernels.small_q4_q8_decode = self.gemma4.e4b_sm89_qualified and !self.resident_training_cache and
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_SMALL_DECODE_TILES", false);
-    self.gemma4_chunked_upload = self.gemma4_e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_CHUNKED_UPLOAD", true);
-    self.gemma4_temp_lru = self.gemma4_e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
-    try self.configureGemma4Projector(if (self.gemma4_e4b_sm89_qualified) .sm89 else .disabled);
-    self.gemma4_raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
+    self.gemma4.chunked_upload = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_CHUNKED_UPLOAD", true);
+    self.gemma4.temp_lru = self.gemma4.e4b_sm89_qualified and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true);
+    try self.configureGemma4Projector(if (self.gemma4.e4b_sm89_qualified) .sm89 else .disabled);
+    self.gemma4.raw_q4_prefill = qualified and cudaTensorCoreQuantRequested() and
         self.kernels.linear_gemma4_q4_0_bf16_raw != null and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL", self.gemma4_e4b_sm89_qualified);
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_RAW_Q4_PREFILL", self.gemma4.e4b_sm89_qualified);
     // Model-scoped defaults: unrelated decoder/encoder profiles retain
     // their existing selection, as do explicit diagnostic overrides.
-    if (!self.gemma4_e4b_sm89_qualified) return;
+    if (!self.gemma4.e4b_sm89_qualified) return;
     // Diverse prompt lengths need distinct shape/alignment descriptors.
     // Once a small cache fills, uncached projections rediscover their
     // algorithm in every layer. Retain a bounded larger set without
@@ -669,7 +698,7 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     if (self.kernels.gqa_score_prework_mode == .automatic)
         self.kernels.gqa_score_prework_mode = .disabled;
     std.log.info("cuda_gemma4_e4b_policy raw_q4={} cublas_prefill={} cublas_min_rows={d} prefill={s} decode_scores={s} decode_consumer={s} warp_split={}", .{
-        self.gemma4_raw_q4_prefill,              self.tuned_route_gates.q4_0_cublas_prefill,    self.tuned_route_gates.q4_0_cublas_prefill_min_rows,
+        self.gemma4.raw_q4_prefill,              self.tuned_route_gates.q4_0_cublas_prefill,    self.tuned_route_gates.q4_0_cublas_prefill_min_rows,
         self.kernels.gqa_prefill_profile.name(), @tagName(self.kernels.gqa_score_prework_mode), self.kernels.gqa_score_prework_consumer_mode.name(),
         self.kernels.f16_gqa_warp_split_enabled,
     });
@@ -686,8 +715,8 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
     // Installed artifact-qualified automatic plans and explicit experiments
     // share the same bounded paged-KV contract. Default promotion still
     // requires pure greedy generation and every capture/storage safety gate.
-    const planned_replay = self.gemma4_dense_qualified and self.gemma4_native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
-    if ((!self.gemma4_e4b_sm89_qualified and !planned_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
+    const planned_replay = self.gemma4.dense_qualified and self.gemma4.native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
+    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
         (!explicit_mode and (!allow_default or
             !cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor) or
             !self.capture_gates.persistent_replay or !self.capture_gates.device_scalars or
@@ -696,7 +725,7 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
         platform.env.getenv("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") != null or
         self.resident_training_cache or self.execution_scope != null or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
-    self.gemma4_request_replay_disabled = false;
+    self.gemma4.request_replay_disabled = false;
     const capacity = gemma4RequestReplayCapacity(prompt, output) orelse {
         // Automatic promotion is bounded, including explicit "auto".
         // Only required replay fails closed outside the qualified envelope.
@@ -704,10 +733,10 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
         // An explicit automatic policy otherwise still reaches the graph
         // probes through the architecture's process setting. Without the
         // bounded KV reserve, force this request to stay eager as it grows.
-        self.gemma4_request_replay_disabled = explicit_mode;
+        self.gemma4.request_replay_disabled = explicit_mode;
         return null;
     };
-    self.gemma4_request_replay_capacity = capacity;
+    self.gemma4.request_replay_capacity = capacity;
     return capacity;
 }
 
@@ -1192,8 +1221,8 @@ pub fn loadA4bResidentFromHostStore(
     plane_host_admission: ?load_plan.PlaneHostAdmission,
 ) !void {
     const total_started_ns = platform.time.monotonicNs();
-    const config = self.a4b_inference orelse return;
-    if (self.a4b_runtime != null) return error.A4bCudaAlreadyLoaded;
+    const config = self.gemma4.a4b_inference orelse return;
+    if (self.gemma4.a4b_runtime != null) return error.A4bCudaAlreadyLoaded;
     if (config.residency_mode != .resident) return error.A4bCudaStreamingUnsupported;
     if (!self.kernels.hasGemma4A4BResidentQ4_0Primitives()) return error.A4bCudaKernelUnavailable;
 
@@ -1314,7 +1343,7 @@ pub fn loadA4bResidentFromHostStore(
         self.stats.a4b_load_finalize_ns / std.time.ns_per_ms,
         self.stats.a4b_load_total_ns / std.time.ns_per_ms,
     });
-    self.a4b_runtime = runtime;
+    self.gemma4.a4b_runtime = runtime;
     runtime_live = false;
 }
 
@@ -1708,10 +1737,10 @@ pub fn gemma4MtpVerifyCommitDeviceResult(
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
-    const planned = sm121 and (if (self.gemma4_native_plan) |plan| plan.vision_f16 else false);
+    const planned = sm121 and (if (self.gemma4.native_plan) |plan| plan.vision_f16 else false);
     if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
     const supported = switch (params.head_dim) {
-        64 => params.hidden == 768 and (self.gemma4_e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
+        64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
         72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
             platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72"),
         else => false,
@@ -1741,8 +1770,8 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
 
 pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const runtime = if (self.a4b_runtime) |*value| value else {
-        if (self.a4b_inference != null) return error.A4bCudaRuntimeUnavailable;
+    const runtime = if (self.gemma4.a4b_runtime) |*value| value else {
+        if (self.gemma4.a4b_inference != null) return error.A4bCudaRuntimeUnavailable;
         return null;
     };
     const config = runtime.config;
@@ -1991,14 +2020,14 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
     compute.runtime_policy.split_attention_chunk = null;
     compute.runtime_policy.max_temp_buffers = null;
     compute.runtime_policy.stable_temp_reuse = false;
-    try std.testing.expect(compute.gemma4_dense_qualified);
+    try std.testing.expect(compute.gemma4.dense_qualified);
     try std.testing.expectEqual(.off, compute.kernels.gqa_prefill_profile);
     try std.testing.expectEqual(.disabled, compute.kernels.gqa_score_prework_mode);
     compute.kernels.gqa_prefill_profile = .automatic;
     compute.kernels.gqa_score_prework_mode = .automatic;
     try compute.configureGemma4Dense(false, false);
-    try std.testing.expect(!compute.gemma4_dense_qualified);
-    try std.testing.expect(!compute.gemma4_raw_q4_prefill);
+    try std.testing.expect(!compute.gemma4.dense_qualified);
+    try std.testing.expect(!compute.gemma4.raw_q4_prefill);
     try std.testing.expectEqual(@as(?bool, null), compute.runtime_policy.split_attention);
     try std.testing.expectEqual(@as(?usize, null), compute.runtime_policy.split_attention_chunk);
     try std.testing.expectEqual(@as(?usize, null), compute.runtime_policy.max_temp_buffers);
@@ -2027,13 +2056,13 @@ test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated model
     compute.ctx.info.compute_major = 12;
     compute.ctx.info.compute_minor = 1;
     try compute.configureGemma4Dense(true, true);
-    try std.testing.expect(!compute.gemma4_e4b_sm89_qualified);
-    try std.testing.expect(!compute.gemma4_raw_q4_prefill);
-    try std.testing.expect(!compute.gemma4_temp_lru);
-    try std.testing.expect(!compute.gemma4_projector_cache_enabled);
+    try std.testing.expect(!compute.gemma4.e4b_sm89_qualified);
+    try std.testing.expect(!compute.gemma4.raw_q4_prefill);
+    try std.testing.expect(!compute.gemma4.temp_lru);
+    try std.testing.expect(!compute.gemma4.projector_cache_enabled);
     compute.ctx.info = actual_device;
     try compute.configureGemma4Dense(true, false);
-    try std.testing.expect(!compute.gemma4_raw_q4_prefill);
+    try std.testing.expect(!compute.gemma4.raw_q4_prefill);
 }
 
 test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
@@ -2114,18 +2143,18 @@ test "Gemma4 CUDA projector qualification shares GB10 weights without enabling S
     defer compute.deinit();
     if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
     try compute.configureGemma4Dense(true, true);
-    try std.testing.expect(!compute.gemma4_projector_cache_enabled);
+    try std.testing.expect(!compute.gemma4.projector_cache_enabled);
     try std.testing.expectEqual(@as(c_int, 0), setenv(residual.name.ptr, "1", 1));
     try compute.configureGemma4Dense(true, true);
-    try std.testing.expect(compute.gemma4_projector_precision == .standard and !compute.gemma4_projector_cache_enabled);
+    try std.testing.expect(compute.gemma4.projector_precision == .standard and !compute.gemma4.projector_cache_enabled);
     try compute.configureGemma4Projector(.sm89);
-    try std.testing.expect(compute.gemma4_projector_precision == .qualified);
+    try std.testing.expect(compute.gemma4.projector_precision == .qualified);
     try compute.configureGemma4Projector(.qualification);
-    try std.testing.expect(compute.gemma4_projector_precision == .range_safe and compute.gemma4_projector_cache_enabled);
+    try std.testing.expect(compute.gemma4.projector_precision == .range_safe and compute.gemma4.projector_cache_enabled);
     try std.testing.expect(compute.kernels.q4_q8_gate_up_k2560_n10240 == null and compute.kernels.q4_q8_down_k10240_n2560 == null and compute.kernels.q4_q8_projection_k2560_n256 == null and compute.kernels.q4_q8_projection_k256_n2560 == null);
     try std.testing.expectEqual(@as(c_int, 0), setenv(cache.name.ptr, "0", 1));
     try compute.configureGemma4Projector(.qualification);
-    try std.testing.expect(compute.gemma4_projector_precision == .range_safe and !compute.gemma4_projector_cache_enabled);
+    try std.testing.expect(compute.gemma4.projector_precision == .range_safe and !compute.gemma4.projector_cache_enabled);
 }
 
 test "Gemma4 CUDA projector cache preserves compact dtype and independent admission through borrowers" {
@@ -2142,7 +2171,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
     compute.configureRunBudget(&request_budget);
     defer compute.configureRunBudget(null);
     compute.capability_profile = .gemma4;
-    compute.gemma4_projector_cache_enabled = true;
+    compute.gemma4.projector_cache_enabled = true;
     const cb = compute.computeBackend();
     const values = [_]f32{ 0.25, -0.5, 1, 2 };
     inline for ([_]tensor_mod.DType{ .f32, .f16, .bf16 }) |dtype| {
@@ -2158,21 +2187,21 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
         compute.retainGemma4ProjectorWeight("borrowed-shape", weight);
         tensorFromCt(weight).owns_shape = true;
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_weight_bytes);
-        try std.testing.expectEqual(@as(usize, 0), compute.gemma4_projector_weight_count);
+        try std.testing.expectEqual(@as(usize, 0), compute.gemma4.projector_weight_count);
         // Optional cache metadata failure neither fails the request nor leaks a lease.
         compute.allocator = std.testing.failing_allocator;
         compute.retainGemma4ProjectorWeight("failed-key", weight);
         compute.allocator = a;
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_weight_bytes);
-        try std.testing.expectEqual(@as(usize, 0), compute.gemma4_projector_weight_count);
+        try std.testing.expectEqual(@as(usize, 0), compute.gemma4.projector_weight_count);
         compute.retainGemma4ProjectorWeight("fixture", weight);
         const bytes = 4 * dtype.byteSize();
         try std.testing.expectEqual(bytes, controller.snapshot().backend_weight_bytes);
-        try std.testing.expectEqual(@as(usize, 1), compute.gemma4_projector_weight_count);
+        try std.testing.expectEqual(@as(usize, 1), compute.gemma4.projector_weight_count);
         // A managed cleanup without its prepared raw carrier must fail before
         // removing keys or changing the independent reservation.
         try std.testing.expectError(error.CacheRetirementCleanupAuthorityRequired, compute.clearGemma4ProjectorWeightsWithCleanup(false, .{}));
-        try std.testing.expectEqual(@as(usize, 1), compute.gemma4_projector_weights.count());
+        try std.testing.expectEqual(@as(usize, 1), compute.gemma4.projector_weights.count());
         try std.testing.expectEqual(bytes, controller.snapshot().backend_weight_bytes);
         const borrowed = (try compute.borrowGemma4ProjectorWeight("fixture")).?;
         var borrowed_owned = true;
@@ -2196,7 +2225,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
         try std.testing.expectEqual(bytes, controller.snapshot().backend_weight_bytes);
     }
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_weight_bytes);
-    try std.testing.expectEqual(@as(usize, 0), compute.gemma4_projector_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 0), compute.gemma4.projector_weight_bytes);
     // A managed publication cannot silently fall back to raw admission. The
     // original request tensor remains usable when optional retention declines.
     const managed = try cb.fromFloat32Shape(&values, &.{4});
@@ -2226,7 +2255,7 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
     if (!gb10 and (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9)) return error.SkipZigTest;
     try std.testing.expect(compute.kernels.gemma4_vision_norm_rope_f32 != null);
     try compute.configureGemma4Dense(true, true);
-    if (gb10) compute.gemma4_native_plan = .{ .projection = .packed_q4, .geometry = .{ .donor_layers = 24 } };
+    if (gb10) compute.gemma4.native_plan = .{ .projection = .packed_q4, .geometry = .{ .donor_layers = 24 } };
     const cb = compute.computeBackend();
     const weights: [64]f32 = blk: {
         var data: [64]f32 = undefined;
@@ -2284,13 +2313,13 @@ test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects ot
             compute.kernels.gemma4_vision_norm_rope_f32 = null;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
             compute.kernels.gemma4_vision_norm_rope_f32 = original_kernel;
-            const plan = compute.gemma4_native_plan;
-            const legacy = compute.gemma4_e4b_sm89_qualified;
-            compute.gemma4_native_plan = null;
-            compute.gemma4_e4b_sm89_qualified = false;
+            const plan = compute.gemma4.native_plan;
+            const legacy = compute.gemma4.e4b_sm89_qualified;
+            compute.gemma4.native_plan = null;
+            compute.gemma4.e4b_sm89_qualified = false;
             try std.testing.expect((try cb.visionNormRope(tensor, weight, params)) == null);
-            compute.gemma4_native_plan = plan;
-            compute.gemma4_e4b_sm89_qualified = legacy;
+            compute.gemma4.native_plan = plan;
+            compute.gemma4.e4b_sm89_qualified = legacy;
         }
     }
 }
@@ -2309,16 +2338,16 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     try compute.configureGemma4Dense(true, true);
     const native_automatic = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
     if (native_automatic) {
-        compute.gemma4_native_plan = .{ .projection = .bf16_donors, .automatic = true, .geometry = .{ .donor_layers = 24 } };
-    } else if (!compute.gemma4_e4b_sm89_qualified) return error.SkipZigTest;
+        compute.gemma4.native_plan = .{ .projection = .bf16_donors, .automatic = true, .geometry = .{ .donor_layers = 24 } };
+    } else if (!compute.gemma4.e4b_sm89_qualified) return error.SkipZigTest;
     if (native_automatic) {
         try std.testing.expect(automaticNativeDecodeReplayQualified(&compute));
-        compute.gemma4_native_plan.?.automatic = false;
+        compute.gemma4.native_plan.?.automatic = false;
         try std.testing.expect(!automaticNativeDecodeReplayQualified(&compute));
-        compute.gemma4_native_plan.?.automatic = true;
-        compute.gemma4_native_plan.?.projection = .packed_q4;
+        compute.gemma4.native_plan.?.automatic = true;
+        compute.gemma4.native_plan.?.projection = .packed_q4;
         try std.testing.expect(!automaticNativeDecodeReplayQualified(&compute));
-        compute.gemma4_native_plan.?.projection = .bf16_donors;
+        compute.gemma4.native_plan.?.projection = .bf16_donors;
     }
     var cb = compute.computeBackend();
     const default_qualified = cuda_artifact.hasBf16WmmaCodeFor(compute.ctx.info.compute_major, compute.ctx.info.compute_minor) and
@@ -2360,7 +2389,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     try std.testing.expectEqual(@as(usize, 5), try CudaKvDeviceStorage.plannedBlockTableUploadCount(80, 16, blocks[0..5], replay_capacity));
     try std.testing.expectError(error.CudaGraphReplayRequired, CudaCompute.configureGemma4RequestReplayCapacity(&cb, 4096, 1, false));
     try beginRequest(&compute);
-    try std.testing.expect(compute.gemma4_request_replay_capacity == null);
+    try std.testing.expect(compute.gemma4.request_replay_capacity == null);
     cb.execution_owner = 7;
     try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, false)) == null);
     cb.execution_owner = 0;
@@ -2374,13 +2403,13 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, false)) == null);
     try std.testing.expect(cudaDebugGraphForcedKvReplayCapacityTokens(&compute) == null);
     _ = unsetenv("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY");
-    compute.gemma4_e4b_sm89_qualified = false;
-    compute.gemma4_native_plan = null; // unknown profile has neither qualification
+    compute.gemma4.e4b_sm89_qualified = false;
+    compute.gemma4.native_plan = null; // unknown profile has neither qualification
     try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, false)) == null);
     // Explicit native plans on other architectures need the same request-wide
     // capacity; otherwise every page crossing invalidates the captured graph.
-    compute.gemma4_dense_qualified = true;
-    compute.gemma4_native_plan = .{ .projection = .bf16_donors, .geometry = .{ .donor_layers = 24 } };
+    compute.gemma4.dense_qualified = true;
+    compute.gemma4.native_plan = .{ .projection = .bf16_donors, .geometry = .{ .donor_layers = 24 } };
     try std.testing.expectEqual(@as(?usize, 144), try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, false));
     try std.testing.expect(cb.debugCudaGraphReplayRequested());
     try beginRequest(&compute);
@@ -2402,7 +2431,7 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
-    if (!compute.gemma4_e4b_sm89_qualified) return error.SkipZigTest;
+    if (!compute.gemma4.e4b_sm89_qualified) return error.SkipZigTest;
     const cb = compute.computeBackend();
 
     for ([_][:0]const u8{ "auto", "required" }) |mode| {
@@ -2423,19 +2452,19 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
                 try std.testing.expectError(error.CudaGraphReplayRequired, CudaCompute.configureGemma4RequestReplayCapacity(&cb, request[0], request[1], false));
             } else {
                 try std.testing.expect((try CudaCompute.configureGemma4RequestReplayCapacity(&cb, request[0], request[1], false)) == null);
-                try std.testing.expect(compute.gemma4_request_replay_disabled);
+                try std.testing.expect(compute.gemma4.request_replay_disabled);
                 try std.testing.expectEqual(CudaDecodeGraphReplayMode.off, cudaRequestDecodeGraphReplayMode(&compute));
                 try std.testing.expect(!cudaDebugGraphPersistentReplayEnabled(&compute));
                 try std.testing.expect(!cudaDebugGraphCaptureDeviceScalarsEnabled(&compute));
                 try std.testing.expect(!try cb.debugCudaGraphCaptureBegin("outside-qualified-capacity"));
             }
-            try std.testing.expect(compute.gemma4_request_replay_capacity == null);
+            try std.testing.expect(compute.gemma4.request_replay_capacity == null);
             try beginRequest(&compute);
-            try std.testing.expect(!compute.gemma4_request_replay_disabled);
+            try std.testing.expect(!compute.gemma4.request_replay_disabled);
         }
         // A following admitted request can replay after an eager fallback.
         try std.testing.expectEqual(@as(?usize, 144), try CudaCompute.configureGemma4RequestReplayCapacity(&cb, 80, 64, false));
-        try std.testing.expect(!compute.gemma4_request_replay_disabled);
+        try std.testing.expect(!compute.gemma4.request_replay_disabled);
         try std.testing.expect(cudaDebugGraphPersistentReplayEnabled(&compute));
         try std.testing.expect(cudaDebugGraphCaptureDeviceScalarsEnabled(&compute));
         try beginRequest(&compute);
@@ -2452,7 +2481,7 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     var compute = try CudaCompute.init(a);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
-    if (!compute.gemma4_e4b_sm89_qualified or !canUseF16TensorCoreWeights(&compute)) return error.SkipZigTest;
+    if (!compute.gemma4.e4b_sm89_qualified or !canUseF16TensorCoreWeights(&compute)) return error.SkipZigTest;
     const cb = compute.computeBackend();
     const in_dim = 2560;
     const out_dim = 10752;
@@ -2474,9 +2503,9 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     var transposed = source;
     transposed.shape = &.{ in_dim, out_dim };
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &transposed));
-    compute.gemma4_e4b_sm89_qualified = false;
+    compute.gemma4.e4b_sm89_qualified = false;
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
-    compute.gemma4_e4b_sm89_qualified = true;
+    compute.gemma4.e4b_sm89_qualified = true;
     _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "0", 1);
     try std.testing.expect(!cudaShouldKeepGemma4PleF16(&compute, name, &source));
     _ = setenv("ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16", "1", 1);

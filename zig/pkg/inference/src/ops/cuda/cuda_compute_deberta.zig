@@ -351,9 +351,9 @@ fn cudaDebertaGeneratedTcVariant() CudaDebertaGeneratedTcVariant {
 pub fn debertaDisentangledAttentionCompact(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, q_r_ct: CT, k_r_ct: CT, relative_ids: []const i64, mask: []const i64, batch: usize, sequence: usize, heads: usize, head_dim: usize) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const attention = @import("gliner25_fp32_attention.zig");
-    if ((!self.qualified_span_fp32 and !self.qualified_decide_fp32 and !self.gliner_deberta_bf16) or
+    if ((!self.qualified_span_fp32 and !self.qualified_decide_fp32 and !self.gliner.deberta_bf16) or
         !gliner25CompactAttentionAvailable(self) or
-        (self.gliner_deberta_bf16 and !self.gliner25Bf16CapabilitiesAvailable()) or
+        (self.gliner.deberta_bf16 and !self.gliner25Bf16CapabilitiesAvailable()) or
         attention.plan(batch, sequence, heads, head_dim, 1) == null) return null;
     const hidden = heads * head_dim;
     const q = tensorFromCt(q_ct);
@@ -361,7 +361,7 @@ pub fn debertaDisentangledAttentionCompact(ctx: *anyopaque, q_ct: CT, k_ct: CT, 
     const v = tensorFromCt(v_ct);
     const qr = tensorFromCt(q_r_ct);
     const kr = tensorFromCt(k_r_ct);
-    const native_bf16 = self.gliner_deberta_bf16 and q.dtype == .bf16;
+    const native_bf16 = self.gliner.deberta_bf16 and q.dtype == .bf16;
     for ([_]*const CudaTensor{ q, k, v, qr, kr }) |t| {
         if (native_bf16) {
             if (t.dtype != .bf16 or t.quant_type != null) return error.UnsupportedTensorType;
@@ -437,8 +437,8 @@ pub fn debertaDisentangledAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: C
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     // Both immutable FP32 profiles must bypass automatic half-precision
     // attention: the 128-token transition can change Decide classifications.
-    const attention_mode = debertaAttentionExecutionMode(self.qualified_span_fp32, self.qualified_decide_fp32 or self.qualified_decide_q8 or self.gliner_deberta_bf16, cudaDebertaAttentionMode());
-    if ((self.qualified_span_fp32 or self.qualified_decide_fp32 or self.gliner_deberta_bf16) and head_dim == 64) {
+    const attention_mode = debertaAttentionExecutionMode(self.qualified_span_fp32, self.qualified_decide_fp32 or self.qualified_decide_q8 or self.gliner.deberta_bf16, cudaDebertaAttentionMode());
+    if ((self.qualified_span_fp32 or self.qualified_decide_fp32 or self.gliner.deberta_bf16) and head_dim == 64) {
         if (try tryGliner25GemmAttention(self, device, .{ q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, q_r_tensor.buffer, k_r_tensor.buffer, .{}, mask_device }, batch, seq_len, num_heads, rel_positions, false)) {
             self.stats.launch_attention += 1;
             return output.intoTensor();

@@ -17308,8 +17308,8 @@ const CudaHostAdmissionTests = if (build_options.enable_cuda) struct {
             if (alive) compute.deinit();
             retirement.process.retry();
         }
-        compute.gemma4_ple_host = try buffer.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &host);
-        const owner = compute.gemma4_ple_host.owner.?;
+        compute.gemma4.ple_host = try buffer.MappedHostBuffer.allocAdmitted(&compute.ctx, 4096, &host);
+        const owner = compute.gemma4.ple_host.owner.?;
         FailOnce.original = owner.driver.fns.cuMemFreeHost.?;
         FailOnce.calls = 0;
         owner.driver.fns.cuMemFreeHost = FailOnce.free;

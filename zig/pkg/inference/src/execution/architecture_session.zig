@@ -755,7 +755,7 @@ pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
         const compute = self.backend_data.cuda.compute;
         const cfg = getGptConfig(session) orelse return error.WrongArchitecture;
-        if (compute.gemma4_dense_qualified and @import("../ops/cuda/ple_host.zig").eligibleConfig(cfg) and
+        if (compute.gemma4.dense_qualified and @import("../ops/cuda/ple_host.zig").eligibleConfig(cfg) and
             compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1)
             try compute.configureGemma4Projector(.qualification);
     }
@@ -4787,7 +4787,7 @@ pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/embe
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (self.backend_type != .cuda or self.arch_config != .embedding_gemma2) return null;
-    return self.backend_data.cuda.compute.embedding_gemma2_policy;
+    return self.backend_data.cuda.compute.embedding_gemma2.policy;
 }
 
 /// Immutable load-time precision, for admission before the execution lock.
@@ -4796,7 +4796,7 @@ pub fn glinerCudaBf16Enabled(session: Session) ?bool {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return if (self.backend_type == .cuda) self.backend_data.cuda.compute.gliner_bf16_reference else null;
+    return if (self.backend_type == .cuda) self.backend_data.cuda.compute.gliner.bf16_reference else null;
 }
 
 /// Choose the measured tensor-core prompt widths before idle scheduler and
@@ -4808,7 +4808,7 @@ pub fn cudaTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, 
     const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.backend_type != .cuda) return ceiling;
     const compute = owner.backend_data.cuda.compute;
-    const experts = if (compute.a4b_runtime) |*resident| resident else return ceiling;
+    const experts = if (compute.gemma4.a4b_runtime) |*resident| resident else return ceiling;
     if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or
         experts.config.residency_mode != .resident) return ceiling;
     // 512 rows qualified the short/medium grid. Larger prompts repay the
@@ -4845,7 +4845,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     if (self.arch_config == .embedding_gemma2) {
         const eligible = self.arch_config.embedding_gemma2.resident != null and
             self.backend_data.cuda.compute.capability_profile == .embedding_gemma2 and
-            self.backend_data.cuda.compute.embedding_gemma2_policy.arithmeticBits() == 0;
+            self.backend_data.cuda.compute.embedding_gemma2.policy.arithmeticBits() == 0;
         return .{ .text_batch_rows = if (eligible) 4 else 1, .text_batch_tokens = if (eligible) 8192 else 0, .text_batch_padded_tokens = if (eligible) 8192 else 0 };
     }
     if (self.arch_config != .gpt) return .{};
@@ -4853,7 +4853,7 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     const compute = self.backend_data.cuda.compute;
     const eager = cfg.family == .gemma and cfg.usesGemma4Channels() and !cfg.usesMoe() and !cfg.gemma4_mtp_assistant and
         compute.capability_profile == .gemma4 and compute.lazy_host_store == null and
-        compute.a4b_inference == null and !compute.resident_training_cache and compute.stats.resident_weight_bytes > 0;
+        compute.gemma4.a4b_inference == null and !compute.resident_training_cache and compute.stats.resident_weight_bytes > 0;
     // Qualification fence belongs to the backend, alongside the state contract.
     // Widening this declaration requires independent output/fairness evidence.
     const cooperative = eager and cfg.hidden_size == 2560 and cfg.num_attention_heads == 8 and
@@ -4880,7 +4880,7 @@ pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
     const compute: *cuda_compute_mod.CudaCompute = owner.backend_data.cuda.compute;
     const eager = (owner.arch_config == .whisper and compute.capability_profile == .transformer_seq2seq) or
         (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
-    if (!eager or compute.lazy_host_store != null or compute.a4b_inference != null or
+    if (!eager or compute.lazy_host_store != null or compute.gemma4.a4b_inference != null or
         compute.resident_training_cache or compute.stats.resident_weight_bytes == 0) return null;
     return @max(compute.stats.resident_weight_bytes, compute.ctx.device_allocations.snapshot().physical_live);
 }
@@ -15269,7 +15269,7 @@ pub const StagedExecution = struct {
         const original_compute = try self.cudaStageCompute();
         const raw = self.legacyRawCudaStage();
         if (!raw and !try cuda_compute_mod.CudaCompute.keepEmbeddingStageInput(self.cb, original_compute, input)) return error.CudaStageInputRequiresHandoff;
-        if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2_media_batches += 1;
+        if (record_media_batch and batch > 1) (try self.cudaStageCompute()).embedding_gemma2.media_batches += 1;
         const caches = &self.reusable_cache_phase;
         // Raw public callers retain their original cache policy/constructors;
         // no prepared funding, managed loan or pause hook is installed for it.
@@ -16089,11 +16089,11 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 defer guard.deinit();
                 compute.temp_slot_config = .{};
                 try compute.configureEmbeddingGemma2Admission(.{ .controller = &domain.controller, .limits = session.run_admission.?.limits, .check_live_memory = false });
-                _ = try compute.embedding_gemma2_resize.plan(a, &compute.ctx, .{ .width = 2, .height = 2, .target_width = 2, .target_height = 2, .resident = false });
-                const prepared_rows = (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage-packed", 256)) orelse return error.MissingActualPackedCache;
+                _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, .{ .width = 2, .height = 2, .target_width = 2, .target_height = 2, .resident = false });
+                const prepared_rows = (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage-packed", 256)) orelse return error.MissingActualPackedCache;
                 const bytes: [32]u8 = @splat(7);
-                try compute.embedding_gemma2_resize.uploadSource(&compute.ctx, prepared_rows, &bytes);
-                _ = (try compute.embedding_gemma2_execution.bindArenaRequest(&compute.ctx, .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = .{ 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } })) orelse return error.MissingActualExecutionArena;
+                try compute.embedding_gemma2.resize.uploadSource(&compute.ctx, prepared_rows, &bytes);
+                _ = (try compute.embedding_gemma2.execution.bindArenaRequest(&compute.ctx, .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = .{ 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } })) orelse return error.MissingActualExecutionArena;
                 const source_value = try seed_backend.fromFloat32(&.{ 1, 2, 3, 4 });
                 defer seed_backend.free(source_value);
                 held_constant = (try seed_backend.modelConstant("audio_tower.prepared.stage-ownership-fixture", source_value)) orelse return error.MissingActualModelConstant;
@@ -16108,8 +16108,8 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
             // held physical constant retains its exact old16-byte charge.
             const expected_after_retry = try base.lease.?.amounts.merge(.{ .backend_scratch_bytes = 16 });
             try std.testing.expectEqualDeep(expected_after_retry, domain.controller.snapshot());
-            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2_constants.count());
-            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2_execution.weights.count());
+            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2.constants.count());
+            try std.testing.expectEqual(@as(usize, 0), compute.embedding_gemma2.execution.weights.count());
             try std.testing.expect(stage.managed == null and !stage.active);
             try stage.enterInitial(a, .{ .native_call_policy = .in_process });
             const cb = stage.backend();
@@ -16129,7 +16129,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 cache_requests[0] = try Cache.Request.packedSpan("stage.prepared.scope", 64);
                 try std.testing.expect(cache_phase.cold != null and compute.ctx.prepared_cache_funding == cache_phase.binding());
                 const calls = probe.calls;
-                const packed_span = (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
+                const packed_span = (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
                 try std.testing.expect(packed_span.ptr != 0 and probe.calls == calls);
                 cold_packed_ptr = packed_span.ptr;
                 cache_phase.close();
@@ -16149,8 +16149,8 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 const calls = probe.calls;
                 // Match the actual numerical producer: reuse an existing key
                 // before invoking the cold-only allocating admission path.
-                const packed_span = compute.embedding_gemma2_execution.findPacked("stage.prepared.scope") orelse
-                    (try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
+                const packed_span = compute.embedding_gemma2.execution.findPacked("stage.prepared.scope") orelse
+                    (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.prepared.scope", 64)) orelse return error.MissingActualPackedCache;
                 try std.testing.expectEqual(cold_packed_ptr, packed_span.ptr);
                 try std.testing.expectEqual(calls, probe.calls);
                 warm.close();
@@ -16166,7 +16166,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 defer declined.close();
                 try std.testing.expect(declined.cold == null and declined.warm.deny_cold_misses);
                 const before_cache = compute.ctx.device_allocations.snapshot();
-                try std.testing.expect((try compute.embedding_gemma2_execution.allocatePacked(a, &compute.ctx, "stage.optional.declined", 64)) == null);
+                try std.testing.expect((try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage.optional.declined", 64)) == null);
                 try std.testing.expectEqualDeep(before_cache, compute.ctx.device_allocations.snapshot());
             }
             if (compute.ctx.info.compute_major >= 8) {
@@ -16196,17 +16196,17 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                     const allocations_before = compute.ctx.device_allocations.snapshot();
                     var scope = try cb.embedding_stage.?.imageCache(cb, request, &.{});
                     defer scope.close();
-                    const old_ordinal = compute.embedding_gemma2_resize.next_source;
+                    const old_ordinal = compute.embedding_gemma2.resize.next_source;
                     try std.testing.expectEqual(@as(u1, @intCast(old_ordinal % 2)), stage.cache_scope.?.work.requests[1].source.index);
                     if (index == 7) try std.testing.expect(stage.reusable_cache_phase.cold == null);
                     const cache_key = @import("../ops/cuda/embedding_gemma2_resize.zig").Key{ .width = width, .height = 2, .target_width = 48, .target_height = 48, .resident = false };
-                    _ = try compute.embedding_gemma2_resize.plan(a, &compute.ctx, cache_key);
-                    try compute.embedding_gemma2_resize.uploadSource(&compute.ctx, destination, bytes[0..span]);
-                    try std.testing.expectEqual(old_ordinal + 1, compute.embedding_gemma2_resize.next_source);
-                    try std.testing.expect(compute.embedding_gemma2_resize.contains(cache_key));
+                    _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, cache_key);
+                    try compute.embedding_gemma2.resize.uploadSource(&compute.ctx, destination, bytes[0..span]);
+                    try std.testing.expectEqual(old_ordinal + 1, compute.embedding_gemma2.resize.next_source);
+                    try std.testing.expect(compute.embedding_gemma2.resize.contains(cache_key));
                     // Every new published cache lease must have pure prepared
                     // custody; no raw final-close compatibility is minted.
-                    for (compute.embedding_gemma2_resize.plans) |entry| if (entry) |plan| try std.testing.expect(plan.quota != .raw);
+                    for (compute.embedding_gemma2.resize.plans) |entry| if (entry) |plan| try std.testing.expect(plan.quota != .raw);
                     scope.close();
                     if (index == 7) {
                         try std.testing.expectEqual(calls_before, probe.calls);
@@ -16214,11 +16214,11 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                     }
                 }
                 var retained_plans: usize = 0;
-                for (compute.embedding_gemma2_resize.plans) |entry| if (entry != null) {
+                for (compute.embedding_gemma2.resize.plans) |entry| if (entry != null) {
                     retained_plans += 1;
                 };
                 try std.testing.expectEqual(@as(usize, 4), retained_plans);
-                try std.testing.expect(!compute.embedding_gemma2_resize.contains(.{ .width = 2, .height = 2, .target_width = 48, .target_height = 48, .resident = false }));
+                try std.testing.expect(!compute.embedding_gemma2.resize.contains(.{ .width = 2, .height = 2, .target_width = 48, .target_height = 48, .resident = false }));
                 try compute.ctx.synchronize();
                 const actual = try cb.toFloat32(input, a);
                 defer a.free(actual);
@@ -18916,7 +18916,7 @@ test "cooperative backend declaration uses eager weight inventory independently 
     compute.capability_profile = .gemma4;
     compute.resident_weights = .{};
     compute.lazy_host_store = null;
-    compute.a4b_inference = null;
+    compute.gemma4.a4b_inference = null;
     compute.resident_training_cache = false;
     compute.stats = .{};
     compute.stats.resident_weight_bytes = 4096;

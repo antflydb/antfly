@@ -56,11 +56,58 @@ const isF16Weight = cuda_compute.isF16Weight;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
 const tensorFromCt = cuda_compute.tensorFromCt;
 
+/// Florence-2 state carried by `CudaCompute.florence`.
+pub const State = struct {
+    fused: @import("encoder_decoder_fusions.zig").Module = .{},
+    fused_depthwise_enabled: bool = false,
+    bart_ffn_enabled: bool = false,
+    bart_ffn_calls: usize = 0,
+    fused_append_enabled: bool = false,
+    fused_cross_enabled: bool = false,
+    fused_mlp_enabled: bool = false,
+    fused_mlp_calls: usize = 0,
+    fused_attention_inputs_enabled: bool = false,
+    f16_weights_enabled: bool = false,
+    channel_tc_enabled: bool = false,
+    channel_tc_calls: usize = 0,
+    grouped_channel_tc_enabled: bool = false,
+    grouped_channel_tc_calls: usize = 0,
+    fused_bias_enabled: bool = false,
+    fused_bias_calls: usize = 0,
+    batched_vision_tail_calls: usize = 0,
+    tail_row_f32: ?CT = null,
+    tail_col_f32: ?CT = null,
+    tail_temporal_f32: ?CT = null,
+    image_projection_t_f32: ?CT = null,
+    tail_row_source_ptr: driver_mod.CUdeviceptr = 0,
+    tail_col_source_ptr: driver_mod.CUdeviceptr = 0,
+    tail_temporal_source_ptr: driver_mod.CUdeviceptr = 0,
+    image_projection_source_ptr: driver_mod.CUdeviceptr = 0,
+    image_projection_vision_dim: usize = 0,
+    image_projection_projection_dim: usize = 0,
+
+    /// Routes chosen from the environment when the backend starts.
+    pub fn configured() State {
+        return .{
+            .fused_attention_inputs_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_ATTENTION_INPUTS"),
+            .grouped_channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_GROUPED_CHANNEL_TC"),
+            .f16_weights_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_F16_WEIGHTS"),
+            .channel_tc_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CHANNEL_TC"),
+            .fused_bias_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_BIAS"),
+            .fused_depthwise_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_DEPTHWISE"),
+            .bart_ffn_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN"),
+            .fused_append_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_KV_APPEND"),
+            .fused_cross_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_CROSS_ATTENTION"),
+            .fused_mlp_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_FUSED_MLP"),
+        };
+    }
+};
+
 pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize) !?CT {
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.capability_profile != .florence2 or !self.florence_bart_ffn_enabled or !self.florence_f16_weights_enabled or !self.florence_fused_bias_enabled or
+    if (self.capability_profile != .florence2 or !self.florence.bart_ffn_enabled or !self.florence.f16_weights_enabled or !self.florence.fused_bias_enabled or
         self.ctx.info.compute_major < 8 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         rows < 2 or rows > 8192 or dim != 768 or hidden != 3072 or !cudaCublasLtEnabled() or self.cublaslt == null) return null;
     const input = tensorFromCt(input_ct);
@@ -76,7 +123,7 @@ pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]
         } else try ensureF32(tensor);
         try ensureCount(tensor, n);
     }
-    try self.florence_fused.init(&self.ctx);
+    try self.florence.fused.init(&self.ctx);
     if (!canUseF16TensorCoreWeights(self)) return null;
     const layout = try @import("dense_ffn_workspace.zig").GeluWorkspace.init(count, wide, false, true);
     var scratch = try allocOperationScratch(self, layout.bytes);
@@ -104,10 +151,10 @@ pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     try convertF16ActivationForCublasLt(self, input, staged, rows, dim);
     try first.submit(&self.ctx);
-    try self.florence_fused.runGelu(&self.ctx, activated.ptr, projected.ptr, @intCast(wide));
+    try self.florence.fused.runGelu(&self.ctx, activated.ptr, projected.ptr, @intCast(wide));
     try second.submit(&self.ctx);
     try self.kernels.launchAddLayerNormF32(&self.ctx, output.buffer, input.buffer, biased, tensors[4].buffer, tensors[5].buffer, rows, dim, 1e-5);
-    self.florence_bart_ffn_calls += 1;
+    self.florence.bart_ffn_calls += 1;
     return output.intoTensor();
 }
 
@@ -117,8 +164,8 @@ pub fn florenceMlp(cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, row
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.capability_profile != .florence2 or !self.florence_fused_mlp_enabled or
-        !self.florence_f16_weights_enabled or !canUseF16TensorCoreWeights(self) or
+    if (self.capability_profile != .florence2 or !self.florence.fused_mlp_enabled or
+        !self.florence.f16_weights_enabled or !canUseF16TensorCoreWeights(self) or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         rows == 0 or rows > 64 * 192 * 192 or hidden != dim * 4 or
         (dim != 128 and dim != 256 and dim != 512 and dim != 1024)) return null;
@@ -137,7 +184,7 @@ pub fn florenceMlp(cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, row
     try ensureCount(wt[2], try checkedMul(dim, hidden));
     try ensureCount(wt[3], hidden);
     try ensureCount(wt[4], try checkedMul(dim, hidden));
-    try self.florence_fused.init(&self.ctx);
+    try self.florence.fused.init(&self.ctx);
     const layout = try @import("dense_ffn_workspace.zig").GeluWorkspace.init(count, wide, false, false);
     var scratch = try allocOperationScratch(self, layout.bytes);
     defer releaseDeviceBuffer(self, &scratch);
@@ -160,12 +207,12 @@ pub fn florenceMlp(cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, row
     // Both plans and output metadata precede normalization. Every later
     // error drains the committed block before its temporary storage dies.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-    try self.florence_fused.runNorm(&self.ctx, .{ normalized.ptr, it.buffer.ptr, wt[0].buffer.ptr, wt[1].buffer.ptr }, @intCast(rows), @intCast(dim));
+    try self.florence.fused.runNorm(&self.ctx, .{ normalized.ptr, it.buffer.ptr, wt[0].buffer.ptr, wt[1].buffer.ptr }, @intCast(rows), @intCast(dim));
     try first.submit(&self.ctx);
-    try self.florence_fused.runGelu(&self.ctx, activated.ptr, projected.ptr, @intCast(wide));
+    try self.florence.fused.runGelu(&self.ctx, activated.ptr, projected.ptr, @intCast(wide));
     try second.submit(&self.ctx);
     try self.kernels.launchElementwiseF32(&self.ctx, output.buffer, it.buffer, output.buffer, count, .add);
-    self.florence_fused_mlp_calls += 1;
+    self.florence.fused_mlp_calls += 1;
     return output.intoTensor();
 }
 
@@ -173,7 +220,7 @@ pub fn florenceAppendSelfCachePair(cb: *const ops.ComputeBackend, slabs: [2]CT, 
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    if (self.capability_profile != .florence2 or !self.florence_fused_append_enabled or self.ctx.info.compute_major < 8) return null;
+    if (self.capability_profile != .florence2 or !self.florence.fused_append_enabled or self.ctx.info.compute_major < 8) return null;
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
     if (batch == 0 or batch > 64 or capacity == 0 or capacity > 1024 or old_len >= capacity or dim != 768) return null;
     const length = old_len + 1;
@@ -194,12 +241,12 @@ pub fn florenceAppendSelfCachePair(cb: *const ops.ComputeBackend, slabs: [2]CT, 
         const p = tensorFromCt(row).buffer.ptr;
         if ((p < sk + slab_bytes and sk < p + next_bytes) or (p < sv + slab_bytes and sv < p + next_bytes)) return error.InvalidTensorShape;
     }
-    try self.florence_fused.init(&self.ctx);
+    try self.florence.fused.init(&self.ctx);
     const out_k = (try allocUninitF32ShapeOp(self, &.{ @intCast(batch * length), @intCast(dim) })).?;
     errdefer cb.free(out_k);
     const out_v = (try allocUninitF32ShapeOp(self, &.{ @intCast(batch * length), @intCast(dim) })).?;
     errdefer cb.free(out_v);
-    try self.florence_fused.runAppendKv(&self.ctx, .{ tensorFromCt(out_k).buffer.ptr, tensorFromCt(out_v).buffer.ptr, sk, sv, tensorFromCt(next[0]).buffer.ptr, tensorFromCt(next[1]).buffer.ptr }, @intCast(count), @intCast(capacity), @intCast(old_len), @intCast(dim));
+    try self.florence.fused.runAppendKv(&self.ctx, .{ tensorFromCt(out_k).buffer.ptr, tensorFromCt(out_v).buffer.ptr, sk, sv, tensorFromCt(next[0]).buffer.ptr, tensorFromCt(next[1]).buffer.ptr }, @intCast(count), @intCast(capacity), @intCast(old_len), @intCast(dim));
     return .{ out_k, out_v };
 }
 
@@ -211,14 +258,14 @@ fn cachedFlorenceTailF32(
     source: *const CudaTensor,
 ) !CT {
     const cached: *?CT = switch (slot) {
-        .row => &self.florence_tail_row_f32,
-        .col => &self.florence_tail_col_f32,
-        .temporal => &self.florence_tail_temporal_f32,
+        .row => &self.florence.tail_row_f32,
+        .col => &self.florence.tail_col_f32,
+        .temporal => &self.florence.tail_temporal_f32,
     };
     const source_ptr: *driver_mod.CUdeviceptr = switch (slot) {
-        .row => &self.florence_tail_row_source_ptr,
-        .col => &self.florence_tail_col_source_ptr,
-        .temporal => &self.florence_tail_temporal_source_ptr,
+        .row => &self.florence.tail_row_source_ptr,
+        .col => &self.florence.tail_col_source_ptr,
+        .temporal => &self.florence.tail_temporal_source_ptr,
     };
     if (cached.*) |tensor| {
         if (source_ptr.* == source.buffer.ptr) return tensor;
@@ -242,18 +289,18 @@ pub fn cachedFlorenceImageProjectionTransposedF32(
     vision_dim: usize,
     projection_dim: usize,
 ) !CT {
-    if (self.florence_image_projection_t_f32) |tensor| {
-        if (self.florence_image_projection_source_ptr == source.buffer.ptr and
-            self.florence_image_projection_vision_dim == vision_dim and
-            self.florence_image_projection_projection_dim == projection_dim)
+    if (self.florence.image_projection_t_f32) |tensor| {
+        if (self.florence.image_projection_source_ptr == source.buffer.ptr and
+            self.florence.image_projection_vision_dim == vision_dim and
+            self.florence.image_projection_projection_dim == projection_dim)
         {
             return tensor;
         }
         freeTensor(self, tensor);
-        self.florence_image_projection_t_f32 = null;
-        self.florence_image_projection_source_ptr = 0;
-        self.florence_image_projection_vision_dim = 0;
-        self.florence_image_projection_projection_dim = 0;
+        self.florence.image_projection_t_f32 = null;
+        self.florence.image_projection_source_ptr = 0;
+        self.florence.image_projection_vision_dim = 0;
+        self.florence.image_projection_projection_dim = 0;
     }
 
     const expected = try checkedMul(vision_dim, projection_dim);
@@ -269,10 +316,10 @@ pub fn cachedFlorenceImageProjectionTransposedF32(
     }
     const shape = [_]i32{ @intCast(projection_dim), @intCast(vision_dim) };
     const tensor = try fromFloat32ShapeOp(self, transposed, &shape);
-    self.florence_image_projection_t_f32 = tensor;
-    self.florence_image_projection_source_ptr = source.buffer.ptr;
-    self.florence_image_projection_vision_dim = vision_dim;
-    self.florence_image_projection_projection_dim = projection_dim;
+    self.florence.image_projection_t_f32 = tensor;
+    self.florence.image_projection_source_ptr = source.buffer.ptr;
+    self.florence.image_projection_vision_dim = vision_dim;
+    self.florence.image_projection_projection_dim = projection_dim;
     return tensor;
 }
 
@@ -363,7 +410,7 @@ pub fn florenceVisionTailSourcesOp(
 
     const shape = try allocShape2(self.allocator, out_rows, dim);
     errdefer self.allocator.free(shape);
-    self.florence_batched_vision_tail_calls += @intFromBool(batch > 1);
+    self.florence.batched_vision_tail_calls += @intFromBool(batch > 1);
     return try createTensor(self, device, shape, out_count);
 }
 
@@ -381,8 +428,8 @@ fn florenceTailWeightDTypeCode(tensor: *const CudaTensor) !u32 {
 /// and attention outputs remain FP32. Padding/capture/unqualified weights keep
 /// the original path; no request state or persistent storage is introduced.
 pub fn tryFlorenceAttentionQkv(self: *CudaCompute, input: CT, norm_weight: CT, norm_bias: CT, qkv_weight: CT, qkv_bias: CT, batch: usize, height: usize, width: usize, dim: usize, window: usize) !?CT {
-    if (self.capability_profile != .florence2 or !self.florence_fused_attention_inputs_enabled or
-        !self.florence_f16_weights_enabled or !canUseF16TensorCoreWeights(self) or
+    if (self.capability_profile != .florence2 or !self.florence.fused_attention_inputs_enabled or
+        !self.florence.f16_weights_enabled or !canUseF16TensorCoreWeights(self) or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         batch == 0 or batch > 64 or height == 0 or width == 0 or
         (dim != 128 and dim != 256 and dim != 512 and dim != 1024) or
@@ -406,7 +453,7 @@ pub fn tryFlorenceAttentionQkv(self: *CudaCompute, input: CT, norm_weight: CT, n
     try ensureCount(beta, dim);
     try ensureCount(weight, try checkedMul(dim, dim * 3));
     try ensureCount(bias, dim * 3);
-    try self.florence_fused.init(&self.ctx);
+    try self.florence.fused.init(&self.ctx);
     var normalized = try allocDeviceBuffer(self, try checkedMul(count, 2));
     defer releaseDeviceBuffer(self, &normalized);
     var output = try allocDeviceBuffer(self, try checkedMul(count, 12));
@@ -415,14 +462,14 @@ pub fn tryFlorenceAttentionQkv(self: *CudaCompute, input: CT, norm_weight: CT, n
     errdefer self.allocator.free(shape);
     errdefer self.ctx.synchronize() catch {};
     const pointers = [4]driver_mod.CUdeviceptr{ normalized.ptr, it.buffer.ptr, gamma.buffer.ptr, beta.buffer.ptr };
-    if (window == 0) try self.florence_fused.runNorm(&self.ctx, pointers, @intCast(rows), @intCast(dim)) else try self.florence_fused.runWindowNorm(&self.ctx, pointers, @intCast(rows), @intCast(dim), @intCast(height), @intCast(width), @intCast(window));
+    if (window == 0) try self.florence.fused.runNorm(&self.ctx, pointers, @intCast(rows), @intCast(dim)) else try self.florence.fused.runWindowNorm(&self.ctx, pointers, @intCast(rows), @intCast(dim), @intCast(height), @intCast(width), @intCast(window));
     blas.matmulF16WeightBiasF32Out(&self.ctx, output, normalized, weight.buffer, bias.buffer, cublasLtWorkspace(self), rows, dim, dim * 3) catch {
         try self.ctx.synchronize();
         releaseDeviceBuffer(self, &output);
         self.allocator.free(shape);
         return null;
     };
-    self.florence_fused.attention_input_calls += 1;
+    self.florence.fused.attention_input_calls += 1;
     return createTensor(self, output, shape, count * 3);
 }
 
@@ -444,12 +491,12 @@ fn tryFlorenceGroupedChannel(self: *CudaCompute, packed_qkv: buffer_mod.DeviceBu
         error.CublasLtUnsupported => return false,
         else => return err,
     };
-    self.florence_grouped_channel_tc_calls += 1;
+    self.florence.grouped_channel_tc_calls += 1;
     return true;
 }
 
 pub fn tryFlorenceChannelTensorCore(self: *CudaCompute, qkv: *const CudaTensor, batch: usize, seq_len: usize, dim: usize, groups: usize) !?CT {
-    if (self.capability_profile != .florence2 or !self.florence_f16_weights_enabled or !self.florence_channel_tc_enabled or
+    if (self.capability_profile != .florence2 or !self.florence.f16_weights_enabled or !self.florence.channel_tc_enabled or
         !canUseF16TensorCoreWeights(self) or batch == 0 or batch > 64 or seq_len == 0 or seq_len > 36864 or
         (dim != 128 and dim != 256 and dim != 512 and dim != 1024) or groups != dim / 32 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
@@ -475,10 +522,10 @@ pub fn tryFlorenceChannelTensorCore(self: *CudaCompute, qkv: *const CudaTensor, 
     // F32 scores/softmax and accumulation retain an independent stable oracle.
     errdefer self.ctx.synchronize() catch {};
     try self.kernels.launchF32ToF16(&self.ctx, packed_qkv, qkv.buffer, qkv.elem_count);
-    if (batch == 1 and self.florence_grouped_channel_tc_enabled and
+    if (batch == 1 and self.florence.grouped_channel_tc_enabled and
         try tryFlorenceGroupedChannel(self, packed_qkv, scores, probabilities, output, seq_len, dim, groups))
     {
-        self.florence_channel_tc_calls += 1;
+        self.florence.channel_tc_calls += 1;
         return createTensor(self, output, shape, count);
     }
     const stride = try checkedMul(seq_len, try checkedMul(dim, 3));
@@ -502,7 +549,7 @@ pub fn tryFlorenceChannelTensorCore(self: *CudaCompute, qkv: *const CudaTensor, 
         const destination = buffer_mod.DeviceBuffer{ .ptr = output.ptr + offset, .len = output.len - offset };
         try blas.matmulAttentionStrided(&self.ctx, destination, v, probability, workspace, seq_len, channels, channels, dim * 3, channels, dim, batch, stride, score_stride, seq_len * dim, false, true, true, 1, true);
     }
-    self.florence_channel_tc_calls += 1;
+    self.florence.channel_tc_calls += 1;
     return createTensor(self, output, shape, count);
 }
 
@@ -535,10 +582,10 @@ pub fn tryFlorenceCudnnConv(self: *CudaCompute, output: buffer_mod.DeviceBuffer,
     const bytes = try alignedWorkspaceSize(cursor);
     if (self.run_budget) |budget| {
         const limit = budget.limits.scratch_limit_bytes;
-        const growth = bytes -| self.embedding_gemma2_cudnn_attention_scratch.buffer.len;
+        const growth = bytes -| self.embedding_gemma2.cudnn_attention_scratch.buffer.len;
         if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return false;
     }
-    const arena = self.embedding_gemma2_cudnn_attention_scratch.acquire(&self.ctx, bytes) catch return false;
+    const arena = self.embedding_gemma2.cudnn_attention_scratch.acquire(&self.ctx, bytes) catch return false;
     const x = try arena.borrowRange(input_offset, input_bytes);
     const w = try arena.borrowRange(weight_offset, weight_bytes);
     const b = try arena.borrowRange(bias_offset, bias_bytes);
@@ -620,10 +667,10 @@ test "LightOnOCR3 CUDA Florence channel tensor cores match independent attention
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     compute.capability_profile = .florence2;
-    compute.florence_f16_weights_enabled = true;
-    compute.florence_channel_tc_enabled = true;
+    compute.florence.f16_weights_enabled = true;
+    compute.florence.channel_tc_enabled = true;
     const cb = compute.computeBackend();
-    compute.florence_grouped_channel_tc_enabled = true;
+    compute.florence.grouped_channel_tc_enabled = true;
     compute.cublaslt.?.attention_plan_cache_enabled = true;
     for ([_]usize{ 1, 2 }) |batch| for ([_]usize{ 128, 256, 512, 1024 }, [_]usize{ 36864, 9216, 2304, 576 }) |dim, seq| {
         const groups = dim / 32;
@@ -652,8 +699,8 @@ test "LightOnOCR3 CUDA Florence channel tensor cores match independent attention
         defer a.free(after);
         try std.testing.expectEqualSlices(f32, data, after);
     };
-    try std.testing.expectEqual(@as(usize, 8), compute.florence_channel_tc_calls);
-    try std.testing.expectEqual(@as(usize, 4), compute.florence_grouped_channel_tc_calls);
+    try std.testing.expectEqual(@as(usize, 8), compute.florence.channel_tc_calls);
+    try std.testing.expectEqual(@as(usize, 4), compute.florence.grouped_channel_tc_calls);
     try std.testing.expect(compute.cublaslt.?.attention_plans.count() > 0);
     try std.testing.expect(compute.cublaslt.?.attention_plan_cache_hits > 0);
 }
@@ -664,9 +711,9 @@ test "LightOnOCR3 CUDA Florence fused DaViT MLP preserves exact GELU and residua
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     compute.capability_profile = .florence2;
-    compute.florence_f16_weights_enabled = true;
-    compute.florence_fused_mlp_enabled = true;
-    compute.florence_fused_bias_enabled = false;
+    compute.florence.f16_weights_enabled = true;
+    compute.florence.fused_mlp_enabled = true;
+    compute.florence.fused_bias_enabled = false;
     const cb = compute.computeBackend();
     for ([_]usize{ 128, 256, 512, 1024 }, 0..) |dim, stage| {
         const hidden = dim * 4;
@@ -721,7 +768,7 @@ test "LightOnOCR3 CUDA Florence fused DaViT MLP preserves exact GELU and residua
             compute.capability_profile = .florence2;
         }
     }
-    try std.testing.expectEqual(@as(usize, 12), compute.florence_fused_mlp_calls);
+    try std.testing.expectEqual(@as(usize, 12), compute.florence.fused_mlp_calls);
 }
 
 test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layouts and rejects padding and other profiles" {
@@ -733,8 +780,8 @@ test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layout
     };
     defer compute.deinit();
     compute.capability_profile = .florence2;
-    compute.florence_f16_weights_enabled = true;
-    compute.florence_fused_attention_inputs_enabled = true;
+    compute.florence.f16_weights_enabled = true;
+    compute.florence.fused_attention_inputs_enabled = true;
     const cb = compute.computeBackend();
     for ([_]usize{ 128, 256, 512, 1024 }) |dim| {
         const matrix = try a.alloc(f16, dim * dim * 3);
@@ -789,7 +836,7 @@ test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layout
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 8), compute.florence_fused.attention_input_calls);
+    try std.testing.expectEqual(@as(usize, 8), compute.florence.fused.attention_input_calls);
 }
 
 test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active prefixes and unused pages" {
@@ -801,7 +848,7 @@ test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active pref
     };
     defer compute.deinit();
     compute.capability_profile = .florence2;
-    compute.florence_fused_append_enabled = true;
+    compute.florence.fused_append_enabled = true;
     const cb = compute.computeBackend();
     const batch = 3;
     const physical = 5;
@@ -848,7 +895,7 @@ test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active pref
         try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, CudaCompute.florenceAppendSelfCachePair(&cb, slabs, rows, batch, capacity, old_len, dim));
     }
     try std.testing.expect((try CudaCompute.florenceAppendSelfCachePair(&cb, slabs, rows, batch, capacity, capacity, dim)) == null);
-    try std.testing.expectEqual(@as(usize, 0), compute.florence_fused.append_kv_calls);
+    try std.testing.expectEqual(@as(usize, 0), compute.florence.fused.append_kv_calls);
     const result = (try CudaCompute.florenceAppendSelfCachePair(&cb, slabs, rows, batch, capacity, old_len, dim)).?;
     defer for (result) |out| cb.free(out);
     for (0..2) |i| {
@@ -871,7 +918,7 @@ test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active pref
         defer a.free(actual_rows);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(next_values[i]), std.mem.sliceAsBytes(actual_rows));
     }
-    try std.testing.expectEqual(@as(usize, 1), compute.florence_fused.append_kv_calls);
+    try std.testing.expectEqual(@as(usize, 1), compute.florence.fused.append_kv_calls);
 }
 
 test "LightOnOCR3 CUDA Florence BART FFN fusion preserves exact GELU residual and post norm" {
@@ -880,9 +927,9 @@ test "LightOnOCR3 CUDA Florence BART FFN fusion preserves exact GELU residual an
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     compute.capability_profile = .florence2;
-    compute.florence_f16_weights_enabled = true;
-    compute.florence_fused_bias_enabled = true;
-    compute.florence_bart_ffn_enabled = true;
+    compute.florence.f16_weights_enabled = true;
+    compute.florence.fused_bias_enabled = true;
+    compute.florence.bart_ffn_enabled = true;
     const cb = compute.computeBackend();
     const dim = 768;
     const hidden = 3072;
@@ -940,7 +987,7 @@ test "LightOnOCR3 CUDA Florence BART FFN fusion preserves exact GELU residual an
         try std.testing.expectEqualSlices(f32, values, unchanged);
         if (rows == 2) try checkFlorenceFfnSubmitFault(&compute, &cb, input, weights, rows, dim, hidden);
     }
-    try std.testing.expectEqual(@as(usize, 5), compute.florence_bart_ffn_calls);
+    try std.testing.expectEqual(@as(usize, 5), compute.florence.bart_ffn_calls);
 }
 
 fn checkFlorenceFfnPreflightFault(compute: *CudaCompute, cb: *const ops.ComputeBackend, input: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize) !void {
@@ -963,12 +1010,12 @@ fn checkFlorenceFfnPreflightFault(compute: *CudaCompute, cb: *const ops.ComputeB
         Fault.calls = 0;
         Fault.status = status;
         const stages = compute.stats.f16_cublaslt_activation_staging_calls;
-        const successes = compute.florence_bart_ffn_calls;
+        const successes = compute.florence.bart_ffn_calls;
         const attempted = CudaCompute.florenceBartFfn(cb, input, weights, rows, dim, hidden);
         if (status == 15) try std.testing.expect((try attempted) == null) else try std.testing.expectError(error.CublasLtError, attempted);
         try std.testing.expectEqual(@as(usize, 2), Fault.calls);
         try std.testing.expectEqual(stages, compute.stats.f16_cublaslt_activation_staging_calls);
-        try std.testing.expectEqual(successes, compute.florence_bart_ffn_calls);
+        try std.testing.expectEqual(successes, compute.florence.bart_ffn_calls);
         try std.testing.expectEqual(@as(usize, 0), compute.cublaslt.?.tensor_core_plans.count());
     }
 }
@@ -989,13 +1036,13 @@ fn checkFlorenceFfnSubmitFault(compute: *CudaCompute, cb: *const ops.ComputeBack
     compute.cublaslt.?.fns.cublasLtMatmul = Fault.matmul;
     defer compute.cublaslt.?.fns.cublasLtMatmul = Fault.actual;
     const stages = compute.stats.f16_cublaslt_activation_staging_calls;
-    const successes = compute.florence_bart_ffn_calls;
+    const successes = compute.florence.bart_ffn_calls;
     const waits = compute.ctx.stats.stream_syncs;
     Fault.calls = 0;
     try std.testing.expectError(error.CublasLtError, CudaCompute.florenceBartFfn(cb, input, weights, rows, dim, hidden));
     try std.testing.expectEqual(@as(usize, 2), Fault.calls); // first real GEMM and GELU ran
     try std.testing.expectEqual(stages + 1, compute.stats.f16_cublaslt_activation_staging_calls);
-    try std.testing.expectEqual(successes, compute.florence_bart_ffn_calls);
+    try std.testing.expectEqual(successes, compute.florence.bart_ffn_calls);
     try std.testing.expect(compute.ctx.stats.stream_syncs > waits);
 }
 
@@ -1033,12 +1080,12 @@ fn checkFlorenceMlpCommitBoundary(compute: *CudaCompute, cb: *const ops.ComputeB
         Metadata.calls = 0;
         Metadata.status = status;
         LaunchProbe.calls = 0;
-        const completed = compute.florence_fused_mlp_calls;
+        const completed = compute.florence.fused_mlp_calls;
         const result = CudaCompute.florenceMlp(cb, input, weights, rows, dim, hidden);
         if (status == 15) try std.testing.expect((try result) == null) else try std.testing.expectError(error.CublasLtError, result);
         try std.testing.expectEqual(@as(usize, 2), Metadata.calls);
         try std.testing.expectEqual(@as(usize, 0), LaunchProbe.calls);
-        try std.testing.expectEqual(completed, compute.florence_fused_mlp_calls);
+        try std.testing.expectEqual(completed, compute.florence.fused_mlp_calls);
         try std.testing.expectEqual(cached, compute.cublaslt.?.tensor_core_plans.count());
     }
     const Matmul = @TypeOf(@as(cublaslt_mod.CublasLt, undefined).fns.cublasLtMatmul);
@@ -1062,12 +1109,12 @@ fn checkFlorenceMlpCommitBoundary(compute: *CudaCompute, cb: *const ops.ComputeB
         Submit.fail_at = fail_at;
         LaunchProbe.calls = 0;
         const waits = compute.ctx.stats.stream_syncs;
-        const completed = compute.florence_fused_mlp_calls;
+        const completed = compute.florence.fused_mlp_calls;
         try std.testing.expectError(error.CublasLtError, CudaCompute.florenceMlp(cb, input, weights, rows, dim, hidden));
         try std.testing.expectEqual(fail_at, Submit.calls);
         // Norm precedes the first real GEMM; GELU precedes the second.
         try std.testing.expectEqual(fail_at, LaunchProbe.calls);
         try std.testing.expect(compute.ctx.stats.stream_syncs > waits);
-        try std.testing.expectEqual(completed, compute.florence_fused_mlp_calls);
+        try std.testing.expectEqual(completed, compute.florence.fused_mlp_calls);
     }
 }

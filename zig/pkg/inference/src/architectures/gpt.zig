@@ -15926,11 +15926,11 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         };
         defer compute.deinit();
         compute.capability_profile = .lightonocr3;
-        compute.lighton_recurrent_batch_enabled = true;
-        compute.lighton_ragged_recurrent_enabled = ragged;
-        compute.lighton_fused_gdn_decode_enabled = fused_decode;
-        compute.lighton_fused_batch_recurrent = true;
-        compute.lighton_cached_recurrent_gates = true;
+        compute.lighton.recurrent_batch_enabled = true;
+        compute.lighton.ragged_recurrent_enabled = ragged;
+        compute.lighton.fused_gdn_decode_enabled = fused_decode;
+        compute.lighton.fused_batch_recurrent = true;
+        compute.lighton.cached_recurrent_gates = true;
         const cb = compute.computeBackend();
         const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
         const channels = (32 + vh) * 128;
@@ -16087,8 +16087,8 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         }
         try std.testing.expectEqual(@as(usize, if (ragged) 3 else 2), group_count);
         try std.testing.expectEqual(@as(usize, if (ragged) 9 else 5), group_rows);
-        if (ragged) try std.testing.expectEqual(@as(usize, 3), compute.lighton_recurrent.ragged_batch_calls);
-        try std.testing.expectEqual(@as(usize, if (fused_decode) 3 else 0), compute.lighton_recurrent.fused_decode_calls);
+        if (ragged) try std.testing.expectEqual(@as(usize, 3), compute.lighton.recurrent.ragged_batch_calls);
+        try std.testing.expectEqual(@as(usize, if (fused_decode) 3 else 0), compute.lighton.recurrent.fused_decode_calls);
     }
 }
 

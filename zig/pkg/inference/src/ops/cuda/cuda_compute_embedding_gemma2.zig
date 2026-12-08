@@ -35,6 +35,8 @@ const graph_mod = @import("graph.zig");
 const platform = @import("antfly_platform");
 const std = @import("std");
 const cuda_compute = @import("cuda_compute.zig");
+const CudaTensor = cuda_compute.CudaTensor;
+const scratch_mod = @import("scratch.zig");
 const CudaCompute = cuda_compute.CudaCompute;
 const AttentionWorkspace = cuda_compute.AttentionWorkspace;
 const Bf16MatmulProgram = cuda_compute.Bf16MatmulProgram;
@@ -74,6 +76,35 @@ const CacheFunding = CudaCompute.CacheFunding;
 const encoderSourceMaskKind = CudaCompute.encoderSourceMaskKind;
 const sameCacheAdmission = CudaCompute.sameCacheAdmission;
 
+/// EmbeddingGemma 2 state carried by `CudaCompute.embedding_gemma2`.
+pub const State = struct {
+    cudnn_attention_scratch: scratch_mod.DeviceScratch = .{},
+    global_scratch: embedding_gemma2_global.Scratch = .{},
+    cudnn: ?cudnn_sdpa_mod.Module = null,
+    cudnn_unavailable: bool = false,
+    /// Lazily loaded because only EmbeddingGemma 2 needs the bidirectional
+    /// BF16 encoder kernels. Session serialization owns its mutable stats and
+    /// all scratch remains in the ordinary CudaCompute arena.
+    module: ?embedding_gemma2_cuda.Module = null,
+    weights_validated: bool = false,
+    vision_weights_validated: bool = false,
+    resize: @import("embedding_gemma2_resize.zig").Cache = .{},
+    native_vision_launches: usize = 0,
+    media_batches: usize = 0,
+    constants: std.StringHashMapUnmanaged(*CudaTensor) = .empty,
+    // Actual live roots include held borrowers after cache membership moves.
+    constant_bytes: std.atomic.Value(usize) = .init(0),
+    constant_count: std.atomic.Value(usize) = .init(0),
+    constant_generation: u64 = 0,
+    patch_rows_written: usize = 0,
+    audio_constant_hits: u64 = 0,
+    constant_hits: u64 = 0,
+    constant_misses: u64 = 0,
+    execution: @import("../../backends/embedding_gemma2_cuda.zig").Cache = .{},
+    vision_graph_replays: u64 = 0,
+    policy: @import("embedding_gemma2_policy.zig").Policy = .{},
+};
+
 pub const EmbeddingGemma2TrainingAllocationStats = AllocationStats;
 
 /// Applies to every physical DeviceBuffer owned by this CUDA context,
@@ -97,7 +128,7 @@ pub fn validateEmbeddingGemma2WeightShape(self: *CudaCompute, name: []const u8, 
 }
 
 pub fn validateEmbeddingGemma2Weights(self: *CudaCompute, config: embedding_gemma2_model.Config) !void {
-    if (self.embedding_gemma2_weights_validated) return;
+    if (self.embedding_gemma2.weights_validated) return;
     const hidden: i64 = @intCast(config.hidden_size);
     const intermediate: i64 = @intCast(config.intermediate_size);
     const output_dim: i64 = @intCast(config.outputDim());
@@ -128,7 +159,7 @@ pub fn validateEmbeddingGemma2Weights(self: *CudaCompute, config: embedding_gemm
             try self.validateEmbeddingGemma2WeightShape(try embedding_gemma2_arch.layerWeightName(&name_buf, layer_index, suffix), &.{ hidden, hidden });
         try self.validateEmbeddingGemma2WeightShape(try embedding_gemma2_arch.layerWeightName(&name_buf, layer_index, "layer_scalar"), &.{1});
     }
-    self.embedding_gemma2_weights_validated = true;
+    self.embedding_gemma2.weights_validated = true;
 }
 
 pub const EmbeddingGemma2Input = union(enum) {
@@ -167,11 +198,11 @@ pub fn configureEmbeddingGemma2AdmissionWithCleanup(self: *CudaCompute, admissio
         for (&auxiliary_quotas) |*quota| try quota.releaseAfterSdkDeath(current);
         try self.clearCapturedGraphWithCleanup(current);
         self.bounded_decode_graph.epoch_id = 0;
-        if (self.lighton_recurrent.bf16_prefill) |*prefill| try prefill.clearWorkspaceWithCleanup(&self.ctx, current);
-        try self.embedding_gemma2_execution.clearWithCleanup(self.allocator, &self.ctx, current);
-        try self.embedding_gemma2_resize.clearWithCleanup(&self.ctx, current);
+        if (self.lighton.recurrent.bf16_prefill) |*prefill| try prefill.clearWorkspaceWithCleanup(&self.ctx, current);
+        try self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current);
+        try self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current);
         try self.clearEmbeddingGemma2ConstantsWithCleanup(false, current);
-        try self.embedding_gemma2_global_scratch.clear(&self.ctx);
+        try self.embedding_gemma2.global_scratch.clear(&self.ctx);
         if (self.capability_profile == .gemma4) try self.clearGemma4ProjectorWeightsWithCleanup(false, current);
         if (self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) {
             try self.retireOcrRetainedBuffers(current);
@@ -201,9 +232,9 @@ pub fn configureEmbeddingGemma2AdmissionWithCleanup(self: *CudaCompute, admissio
 pub fn evictEmbeddingGemma2Caches(self: *CudaCompute) !void {
     if (self.audio_execution_active) return error.ResourceTemporarilyUnavailable;
     try self.audio_plans.clearWithCleanup(.{});
-    try self.embedding_gemma2_resize.clear(&self.ctx);
-    try self.embedding_gemma2_execution.clear(self.allocator, &self.ctx);
-    try self.embedding_gemma2_global_scratch.clear(&self.ctx);
+    try self.embedding_gemma2.resize.clear(&self.ctx);
+    try self.embedding_gemma2.execution.clear(self.allocator, &self.ctx);
+    try self.embedding_gemma2.global_scratch.clear(&self.ctx);
     try self.clearEmbeddingGemma2Constants(false);
     _ = try self.ctx.evictVideoDecoder();
 }
@@ -333,25 +364,25 @@ pub fn runEmbeddingGemma2(
                 after.fused_vision_launches,
                 after.extended_flash_launches,
                 self.stats.cuda_graph_capture_replays,
-                if (self.embedding_gemma2_cudnn) |cudnn| cudnn.stats().vision_batched_executes else 0,
-                self.embedding_gemma2_native_vision_launches,
-                self.embedding_gemma2_resize.hits,
-                self.embedding_gemma2_resize.misses,
-                self.embedding_gemma2_media_batches,
+                if (self.embedding_gemma2.cudnn) |cudnn| cudnn.stats().vision_batched_executes else 0,
+                self.embedding_gemma2.native_vision_launches,
+                self.embedding_gemma2.resize.hits,
+                self.embedding_gemma2.resize.misses,
+                self.embedding_gemma2.media_batches,
                 after.fused_backbone_launches,
                 after.packed_head_launches,
                 after.packed_gelu_launches,
                 after.tuned_gemm_calls,
                 after.gemm_tuning_declines,
                 after.vision_residual_launches,
-                self.embedding_gemma2_vision_graph_replays,
+                self.embedding_gemma2.vision_graph_replays,
                 after.spatial_pool_launches,
                 after.short_cudnn_attention_launches,
                 after.bf16_bshd_prefix_rf_launches,
                 after.global_gemm_calls,
             },
         );
-        std.log.info("embedding_gemma2_prep_stats audio_constant_hits_total={} model_constant_hits_total={} model_constant_live_bytes={} patch_rows_written_total={} audio_fft_launches_total={} audio_conv_tiled_launches_total={} audio_conv_bf16_launches_total={} audio_batch_layout_launches_total={} audio_frontend_fused_launches_total={} audio_arena_executes_total={} audio_graph_replays_total={} source_bf16_linear_calls_total={} source_grouped_bf16_calls_total={} source_bf16_bias_epilogues_total={} source_rms_contiguous_calls_total={} source_rms_channel_calls_total={} source_softplus_calls_total={} source_sinusoidal_calls_total={}", .{ self.embedding_gemma2_audio_constant_hits, self.embedding_gemma2_constant_hits, self.embedding_gemma2_constant_bytes.load(.acquire), self.embedding_gemma2_patch_rows_written, after.audio_fft_launches, after.audio_conv_tiled_launches, after.audio_conv_bf16_launches, after.audio_batch_layout_launches, after.audio_frontend_fused_launches, self.audio_arena_executes, self.audio_graph_replays, self.stats.source_bf16_linear_calls, self.stats.source_grouped_bf16_calls, self.stats.source_bf16_bias_epilogues, self.stats.source_rms_contiguous_calls, self.stats.source_rms_channel_calls, self.stats.source_softplus_calls, self.stats.source_sinusoidal_calls });
+        std.log.info("embedding_gemma2_prep_stats audio_constant_hits_total={} model_constant_hits_total={} model_constant_live_bytes={} patch_rows_written_total={} audio_fft_launches_total={} audio_conv_tiled_launches_total={} audio_conv_bf16_launches_total={} audio_batch_layout_launches_total={} audio_frontend_fused_launches_total={} audio_arena_executes_total={} audio_graph_replays_total={} source_bf16_linear_calls_total={} source_grouped_bf16_calls_total={} source_bf16_bias_epilogues_total={} source_rms_contiguous_calls_total={} source_rms_channel_calls_total={} source_softplus_calls_total={} source_sinusoidal_calls_total={}", .{ self.embedding_gemma2.audio_constant_hits, self.embedding_gemma2.constant_hits, self.embedding_gemma2.constant_bytes.load(.acquire), self.embedding_gemma2.patch_rows_written, after.audio_fft_launches, after.audio_conv_tiled_launches, after.audio_conv_bf16_launches, after.audio_batch_layout_launches, after.audio_frontend_fused_launches, self.audio_arena_executes, self.audio_graph_replays, self.stats.source_bf16_linear_calls, self.stats.source_grouped_bf16_calls, self.stats.source_bf16_bias_epilogues, self.stats.source_rms_contiguous_calls, self.stats.source_rms_channel_calls, self.stats.source_softplus_calls, self.stats.source_sinusoidal_calls });
         if (self.vendor_convolution) |*vendor| {
             std.log.info("native_vendor_operation provider=cudnn operation=convolution successful_sdk_calls_total={} f16_calls_total={} bf16_calls_total={} backend_graph_calls_total={} bias_add_calls_total={} explicit_workspace_peak_bytes={} internal_workspace_bytes=unavailable gpu_kernel_count=unavailable", .{ vendor.calls, vendor.f16_calls, vendor.bf16_calls, vendor.graph_calls, vendor.bias_calls, vendor.workspace_peak_bytes });
         }
@@ -362,7 +393,7 @@ pub fn runEmbeddingGemma2(
     const source_mask_kind = try encoderSourceMaskKind(attention_mask, batch, sequence);
     const retainable = policy.graph_replay and batch <= 4 and rows <= 4096;
     var workspace = (try self.encoderArenaRequest(config, batch, encoder_sequence, sequence, source_mask_kind, retainable)).arena;
-    const arena = if (retainable) try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, workspace) else null;
+    const arena = if (retainable) try self.embedding_gemma2.execution.bindArenaRequest(&self.ctx, workspace) else null;
     defer if (arena) |entry| entry.noteUse(&self.ctx);
     var eager: buffer_mod.DeviceBuffer = .{};
     defer releaseDeviceBuffer(self, &eager);
@@ -437,7 +468,7 @@ pub fn runEmbeddingGemma2(
     if (arena) |entry| {
         // Other shapes can grow the cuDNN scratch or populate packed
         // weights. Never replay a graph with stale addresses/topology.
-        if (!entry.attentionWorkspacesMatch(self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr) or entry.weight_generation != self.embedding_gemma2_execution.weight_generation) {
+        if (!entry.attentionWorkspacesMatch(self.embedding_gemma2.cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr) or entry.weight_generation != self.embedding_gemma2.execution.weight_generation) {
             try entry.invalidateGraph(&self.ctx);
         }
         try @import("../../backends/embedding_gemma2_cuda.zig").prepareAttentionSource(entry, &self.ctx, attention_source, config, policy, self.encoderGraphRouteState());
@@ -475,8 +506,8 @@ pub fn runEmbeddingGemma2(
         } else {
             try invocation.run(EncoderOperations, self, module);
             entry.warm = true;
-            entry.setAttentionWorkspaces(self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr);
-            entry.weight_generation = self.embedding_gemma2_execution.weight_generation;
+            entry.setAttentionWorkspaces(self.embedding_gemma2.cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr);
+            entry.weight_generation = self.embedding_gemma2.execution.weight_generation;
         }
     } else try invocation.run(EncoderOperations, self, module);
     if (arena) |entry| @import("../../backends/embedding_gemma2_cuda.zig").noteAttentionSource(entry, attention_source, config, policy, self.encoderGraphRouteState());
@@ -512,10 +543,10 @@ pub fn embeddingGemma2Projection(self: *CudaCompute, module: *embedding_gemma2_c
         width += w;
     }
     if (policy.packed_projections and joined.len >= rows * width * 2) {
-        const buffer = self.embedding_gemma2_execution.findPacked(names[0]) orelse create: {
+        const buffer = self.embedding_gemma2.execution.findPacked(names[0]) orelse create: {
             if (self.ctx.debug_graph_capture_active) break :create null;
-            const output = (try self.embedding_gemma2_execution.allocatePacked(self.allocator, &self.ctx, names[0], (try CudaCompute.directProjectionCacheRequest(names[0], width, in_dim)).packed_weight.bytes)) orelse break :create null;
-            errdefer self.embedding_gemma2_execution.discardPacked(self.allocator, &self.ctx, names[0]) catch {
+            const output = (try self.embedding_gemma2.execution.allocatePacked(self.allocator, &self.ctx, names[0], (try CudaCompute.directProjectionCacheRequest(names[0], width, in_dim)).packed_weight.bytes)) orelse break :create null;
+            errdefer self.embedding_gemma2.execution.discardPacked(self.allocator, &self.ctx, names[0]) catch {
                 if (self.ctx.prepared_cache_funding != null) platform.inference_process_supervisor.restartWorker();
             };
             var offset: usize = 0;
@@ -558,11 +589,11 @@ fn embeddingGemma2TextCudnn(
     if (!cudnn_sdpa_mod.supportsNumericalContract(numerical_contract)) return false;
 
     if (self.capability_profile != .embedding_gemma2 or self.ctx.info.compute_major < 8 or
-        self.embedding_gemma2_cudnn_unavailable or
+        self.embedding_gemma2.cudnn_unavailable or
         !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true)) return false;
-    if (self.embedding_gemma2_cudnn == null) {
-        self.embedding_gemma2_cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
-            self.embedding_gemma2_cudnn_unavailable = true;
+    if (self.embedding_gemma2.cudnn == null) {
+        self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
+            self.embedding_gemma2.cudnn_unavailable = true;
             return false;
         };
     }
@@ -577,16 +608,16 @@ fn embeddingGemma2TextCudnn(
         .local_window_radius = if (shape.seq > 513) @intCast(shape.local_radius) else 0,
         .padding_mask = lengths.ptr != 0,
     };
-    const cudnn = &self.embedding_gemma2_cudnn.?;
+    const cudnn = &self.embedding_gemma2.cudnn.?;
     const workspace_bytes = (try cudnn.workspaceBytesFor(key)) orelse return false;
     const max_workspace: usize = 32 * 1024 * 1024;
     if (workspace_bytes > max_workspace) return false;
     if (self.run_budget) |budget| {
         const limit = budget.limits.scratch_limit_bytes;
-        const growth = workspace_bytes -| self.embedding_gemma2_cudnn_attention_scratch.buffer.len;
+        const growth = workspace_bytes -| self.embedding_gemma2.cudnn_attention_scratch.buffer.len;
         if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return false;
     }
-    const workspace = self.embedding_gemma2_cudnn_attention_scratch.acquire(&self.ctx, workspace_bytes) catch return false;
+    const workspace = self.embedding_gemma2.cudnn_attention_scratch.acquire(&self.ctx, workspace_bytes) catch return false;
     const workspace_ptr = if (workspace_bytes == 0) @as(usize, 0) else workspace.ptr;
     if (lengths.ptr != 0) {
         // Padding queries may be left unwritten by fused SDPA. Clear their
@@ -626,8 +657,8 @@ pub fn embeddingGemma2Attention(
         const tile = embedding_gemma2_global.queryTile(shape.seq);
         const layout = try embedding_gemma2_global.Layout.init(shape.seq, tile);
         const remaining = if (self.run_budget) |budget| if (budget.limits.scratch_limit_bytes != 0) budget.limits.scratch_limit_bytes -| budget.scratchTotalBytes() else std.math.maxInt(usize) else std.math.maxInt(usize);
-        if (layout.total_bytes <= remaining and (!self.ctx.debug_graph_capture_active or self.embedding_gemma2_global_scratch.buffer.len >= layout.total_bytes)) {
-            const scratch = try self.embedding_gemma2_global_scratch.acquire(&self.ctx, layout.total_bytes);
+        if (layout.total_bytes <= remaining and (!self.ctx.debug_graph_capture_active or self.embedding_gemma2.global_scratch.buffer.len >= layout.total_bytes)) {
+            const scratch = try self.embedding_gemma2.global_scratch.acquire(&self.ctx, layout.total_bytes);
             if (scratch) |arena| {
                 if (embedding_gemma2_global.execute(&self.ctx, module, &self.cublaslt.?, out, q, k, v, mask, shape.seq, arena, cublasLtWorkspace(self), tile, control)) |_| {
                     module.noteAttentionLaunch();
@@ -733,7 +764,7 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
     try ensureCount(input, count);
 
     const prefix_rf = source_sequence != null and
-        try self.embedding_gemma2_policy.prefixAttentionSchedule(cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor)) == .register_bf16_q64_k64;
+        try self.embedding_gemma2.policy.prefixAttentionSchedule(cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor)) == .register_bf16_q64_k64;
     // This whole-tower receiver owns its output and arena learning. External
     // capture cannot grant those allocations a graph lifetime; internal warm
     // capture below reuses the existing admitted arena and resolved symbol.
@@ -741,7 +772,7 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
 
     // Validate the complete immutable weight contract before queueing work.
     var names: embedding_gemma2_vision.WeightNameStorage = .{};
-    if (!self.embedding_gemma2_vision_weights_validated) {
+    if (!self.embedding_gemma2.vision_weights_validated) {
         for (0..embedding_gemma2_vision.layer_count) |layer| {
             if (control) |value| try value.check();
             const w = try embedding_gemma2_vision.layerWeights(&names, layer);
@@ -756,7 +787,7 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
             try self.validateEmbeddingGemma2WeightShape(w.down, &.{ hidden, intermediate });
         }
 
-        self.embedding_gemma2_vision_weights_validated = true;
+        self.embedding_gemma2.vision_weights_validated = true;
     }
 
     const module = try self.encoderMultimodalModule();
@@ -767,7 +798,7 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
         null;
     const native = policy.native_vision and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor);
     const workspace = try self.visionWorkspace(batch, grid_x, grid_y, source_sequence, source_sequence != null or fused != null or native);
-    const arena = if (policy.graph_replay) try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, workspace.request) else null;
+    const arena = if (policy.graph_replay) try self.embedding_gemma2.execution.bindArenaRequest(&self.ctx, workspace.request) else null;
     defer if (arena) |entry| entry.noteUse(&self.ctx);
     var eager: buffer_mod.DeviceBuffer = .{};
     defer releaseDeviceBuffer(self, &eager);
@@ -791,19 +822,19 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
         try copyFromHostTracked(self, buffers[8], std.mem.sliceAsBytes(positions));
         if (arena) |entry| entry.geometry_ready = true;
     }
-    const matmul = Bf16MatmulProgram{ .arithmetic = self.embedding_gemma2_policy.matmul_arithmetic, .workspace = buffers[9] };
+    const matmul = Bf16MatmulProgram{ .arithmetic = self.embedding_gemma2.policy.matmul_arithmetic, .workspace = buffers[9] };
     const run = EmbeddingGemma2VisionRun{ .compute = self, .module = module, .batch = batch, .sequence = sequence, .valid_sequence = logical_sequence, .source = workspace.source, .attention_workspace = buffers[10], .buffers = buffers[0..9].*, .fused = fused, .native = source_sequence == null and native, .control = control, .matmul = matmul };
     // Generic F32 attention owns transient tensors. Only the allocation-free
     // BF16 routes may capture; the reusable arena/geometry remains useful on
     // an eager fallback. Warm actual plans before entering driver capture.
     if (arena) |entry| {
-        if (entry.attention_program_key != policy.arithmeticBits() or !entry.attentionWorkspacesMatch(self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr) or entry.weight_generation != self.embedding_gemma2_execution.weight_generation) {
+        if (entry.attention_program_key != policy.arithmeticBits() or !entry.attentionWorkspacesMatch(self.embedding_gemma2.cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr) or entry.weight_generation != self.embedding_gemma2.execution.weight_generation) {
             try self.ctx.destroyGraphExecChecked(&entry.graph);
             entry.warm = false;
         }
         if (entry.graph != null) {
             try entry.launch(&self.ctx);
-            self.embedding_gemma2_vision_graph_replays += 1;
+            self.embedding_gemma2.vision_graph_replays += 1;
         } else if (entry.warm and !entry.disabled and (try run.captureReady())) capture: {
             self.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED) catch {
                 entry.disabled = true;
@@ -823,13 +854,13 @@ pub fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_
                 break :capture;
             };
             try entry.launch(&self.ctx);
-            self.embedding_gemma2_vision_graph_replays += 1;
+            self.embedding_gemma2.vision_graph_replays += 1;
         } else {
             try run.execute();
             entry.warm = true;
             entry.attention_program_key = policy.arithmeticBits();
-            entry.setAttentionWorkspaces(self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr);
-            entry.weight_generation = self.embedding_gemma2_execution.weight_generation;
+            entry.setAttentionWorkspaces(self.embedding_gemma2.cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.buffer.ptr, self.embedding_gemma2.global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr);
+            entry.weight_generation = self.embedding_gemma2.execution.weight_generation;
         }
     } else try run.execute();
     if (control) |value| try value.check();
@@ -920,7 +951,7 @@ const EmbeddingGemma2VisionRun = struct {
                     }),
                     .online_wmma_bf16 => {
                         try module.launchSourceNativeVision(&self.ctx, d, fused_q, fused_k, c, batch, sequence, job.valid_sequence);
-                        self.embedding_gemma2_native_vision_launches += 1;
+                        self.embedding_gemma2.native_vision_launches += 1;
                     },
                     .tiled_bf16 => |tile| try tile.run(&self.ctx, &self.cublaslt.?, module, d, fused_q, fused_k, c, job.attention_workspace),
                 }
@@ -928,12 +959,12 @@ const EmbeddingGemma2VisionRun = struct {
             } else if (native) {
                 if (!packed_rotary) try module.launchVisionRopePack(&self.ctx, fused_q, fused_k, a, b, positions_device, @intCast(count), embedding_gemma2_vision.rope_theta, embedding_gemma2_vision.q_attention_scale);
                 try module.launchNativeVision(&self.ctx, d, fused_q, fused_k, c, batch, sequence);
-                self.embedding_gemma2_native_vision_launches += 1;
+                self.embedding_gemma2.native_vision_launches += 1;
                 self.stats.launch_attention += 1;
             } else if (fused) |attention_plan| {
                 if (!packed_rotary) try module.launchVisionRopePack(&self.ctx, fused_q, fused_k, a, b, positions_device, @intCast(count), embedding_gemma2_vision.rope_theta, embedding_gemma2_vision.q_attention_scale);
                 const workspace = if (attention_plan.workspace.len == 0) @as(usize, 0) else attention_plan.workspace.ptr;
-                if (!try self.embedding_gemma2_cudnn.?.executeVision(attention_plan.key, fused_q.ptr, fused_k.ptr, c.ptr, d.ptr, workspace)) return error.CudnnFailure;
+                if (!try self.embedding_gemma2.cudnn.?.executeVision(attention_plan.key, fused_q.ptr, fused_k.ptr, c.ptr, d.ptr, workspace)) return error.CudnnFailure;
                 self.stats.launch_attention += 1;
                 module.noteFusedVision();
             } else {
@@ -954,7 +985,7 @@ const EmbeddingGemma2VisionRun = struct {
                 try self.kernels.launchF32ToBf16(&self.ctx, d, tensorFromCt(attention).buffer, count);
             }
             try embeddingGemma2Matmul(self, module, a, d, try weight(self, w.out), rows, hidden, hidden, job.matmul);
-            if (self.embedding_gemma2_policy.fused_backbone) {
+            if (self.embedding_gemma2.policy.fused_backbone) {
                 try module.launchNormResidual(&self.ctx, state, a, a, try weight(self, w.post_attention_norm), try weight(self, w.pre_ffn_norm), null, @intCast(rows), hidden, embedding_gemma2_vision.rms_norm_eps);
                 module.noteVisionResidual();
             } else {
@@ -965,7 +996,7 @@ const EmbeddingGemma2VisionRun = struct {
             const packed_mlp = try embeddingGemma2Projection(self, module, policy, .{ b, c, .{} }, a, .{ w.gate, w.up, "" }, .{ intermediate, intermediate, 0 }, rows, hidden, joined, true, job.matmul);
             if (packed_mlp) try module.launchPackedGelu(&self.ctx, d, joined, @intCast(rows), @intCast(intermediate)) else try module.launchGeluMul(&self.ctx, d, b, c, @intCast(intermediate_count));
             try embeddingGemma2Matmul(self, module, a, d, try weight(self, w.down), rows, intermediate, hidden, job.matmul);
-            if (self.embedding_gemma2_policy.fused_backbone) {
+            if (self.embedding_gemma2.policy.fused_backbone) {
                 try module.launchNormResidual(&self.ctx, state, .{}, a, try weight(self, w.post_ffn_norm), null, null, @intCast(rows), hidden, embedding_gemma2_vision.rms_norm_eps);
                 module.noteVisionResidual();
             } else {
@@ -997,14 +1028,14 @@ pub fn sdpaEmbeddingGemma2Vision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, 
     // boundaries as this model's cuBLAS fallback. Its reduction order differs,
     // so keep a distinct identity/qualification profile. Try it before cuDNN
     // to make qualification deterministic even when cuDNN is installed.
-    if (self.embedding_gemma2_policy.native_vision and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor)) {
+    if (self.embedding_gemma2.policy.native_vision and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor)) {
         const shape = try dupeShape(self.allocator, q_tensor.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
         errdefer releaseDeviceBuffer(self, &device);
         errdefer self.ctx.synchronize() catch {};
         if (try self.kernels.launchQwen3VlVisionAttentionTcBf16M32N16(&self.ctx, device, q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, batch, seq_len, num_heads, head_dim)) {
-            self.embedding_gemma2_native_vision_launches += 1;
+            self.embedding_gemma2.native_vision_launches += 1;
             self.stats.launch_attention += 1;
             return createTensor(self, device, shape, count);
         }
@@ -1132,16 +1163,16 @@ test "embeddinggemma2 CUDA native batched vision matches fallback across partial
         for (host, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 37)) - 18)) / 32.0;
         const input = try cb.fromFloat32Shape(host, &.{ @intCast(2 * sequence), 768 });
         defer cb.free(input);
-        compute.embedding_gemma2_policy.native_vision = false;
+        compute.embedding_gemma2.policy.native_vision = false;
         const reference = (try sdpaEmbeddingGemma2Vision(&compute, input, input, input, 2, sequence, 12, 64)).?;
         defer cb.free(reference);
         const expected = try cb.toFloat32(reference, a);
         defer a.free(expected);
-        compute.embedding_gemma2_policy.native_vision = true;
-        const before = compute.embedding_gemma2_native_vision_launches;
+        compute.embedding_gemma2.policy.native_vision = true;
+        const before = compute.embedding_gemma2.native_vision_launches;
         const result = (try sdpaEmbeddingGemma2Vision(&compute, input, input, input, 2, sequence, 12, 64)).?;
         defer cb.free(result);
-        try std.testing.expectEqual(before + 1, compute.embedding_gemma2_native_vision_launches);
+        try std.testing.expectEqual(before + 1, compute.embedding_gemma2.native_vision_launches);
         const actual = try cb.toFloat32(result, a);
         defer a.free(actual);
         for (expected, actual) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.005);
@@ -1154,7 +1185,7 @@ test "embeddinggemma2 CUDA extended dispatch matches scalar attention across sho
     var compute = try CudaCompute.testing.init(a);
     defer compute.deinit();
     compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2_policy.extended_flash = true;
+    compute.embedding_gemma2.policy.extended_flash = true;
     const module = try compute.encoderMultimodalModule();
     for ([_]u32{ 17, 65, 129 }) |sequence| for ([_]bool{ false, true }) |local| for (0..3) |mask_kind| {
         const shape = embedding_gemma2_cuda.Attention{ .batch = 2, .seq = sequence, .q_heads = 4, .kv_heads = if (local) 2 else 1, .head_dim = if (local) 256 else 512, .local_radius = if (local) 512 else 0 };
@@ -1227,7 +1258,7 @@ test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclam
     compute.runtime_policy = @import("runtime_policy.zig").Policy.resolve();
 
     compute.capability_profile = .embedding_gemma2;
-    compute.embedding_gemma2_policy = .{ .audio_graph = true };
+    compute.embedding_gemma2.policy = .{ .audio_graph = true };
     compute.audio_execution_active = true;
     try std.testing.expect(try audioExecutionOp(&compute, 0, undefined, undefined, undefined, .{}) == null);
     try std.testing.expectError(error.ResourceTemporarilyUnavailable, compute.evictEmbeddingGemma2Caches());
@@ -1251,8 +1282,8 @@ test "embeddinggemma2 CUDA generic full batch attention keeps read operands disj
     compute.capability_profile = .embedding_gemma2;
     // Unit targets the unchanged generic Lt+softmax family used in130
     // (attention_ws=0). This does not alter the public campaign/optin policy.
-    compute.embedding_gemma2_cudnn_unavailable = true;
-    compute.embedding_gemma2_policy = .{};
+    compute.embedding_gemma2.cudnn_unavailable = true;
+    compute.embedding_gemma2.policy = .{};
     const cb = compute.computeBackend();
     const batch = 4;
     const sequence = 846;
