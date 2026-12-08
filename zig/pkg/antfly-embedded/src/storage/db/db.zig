@@ -58922,7 +58922,7 @@ pub const DB = struct {
             req.filter_query_json.len > 0 and
             req.exclusion_query_json.len == 0)
         {
-            if (try db_query_search.exactStructuredFilterDocIdsAlloc(self.alloc, req.filter_query_json)) |doc_ids| {
+            if (try db_query_search.exactStructuredFilterDocIdsCachedAlloc(self.alloc, req.filter_query_json, req.parsed_filter)) |doc_ids| {
                 defer freeConstDocIds(self.alloc, doc_ids);
                 const resolved_filter = try self.alloc.create(doc_set.ResolvedDocFilter);
                 errdefer self.alloc.destroy(resolved_filter);

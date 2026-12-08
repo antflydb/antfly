@@ -732,9 +732,27 @@ Implemented:
   the same batch, in `evaluate` and in `computed` alike; a nested call must produce text
   or JSON evidence. Each wave sends one provider batch per decider and question set.
 
+- The shared IR (`storage/db/query/predicate.zig`, `api/query_plan.zig`). Admission
+  parses each filter once into a typed predicate with the JSON trees storage reads
+  (`SearchRequest.parsed_filter`/`parsed_exclusion`); the native doc-id, stored-filter,
+  structured-filter, exact-identity, term-statistics, planning-statistics,
+  result-shaping and algebraic/temporal constraint readers take it instead of parsing
+  the string again. A parsed filter serves only a string equal to the one it was parsed
+  from, so code that rewrites a request's filter falls back to parsing. Coordinators send
+  it to shards as a compact lossless binary tree (`_filter_predicate`,
+  `_exclusion_predicate`), which shards decode without tokenizing JSON; requests with
+  doc-filter bindings, and filters rewritten after admission, still travel as JSON. SQL
+  `antfly_search` pushdown builds typed predicates; Cypher `antfly.search` pushdown
+  emits the same canonical encoding. Every request's typed plan is reported under
+  `profile.plan`, and the coordinator rerank stages run in the order the plan gives
+  (`SearchRequest.rerank_order`): `model` and `evaluate` in either order after the graph
+  metric blend. A `$hits` graph operation that only a shard can run (pattern and match)
+  is refused together with coordinator reranking, rather than reading the fused page.
+
 Remaining:
 
-- Rerank stage orders other than graph metric, then model, then evaluate.
+- The graph metric blend after other rerank stages. It runs inside retrieval on the
+  shards; running it later needs metric reads for the window at the coordinator.
 - Global fusion for multi-list distributed requests without `graph_retrievers`: each
   shard still fuses its own top-k per list and the coordinator merges the fused hits by
   score, which can rank a document too low (or drop it) when the shards disagree about
@@ -743,9 +761,9 @@ Remaining:
   the coordinator); reusing it for every multi-list request is mostly a matter of running
   it unconditionally and measuring that common hybrid queries are not slower, deferred
   here to keep the single-shard/embedded fast path provably unchanged.
-- The typed search plan of "Shared IR": filters still travel as JSON strings and the
-  stage order is still per path; `$hits` on a single-group fast path is the fused,
-  pre-rerank page.
+- Filter readers outside the search path (graph node filters, context sources, privacy
+  reads, list and binding filters) still take filter strings; they can move onto the
+  parsed predicate the same way.
 - searchaf still sends the retired v0.2 hierarchy keys.
 
 ## Compatibility

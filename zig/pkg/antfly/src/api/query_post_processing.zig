@@ -80,10 +80,28 @@ pub fn applyHitPostProcessing(
 ) !void {
     if (req.evaluation_graph) return;
     if (req.evaluation_limit > 0) {
-        // `rerank: [model, evaluate]`: the cross-encoder orders the window,
-        // then evaluation reads its candidates in that order.
-        if (req.reranker != null and result.hits.len > 0) _ = try applyReranker(alloc, req, result, meta, runtime_cfg);
-        try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
+        const query_eval = @import("antfly_local_sources").functions_query_eval;
+        switch (if (req.reranker != null) req.rerank_order else .model_then_evaluate) {
+            // `rerank: [model, evaluate]`: the cross-encoder orders the window,
+            // then evaluation reads its candidates in that order and pages.
+            .model_then_evaluate => {
+                if (req.reranker != null and result.hits.len > 0) _ = try applyReranker(alloc, req, result, meta, runtime_cfg);
+                try query_eval.apply(alloc, req, result, meta, runtime_cfg);
+            },
+            // `rerank: [evaluate, model]`: evaluation filters and orders the
+            // whole window, the cross-encoder orders what it accepted, and
+            // the page is cut last.
+            .evaluate_then_model => {
+                var window = req;
+                window.offset = 0;
+                window.limit = @intCast(@min(result.hits.len, std.math.maxInt(u32)));
+                try query_eval.apply(alloc, window, result, meta, runtime_cfg);
+                if (result.hits.len == 0) return;
+                const candidate_count = try applyReranker(alloc, req, result, meta, runtime_cfg);
+                const pruned_count = pruneSearchHitPrefix(req, result.hits[0..candidate_count]).len;
+                try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
+            },
+        }
         return;
     }
     if ((req.reranker == null and req.pruner == null) or result.hits.len == 0) return;

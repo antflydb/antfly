@@ -2290,6 +2290,8 @@ fn objectHasInternalShardQueryField(object: std.json.ObjectMap) bool {
         "native_doc_id_constraints",
         "_filter_query_json",
         "_exclusion_query_json",
+        "_filter_predicate",
+        "_exclusion_predicate",
         "_identity_read_generation",
         "identity_read_generation",
         "_filter_doc_ids",

@@ -32,7 +32,7 @@
 const std = @import("std");
 const db_mod = @import("../storage/db/selected_root.zig").db;
 const types = db_mod.types;
-const predicate_mod = @import("query_predicate.zig");
+const predicate_mod = @import("../storage/db/query/predicate.zig");
 
 pub const RetrieveKind = enum { text, dense, sparse, graph_metric, traverse };
 
@@ -72,8 +72,8 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
 
     if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or req.filter_prefix.len > 0) {
         try ops.append(arena, .{ .filter = .{
-            .predicate = try canonical(arena, req.filter_query_json),
-            .exclusion = try canonical(arena, req.exclusion_query_json),
+            .predicate = try canonicalParsed(arena, req.parsed_filter, req.filter_query_json),
+            .exclusion = try canonicalParsed(arena, req.parsed_exclusion, req.exclusion_query_json),
         } });
     }
 
@@ -119,10 +119,17 @@ pub fn fromRequest(arena: std.mem.Allocator, table: []const u8, req: types.Searc
     if (req.graph_metric_rerank) |rerank| {
         try ops.append(arena, .{ .rerank_graph_metric = .{ .index = rerank.index_name, .metric = rerank.metric_name } });
     }
-    if (req.reranker) |reranker| {
-        try ops.append(arena, .{ .rerank_model = .{ .model = reranker.model, .field = reranker.field, .candidates = reranker.candidate_count orelse req.limit +| req.offset } });
-    }
-    if (req.evaluation_limit > 0) try ops.append(arena, .{ .rerank_evaluate = .{ .candidates = req.evaluation_limit } });
+    // The coordinator stages run in the request's order (`rerank_order`).
+    const model: ?Operator = if (req.reranker) |reranker|
+        .{ .rerank_model = .{ .model = reranker.model, .field = reranker.field, .candidates = reranker.candidate_count orelse req.limit +| req.offset } }
+    else
+        null;
+    const evaluate: ?Operator = if (req.evaluation_limit > 0) .{ .rerank_evaluate = .{ .candidates = req.evaluation_limit } } else null;
+    const stages: [2]?Operator = switch (req.rerank_order) {
+        .model_then_evaluate => .{ model, evaluate },
+        .evaluate_then_model => .{ evaluate, model },
+    };
+    for (stages) |stage| if (stage) |op| try ops.append(arena, op);
     if (req.pruner != null) try ops.append(arena, .prune);
     if (req.aggregations_json.len > 0) try ops.append(arena, .aggregate);
     if (req.evaluation_json.len > 0 and std.mem.indexOf(u8, req.evaluation_json, "\"where\"") != null) try ops.append(arena, .post_filter);
@@ -153,6 +160,16 @@ fn canonical(arena: std.mem.Allocator, json: []const u8) ![]const u8 {
         // Internal envelopes (bindings, resolved sets) stay verbatim.
         error.InvalidQueryRequest => json,
     };
+}
+
+/// The canonical encoding from the request's parsed filter when it is
+/// current, without parsing the string again.
+fn canonicalParsed(arena: std.mem.Allocator, cached: ?*const predicate_mod.Parsed, json: []const u8) ![]const u8 {
+    if (cached) |parsed| if (parsed.matches(json)) {
+        if (parsed.predicate == .opaque_leaf) return json;
+        return try predicate_mod.encodeAlloc(arena, parsed.predicate);
+    };
+    return canonical(arena, json);
 }
 
 fn listFilter(arena: std.mem.Allocator, req: types.SearchRequest, list: []const u8) ![]const u8 {
@@ -219,4 +236,25 @@ test "api query contract plan names every set and orders stages" {
     try std.testing.expectEqualStrings("$full_text_results.title", plan.operators[3].retrieve.start);
     try std.testing.expectEqualStrings("$query_results", plan.operators[7].graph.start);
     try std.testing.expectEqual(@as(u32, 2), plan.operators[5].page.offset);
+}
+
+test "api query contract plan follows the request's rerank order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { body: []const u8, order: []const u8 }{
+        .{ .body =
+        \\{"full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "rerank":[{"evaluate":{"scope":"candidates","candidate_count":5}},{"model":{"provider":"antfly","field":"body"}}]}
+        , .order = "rerank_evaluate,rerank_model" },
+        .{ .body =
+        \\{"full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "rerank":[{"model":{"provider":"antfly","field":"body"}},{"evaluate":{"scope":"candidates","candidate_count":5}}]}
+        , .order = "rerank_model,rerank_evaluate" },
+    }) |case| {
+        const plan = try planFor(a, case.body);
+        var kinds: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (plan.operators) |op| if (op == .rerank_model or op == .rerank_evaluate) try kinds.append(a, @tagName(op));
+        try std.testing.expectEqualStrings(case.order, try std.mem.join(a, ",", kinds.items));
+    }
 }

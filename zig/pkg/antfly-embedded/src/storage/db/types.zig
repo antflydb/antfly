@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
 /// enrichment and repair failures.
@@ -2543,6 +2544,11 @@ pub const SearchRequest = struct {
     exclusion_text: ?TextQuery = null,
     filter_query_json: []const u8 = "",
     exclusion_query_json: []const u8 = "",
+    /// Parse-once views of the two filter strings (`query/predicate.zig`),
+    /// set by admission and shard decode and borrowed like the strings.
+    /// Each serves only the exact string it was parsed from.
+    parsed_filter: ?*const filter_predicate.Parsed = null,
+    parsed_exclusion: ?*const filter_predicate.Parsed = null,
     /// Trusted request-local row authorization predicate. Public request
     /// parsing never populates this field. The HTTP authorization boundary
     /// records it separately from retrieval filters so canonical graph MATCH
@@ -2578,6 +2584,9 @@ pub const SearchRequest = struct {
     merge_config: ?MergeConfig = null,
     reranker: ?reranking_mod.Config = null,
     reranker_query_text: []const u8 = "",
+    /// Order of the coordinator rerank stages, from the request's `rerank`
+    /// list. Matters only when both a `reranker` and an `evaluate` stage run.
+    rerank_order: RerankOrder = .model_then_evaluate,
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2703,6 +2712,8 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_lookup_groups",
     "filter_query_json",
     "exclusion_query_json",
+    "parsed_filter",
+    "parsed_exclusion",
     "authorization_filter_query_json",
     "hierarchy_parent_admitted",
     "defer_hierarchy_child_hydration",
@@ -2756,6 +2767,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "list_filters",
     "merge_config",
     "reranker",
+    "rerank_order",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3062,6 +3074,17 @@ pub const HierarchyChildrenRequest = struct {
     parent_ids: []const []const u8 = &.{},
     parent_level: HierarchyGroupLevel = .source,
     level: HierarchyGroupLevel = .unit,
+};
+
+/// The coordinator rerank stages run in the request's order. The graph
+/// metric blend always runs first, inside retrieval on the shards.
+pub const RerankOrder = enum {
+    model_then_evaluate,
+    evaluate_then_model,
+
+    pub fn wireName(self: RerankOrder) []const u8 {
+        return @tagName(self);
+    }
 };
 
 pub const NamedGraphQuery = struct {

@@ -5549,6 +5549,7 @@ pub const ProvisionedTableReadSource = struct {
         }
         const start_ns = self.monotonicNs();
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
+        try rejectPreRerankHitGraph(req);
         if (group_ids.len == 1 and !distributed_graph.supportsCrossRange(req)) {
             if ((control_only_storage_sources or routed.local_read_source != null) and delivery == null and !queryRequiresCoordinatorFinalization(req)) {
                 const local_source = try routed.groupLocalSourceForGroup(alloc, group_ids[0], table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation);
@@ -8396,6 +8397,7 @@ pub const HostedProvisionedTableReadSource = struct {
         const logical_shard_count: u32 = @intCast(if (usesRetainedQueryCarrier(req)) req.native_query_cut.?.cover.len else group_ids.len);
         // Coordinator-owned transforms always use raw retrieval below. Do not
         // resolve the same carrier once here and again for that retrieval.
+        try rejectPreRerankHitGraph(req);
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
@@ -10890,6 +10892,20 @@ fn rejectUnsupportedGraphQueryMode(
     {
         try distributed_graph.rejectUnsupportedCrossRange(req);
     }
+}
+
+/// A graph operation on `$hits` reads the final page, after the coordinator
+/// reranks and evaluates. The coordinator runs every graph query type the
+/// cross-range executor supports there; the rest would run inside the shard
+/// search, before reranking, and read the fused page instead. Refuse that
+/// combination rather than answer from the wrong set.
+fn rejectPreRerankHitGraph(req: db_mod.types.SearchRequest) !void {
+    if (req.graph_queries.len == 0 or distributed_graph.supportsCrossRange(req)) return;
+    if (req.reranker == null and req.evaluation_limit == 0 and req.pruner == null) return;
+    for (req.graph_queries) |graph_query| switch (graph_query.query.start_nodes) {
+        .result_ref => |ref| if (std.mem.eql(u8, ref.ref, "$query_results")) return error.UnsupportedQueryRequest,
+        else => {},
+    };
 }
 
 fn graphRequestHasQualifiedIdentity(req: db_mod.types.SearchRequest) bool {

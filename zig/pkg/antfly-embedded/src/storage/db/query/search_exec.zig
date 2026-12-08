@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("predicate.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 const aggregations_mod = @import("../aggregations.zig");
@@ -2554,8 +2555,8 @@ fn deriveNativeDocIdConstraintsArena(
     var out = NativeDocIdConstraints{};
 
     if (req.filter_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_filter, req.filter_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectPositiveDocIdSuperset(alloc, compiled, &doc_ids)) {
                 out.filter_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2569,8 +2570,8 @@ fn deriveNativeDocIdConstraintsArena(
     }
 
     if (req.exclusion_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_exclusion, req.exclusion_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectExactDocIds(alloc, compiled, &doc_ids)) {
                 const exclusion_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2880,9 +2881,9 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 const exact = active_executor.exact_doc_id_filters and try collectExactDocIds(arena_alloc, compiled, &doc_ids);
@@ -2906,8 +2907,8 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var excluded_doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer excluded_doc_ids.deinit(arena_alloc);
                 try collectBoolMustNotExactDocIds(arena_alloc, compiled, &excluded_doc_ids);
@@ -2977,9 +2978,9 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.exclusion_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_exclusion, req.exclusion_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 if (try collectExactDocIds(arena_alloc, compiled, &doc_ids)) {
@@ -13141,7 +13142,11 @@ fn collectStructuredFilterTextDocNumsAlloc(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (patternFilterValueHasRole(parsed)) return null;
     const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
 
@@ -13233,7 +13238,11 @@ fn collectStructuredFilterDocIdsAlloc(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = graph_exec.parsePatternJsonLeaky(arena_alloc, filter_query_json) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
     if (patternFilterValueHasRole(parsed)) return null;
     const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
 
@@ -15554,15 +15563,25 @@ pub fn exactStructuredFilterDocIdsAlloc(
     alloc: Allocator,
     filter_query_json: []const u8,
 ) !?[]const []const u8 {
+    return exactStructuredFilterDocIdsCachedAlloc(alloc, filter_query_json, null);
+}
+
+/// `exactStructuredFilterDocIdsAlloc` reading the request's parsed filter
+/// when it belongs to `filter_query_json`.
+pub fn exactStructuredFilterDocIdsCachedAlloc(
+    alloc: Allocator,
+    filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
+) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch |err| switch (err) {
+    const parsed_tree = filter_predicate.treeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed.value)) orelse return null;
+    if (patternFilterValueHasRole(parsed_tree)) return null;
+    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed_tree)) orelse return null;
     var ids = std.ArrayListUnmanaged([]const u8).empty;
     defer ids.deinit(arena_alloc);
     if (try collectExactDocIds(arena_alloc, compiled, &ids)) return try dupeDocIdSliceAlloc(alloc, ids.items);
@@ -18197,10 +18216,10 @@ pub fn collectSearchRequestTextStats(
             text_entry.lockAnalysisShared();
             defer text_entry.unlockAnalysisShared();
             if (req.filter_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, req.parsed_filter, text_entry.text_analysis, text_entry.runtime_schema);
             }
             if (req.exclusion_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, req.parsed_exclusion, text_entry.text_analysis, text_entry.runtime_schema);
             }
         }
     }
@@ -18742,9 +18761,11 @@ fn collectPatternFilterQueryTerms(
     stats_map: *std.StringHashMapUnmanaged(SearchRequestTextStatEntry),
     index_name: ?[]const u8,
     filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
     text_analysis: introducer_mod.TextAnalysisConfig,
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return;
     defer parsed.deinit();
     try collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("predicate.zig");
 const member_identity = @import("member_identity.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
@@ -1840,30 +1841,27 @@ pub fn applyStoredSearchPatternFilters(
         }
     }
 
-    var filter_query = if (req.filter_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{ .parse_numbers = false })
+    var pattern_arena = std.heap.ArenaAllocator.init(alloc);
+    defer pattern_arena.deinit();
+    const filter_query: ?std.json.Value = if (req.filter_query_json.len > 0)
+        try filter_predicate.patternTreeFor(pattern_arena.allocator(), req.parsed_filter, req.filter_query_json)
     else
         null;
-    defer if (filter_query) |*parsed| parsed.deinit();
-    if (filter_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
-
-    var exclusion_query = if (req.exclusion_query_json.len > 0)
-        try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{ .parse_numbers = false })
+    const exclusion_query: ?std.json.Value = if (req.exclusion_query_json.len > 0)
+        try filter_predicate.patternTreeFor(pattern_arena.allocator(), req.parsed_exclusion, req.exclusion_query_json)
     else
         null;
-    defer if (exclusion_query) |*parsed| parsed.deinit();
-    if (exclusion_query) |*parsed| try graph_exec.normalizePatternNumbers(&parsed.value);
 
     var matcher_arena = std.heap.ArenaAllocator.init(alloc);
     defer matcher_arena.deinit();
     const matcher_alloc = matcher_arena.allocator();
 
-    const compiled_filter = if (filter_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
+    const compiled_filter = if (filter_query) |tree|
+        try graph_exec.compilePatternFilter(matcher_alloc, tree)
     else
         null;
-    const compiled_exclusion = if (exclusion_query) |parsed|
-        try graph_exec.compilePatternFilter(matcher_alloc, parsed.value)
+    const compiled_exclusion = if (exclusion_query) |tree|
+        try graph_exec.compilePatternFilter(matcher_alloc, tree)
     else
         null;
 

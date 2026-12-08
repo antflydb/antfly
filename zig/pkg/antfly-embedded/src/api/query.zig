@@ -47,7 +47,7 @@ pub const parsePublicQueryRequestWithDeadline = query_contract.parsePublicQueryR
 pub const isPublicQueryValidationError = query_contract.isPublicQueryValidationError;
 pub const highlightsJsonValue = query_contract.highlightsJsonValue;
 /// The shared IR: typed filters and the stage plan every front end produces.
-pub const predicate = @import("query_predicate.zig");
+pub const predicate = @import("../storage/db/query/predicate.zig");
 pub const plan = @import("query_plan.zig");
 pub const HierarchyHitColumns = query_contract.HierarchyHitColumns;
 pub const hierarchyHitColumns = query_contract.hierarchyHitColumns;

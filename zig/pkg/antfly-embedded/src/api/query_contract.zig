@@ -62,6 +62,7 @@ const relationship_filter = @import("../graph/relationship_filter.zig");
 const builtin = @import("builtin");
 const ant_json = @import("antfly-json");
 const db_mod = @import("../storage/db/selected_root.zig").db;
+const filter_predicate = @import("../storage/db/query/predicate.zig");
 const document_query = @import("../storage/db/document_query.zig");
 const hierarchy_navigation = @import("../storage/hierarchy_navigation.zig");
 const graph_edge_type = @import("../graph/edge_type.zig");
@@ -2846,6 +2847,7 @@ const QueryBodyContractFields = struct {
     has_full_text_queries: bool = false,
     has_graph_retrievers: bool = false,
     has_list_filters: bool = false,
+    rerank_order: ?db_mod.types.RerankOrder = null,
     has_public_doc_filter_bindings: bool,
     has_public_hierarchy_controls: bool,
     has_query_timeout: bool,
@@ -3065,6 +3067,10 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
         .has_full_text_queries = objectHasNonNullField(parsed.value.object, query_shape.full_text_queries_field),
         .has_graph_retrievers = objectHasNonNullField(parsed.value.object, query_shape.graph_retrievers_field),
         .has_list_filters = objectHasNonNullField(parsed.value.object, query_shape.list_filters_field),
+        .rerank_order = if (parsed.value.object.get(query_shape.rerank_order_field)) |order| blk: {
+            if (order != .string) return error.InvalidQueryRequest;
+            break :blk std.meta.stringToEnum(db_mod.types.RerankOrder, order.string) orelse return error.InvalidQueryRequest;
+        } else null,
         .has_public_doc_filter_bindings = parsed.value.object.get("with") != null,
         .has_public_hierarchy_controls = objectHasNonNullField(parsed.value.object, "hierarchy"),
         .has_query_timeout = parsed.value.object.get("timeout_ms") != null,
@@ -3353,7 +3359,9 @@ fn parseQueryRequestWithDeadlineCore(
     normalized_query.filter_query_json = "";
     req.exclusion_query_json = normalized_query.exclusion_query_json;
     normalized_query.exclusion_query_json = "";
-    try parseInternalFilterQueryJsonAlloc(alloc, effective_body, &req);
+    var wire_filters: WireFilters = .{};
+    errdefer wire_filters.deinit(alloc);
+    try parseInternalFilterQueryJsonAlloc(alloc, effective_body, &req, &wire_filters);
     req.doc_filter_bindings = try parsePublicDocFilterBindingsAlloc(
         alloc,
         effective_body,
@@ -3400,6 +3408,7 @@ fn parseQueryRequestWithDeadlineCore(
     try normalizeVectorMatchAllComponent(alloc, request, &req);
     if (contract_fields.has_embedding_limits)
         try applyInternalEmbeddingLimits(alloc, effective_body, &req);
+    if (contract_fields.rerank_order) |order| req.rerank_order = order;
     req.graph_queries = try buildGraphQueries(alloc, request);
     try applyDecisionGraphInputProjection(alloc, &req);
     req.graph_metric_queries = try parseGraphMetricQueriesAlloc(alloc, effective_body);
@@ -3429,6 +3438,13 @@ fn parseQueryRequestWithDeadlineCore(
         req.graph_retrievers_json = retrievers.json;
     }
     try validateScoreSortHasScoreBearingSource(req);
+    // Every filter rewrite is done: parse each filter once for storage, the
+    // plan and the shard wire (`storage/db/query/predicate.zig`).
+    // A filter decoded from the wire is reused when it is still the final one.
+    req.parsed_filter = try filter_predicate.reuseOrParseOwned(alloc, wire_filters.filter, req.filter_query_json);
+    wire_filters.filter = null;
+    req.parsed_exclusion = try filter_predicate.reuseOrParseOwned(alloc, wire_filters.exclusion, req.exclusion_query_json);
+    wire_filters.exclusion = null;
 
     if (worker_projection_fields != null) try prepareSourceOnlyProjection(alloc, &req, &projection_owner, true);
     return .{
@@ -3459,7 +3475,7 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
 
 test {
     _ = query_shape;
-    _ = @import("query_predicate.zig");
+    _ = @import("../storage/db/query/predicate.zig");
     _ = @import("query_plan.zig");
 }
 
@@ -11716,6 +11732,8 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     if (req.exclusion_text) |exclusion_text| freeTextQuery(alloc, exclusion_text);
     if (req.filter_query_json.len > 0) alloc.free(req.filter_query_json);
     if (req.exclusion_query_json.len > 0) alloc.free(req.exclusion_query_json);
+    if (req.parsed_filter) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+    if (req.parsed_exclusion) |parsed| filter_predicate.destroyOwned(alloc, parsed);
     if (req.authorization_filter_query_json.len > 0) alloc.free(req.authorization_filter_query_json);
     for (req.order_by) |field| alloc.free(field.field);
     if (req.order_by.len > 0) alloc.free(req.order_by);
@@ -12748,6 +12766,9 @@ fn maybeExpandPublicDocFilterBindingsWithLimitAlloc(
                 0,
                 &budget,
             );
+        } else if (std.mem.eql(u8, key, "_filter_predicate") or std.mem.eql(u8, key, "_exclusion_predicate")) {
+            // Binary filters are sent only without bindings to expand.
+            return error.InvalidQueryRequest;
         } else if ((std.mem.eql(u8, key, "_filter_query_json") or
             std.mem.eql(u8, key, "_exclusion_query_json")) and
             entry.value_ptr.* == .string)
@@ -12915,6 +12936,8 @@ const internal_shard_field_names = [_][]const u8{
     "native_doc_id_constraints",
     "_filter_query_json",
     "_exclusion_query_json",
+    "_filter_predicate",
+    "_exclusion_predicate",
     "_identity_read_generation",
     "_native_cut",
     "_index_alias_fences",
@@ -12924,6 +12947,7 @@ const internal_shard_field_names = [_][]const u8{
     "_index_name",
     "_primary_text_index_name",
     "_embedding_limits",
+    "_rerank_order",
     query_shape.full_text_queries_field,
     query_shape.graph_retrievers_field,
     query_shape.list_filters_field,
@@ -12969,7 +12993,8 @@ fn isStageLoweringField(name: []const u8) bool {
     return std.mem.eql(u8, name, "_embedding_limits") or
         std.mem.eql(u8, name, query_shape.full_text_queries_field) or
         std.mem.eql(u8, name, query_shape.graph_retrievers_field) or
-        std.mem.eql(u8, name, query_shape.list_filters_field);
+        std.mem.eql(u8, name, query_shape.list_filters_field) or
+        std.mem.eql(u8, name, query_shape.rerank_order_field);
 }
 
 const max_public_embedding_limit: u32 = 10_000;
@@ -13260,6 +13285,8 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "native_doc_id_constraints",
         "_filter_query_json",
         "_exclusion_query_json",
+        "_filter_predicate",
+        "_exclusion_predicate",
         "_identity_read_generation",
         "_native_cut",
         "_index_alias_fences",
@@ -13269,6 +13296,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_index_name",
         "_primary_text_index_name",
         "_embedding_limits",
+        "_rerank_order",
         query_shape.full_text_queries_field,
         query_shape.graph_retrievers_field,
         query_shape.list_filters_field,
@@ -13585,35 +13613,58 @@ fn validatePublicDocFilterRootRefsAlloc(
     }
 }
 
+/// Parsed filters decoded from the wire's binary form, held until admission
+/// knows the final filter strings.
+const WireFilters = struct {
+    filter: ?*const filter_predicate.Parsed = null,
+    exclusion: ?*const filter_predicate.Parsed = null,
+
+    fn deinit(self: *WireFilters, alloc: std.mem.Allocator) void {
+        if (self.filter) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+        if (self.exclusion) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+        self.* = .{};
+    }
+};
+
 fn parseInternalFilterQueryJsonAlloc(
     alloc: std.mem.Allocator,
     body: []const u8,
     req: *db_mod.types.SearchRequest,
+    wire: *WireFilters,
 ) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
-    if (parsed.value.object.get("_filter_query_json") == null and
-        parsed.value.object.get("_exclusion_query_json") == null) return;
+    const object = parsed.value.object;
+    inline for (.{
+        .{ "_filter_predicate", "_filter_query_json", "filter_query_json", "filter", StructuredClauseMode.all },
+        .{ "_exclusion_predicate", "_exclusion_query_json", "exclusion_query_json", "exclusion", StructuredClauseMode.any },
+    }) |field| {
+        const binary = object.get(field[0]);
+        const json = object.get(field[1]);
+        if (binary != null and json != null) return error.InvalidQueryRequest;
+        const query_json: ?[]u8 = if (binary) |value| blk: {
+            const decoded = try decodeWireFilterAlloc(alloc, value);
+            @field(wire, field[3]) = decoded;
+            break :blk try alloc.dupe(u8, decoded.source);
+        } else if (json) |value| try parseInternalFilterJsonStringAlloc(alloc, value) else null;
+        if (query_json) |owned| {
+            @field(req, field[2]) = try mergeInternalFilterJsonAlloc(alloc, @field(req, field[2]), owned, field[4]);
+        }
+    }
+}
 
-    if (parsed.value.object.get("_filter_query_json")) |value| {
-        const query_json = try parseInternalFilterJsonStringAlloc(alloc, value);
-        req.filter_query_json = try mergeInternalFilterJsonAlloc(
-            alloc,
-            req.filter_query_json,
-            query_json,
-            .all,
-        );
-    }
-    if (parsed.value.object.get("_exclusion_query_json")) |value| {
-        const query_json = try parseInternalFilterJsonStringAlloc(alloc, value);
-        req.exclusion_query_json = try mergeInternalFilterJsonAlloc(
-            alloc,
-            req.exclusion_query_json,
-            query_json,
-            .any,
-        );
-    }
+fn decodeWireFilterAlloc(alloc: std.mem.Allocator, value: std.json.Value) !*const filter_predicate.Parsed {
+    if (value != .string) return error.InvalidQueryRequest;
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const size = decoder.calcSizeForSlice(value.string) catch return error.InvalidQueryRequest;
+    const bytes = try alloc.alloc(u8, size);
+    defer alloc.free(bytes);
+    decoder.decode(bytes, value.string) catch return error.InvalidQueryRequest;
+    return filter_predicate.parseOwnedBinary(alloc, bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidQueryRequest,
+    };
 }
 
 /// Lower one public filter clause into the stored-row filter that the
@@ -17131,6 +17182,53 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, parsed.req.exclusion_query_json, "\"should\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, parsed.req.exclusion_query_json, "\"path\":\"status\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, parsed.req.exclusion_query_json, "\"path\":\"/deleted\"") != null);
+        }
+
+        test "api query contract ships admitted filters to shards in binary and reuses them" {
+            const alloc = std.testing.allocator;
+            const body =
+                \\{
+                \\  "query": {"bool": {"filter": [
+                \\    {"term": {"field": "status", "value": "published"}},
+                \\    {"range": {"field": "n", "gte": 9007199254740993}}
+                \\  ]}},
+                \\  "exclusion_query": {"term": "draft", "field": "status"}
+                \\}
+            ;
+            var admitted = try parsePublicQueryRequest(alloc, null, "docs", body);
+            defer admitted.deinit(alloc);
+            const filter = admitted.req.parsed_filter.?;
+            try std.testing.expect(filter.matches(admitted.req.filter_query_json));
+            try std.testing.expect(admitted.req.parsed_exclusion != null);
+
+            const wire = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, admitted.req);
+            defer alloc.free(wire);
+            try std.testing.expect(std.mem.indexOf(u8, wire, "\"_filter_predicate\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, wire, "\"_exclusion_predicate\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, wire, "\"_filter_query_json\"") == null);
+
+            var shard = try parseQueryRequest(alloc, null, "docs", wire);
+            defer shard.deinit(alloc);
+            const decoded = shard.req.parsed_filter.?;
+            try std.testing.expect(decoded.matches(shard.req.filter_query_json));
+            try std.testing.expect(decoded.predicate.eql(filter.predicate));
+            try std.testing.expect(filter_predicate.jsonEqual(decoded.exact, filter.exact));
+            try std.testing.expect(shard.req.parsed_exclusion.?.predicate.eql(admitted.req.parsed_exclusion.?.predicate));
+
+            // A filter that changed after admission travels as JSON.
+            var changed = admitted.req;
+            changed.filter_query_json = "{\"term\":{\"path\":\"/k\",\"value\":1}}";
+            const fallback = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, changed);
+            defer alloc.free(fallback);
+            try std.testing.expect(std.mem.indexOf(u8, fallback, "\"_filter_query_json\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, fallback, "\"_filter_predicate\"") == null);
+            // Both spellings of one filter, or a forged payload, are rejected.
+            try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(alloc, null, "docs",
+                \\{"_filter_predicate":"AQ","_filter_query_json":"{}"}
+            ));
+            try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(alloc, null, "docs",
+                \\{"_filter_predicate":"BQ"}
+            ));
         }
 
         test "api query contract normalizes public scalar filters before forwarding" {

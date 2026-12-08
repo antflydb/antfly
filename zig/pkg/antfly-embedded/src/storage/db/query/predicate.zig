@@ -548,3 +548,380 @@ test "api query contract predicate equality ignores dialect" {
     try std.testing.expectError(error.InvalidQueryRequest, parseSlice(a, "{\"range\":{\"n\":{\"gt\":1,\"gte\":2}}}"));
     try std.testing.expectError(error.InvalidQueryRequest, parseSlice(a, "{\"terms\":{\"field\":\"k\",\"values\":[]}}"));
 }
+
+// -- parse once ------------------------------------------------------------
+
+/// A filter parsed once: the JSON tree storage resolvers read and the typed
+/// predicate the plan and wire use. It serves only a string equal to the one
+/// it was parsed from (it keeps its own copy), so code that replaces a
+/// request's filter (membership rewrites, merged internal filters) simply
+/// misses and parses afresh.
+pub const Parsed = struct {
+    source: []const u8,
+    /// Default parse, for resolvers that read numbers as integers and floats.
+    value: Value,
+    /// Exact parse (`parse_numbers = false`), for resolvers that keep number
+    /// text; the typed predicate is built from it.
+    exact: Value,
+    /// The pattern-filter form (`graph_exec.parsePatternJsonLeaky`): exact
+    /// numbers normalized where the pattern compiler expects them.
+    pattern: Value,
+    predicate: Predicate,
+
+    pub fn matches(self: *const Parsed, json: []const u8) bool {
+        return std.mem.eql(u8, self.source, json);
+    }
+};
+
+/// Parses `json` into `out`, every allocation in `arena`. A filter outside
+/// the typed grammar keeps its JSON tree and becomes an opaque leaf.
+pub fn parseInto(arena: std.mem.Allocator, json: []const u8, out: *Parsed) !void {
+    const source = try arena.dupe(u8, json);
+    const value = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always });
+    const exact = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always, .parse_numbers = false });
+    const typed = parse(arena, exact) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidQueryRequest => Predicate{ .opaque_leaf = exact },
+    };
+    var pattern = try std.json.parseFromSliceLeaky(Value, arena, source, .{ .allocate = .alloc_always, .parse_numbers = false });
+    try @import("graph_exec.zig").normalizePatternNumbers(&pattern);
+    out.* = .{ .source = source, .value = value, .exact = exact, .pattern = pattern, .predicate = typed };
+}
+
+pub fn parseOnce(arena: std.mem.Allocator, json: []const u8) !*Parsed {
+    const out = try arena.create(Parsed);
+    try parseInto(arena, json, out);
+    return out;
+}
+
+/// A parsed filter that owns its memory, for requests that own their filter
+/// strings; `destroyOwned` frees it with the strings.
+const OwnedParsed = struct {
+    arena: std.heap.ArenaAllocator,
+    parsed: Parsed,
+};
+
+pub fn parseOwned(alloc: std.mem.Allocator, json: []const u8) !*const Parsed {
+    const owned = try alloc.create(OwnedParsed);
+    owned.arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer {
+        owned.arena.deinit();
+        alloc.destroy(owned);
+    }
+    try parseInto(owned.arena.allocator(), json, &owned.parsed);
+    return &owned.parsed;
+}
+
+/// Like `parseOwned`, but a filter that is not JSON (a query string) has no
+/// parsed form rather than failing the request.
+pub fn parseOwnedOptional(alloc: std.mem.Allocator, json: []const u8) !?*const Parsed {
+    if (json.len == 0) return null;
+    return parseOwned(alloc, json) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+pub fn destroyOwned(alloc: std.mem.Allocator, parsed: *const Parsed) void {
+    const owned: *OwnedParsed = @alignCast(@constCast(@fieldParentPtr("parsed", parsed)));
+    owned.arena.deinit();
+    alloc.destroy(owned);
+}
+
+/// Whichever of a request's parsed filters belongs to `json`.
+pub fn cachedFor(filter: ?*const Parsed, exclusion: ?*const Parsed, json: []const u8) ?*const Parsed {
+    if (filter) |parsed| if (parsed.matches(json)) return parsed;
+    if (exclusion) |parsed| if (parsed.matches(json)) return parsed;
+    return null;
+}
+
+/// The exact-number tree for `json` (see `Parsed.exact`).
+pub fn exactTreeFor(arena: std.mem.Allocator, cached: ?*const Parsed, json: []const u8) !Value {
+    if (cached) |parsed| if (parsed.matches(json)) return parsed.exact;
+    return try std.json.parseFromSliceLeaky(Value, arena, json, .{ .parse_numbers = false, .allocate = .alloc_always });
+}
+
+/// The pattern-filter tree for `json` (see `Parsed.pattern`).
+pub fn patternTreeFor(arena: std.mem.Allocator, cached: ?*const Parsed, json: []const u8) !Value {
+    if (cached) |parsed| if (parsed.matches(json)) return parsed.pattern;
+    return try @import("graph_exec.zig").parsePatternJsonLeaky(arena, json);
+}
+
+/// The JSON tree for `json`: the cached parse when it was parsed from an
+/// equal string, otherwise a fresh parse into `arena`.
+pub fn treeFor(arena: std.mem.Allocator, cached: ?*const Parsed, json: []const u8) !Value {
+    if (cached) |parsed| if (parsed.matches(json)) return parsed.value;
+    return try std.json.parseFromSliceLeaky(Value, arena, json, .{});
+}
+
+test "parsed filters serve only the string they were parsed from" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = "{\"term\":{\"path\":\"/k\",\"value\":\"v\"}}";
+    const parsed = try parseOnce(arena, json);
+    try std.testing.expect(parsed.predicate == .term);
+    const cached = try treeFor(arena, parsed, json);
+    try std.testing.expect(cached.object.get("term") != null);
+    // An equal string anywhere is the same filter; a different one misses.
+    try std.testing.expect(parsed.matches(try arena.dupe(u8, json)));
+    const other = "{\"term\":{\"path\":\"/k\",\"value\":\"w\"}}";
+    try std.testing.expect(!parsed.matches(other));
+    const fresh = try treeFor(arena, parsed, other);
+    try std.testing.expect(!jsonEqual(cached, fresh));
+    const owned = try parseOwned(std.testing.allocator, json);
+    defer destroyOwned(std.testing.allocator, owned);
+    try std.testing.expect(owned.predicate.eql(parsed.predicate));
+    try std.testing.expect((try parseOwnedOptional(std.testing.allocator, "title:raft")) == null);
+    // Outside the typed grammar the tree survives as an opaque leaf.
+    const lucene = try parseOnce(arena, "\"title:raft\"");
+    try std.testing.expect(lucene.predicate == .opaque_leaf);
+}
+
+// -- binary wire form --------------------------------------------------------
+
+/// Shards receive a filter as its exact tree in a compact binary encoding and
+/// rebuild the parsed filter without tokenizing JSON. The encoding is
+/// lossless (numbers keep their text), so a shard evaluates exactly the
+/// filter the coordinator admitted.
+const Tag = enum(u8) { null, false, true, number, string, array, object };
+
+pub fn encodeTreeAlloc(alloc: std.mem.Allocator, value: Value) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try encodeNode(alloc, &out, value, 0);
+    return try out.toOwnedSlice(alloc);
+}
+
+fn encodeLength(alloc: std.mem.Allocator, out: *std.ArrayList(u8), len: usize) Error!void {
+    var rest: u64 = len;
+    while (rest >= 0x80) : (rest >>= 7) try out.append(alloc, @as(u8, @truncate(rest)) | 0x80);
+    try out.append(alloc, @truncate(rest));
+}
+
+fn encodeBytes(alloc: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) Error!void {
+    try encodeLength(alloc, out, bytes.len);
+    try out.appendSlice(alloc, bytes);
+}
+
+fn encodeNode(alloc: std.mem.Allocator, out: *std.ArrayList(u8), value: Value, depth: usize) Error!void {
+    if (depth > max_depth) return error.InvalidQueryRequest;
+    switch (value) {
+        .null => try out.append(alloc, @backingInt(Tag.null)),
+        .bool => |b| try out.append(alloc, @backingInt(if (b) Tag.true else Tag.false)),
+        .number_string => |text| {
+            try out.append(alloc, @backingInt(Tag.number));
+            try encodeBytes(alloc, out, text);
+        },
+        .integer => |n| {
+            var buf: [24]u8 = undefined;
+            try out.append(alloc, @backingInt(Tag.number));
+            try encodeBytes(alloc, out, std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+        },
+        .float => |f| {
+            var buf: [64]u8 = undefined;
+            try out.append(alloc, @backingInt(Tag.number));
+            try encodeBytes(alloc, out, std.fmt.bufPrint(&buf, "{e}", .{f}) catch return error.InvalidQueryRequest);
+        },
+        .string => |text| {
+            try out.append(alloc, @backingInt(Tag.string));
+            try encodeBytes(alloc, out, text);
+        },
+        .array => |array| {
+            try out.append(alloc, @backingInt(Tag.array));
+            try encodeLength(alloc, out, array.items.len);
+            for (array.items) |item| try encodeNode(alloc, out, item, depth + 1);
+        },
+        .object => |object| {
+            try out.append(alloc, @backingInt(Tag.object));
+            try encodeLength(alloc, out, object.count());
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                try encodeBytes(alloc, out, entry.key_ptr.*);
+                try encodeNode(alloc, out, entry.value_ptr.*, depth + 1);
+            }
+        },
+    }
+}
+
+const Decoder = struct {
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn byte(self: *Decoder) Error!u8 {
+        if (self.at >= self.bytes.len) return error.InvalidQueryRequest;
+        defer self.at += 1;
+        return self.bytes[self.at];
+    }
+
+    fn length(self: *Decoder) Error!usize {
+        var out: u64 = 0;
+        var shift: u6 = 0;
+        while (true) {
+            const b = try self.byte();
+            out |= @as(u64, b & 0x7f) << shift;
+            if (b & 0x80 == 0) break;
+            shift = std.math.add(u6, shift, 7) catch return error.InvalidQueryRequest;
+        }
+        if (out > self.bytes.len - self.at and out > 0) {
+            // Every element needs at least one byte; a longer count is forged.
+            return error.InvalidQueryRequest;
+        }
+        return @intCast(out);
+    }
+
+    fn slice(self: *Decoder) Error![]const u8 {
+        const len = try self.length();
+        if (len > self.bytes.len - self.at) return error.InvalidQueryRequest;
+        defer self.at += len;
+        return try self.arena.dupe(u8, self.bytes[self.at..][0..len]);
+    }
+
+    fn node(self: *Decoder, depth: usize) Error!Value {
+        if (depth > max_depth) return error.InvalidQueryRequest;
+        const tag = std.meta.intToEnum(Tag, try self.byte()) catch return error.InvalidQueryRequest;
+        return switch (tag) {
+            .null => .null,
+            .false => .{ .bool = false },
+            .true => .{ .bool = true },
+            .number => blk: {
+                const text = try self.slice();
+                // Reject anything the JSON scanner would not accept as a number.
+                _ = std.fmt.parseFloat(f64, text) catch return error.InvalidQueryRequest;
+                break :blk .{ .number_string = text };
+            },
+            .string => .{ .string = try self.slice() },
+            .array => blk: {
+                const len = try self.length();
+                var array = Array.init(self.arena);
+                try array.ensureTotalCapacity(len);
+                for (0..len) |_| array.appendAssumeCapacity(try self.node(depth + 1));
+                break :blk .{ .array = array };
+            },
+            .object => blk: {
+                const len = try self.length();
+                var object = ObjectMap.empty;
+                try object.ensureTotalCapacity(self.arena, len);
+                for (0..len) |_| {
+                    const key = try self.slice();
+                    const entry = try object.getOrPut(self.arena, key);
+                    if (entry.found_existing) return error.InvalidQueryRequest;
+                    entry.value_ptr.* = try self.node(depth + 1);
+                }
+                break :blk .{ .object = object };
+            },
+        };
+    }
+};
+
+/// Decodes an exact tree (numbers as `number_string`).
+pub fn decodeTree(arena: std.mem.Allocator, bytes: []const u8) Error!Value {
+    var decoder: Decoder = .{ .arena = arena, .bytes = bytes };
+    const value = try decoder.node(0);
+    if (decoder.at != bytes.len) return error.InvalidQueryRequest;
+    return value;
+}
+
+/// The default-parse tree from an exact one: numbers become integers when
+/// they fit and floats otherwise, as `std.json` parses them.
+fn defaultTree(arena: std.mem.Allocator, exact: Value) Error!Value {
+    return switch (exact) {
+        .number_string => |text| if (std.fmt.parseInt(i64, text, 10)) |n|
+            .{ .integer = n }
+        else |_| if (std.mem.indexOfAny(u8, text, ".eE") == null)
+            .{ .number_string = text }
+        else
+            .{ .float = std.fmt.parseFloat(f64, text) catch return error.InvalidQueryRequest },
+        .array => |array| blk: {
+            var out = Array.init(arena);
+            try out.ensureTotalCapacity(array.items.len);
+            for (array.items) |item| out.appendAssumeCapacity(try defaultTree(arena, item));
+            break :blk .{ .array = out };
+        },
+        .object => |object| blk: {
+            var out = ObjectMap.empty;
+            try out.ensureTotalCapacity(arena, object.count());
+            var it = object.iterator();
+            while (it.next()) |entry| out.putAssumeCapacity(entry.key_ptr.*, try defaultTree(arena, entry.value_ptr.*));
+            break :blk .{ .object = out };
+        },
+        else => exact,
+    };
+}
+
+/// Deep copy, so a tree that is normalized in place does not alias another.
+fn copyTree(arena: std.mem.Allocator, value: Value) Error!Value {
+    return switch (value) {
+        .array => |array| blk: {
+            var out = Array.init(arena);
+            try out.ensureTotalCapacity(array.items.len);
+            for (array.items) |item| out.appendAssumeCapacity(try copyTree(arena, item));
+            break :blk .{ .array = out };
+        },
+        .object => |object| blk: {
+            var out = ObjectMap.empty;
+            try out.ensureTotalCapacity(arena, object.count());
+            var it = object.iterator();
+            while (it.next()) |entry| out.putAssumeCapacity(entry.key_ptr.*, try copyTree(arena, entry.value_ptr.*));
+            break :blk .{ .object = out };
+        },
+        else => value,
+    };
+}
+
+/// Builds an owned parsed filter from its binary wire form.
+pub fn parseOwnedBinary(alloc: std.mem.Allocator, bytes: []const u8) !*const Parsed {
+    const owned = try alloc.create(OwnedParsed);
+    owned.arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer {
+        owned.arena.deinit();
+        alloc.destroy(owned);
+    }
+    const arena = owned.arena.allocator();
+    const exact = try decodeTree(arena, bytes);
+    const source = std.json.Stringify.valueAlloc(arena, exact, .{}) catch return error.OutOfMemory;
+    var pattern = try copyTree(arena, exact);
+    try @import("graph_exec.zig").normalizePatternNumbers(&pattern);
+    const typed = parse(arena, exact) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidQueryRequest => Predicate{ .opaque_leaf = exact },
+    };
+    owned.parsed = .{ .source = source, .value = try defaultTree(arena, exact), .exact = exact, .pattern = pattern, .predicate = typed };
+    return &owned.parsed;
+}
+
+/// Reuses `pending` (decoded from the wire) when it is the final filter,
+/// otherwise frees it and parses `json`.
+pub fn reuseOrParseOwned(alloc: std.mem.Allocator, pending: ?*const Parsed, json: []const u8) !?*const Parsed {
+    if (pending) |parsed| {
+        if (parsed.matches(json)) return parsed;
+        destroyOwned(alloc, parsed);
+    }
+    return parseOwnedOptional(alloc, json);
+}
+
+test "binary filters rebuild the same parsed filter as JSON" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"bool":{"filter":[{"term":{"path":"/n","value":9007199254740993}},{"range":{"price":{"gte":1.5,"lt":20}}},{"match":{"field":"body","text":"raft"}}],"must_not":[{"doc_id":["a","b"]}]}}
+    ;
+    const from_json = try parseOwned(alloc, json);
+    defer destroyOwned(alloc, from_json);
+    const bytes = try encodeTreeAlloc(alloc, from_json.exact);
+    defer alloc.free(bytes);
+    try std.testing.expect(bytes.len < json.len);
+    const from_wire = try parseOwnedBinary(alloc, bytes);
+    defer destroyOwned(alloc, from_wire);
+    try std.testing.expect(from_wire.predicate.eql(from_json.predicate));
+    try std.testing.expect(jsonEqual(from_wire.exact, from_json.exact));
+    try std.testing.expect(jsonEqual(from_wire.value, from_json.value));
+    try std.testing.expect(jsonEqual(from_wire.pattern, from_json.pattern));
+    // Its source is the same filter, so it serves the shard's string too.
+    const reparsed = try parseOwned(alloc, from_wire.source);
+    defer destroyOwned(alloc, reparsed);
+    try std.testing.expect(reparsed.predicate.eql(from_json.predicate));
+    // Truncated and forged inputs are rejected.
+    try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, bytes[0 .. bytes.len - 1]));
+    try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, &.{ 5, 0xff, 0xff, 0xff, 0x7f }));
+}
