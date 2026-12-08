@@ -99,6 +99,7 @@ pub const tracing = @import("tracing/mod.zig");
 pub const vopr = @import("vopr");
 pub const domain_vopr = @import("vopr/domain_vopr.zig");
 pub const node_drain_vopr = @import("vopr/node_drain.zig");
+pub const placement_evidence_vopr = @import("vopr/placement_evidence.zig");
 pub const data_server_vopr = @import("vopr/data_server.zig");
 pub const admission_vopr = @import("vopr/admission.zig");
 pub const resource_pressure_vopr = @import("vopr/resource_pressure.zig");

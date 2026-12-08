@@ -15,10 +15,13 @@
 ------------------- MODULE TraceAntflyPlacementReadiness -------------------
 (*
   Trace validation of the group-status evidence rules behind
-  AntflyPlacementReadiness, against NDJSON exported from metadata VOPR
-  histories:
+  AntflyPlacementReadiness, against NDJSON exported from VOPR histories of
+  two scenarios: placement-evidence (vopr/placement_evidence.zig: three
+  stores whose reports the driver perturbs one field at a time, each step
+  followed by production mergeHealthyGroupStatuses) and metadata (the
+  metadata VOPR smoke workload, whose harness reports are uniform):
 
-    vopr run --scenario metadata --seed <n> --trace-out <h.voprtrace>
+    vopr run --scenario placement-evidence --seed <n> --trace-out <h.voprtrace>
     vopr tla --trace <h.voprtrace> --domain placement --out <h.ndjson>
     (zig/pkg/antfly/src/vopr/cli.zig exportPlacementTlaTrace; emitters in
      metadata/placement_trace.zig, called from state.zig
@@ -67,8 +70,8 @@
       service.zig transitionStatusStablePlacementReadiness (VOPR fixtures
       substitute their own readiness source).
 
-  Runs against real exports with `make tla-conformance SCENARIO=metadata
-  TLA_CONFORMANCE_DOMAIN=placement
+  Runs against real exports with `make tla-conformance
+  SCENARIO=placement-evidence TLA_CONFORMANCE_DOMAIN=placement
   TRACE_MODEL_CONFORMANCE=TraceAntflyPlacementReadiness`
   (scripts/tla-conformance.py); see "Trace conformance" in
   zig/specs/tla/README.md. Single worker, BFS. Every event is matched by

@@ -152,14 +152,14 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator histories (one model so far).** `make tla-conformance` records
+4. **Simulator histories (three models so far).** `make tla-conformance` records
    VOPR histories of the `distributed-transaction-lifecycle` scenario, exports
    each one, and replays it through
    `storage/db/TraceAntflyDistributedTransactionRecovery.tla`; see
-   [Trace conformance](#trace-conformance). Other `Trace*` modules (for
-   example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
-   vocabulary but have no producer yet. No hand-written fixtures are checked
-   in as implementation evidence.
+   [Trace conformance](#trace-conformance). The same runner also checks
+   `metadata/TraceAntflyPlacementReadiness.tla` (domain `placement`) and
+   `metadata/TraceAntflyNodeDrainLifecycle.tla` (domain `drain`). No
+   hand-written fixtures are checked in as implementation evidence.
 
 Model headers state their correspondence tier: trace-backed (layer 3),
 test-backed (named Zig tests exercise the same rules), or hand-modeled.
@@ -258,9 +258,17 @@ and the gate's JSON results, as a workflow artifact.
 `HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
 exports each with `vopr tla --domain transaction`, and runs TLC on the
 `witness` section of the scenario's Trace module, once per distinct export.
-Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
-checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
-today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+`SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
+checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is the
+default. Other scenarios set `TLA_CONFORMANCE_DOMAIN` and
+`TRACE_MODEL_CONFORMANCE`:
+
+| `SCENARIO` | `TLA_CONFORMANCE_DOMAIN` | `TRACE_MODEL_CONFORMANCE` |
+|---|---|---|
+| `placement-evidence`, `metadata` | `placement` | `TraceAntflyPlacementReadiness` |
+| `node-drain` | `drain` | `TraceAntflyNodeDrainLifecycle` |
+
+The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
 <file.ndjson>...` checks existing exports without the simulator.

@@ -1056,9 +1056,9 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     });
 }
 
-/// `vopr tla --domain placement`: replay a metadata-vopr history with the
-/// group-status evidence trace enabled (metadata/placement_trace.zig) for
-/// TraceAntflyPlacementReadiness.tla. The replay must reproduce the recording.
+/// `vopr tla --domain placement`: replay a metadata-vopr or placement-evidence
+/// history with the group-status evidence trace enabled
+/// (metadata/placement_trace.zig) for TraceAntflyPlacementReadiness.tla. The replay must reproduce the recording.
 fn exportPlacementTlaTrace(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]const u8, output_path: ?[]const u8) !void {
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
@@ -1066,13 +1066,15 @@ fn exportPlacementTlaTrace(alloc: std.mem.Allocator, io: std.Io, trace_path: ?[]
     defer alloc.free(encoded);
     var recorded = try vopr.trace.parseAlloc(alloc, encoded);
     defer recorded.deinit();
-    if (!std.mem.eql(u8, recorded.header.scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
+    const evidence_scenario = std.mem.eql(u8, recorded.header.scenario, antfly.placement_evidence_vopr.Scenario.name);
+    if (!evidence_scenario and !std.mem.eql(u8, recorded.header.scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
 
     var ndjson: std.Io.Writer.Allocating = .init(alloc);
     defer ndjson.deinit();
     const placement_trace = antfly.metadata.placement_trace;
-    placement_trace.sink = &ndjson.writer;
     var replayed = replayed: {
+        if (evidence_scenario) break :replayed try antfly.placement_evidence_vopr.replayToTrace(alloc, &recorded, &ndjson.writer);
+        placement_trace.sink = &ndjson.writer;
         defer placement_trace.sink = null;
         break :replayed try antfly.metadata_vopr_harness.replayMetadataVoprCampaign(alloc, &recorded);
     };
