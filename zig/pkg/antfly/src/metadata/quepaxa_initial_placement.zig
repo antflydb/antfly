@@ -120,7 +120,7 @@ pub fn run(group: anytype, previous: ?u64, backend: initial.Backend) !?u64 {
         // changes and can use the persisted per-replica generation.
         if (owned.len != table.desired_replica_count) continue;
         if (backend == .quepaxa) {
-            if (owned.len > 255) continue;
+            if (owned.len != 3) continue;
             for (owned) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
         }
         const command: initial.Command = .{ .table_id = table.table_id, .group_id = shard, .placements = owned };

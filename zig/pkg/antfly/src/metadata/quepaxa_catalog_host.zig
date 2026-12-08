@@ -25,6 +25,7 @@ pub const Profile = struct {
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
+    initial_placement_backend: @import("initial_placement.zig").Backend = .raft,
 };
 
 const CatalogProfile = Profile;

@@ -433,6 +433,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var options: Replica.Options = .{
             .root = second_layout.root_dir,
             .mode = .recover,
+            .admission_root = root,
             .authority = .{
                 .catalog = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation },
                 .assignment = .{
@@ -468,6 +469,12 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectError(error.ReplicaDirectoryOccupied, Replica.open(&table_host, &peer_routes, raft_options));
         } else {
             var wrong = options;
+            const missing_root = try std.fs.path.join(a, &.{ root, "missing-voter-78" });
+            defer a.free(missing_root);
+            wrong.root = missing_root;
+            wrong.mode = .provision;
+            try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, wrong));
+            wrong = options;
             wrong.authority.local_root.root_incarnation += 1;
             try std.testing.expectError(error.WrongReplicaRoot, Replica.open(&table_host, &peer_routes, wrong));
             wrong = options;

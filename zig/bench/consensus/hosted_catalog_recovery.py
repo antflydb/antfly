@@ -84,38 +84,44 @@ def await_ready(cluster, nodes, expected=200):
     assert not pending, {node: cluster.logs[node].read_text() for node in pending}
 
 
-def assert_initial_placement(cluster, binary, node, admin_route):
+def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
     processes = {}
     logs = {}
     ids = (100, 101, 102)
+
+    def start_data(node_id):
+        home = cluster.root / f"data-{node_id}"
+        home.mkdir(exist_ok=True)
+        logs[node_id] = home / "process.log"
+        args = [
+            str(binary),
+            "--data-dir",
+            str(home),
+            "--node-id",
+            str(node_id),
+            "--store-id",
+            str(node_id),
+            "--metadata-api",
+            cluster.cluster[str(node)]["orchestration_url"],
+            "--health",
+            "false",
+            "--auth",
+            "false",
+        ]
+        if quepaxa_data:
+            args.append("--quepaxa-data")
+        with logs[node_id].open("ab") as log:
+            processes[node_id] = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, **cluster.credentials},
+            )
+
     try:
         for node_id in ids:
-            home = cluster.root / f"data-{node_id}"
-            home.mkdir()
-            logs[node_id] = home / "process.log"
-            args = [
-                str(binary),
-                "--data-dir",
-                str(home),
-                "--node-id",
-                str(node_id),
-                "--store-id",
-                str(node_id),
-                "--metadata-api",
-                cluster.cluster[str(node)]["orchestration_url"],
-                "--health",
-                "false",
-                "--auth",
-                "false",
-            ]
-            with logs[node_id].open("wb") as log:
-                processes[node_id] = subprocess.Popen(
-                    args,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    env={**os.environ, **cluster.credentials},
-                )
+            start_data(node_id)
 
         route = "/internal/v1/tables/placed"
         table_created = False
@@ -175,6 +181,109 @@ def assert_initial_placement(cluster, binary, node, admin_route):
                 )
                 groups = {intent["record"]["group_id"] for intent in intents}
                 assert len(groups) == 1, intents
+                if quepaxa_data:
+                    assert all(
+                        intent["record"]["bootstrap_mode"] == "quepaxa_genesis"
+                        for intent in intents
+                    ), intents
+                    marker = f"quepaxa-data-admitted-{next(iter(groups))}"
+                    if all(
+                        any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
+                    ):
+                        writer = stores[100]["api_url"]
+                        status, body = json_request(
+                            writer + "/db/v1/tables/placed/batch",
+                            "POST",
+                            {"inserts": {"first": {"count": 1}}, "sync_level": "write"},
+                            timeout=35,
+                        )
+                        assert (
+                            status == 201 and json.loads(body)["status"] == "committed"
+                        ), (status, body)
+                        peer = stores[101]["api_url"]
+                        read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
+                        status, body = json_request(peer + read_path, "GET")
+                        assert status == 200 and json.loads(body)["count"] == 1, (
+                            status,
+                            body,
+                        )
+                        # Cold reopen with only the two voters that did not
+                        # originate the write.
+                        for proc in processes.values():
+                            proc.kill()
+                            proc.wait(timeout=15)
+                        for voter in (101, 102):
+                            start_data(voter)
+                        previous = stores
+                        restart_deadline = time.monotonic() + 60
+                        while time.monotonic() < restart_deadline:
+                            status, body = request(
+                                cluster, node, "POST", admin_route, {}
+                            )
+                            assert status == 200, (status, body)
+                            restarted = {
+                                store["store_id"]: store
+                                for store in json.loads(body)["stores"]
+                            }
+                            if all(
+                                restarted[i]["reporter_incarnation"]
+                                != previous[i]["reporter_incarnation"]
+                                for i in (101, 102)
+                            ):
+                                try:
+                                    status, body = json_request(
+                                        restarted[101]["api_url"] + read_path, "GET"
+                                    )
+                                    if status == 200:
+                                        assert json.loads(body)["count"] == 1, body
+                                        break
+                                except (
+                                    urllib.error.URLError,
+                                    TimeoutError,
+                                    ConnectionError,
+                                ):
+                                    pass
+                            time.sleep(0.2)
+                        else:
+                            raise AssertionError(
+                                "Cold QuePaxa data quorum did not recover the committed row"
+                            )
+                        left = restarted[101]["api_url"]
+                        right = restarted[102]["api_url"]
+                        batch_path = "/db/v1/tables/placed/batch"
+                        status, body = json_request(
+                            right + batch_path,
+                            "POST",
+                            {"inserts": {"first": {"count": 2}}, "sync_level": "write"},
+                            timeout=35,
+                        )
+                        assert (
+                            status == 201 and json.loads(body)["status"] == "committed"
+                        ), (status, body)
+                        status, body = json_request(left + read_path, "GET")
+                        assert status == 200 and json.loads(body)["count"] == 2, (
+                            status,
+                            body,
+                        )
+                        status, body = json_request(
+                            left + batch_path,
+                            "POST",
+                            {"deletes": ["first"], "sync_level": "write"},
+                            timeout=35,
+                        )
+                        assert status == 201 and json.loads(body)["deleted"] == 1, (
+                            status,
+                            body,
+                        )
+                        status, body = json_request(right + read_path, "GET")
+                        assert status == 404, (status, body)
+                        processes[102].kill()
+                        processes[102].wait(timeout=15)
+                        status, body = json_request(left + read_path, "GET")
+                        assert status == 503, (status, body)
+                        return intents
+                    time.sleep(0.2)
+                    continue
                 members = {
                     i: next(
                         (
@@ -238,7 +347,7 @@ def assert_initial_placement(cluster, binary, node, admin_route):
             proc.wait(timeout=15)
 
 
-def exercise(binary, root, data_binary=None):
+def exercise(binary, root, data_binary=None, quepaxa_data=False):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
@@ -319,7 +428,11 @@ def exercise(binary, root, data_binary=None):
         del cluster.processes[1]
         for node in (2, 3):
             cluster.start(
-                node, "recover", catalog=True, initial_placement=data_binary is not None
+                node,
+                "recover",
+                catalog=True,
+                initial_placement=data_binary is not None,
+                placement_backend="quepaxa" if quepaxa_data else "raft",
             )
         await_ready(cluster, (2, 3))
         status, body = request(cluster, 2, "GET", head_route)
@@ -353,11 +466,19 @@ def exercise(binary, root, data_binary=None):
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 200 and json.loads(body)["tables"] == [], (status, body)
         if data_binary is not None:
-            placement = assert_initial_placement(cluster, data_binary, 2, admin_route)
+            placement = assert_initial_placement(
+                cluster, data_binary, 2, admin_route, quepaxa_data
+            )
             for node in (2, 3):
                 cluster.stop(node)
             for node in (2, 3):
-                cluster.start(node, "recover", catalog=True, initial_placement=True)
+                cluster.start(
+                    node,
+                    "recover",
+                    catalog=True,
+                    initial_placement=True,
+                    placement_backend="quepaxa" if quepaxa_data else "raft",
+                )
             await_ready(cluster, (2, 3))
             status, body = request(cluster, 3, "POST", admin_route, {})
             assert status == 200, (status, body)
@@ -385,17 +506,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
+    parser.add_argument("--quepaxa-data", action="store_true")
     args = parser.parse_args()
+    if args.quepaxa_data and args.data_binary is None:
+        parser.error("--quepaxa-data requires --data-binary")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
         exercise(
             args.binary.resolve(),
             Path(root),
             args.data_binary.resolve() if args.data_binary else None,
+            args.quepaxa_data,
         )
     print(
         "Metadata catalog signed requests, store report replay, engine exclusion and cold quorum recovery passed."
     )
-    if args.data_binary:
+    if args.quepaxa_data:
+        print(
+            "Three production QuePaxa data voters verified an insert, a cold quorum read, an update, a delete, and a quorum-loss rejection."
+        )
+    elif args.data_binary:
         print(
             "Three data nodes bootstrapped the shard placed by QuePaxa metadata and verified a replicated insert."
         )

@@ -876,6 +876,7 @@ const IndexRepairRoutingIndex = struct {
 };
 
 const CliConfig = struct {
+    quepaxa_data: bool = false,
     config_path: ?[]const u8 = null,
     experimental: bool = false,
     bind_host: ?[]const u8 = null,
@@ -4959,6 +4960,7 @@ pub const DataServerConfig = struct {
     raft_bind_host: []const u8 = "127.0.0.1",
     raft_bind_port: u16 = 0,
     enable_data_raft: bool = true,
+    quepaxa_peer_key: ?[32]u8 = null,
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
     replica_catalog_path: ?[]const u8 = null,
@@ -6194,6 +6196,7 @@ pub const DataServer = struct {
     metadata_service: ?*antfly.metadata_service.MetadataService = null,
     metadata_http_service: ?*antfly.metadata_service.MetadataHttpService = null,
     data_raft: ?*antfly.raft.ManagedHttpHostService = null,
+    quepaxa_shards: ?*@import("quepaxa_shards.zig").Host = null,
     data_raft_mutex: std.atomic.Mutex = .unlocked,
     data_raft_protocol_capability_mutex: std.atomic.Mutex = .unlocked,
     data_raft_protocol_capabilities: std.AutoHashMapUnmanaged(u64, *DataRaftProtocolCapabilityCacheEntry) = .empty,
@@ -12523,6 +12526,10 @@ pub const DataServer = struct {
         var native_shutdown_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer native_shutdown_arena.deinit();
         self.quiesceBackgroundWorkWithDeadline(deadline);
+        if (self.quepaxa_shards) |host| {
+            const groups = try host.mountedGroups(native_shutdown_arena.allocator());
+            for (groups) |group| host.retire(group);
+        }
         // Existing live sources retire before Boot closes native admission;
         // their exact TEMP retirement jobs may still need ready-image controls.
         const native_drain = self.beginNativeRelationShutdown(native_shutdown_arena.allocator(), deadline);
@@ -12595,6 +12602,7 @@ pub const DataServer = struct {
             raft.deinit();
             self.alloc.destroy(raft);
         }
+        if (self.quepaxa_shards) |host| host.deinit();
         if (self.data_raft_factory) |factory| {
             factory.deinit();
             self.alloc.destroy(factory);
@@ -13700,6 +13708,11 @@ pub const DataServer = struct {
 
     fn waitDataReadSafeControlled(ptr: *anyopaque, group_id: u64, request_ctx: []const u8, controls: antfly.raft.ReadSafetyBarrier.Controls) anyerror!void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |table_host| return table_host.readSafetyBarrier().waitReadSafeControlled(group_id, request_ctx, controls),
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
         self.waitDataReadSafeWithCancellation(group_id, request_ctx, controls.timeout_ms, controls.cancellation) catch |err| switch (err) {
             // ReadIndexTimeout is internal to this owner. The compiled read
             // callback contract carries the canonical deadline classification.
@@ -13913,6 +13926,9 @@ pub const DataServer = struct {
         if (self.data_raft) |raft| {
             var all_local = true;
             for (group_ids) |group_id| {
+                if (self.quepaxa_shards) |host| {
+                    if (host.route(group_id) == .mounted) continue;
+                }
                 if (raft.host.http_host.host.status(group_id) != .active or
                     (policy == .prefer_leader and !raft.host.http_host.host.isLocalLeader(group_id)))
                 {
@@ -13971,6 +13987,11 @@ pub const DataServer = struct {
 
     fn dataReadRouterLocalStatus(ptr: *anyopaque, group_id: u64) antfly.raft.host.HostedReplicaStatus {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => return .active,
+            .unavailable => return .absent,
+            .raft => {},
+        };
         const raft = self.data_raft orelse return .absent;
         return raft.host.http_host.host.status(group_id);
     }
@@ -17627,6 +17648,11 @@ pub const DataServer = struct {
             try cancellation.check();
             return;
         }
+        if (self.quepaxa_shards) |host| switch (host.route(fence.route.group_id)) {
+            .mounted => |table_host| return table_host.batcher().batchGroupRoutedWithCancellation(alloc, fence, table_name, req, cancellation),
+            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .raft => {},
+        };
         const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
         var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
         try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
@@ -17914,6 +17940,11 @@ pub const DataServer = struct {
     ) !?void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.ensureActive();
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |table_host| return table_host.forwardedWriter().write_fn(table_host, alloc, authority, group_id, table_name, req, forwarding, request),
+            .unavailable => return error.StorageReadTemporarilyUnavailable,
+            .raft => {},
+        };
         if (req.sql_lock) |command| {
             // Serialized authority only selects a fail-closed delivery lane.
             // Source performs mandatory live authorization, or rejoins the
@@ -19871,6 +19902,9 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        if (self.quepaxa_shards) |host| {
+            if (host.route(group_id) != .raft) return error.UnsupportedTableCommand;
+        }
         const max_seed_preparations = 2;
         var attempts: usize = 0;
         var can_prepare = true;
@@ -27524,6 +27558,104 @@ pub const DataServer = struct {
         return self.syncDataRaftFromSnapshotLocked(snapshot, authority);
     }
 
+    fn quepaxaPlacementHere(snapshot: *const antfly.metadata_api.AdminSnapshot, intent: antfly.raft.PlacementIntent, registration: StoreRegistrationConfig) bool {
+        return intent.record.bootstrap_mode == .quepaxa_genesis and intent.record.local_node_id == registration.node_id and
+            intent.store_id == registration.store_id and findRangeByGroupId(snapshot.ranges, intent.record.group_id) != null;
+    }
+
+    fn syncQuePaxaShards(
+        self: *DataServer,
+        host: *@import("quepaxa_shards.zig").Host,
+        snapshot: *const antfly.metadata_api.AdminSnapshot,
+        registration: StoreRegistrationConfig,
+        authority: PlacementAuthority,
+    ) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var desired: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (snapshot.placement_intents) |intent| {
+            if (quepaxaPlacementHere(snapshot, intent, registration))
+                try desired.put(a, intent.record.group_id, {});
+        }
+        const mounted = try host.mountedGroups(a);
+        if (mounted.len == 0 and desired.count() == 0) return;
+        const catalog: antfly.metadata_api.CatalogIdentity = .{
+            .metadata_group_id = snapshot.status.metadata_group_id,
+            .metadata_incarnation = snapshot.status.metadata_incarnation orelse return error.MetadataSnapshotUnavailable,
+        };
+        const changed = mounted.len != desired.count() or for (mounted) |id| {
+            if (!desired.contains(id)) break true;
+        } else false;
+        if (changed and authority == .observation) return error.MetadataReconciliationRequiresAuthority;
+        const table_host = host.bind(registration.node_id, catalog) catch |err| {
+            if (err == error.CatalogGenerationChanged) {
+                if (authority == .observation) return error.MetadataReconciliationRequiresAuthority;
+                for (mounted) |id| host.retire(id);
+            }
+            return err;
+        };
+        for (mounted) |id| {
+            if (!desired.contains(id)) host.retire(id);
+        }
+
+        // Store endpoints can change across a cold restart even while the
+        // committed voter roster remains fixed.
+        for (snapshot.placement_intents) |intent| {
+            const group = intent.record.group_id;
+            if (!desired.contains(group)) continue;
+            const store = findSnapshotStore(snapshot.stores, intent.store_id) orelse continue;
+            if (store.node_id != intent.record.local_node_id or store.raft_url.len == 0) continue;
+            try host.endpoints.upsert(group, store.node_id, &.{.{ .protocol = .http, .address = store.raft_url }});
+        }
+        if (!changed or desired.count() == 0) return;
+        const remote = self.remote_metadata orelse return error.MissingMetadataApi;
+        const apply = self.data_raft_apply orelse return error.BackendRuntimeUnavailable;
+        const projection = apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        const root = self.write_source.replica_root_dir;
+        const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, host.io, root);
+        var it = desired.keyIterator();
+        while (it.next()) |id| {
+            try host.remember(id.*);
+            if (host.route(id.*) == .mounted) continue;
+            const response = try remote.readSystemCatalogAtIdentity(a, .{}, .{ .quepaxa_replica_admission = .{
+                .group_id = id.*,
+                .node_id = registration.node_id,
+                .store_id = registration.store_id,
+            } }, catalog);
+            const admission = (try std.json.parseFromSliceLeaky(?@import("../metadata/initial_placement.zig").Admission, a, response, .{})) orelse continue;
+            if (admission.genesis.group_id != id.*) return error.WrongReplicaPlacement;
+            const range = findRangeByGroupId(snapshot.ranges, id.*) orelse continue;
+            const table = findTableById(snapshot.tables, range.table_id) orelse continue;
+            const layout = try antfly.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, id.*, registration.node_id);
+            try fs_paths.createDirPathPortable(host.io, std.fs.path.dirname(layout.root_dir).?);
+            const opened = try @import("quepaxa_shards.zig").Host.Replica.open(table_host, &host.router, .{
+                .root = layout.root_dir,
+                .mode = .provision,
+                .admission_root = root,
+                .authority = .{
+                    .catalog = catalog,
+                    .assignment = admission,
+                    .local_root = .{
+                        .node_id = registration.node_id,
+                        .store_id = registration.store_id,
+                        .root_incarnation = identity.root_incarnation,
+                        .root_public_key = identity.public_key,
+                    },
+                },
+                .binding = .{ .table = table.name, .table_id = table.table_id, .metadata_group = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation },
+                .executor = host.executor.executor(),
+                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000 },
+                .apply = apply,
+                .projection = projection,
+            });
+            errdefer opened.deinit();
+            try opened.startFollowing();
+            host.publish(id.*, opened);
+            self.markStoreStatusDirtyImmediate();
+        }
+    }
+
     fn syncDataRaftFromSnapshotLocked(self: *DataServer, snapshot: *const antfly.metadata_api.AdminSnapshot, authority: PlacementAuthority) !void {
         self.observeReallocationRequest(snapshot.reallocation_request);
         const raft = self.data_raft orelse return;
@@ -27656,6 +27788,7 @@ pub const DataServer = struct {
             // so recovery does not wait for another poll or rebuild healthy
             // topology on every stable iteration.
             if (result.membership_waiting_for_replica != 0) break :stable_round;
+            if (self.quepaxa_shards) |host| try self.syncQuePaxaShards(host, snapshot, registration, authority);
             const status_fingerprint = self.maintainDataRaftLeadership(snapshot, local_intents, registration.node_id);
             self.observeDataRaftStatusFingerprint(status_fingerprint);
             if (self.data_raft_protocol_activation_cleanup_needed.load(.acquire)) {
@@ -27734,7 +27867,7 @@ pub const DataServer = struct {
         var cache_transferred = false;
         defer if (!cache_transferred) self.freeDataRaftLocalIntents(next_cached_local_intents);
         if (authority == .observation and
-            (self.last_data_raft_placement_inputs == null or
+            (self.quepaxa_shards != null or self.last_data_raft_placement_inputs == null or
                 !dataRaftPlacementAuthorityMatches(self.last_data_raft_local_intents, next_cached_local_intents)))
             return error.MetadataReconciliationRequiresAuthority;
         var next_inputs = try DataRaftPlacementInputs.clone(self.alloc, &effective_snapshot);
@@ -27877,8 +28010,18 @@ pub const DataServer = struct {
         // Admit old-or-new before reconciliation because host reconciliation
         // can have partial side effects before returning an error. Exact new
         // placement is committed only after the host converges.
-        var apply_group_transition = try raft.beginDataApplyGroupTransition(active_group_ids);
+        var projection_group_ids: std.ArrayListUnmanaged(u64) = .empty;
+        defer projection_group_ids.deinit(self.alloc);
+        if (self.quepaxa_shards != null) {
+            try projection_group_ids.appendSlice(self.alloc, active_group_ids);
+            for (snapshot.placement_intents) |intent| {
+                if (quepaxaPlacementHere(snapshot, intent, registration))
+                    try projection_group_ids.append(self.alloc, intent.record.group_id);
+            }
+        }
+        var apply_group_transition = try raft.beginDataApplyGroupTransition(if (self.quepaxa_shards != null) projection_group_ids.items else active_group_ids);
         defer if (apply_group_transition) |*transition| transition.deinit();
+        if (self.quepaxa_shards) |host| try self.syncQuePaxaShards(host, snapshot, registration, authority);
 
         var reconcile = reconcile: {
             lockAtomic(&self.data_raft_mutex);
@@ -32573,6 +32716,12 @@ pub const DataServer = struct {
             apply_sm.deinit();
             alloc.destroy(apply_sm);
         };
+        const quepaxa_shards = if (cfg.quepaxa_peer_key) |key| blk: {
+            if (!cfg.enable_data_raft or cfg.store_registration == null) return error.StoreRegistrationRequired;
+            const io = backend_runtime.?.apiIo() orelse return error.BackendRuntimeUnavailable;
+            break :blk try @import("quepaxa_shards.zig").Host.init(alloc, io, key);
+        } else null;
+        errdefer if (quepaxa_shards) |host| host.deinit();
         var data_raft: ?*antfly.raft.ManagedHttpHostService = null;
         errdefer if (data_raft) |raft| {
             raft.deinit();
@@ -32638,6 +32787,7 @@ pub const DataServer = struct {
                             .backend_runtime = raft_backend_runtime,
                             .request_executor = cfg.data_raft_request_executor,
                             .listener_disabled = cfg.data_raft_listener_external,
+                            .quepaxa_peer = if (quepaxa_shards) |host| host.router.executor() else null,
                             .host = .{
                                 .descriptor_factory = data_raft_factory.?.iface(),
                                 .data_proposal_admission = .{ .ptr = data_raft_apply.?, .check = RaftTableApplyStateMachine.admitMembership },
@@ -32670,6 +32820,7 @@ pub const DataServer = struct {
             .alloc = alloc,
             .remote_metadata = remote_metadata,
             .data_raft = data_raft,
+            .quepaxa_shards = quepaxa_shards,
             .data_raft_factory = data_raft_factory,
             .data_raft_store = data_raft_store,
             .data_raft_apply = data_raft_apply,
@@ -37126,6 +37277,10 @@ const RemoteMetadataSource = struct {
     }
 
     fn readSystemCatalog(self: *RemoteMetadataSource, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        return self.readSystemCatalogAtIdentity(alloc, request, input, null);
+    }
+
+    fn readSystemCatalogAtIdentity(self: *RemoteMetadataSource, alloc: std.mem.Allocator, request: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call, expected: ?antfly.metadata_api.CatalogIdentity) ![]u8 {
         // The forwarding envelope bounds one RPC, not the complete read.
         // Share the caller's existing snapshot allowance across attempts so
         // a slow/failed peer cannot consume a fresh budget or prematurely
@@ -37167,6 +37322,11 @@ const RemoteMetadataSource = struct {
                 errdefer read.deinit(alloc);
                 try request.ensureActive();
                 if (self.awakeNs() >= deadline) return error.DeadlineExceeded;
+                if (expected) |identity| {
+                    if (read.metadata_group_id != identity.metadata_group_id or
+                        !std.mem.eql(u8, &read.metadata_incarnation, &identity.metadata_incarnation))
+                        return error.CatalogGenerationChanged;
+                }
                 self.acceptMetadataIdentity(read.metadata_group_id, read.metadata_incarnation) catch |err| {
                     read.deinit(alloc);
                     terminal_error = err;
@@ -40458,6 +40618,17 @@ pub fn runFromIterator(
     defer metadata_api_urls.deinit(alloc);
     if ((cli.node_id == null) != (cli.store_id == null)) return error.InvalidArguments;
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
+    const quepaxa_peer_key: ?[32]u8 = if (cli.quepaxa_data) blk: {
+        const encoded = (try resolveTrustedPrincipalConfigValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key")) orelse return error.MissingQuePaxaPeerKey;
+        defer {
+            @memset(encoded, 0);
+            alloc.free(encoded);
+        }
+        var key: [32]u8 = undefined;
+        if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+        _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
+        break :blk key;
+    } else null;
     const trusted_principal_secret = try resolveTrustedPrincipalSecret(
         alloc,
         if (secret_store_initialized) &secret_store else null,
@@ -40659,6 +40830,7 @@ pub fn runFromIterator(
         .bind_port = cli.bind_port orelse 0,
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",
         .raft_bind_port = cli.raft_bind_port orelse 0,
+        .quepaxa_peer_key = quepaxa_peer_key,
         .replica_root_dir = resolved.replica_root_dir,
         .replica_catalog_path = resolved.replica_catalog_path,
         .snapshot_root_dir = resolved.snapshot_root_dir,
@@ -40954,6 +41126,10 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         }
         if (std.mem.eql(u8, arg, "--store-id")) {
             cfg.store_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-data")) {
+            cfg.quepaxa_data = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--store-role")) {
@@ -41277,6 +41453,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --metadata-api <uri>           Metadata orchestration/API URL (repeat for multiple endpoints)
         \\  --node-id <id>                 Register this split data process as metadata node <id>
         \\  --store-id <id>                Register this split data process as metadata store <id>
+        \\  --quepaxa-data                 Serve assigned QuePaxa table replicas
         \\  --store-role <role>            Registered store role (default: data)
         \\  --failure-domain <name>        Registered store failure domain
         \\  --raft-tick-ms <ms>            Consensus progress interval, 1-1000 (default: 100)

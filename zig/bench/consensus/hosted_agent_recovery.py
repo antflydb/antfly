@@ -64,6 +64,7 @@ class MetadataCluster:
         binary=None,
         catalog=False,
         initial_placement=False,
+        placement_backend="raft",
     ):
         home = self.root / str(node)
         home.mkdir(exist_ok=True)
@@ -93,6 +94,7 @@ class MetadataCluster:
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
             if initial_placement:
                 profile["initial_placement"] = True
+                profile["initial_placement_backend"] = placement_backend
             if claim is not None:
                 profile["claim_from_generation"] = claim
             path = home / "profile.json"

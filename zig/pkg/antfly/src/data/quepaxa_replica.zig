@@ -50,6 +50,8 @@ pub fn Replica(comptime voters: usize) type {
         pub const Options = struct {
             root: []const u8,
             mode: Genesis.Mode,
+            /// Data-server root, outside the per-shard directory.
+            admission_root: ?[]const u8 = null,
             authority: PlacementAuthority,
             binding: table.Binding,
             executor: transport.RequestExecutor,
@@ -119,7 +121,22 @@ pub fn Replica(comptime voters: usize) type {
             }
             const parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(options.root) orelse ".", .{});
             defer parent.close(io);
-            self.genesis = try Genesis.open(io, parent, std.fs.path.basename(options.root), config, options.mode);
+            const fs = @import("antfly_runtime_fs").fs_paths;
+            const admission_dir = if (options.admission_root) |root_path|
+                try std.Io.Dir.cwd().openDir(io, root_path, .{})
+            else
+                null;
+            defer if (admission_dir) |dir| dir.close(io);
+            var marker_buf: [96]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&marker_buf, "quepaxa-data-admitted-{d}", .{config.group});
+            const admitted = if (admission_dir) |dir| blk: {
+                dir.access(io, marker, .{}) catch |err| switch (err) {
+                    error.FileNotFound => break :blk false,
+                    else => return err,
+                };
+                break :blk true;
+            } else false;
+            self.genesis = try Genesis.open(io, parent, std.fs.path.basename(options.root), config, if (admitted) .recover else options.mode);
             errdefer self.genesis.deinit();
             const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{options.root}, 0);
             defer a.free(wal_path);
@@ -142,6 +159,12 @@ pub fn Replica(comptime voters: usize) type {
             errdefer self.checkpoint.deinit();
             try self.validateProjection(options.projection);
             try self.genesis.finish(&self.log, &self.checkpoint);
+            if (admission_dir) |dir| {
+                const file = try dir.createFile(io, marker, .{ .truncate = false });
+                defer file.close(io);
+                try file.sync(io);
+                try fs.syncDirectoryHandlePortable(io, dir);
+            }
             self.peer = .{ .alloc = a, .io = io, .log = &self.log, .transport = options.executor, .config = peer_config };
             self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .binding = binding, .max_local_batch = options.max_local_batch };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };
