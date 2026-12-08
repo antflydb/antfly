@@ -166,6 +166,8 @@ def main():
                     help="split each export into cluster lifecycles before TLC")
     ap.add_argument("--run-arg", action="append", default=[], metavar="ARG",
                     help="extra argument for `vopr run` (repeatable)")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help="kill a record or export step after this long and report the history as an error")
     args = ap.parse_args()
     args.scenario = {"distributed-transaction-lifecycle": "distributed-transaction",
                      "transaction-occ-recovery": "transaction-occ",
@@ -200,7 +202,11 @@ def main():
             start = time.monotonic()
             for stage, cmd in (("record", [vopr, "run", "--scenario", args.scenario, "--seed", str(seed), *args.run_arg, "--trace-out", str(raw)]),
                                ("export", [vopr, "tla", "--trace", str(raw), "--domain", args.domain, "--out", str(nd)])):
-                p = run(cmd)
+                try:
+                    p = run(cmd, timeout=args.timeout)
+                except subprocess.TimeoutExpired:
+                    item["error"] = f"{stage}: timeout after {args.timeout:g}s"
+                    break
                 if p.returncode != 0:
                     item["error"] = f"{stage}: exit {p.returncode}: {(p.stderr or p.stdout).strip()[-400:]}"
                     break

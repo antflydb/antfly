@@ -298,6 +298,16 @@ backup restore are not reached.
 make tla-conformance HISTORIES=200
 ```
 
+`SCENARIO=managed-index-readiness DOMAIN=derived` records the production
+managed-index readiness history (LSM primary, one dense index, enrichment
+runtime, reopen, repair cancellation) and exports replay journal, derived
+catch-up, repair intent, and enrichment lease and pass events. Two Trace
+modules read that export: `TRACE_MODEL_CONFORMANCE=TraceAntflyDerivedReplay`
+and `TraceAntflyEnrichmentLease` (`storage/db/`). The Debug `vopr` link fails
+with this scenario (relocation overflow), so build with
+`ZIG_BUILD_FLAGS=-Doptimize=safe` or pass a ReleaseSafe `VOPR`. Some seeds hang
+in recording; pass `TIMEOUT=30` so they are reported as errors.
+
 - **Pass**: some behavior of the model produces exactly the logged sequence of
   participant-record changes, with driver, network, and recovery steps that
   change no record filled in silently. TLC's shortest such behavior is kept as
