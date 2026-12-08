@@ -3851,7 +3851,7 @@ const LocalStandaloneMetadata = struct {
                 store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
                 return std.json.Stringify.valueAlloc(alloc, ready.publication(), .{});
             },
-            .assemble_managed_replica_cohort, .reserve_managed_cohort_files => return error.UnsupportedOperation,
+            .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table => return error.UnsupportedOperation,
             .admit_managed_replica_cohort => |cohort| {
                 if (!context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

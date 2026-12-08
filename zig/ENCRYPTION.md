@@ -841,6 +841,12 @@ physical table IDs from the logical target and the original policy ID. It
 reports whether the enrollment is reserved, sealed, or published. A published
 result binds the active name to the exact installation digest across metadata
 recovery, even when replica reports are temporarily unavailable.
+A private administrative operation advances an existing reservation by
+logical target and policy ID. It visits up to four shards per call and
+returns the next shard when work remains in that pass. Once metadata
+observes every required installation, the operation commits the seal and
+publishes the exact installation. A retry can finish from an existing seal
+and recover a published result without a new round of replica reports.
 [Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [Managed SQL point reads](pkg/antfly/src/api/sql/execution/managed_relation.zig)
 
 #### Upgrading databases with a previously ignored declaration

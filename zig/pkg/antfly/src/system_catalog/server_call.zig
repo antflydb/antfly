@@ -240,6 +240,7 @@ pub const Call = union(enum) {
     fk_initial_retirement_page: @import("../metadata/fk_initial_retirement_wire.zig").PageRequest,
     store_root_enroll: @import("../metadata/store_root_enrollment.zig").Request,
     managed_table_file: @import("../metadata/managed_table_file.zig").Command,
+    advance_managed_table: @import("../metadata/managed_table_birth.zig").AdvanceRequest,
     reserve_managed_cohort_files: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest,
     managed_file_offer_assignment: @import("../metadata/managed_table_file.zig").TicketRequest,
     assemble_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").AssemblyRequest,
@@ -429,7 +430,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
+            .reserve_managed_table, .admit_managed_replica_cohort, .assemble_managed_replica_cohort, .reserve_managed_cohort_files, .advance_managed_table, .managed_table_readiness, .managed_table_enrollment_status, .seal_managed_table, .managed_table_point_route, .advance_managed_table_grants, .publish_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,

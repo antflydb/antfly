@@ -5035,6 +5035,61 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     return bytes;
 }
 
+pub fn advanceManagedTable(service: anytype, a: std.mem.Allocator, input: api_operation.RequestContext, request: @import("managed_table_birth.zig").AdvanceRequest) ![]u8 {
+    if (!input.setting_admin) return error.Forbidden;
+    const birth = @import("managed_table_birth.zig");
+    const cohort = @import("managed_replica_cohort.zig");
+    const Driver = struct {
+        svc: @TypeOf(service),
+        alloc: std.mem.Allocator,
+
+        fn setupPage(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.AdvanceRequest) !?birth.SetupPage {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.svc.ensureLinearizableReadWithContext(context);
+            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
+            return store.managedTableSetupPage(self.svc.metadata_group_id, query);
+        }
+
+        fn setupRange(ptr: *anyopaque, context: api_operation.RequestContext, query: cohort.AssemblyRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const assembled = try assembleManagedReplicaCohort(self.svc, self.alloc, context, query);
+            self.alloc.free(assembled);
+            const reserved = try reserveManagedCohortFiles(self.svc, self.alloc, context, query);
+            self.alloc.free(reserved);
+        }
+
+        fn readiness(ptr: *anyopaque, context: api_operation.RequestContext, query: birth.ReadyRequest) !?birth.Ready {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.svc.ensureLinearizableReadWithContext(context);
+            const store = self.svc.projectedStore() orelse return error.MissingMetadataStore;
+            return store.managedTableReadiness(self.svc.metadata_group_id, query);
+        }
+
+        fn seal(ptr: *anyopaque, context: api_operation.RequestContext, ready: birth.Ready) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const sealed = try sealManagedTable(self.svc, self.alloc, context, ready);
+            self.alloc.free(sealed);
+        }
+
+        fn publish(ptr: *anyopaque, context: api_operation.RequestContext, plan: birth.Publish) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const installed = try publishManagedTable(self.svc, self.alloc, context, plan);
+            self.alloc.free(installed);
+        }
+    };
+    var driver: Driver = .{ .svc = service, .alloc = a };
+    const port: @import("managed_table_coordinator.zig").Port = .{
+        .ptr = &driver,
+        .setup_page = Driver.setupPage,
+        .setup_range = Driver.setupRange,
+        .readiness = Driver.readiness,
+        .seal = Driver.seal,
+        .publish = Driver.publish,
+    };
+    const context = try @import("managed_cohort_coordinator.zig").setupDeadline(input);
+    return std.json.Stringify.valueAlloc(a, try port.advance(context, request), .{});
+}
+
 pub fn publishManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, publish: @import("managed_table_birth.zig").Publish) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();

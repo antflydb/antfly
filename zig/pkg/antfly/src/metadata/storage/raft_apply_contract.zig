@@ -575,6 +575,7 @@ pub const CatalogProjectionRequest = union(enum) {
     managed_table_reservation_control: struct { bytes: []const u8, observe: bool },
     managed_range_authority: u64,
     managed_table_readiness: @import("../managed_table_birth.zig").ReadyRequest,
+    managed_table_setup_page: @import("../managed_table_birth.zig").AdvanceRequest,
     managed_table_enrollment_status: @import("../managed_table_birth.zig").EnrollmentStatusRequest,
     managed_table_point_route: @import("../managed_table_birth.zig").PointRouteRequest,
     managed_table_publish_control: struct { publish: @import("../managed_table_birth.zig").Publish, observe: bool },

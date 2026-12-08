@@ -5840,6 +5840,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .store_report_basis => 4096,
         .managed_file_work_page => |work| @as(usize, @min(work.limit, @import("managed_table_file.zig").max_work_page_items)) * 512 + 128,
         .managed_file_offer_assignment => @import("managed_table_file.zig").max_offer_bytes,
+        .advance_managed_table => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes + 64,
         .reserve_managed_cohort_files => 256,
         .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,

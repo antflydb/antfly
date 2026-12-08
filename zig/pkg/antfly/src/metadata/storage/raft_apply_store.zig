@@ -25006,6 +25006,16 @@ pub const RaftApplyStore = struct {
 
     /// Read the durable create result without waiting for live replica reports.
     pub fn managedTableEnrollmentStatus(self: *RaftApplyStore, group: u64, request: managed_birth.EnrollmentStatusRequest) !?managed_birth.EnrollmentStatus {
+        const page = (try self.managedTableEnrollmentPage(group, .{ .enrollment = request }, false)) orelse return null;
+        return page.status;
+    }
+
+    pub fn managedTableSetupPage(self: *RaftApplyStore, group: u64, request: managed_birth.AdvanceRequest) !?managed_birth.SetupPage {
+        return self.managedTableEnrollmentPage(group, request, true);
+    }
+
+    fn managedTableEnrollmentPage(self: *RaftApplyStore, group: u64, query: managed_birth.AdvanceRequest, comptime include_ranges: bool) !?managed_birth.SetupPage {
+        const request = query.enrollment;
         try request.target.validate();
         if (std.mem.allEqual(u8, &request.policy_id, 0)) return error.InvalidCatalogMutation;
         var txn = try self.store.beginReadTxn();
@@ -25033,16 +25043,29 @@ pub const RaftApplyStore = struct {
             !try metadataIncarnationMatchesTxn(&txn, group, pending.cluster)) return error.InvalidCatalogRecord;
         if (!pending.reserve_ranges) return null;
         if (!try relationWriterEnabledTxn(&txn, group)) return error.InvalidCatalogRecord;
-        _ = try self.requireManagedTableTxn(a, &txn, pending);
+        const table = try self.requireManagedTableTxn(a, &txn, pending);
         const seal = try managedTableSealRecord(a, &txn, pending);
-        return .{
+        var page: managed_birth.SetupPage = .{ .status = .{
             .catalog_id = pending.catalog_id,
             .table_id = policy.table_id,
             .policy_id = policy.id,
             .catalog_epoch = policy.catalog_epoch,
             .state = if (pending.serving_installation != null) .published else if (seal != null) .sealed else .reserved,
             .installation = if (seal) |publication| publication.installation else null,
-        };
+        } };
+        if (include_ranges and page.status.state == .reserved) {
+            if (query.from_shard >= table.min_ranges) return error.InvalidCatalogMutation;
+            const end = @min(table.min_ranges, query.from_shard + managed_birth.SetupPage.page_size);
+            for (query.from_shard..end, 0..) |ordinal, index| {
+                const range = try managedRangeGroup(pending, table, @intCast(ordinal));
+                const witness = (try stagingGet(&txn, try managed_birth.rangeKey(&key, group, range))) orelse return error.InvalidCatalogRecord;
+                const reserved = try managed_birth.RangeReservation.decode(witness);
+                if (reserved.table_id != table.table_id or reserved.shard != ordinal) return error.InvalidCatalogRecord;
+                page.range_groups[index] = range;
+            }
+            page.next_shard = if (end < table.min_ranges) end else null;
+        }
+        return page;
     }
 
     /// Inspect the hidden table against one committed catalog cut. The caller
@@ -90098,6 +90121,62 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .state = .reserved,
     };
     try std.testing.expectEqualDeep(expected_enrollment, (try store.managedTableEnrollmentStatus(group, enrollment_request)).?);
+    const NativeEnrollment = struct {
+        store: *RaftApplyStore,
+        metadata_group: u64,
+        attempted: std.ArrayList(u64) = .empty,
+        publish_calls: usize = 0,
+
+        fn setupPage(ptr: *anyopaque, _: local.api_operation.RequestContext, query: managed_birth.AdvanceRequest) !?managed_birth.SetupPage {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.store.managedTableSetupPage(self.metadata_group, query);
+        }
+
+        fn setupRange(ptr: *anyopaque, _: local.api_operation.RequestContext, query: managed_cohort.AssemblyRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.attempted.append(self.store.alloc, query.range_group);
+            return error.CatalogPublicationProofPending;
+        }
+
+        fn checkReady(ptr: *anyopaque, _: local.api_operation.RequestContext, query: managed_birth.ReadyRequest) !?managed_birth.Ready {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.store.managedTableReadiness(self.metadata_group, query);
+        }
+
+        fn seal(ptr: *anyopaque, _: local.api_operation.RequestContext, proof: managed_birth.Ready) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.store.applyStandaloneCommand(self.metadata_group, .{ .seal_managed_table = proof });
+        }
+
+        fn publish(ptr: *anyopaque, _: local.api_operation.RequestContext, plan: managed_birth.Publish) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.store.managedTablePublishControl(self.metadata_group, plan, false);
+            self.publish_calls += 1;
+            try self.store.applyStandaloneCommand(self.metadata_group, .{ .publish_managed_table = plan });
+            return error.MetadataMutationOutcomeUnknown;
+        }
+    };
+    var native_enrollment: NativeEnrollment = .{ .store = &store, .metadata_group = group };
+    defer native_enrollment.attempted.deinit(a);
+    const advance_port: @import("../managed_table_coordinator.zig").Port = .{
+        .ptr = &native_enrollment,
+        .setup_page = NativeEnrollment.setupPage,
+        .setup_range = NativeEnrollment.setupRange,
+        .readiness = NativeEnrollment.checkReady,
+        .seal = NativeEnrollment.seal,
+        .publish = NativeEnrollment.publish,
+    };
+    const advancement: managed_birth.AdvanceRequest = .{ .enrollment = enrollment_request };
+    const first_pass = try advance_port.advance(.{}, advancement);
+    try std.testing.expectEqualDeep(expected_enrollment, first_pass.enrollment);
+    try std.testing.expectEqual(@as(?u32, null), first_pass.next_shard);
+    try std.testing.expectEqualSlices(u64, &.{
+        try RaftApplyStore.managedRangeGroup(second_pending, second_table, 0),
+        try RaftApplyStore.managedRangeGroup(second_pending, second_table, 1),
+    }, native_enrollment.attempted.items);
+    const from_second = (try store.managedTableSetupPage(group, .{ .enrollment = enrollment_request, .from_shard = 1 })).?;
+    try std.testing.expectEqual([4]u64{ native_enrollment.attempted.items[1], 0, 0, 0 }, from_second.range_groups);
+    try std.testing.expectError(error.InvalidCatalogMutation, store.managedTableSetupPage(group, .{ .enrollment = enrollment_request, .from_shard = 2 }));
     var other_enrollment = enrollment_request;
     other_enrollment.policy_id[0] ^= 1;
     try std.testing.expect((try store.managedTableEnrollmentStatus(group, other_enrollment)) == null);
@@ -91081,7 +91160,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     last_registration.runtime_statuses = &last_reports;
     try store.applyStandaloneCommand(group, .{ .register_store = last_registration });
     try std.testing.expectEqualDeep(ready, (try store.managedTableReadiness(group, readiness)).?);
-    try store.applyStandaloneCommand(group, seal);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, advance_port.advance(.{}, advancement));
     try store.managedTableSealControl(group, ready, true);
     expected_enrollment.state = .sealed;
     expected_enrollment.installation = ready.installation;
@@ -91401,9 +91480,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try txn.put(address, try std.json.Stringify.valueAlloc(scratch, forged_serving, .{}));
         try std.testing.expectError(error.InvalidCatalogRecord, RaftApplyStore.verifyManagedRangeReplayTxn(scratch, &txn, group, &journal));
     }
-    try store.applyStandaloneCommand(group, publish_command);
-    try store.applyStandaloneCommand(group, publish_command);
+    try std.testing.expect((try store.managedTableReadiness(group, readiness)) == null);
+    const observed_publication = try advance_port.advance(.{}, advancement);
     expected_enrollment.state = .published;
+    try std.testing.expectEqualDeep(expected_enrollment, observed_publication.enrollment);
+    try std.testing.expectEqualDeep(observed_publication, try advance_port.advance(.{}, advancement));
+    try std.testing.expectEqual(@as(usize, 1), native_enrollment.publish_calls);
+    try std.testing.expectEqual(@as(usize, 2), native_enrollment.attempted.items.len);
+    try store.applyStandaloneCommand(group, publish_command);
     try std.testing.expectEqualDeep(expected_enrollment, (try store.managedTableEnrollmentStatus(group, enrollment_request)).?);
     try store.managedTablePublishControl(group, publish, true);
     try store.managedTableSealControl(group, ready, true);

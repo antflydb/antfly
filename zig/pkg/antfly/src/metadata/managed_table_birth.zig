@@ -164,6 +164,24 @@ pub const EnrollmentStatus = struct {
     installation: ?[32]u8 = null,
 };
 
+pub const AdvanceRequest = struct {
+    enrollment: EnrollmentStatusRequest,
+    from_shard: u32 = 0,
+};
+
+pub const SetupPage = struct {
+    pub const page_size = 4;
+
+    status: EnrollmentStatus,
+    range_groups: [page_size]u64 = @splat(0),
+    next_shard: ?u32 = null,
+};
+
+pub const AdvanceProgress = struct {
+    enrollment: EnrollmentStatus,
+    next_shard: ?u32 = null,
+};
+
 pub const ReadyRequest = struct {
     table_id: u64,
     policy_id: [16]u8,
