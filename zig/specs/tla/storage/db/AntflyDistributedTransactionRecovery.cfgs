@@ -1,0 +1,518 @@
+\* Copyright 2026 Antfly, Inc.
+\*
+\* Licensed under the Apache License, Version 2.0 (the "License");
+\* you may not use this file except in compliance with the License.
+\* You may obtain a copy of the License at
+\*
+\*     http://www.apache.org/licenses/LICENSE-2.0
+\*
+\* Unless required by applicable law or agreed to in writing, software
+\* distributed under the License is distributed on an "AS IS" BASIS,
+\* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+\* See the License for the specific language governing permissions and
+\* limitations under the License.
+
+\* All TLC check configs for AntflyDistributedTransactionRecovery.tla.
+\* Each Bad* section turns on exactly one Buggy* constant (a guard that the
+\* code has today) and pins the single property it must violate.
+
+==== positive tier=fast
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2, p3}
+    Coord = p1
+    Lanes = {"coord", "meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANTS
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    CommitUnderAdmittedTopology
+    NoFalseFailure
+    LocksReleasedAfterResolution
+    DecisionOutlivesPrepared
+
+==== live tier=fast
+\* Liveness under recovery/decider fairness; the driver is unfair.
+SPECIFICATION LiveSpec
+
+CONSTANTS
+    Participants = {p1, p2, p3}
+    Coord = p1
+    Lanes = {"coord", "meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+PROPERTIES
+    PreparedEventuallyResolves
+    LocksEventuallyRetired
+
+==== heavy tier=heavy
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2, p3}
+    Coord = p1
+    Lanes = {"coord", "meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 3
+    MaxRetry = 2
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANTS
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    CommitUnderAdmittedTopology
+    NoFalseFailure
+    LocksReleasedAfterResolution
+    DecisionOutlivesPrepared
+
+==== server tier=fast
+\* Replicated server recovery (presume_abort_distributed = false): only the
+\* coordinator record times out.
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2, p3}
+    Coord = p1
+    Lanes = {"coord", "meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = FALSE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANTS
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    CommitUnderAdmittedTopology
+    NoFalseFailure
+    LocksReleasedAfterResolution
+    DecisionOutlivesPrepared
+
+==== vopr tier=fast
+\* VOPR distributed-transaction-lifecycle layout: the decision record holds
+\* no intents (separate coordinator node), coord lane only.
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2, p3}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = FALSE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANTS
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    CommitUnderAdmittedTopology
+    NoFalseFailure
+    LocksReleasedAfterResolution
+    DecisionOutlivesPrepared
+
+==== BadFollowerPresumesAbort
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = TRUE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT Agreement
+
+==== BadAutoAbortExternal
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = TRUE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT PreparedAbortJustified
+
+==== BadCleanupDuringRetryWindow
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = TRUE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT DecisionNeverReverses
+
+==== BadNoApplyEpochFence
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = TRUE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT CommitUnderAdmittedTopology
+
+==== BadFailOnPendingProbe
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = TRUE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT NoFalseFailure
+
+==== BadMetaFailOnLostPrepare
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = TRUE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT NoFalseFailure
+
+==== BadEarlyLockRelease
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = TRUE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT LocksReleasedAfterResolution
+
+==== BadCleanupBeforeAcks
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = TRUE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT DecisionOutlivesPrepared
+
+==== BadNoAbortTombstone
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = TRUE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+INVARIANT DecisionOutlivesPrepared
+
+==== BadCoordNeverPresumesAbort
+SPECIFICATION LiveSpec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = TRUE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+PROPERTY PreparedEventuallyResolves
+
+==== BadHandoffSkipsLocks
+SPECIFICATION LiveSpec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"meta"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = TRUE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+PROPERTY LocksEventuallyRetired
+
+==== BadUnfencedMissingAbortAck
+\* NOT a hypothetical mutant: TRUE is today's coord-lane behavior (see the
+\* model header and the MissingAbort operator). Expected to fail until the
+\* code fences an ABORT that it ACKs for a participant without a record.
+SPECIFICATION Spec
+
+CONSTANTS
+    Participants = {p1, p2}
+    Coord = p1
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = TRUE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 2
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = TRUE
+
+INVARIANT DecisionOutlivesPrepared
