@@ -786,6 +786,7 @@ pub const Replica = struct {
     const CohortReplica = @import("../metadata/managed_replica_cohort.zig").Replica;
     const activation_key = "\x00managed/conditional-decoder";
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
+    const ConditionalActivation = struct { index: u64, protocol: row_log.Activation.Protocol };
     pub const PeerIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
 
     placement: StoragePlacement,
@@ -796,7 +797,15 @@ pub const Replica = struct {
     row_owner: ?ManagedFileOwnerRef = null,
     admitted_row_digest: ?[32]u8 = null,
     admitted_activation_term: ?u64 = null,
-    row_activation_index: ?u64 = null,
+    row_activation: ?ConditionalActivation = null,
+
+    /// Legacy activation proves the decoder for replay. New proposals need
+    /// a proof that every enrolled voter also protects its encrypted WAL.
+    pub fn conditionalActivationIndex(self: *const Replica) !?u64 {
+        const activation = self.row_activation orelse return null;
+        if (activation.protocol != .protected_wal) return error.TableTopologyProtocolUpgradeRequired;
+        return activation.index;
+    }
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
         return if (self.cohort) |cohort| cohort.voters else null;
@@ -1046,7 +1055,7 @@ pub const Replica = struct {
     }
 
     pub fn restoreRowState(self: *Replica) !void {
-        self.row_activation_index = null;
+        self.row_activation = null;
         const scope = self.row_scope orelse return;
         const a = self.cohort.?.alloc;
         const group = self.placement.record.group_id;
@@ -1099,7 +1108,7 @@ pub const Replica = struct {
         if (entries.len != 1 or entries[0].entry_type != .normal or !std.mem.eql(u8, entries[0].data, record.value[8..]))
             return error.InvalidManagedApplyIdentity;
         try self.verifyActivation(activation, entries[0].term);
-        self.row_activation_index = index;
+        self.row_activation = .{ .index = index, .protocol = activation.challenge.protocol };
     }
 
     fn requireLegacyRowEncoding(entries: []const raft.Entry) !void {
@@ -1172,7 +1181,7 @@ pub const Replica = struct {
             }
             try self.requireEntry(entry);
             if (row_log.hasConditions(entry.data)) {
-                const activation = self.row_activation_index orelse return error.TableTopologyProtocolUpgradeRequired;
+                const activation = (try self.conditionalActivationIndex()) orelse return error.TableTopologyProtocolUpgradeRequired;
                 if (activation > ctx.applied_index) return error.TableTopologyProtocolUpgradeRequired;
             }
             if (!row_log.looksLike(entry.data)) continue;
@@ -1205,7 +1214,7 @@ pub const Replica = struct {
         const entries = try state_machine.decodeCommittedEntries(a, batch.entries_bytes);
         defer a.free(entries);
         var native: usize = 0;
-        var activation_index = self.row_activation_index;
+        var activation = self.row_activation;
         var activation_entry: ?usize = null;
         if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
         for (entries, 0..) |entry, i| {
@@ -1213,10 +1222,12 @@ pub const Replica = struct {
                 return error.InvalidCommittedEntriesEncoding;
             try self.requireEntry(.{ .term = entry.term, .index = entry.index, .entry_type = entry.entry_type, .data = @constCast(entry.data) });
             if (row_log.looksLike(entry.data)) native += 1;
-            if (row_log.hasConditions(entry.data) and (activation_index orelse entry.index) >= entry.index)
+            const activation_index = if (activation) |current| current.index else entry.index;
+            if (row_log.hasConditions(entry.data) and activation_index >= entry.index)
                 return error.TableTopologyProtocolUpgradeRequired;
-            if (row_log.Activation.hasPrefix(entry.data) and (activation_index == null or activation_index.? == entry.index)) {
-                activation_index = entry.index;
+            if (row_log.Activation.hasPrefix(entry.data) and (activation == null or activation_index == entry.index)) {
+                const proof = try row_log.Activation.decode(entry.data);
+                activation = .{ .index = entry.index, .protocol = proof.challenge.protocol };
                 activation_entry = i;
             }
         }
@@ -1242,7 +1253,7 @@ pub const Replica = struct {
                 @memcpy(projected_activation[activation_put_prefix.len + 8 .. end], data);
                 data = projected_activation[0..end];
             } else if (row_log.looksLike(data)) {
-                const activated = if (activation_index) |cut| cut < entry.index else false;
+                const activated = if (activation) |current| current.index < entry.index else false;
                 const receipt = if (activated)
                     try self.row_owner.?.applyVersionedRows(entry.term, entry.index, data, durable_applied)
                 else legacy: {
@@ -1259,7 +1270,7 @@ pub const Replica = struct {
         const bytes = try state_machine.encodeCommittedEntries(a, projected);
         defer a.free(bytes);
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = bytes });
-        self.row_activation_index = activation_index;
+        self.row_activation = activation;
     }
 
     fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {
@@ -1541,6 +1552,10 @@ test "controlled data replica requires catalog and physical authority for both d
 }
 
 test "managed relational activation survives cold reopen and rejects mismatched stores" {
+    for (std.enums.values(row_log.Activation.Protocol)) |protocol| try exerciseActivationRecovery(protocol);
+}
+
+fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1581,7 +1596,12 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         var hard = legacy.wal.store.hard_state;
         hard.current_term = 2;
         hard.commit_index = activation_index;
-        const challenge: row_log.Activation.Challenge = .{ .term = hard.current_term, .cohort_digest = cohort_digest, .nonce = @splat(9) };
+        const challenge: row_log.Activation.Challenge = .{
+            .term = hard.current_term,
+            .cohort_digest = cohort_digest,
+            .nonce = @splat(9),
+            .protocol = protocol,
+        };
         const proof = try (row_log.Activation{ .challenge = challenge, .signatures = &.{(try pair.sign(&try challenge.transcript(), null)).toBytes()} }).encode(a);
         defer a.free(proof);
         const entry: raft.Entry = .{ .index = activation_index, .term = hard.current_term, .data = proof };
@@ -1590,7 +1610,7 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         const encoded = try state_machine.encodeCommittedEntries(a, &.{entry});
         defer a.free(encoded);
         try legacy.projectionBuilder().applyBatch(.{ .group_id = 31, .commit_index = activation_index, .entries_bytes = encoded });
-        try std.testing.expectEqual(@as(?u64, activation_index), legacy.row_activation_index);
+        try std.testing.expectEqualDeep(Replica.ConditionalActivation{ .index = activation_index, .protocol = protocol }, legacy.row_activation.?);
         try std.testing.expectEqual(@as(u64, 0), legacy.wal.completedAppliedIndex());
     }
     {
@@ -1601,10 +1621,14 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         defer reopened.cohort = null;
         reopened.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
         try reopened.restoreRowState();
-        try std.testing.expectEqual(@as(?u64, activation_index), reopened.row_activation_index);
+        try std.testing.expectEqualDeep(Replica.ConditionalActivation{ .index = activation_index, .protocol = protocol }, reopened.row_activation.?);
+        switch (protocol) {
+            .legacy => try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, reopened.conditionalActivationIndex()),
+            .protected_wal => try std.testing.expectEqual(@as(?u64, activation_index), try reopened.conditionalActivationIndex()),
+        }
         members[0].identity.public_key[0] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.restoreRowState());
-        try std.testing.expect(reopened.row_activation_index == null);
+        try std.testing.expect(reopened.row_activation == null);
         members[0].identity.public_key[0] ^= 1;
 
         // Reproduce a recovery assembled from an older apply projection and
@@ -1625,7 +1649,7 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         mismatched.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
         try std.testing.expectEqual(activation_index + 1, mismatched.wal.durableCompletedAppliedIndex());
         try std.testing.expectError(error.InvalidManagedApplyIdentity, mismatched.restoreRowState());
-        try std.testing.expect(mismatched.row_activation_index == null);
+        try std.testing.expect(mismatched.row_activation == null);
 
         const entry: raft.Entry = .{
             .index = activation_index + 1,
@@ -1638,7 +1662,7 @@ test "managed relational activation survives cold reopen and rejects mismatched 
         // the activation. The normal reducer forbids this mutation.
         try mismatched.applyProjection(.{ .group_id = 31, .commit_index = entry.index, .entries_bytes = encoded });
         try std.testing.expectError(error.InvalidManagedApplyIdentity, mismatched.restoreRowState());
-        try std.testing.expect(mismatched.row_activation_index == null);
+        try std.testing.expect(mismatched.row_activation == null);
     }
 }
 

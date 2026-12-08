@@ -883,7 +883,10 @@ version that older readers reject. Later checkpoints retain that version
 floor, including when an uncommitted activation is superseded by a new
 leader. Reopening a legacy WAL upgrades the format when its retained
 records contain a conditional entry, even if a later retained delta
-supersedes it. The mixed-package test gives the previous encrypted WAL reader the
+supersedes it. An earlier activation proof enables replay of committed
+writes. A new conditional proposal requires proof that every enrolled voter
+protects the WAL format. Reaffirming a legacy cohort in place remains open.
+The mixed-package test gives the previous encrypted WAL reader the
 original wrapping key and checks that it can open the pre-activation WAL.
 It must reject both the new delta and the checkpoint after supersession,
 leave the encrypted WAL unchanged, and allow a current reader to reopen it.

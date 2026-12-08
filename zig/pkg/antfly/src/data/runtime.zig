@@ -5211,7 +5211,7 @@ pub const ManagedRaftRanges = struct {
             defer self.mutex.unlock(self.io);
             const mount = self.mounts.get(group) orelse return error.UnknownGroup;
             try requirePointMount(mount, route);
-            if (mount.host.replica.row_activation_index != null) return;
+            if (try mount.host.replica.conditionalActivationIndex() != null) return;
             if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
             if (mount.activating_conditional_rows) return error.ReadUnavailable;
             const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -5248,7 +5248,7 @@ pub const ManagedRaftRanges = struct {
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.DeadlineExceeded;
             const mount = self.mounts.get(group) orelse return error.NotLeader;
             if (mount != retained.mount) return error.NotLeader;
-            if (mount.host.replica.row_activation_index != null) return;
+            if (try mount.host.replica.conditionalActivationIndex() != null) return;
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
             if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             var accepted: ?u64 = null;
@@ -5266,7 +5266,7 @@ pub const ManagedRaftRanges = struct {
                 defer self.mutex.unlock(self.io);
                 const mount = self.mounts.get(group) orelse return error.NotLeader;
                 if (mount != retained.mount) return error.NotLeader;
-                if (mount.host.replica.row_activation_index != null) return;
+                if (try mount.host.replica.conditionalActivationIndex() != null) return;
                 const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
                 if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             }
