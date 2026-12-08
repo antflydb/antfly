@@ -505,7 +505,7 @@ pub const Context = struct {
     /// Optional strict FP32 Metal FFN. Its two GEMM products remain in the
     /// admitted encoder arena and only the normalized hidden state escapes.
     pub fn fusedFfn(self: *Context, input: CT, residual: CT, rows: usize, hidden: usize, intermediate: usize, layer: usize, eps: f32) !?CT {
-        const bf16_cuda = self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
+        const bf16_cuda = self.encoder_precision == .bf16 and self.cb.kind() == .cuda and @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").plan(rows, hidden, intermediate) != null;
         if ((!bf16_cuda and (!self.fused_ffn_enabled or !self.resident_weights or self.encoder_precision != .f32 or self.cb.kind() != .metal)) or
             !self.cb.glinerBoundaryFusedFfnAvailable()) return null;
         if (layer > std.math.maxInt(u32) or !std.math.isFinite(eps) or eps <= 0) return error.InvalidBoundaryDeviceShape;
@@ -525,7 +525,7 @@ pub const Context = struct {
             // Full-BF16 qualification may retain an F32 first dot when the
             // immutable bias cache is denied. Cover that wider fallback too;
             // both projections and activation staging share the same bank.
-            const worst = @import("../../ops/cuda/gliner25_bf16_ffn.zig").planWithFloatDot(rows, hidden, intermediate, true).?;
+            const worst = @import("../../ops/cuda/families/gliner/gliner25_bf16_ffn.zig").planWithFloatDot(rows, hidden, intermediate, true).?;
             break :blk worst.temporary_bytes;
         } else try bytes(try std.math.add(usize, intermediate_elements, hidden_elements));
         // Both arena products coexist until the epilogue, alongside one final

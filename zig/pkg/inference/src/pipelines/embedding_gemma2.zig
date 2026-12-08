@@ -5398,8 +5398,8 @@ test "embeddinggemma2 CUDA video inspected admission fits constrained scratch an
 test "embeddinggemma2 NVDEC cache admission policy is linked on portable hosts" {
     _ = @import("../ops/cuda/video_cache_budget.zig");
     _ = @import("../backends/embedding_gemma2_cuda.zig");
-    _ = @import("../ops/cuda/embedding_gemma2_policy.zig");
-    _ = @import("../ops/cuda/embedding_gemma2_resize.zig");
+    _ = @import("../ops/cuda/families/embedding_gemma2/policy.zig");
+    _ = @import("../ops/cuda/families/embedding_gemma2/resize.zig");
 }
 
 test "embeddinggemma2 CUDA header admission scales text instead of reserving max tokens" {

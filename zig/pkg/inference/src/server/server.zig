@@ -113,7 +113,7 @@ const runtime = @import("../runtime/root.zig");
 const tabular_mod = @import("../tabular/root.zig");
 const c_file = @import("../util/c_file.zig");
 const ascii_compat = @import("../util/ascii_compat.zig");
-const a4b_prepared_pack = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 const native_backend_choice = @import("../native_backend_choice.zig");
 const pjrt_lib = if (build_options.enable_pjrt) @import("pjrt") else struct {
     pub const pjrt = struct {
@@ -48603,7 +48603,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
     ;
     const direct = try node.decideDirectJsonWithControl(a, body, null);
     defer a.free(direct);
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         const model_path = try std.fs.path.join(a, &.{ root, "model" });
         defer a.free(model_path);
         var handle = try node.model_manager.acquireFromDirWithControl(model_path, .{});
@@ -48618,7 +48618,7 @@ test "laya decisions public API serves typed answers over HTTP and embedded call
         try std.testing.expectEqual(@as(u64, 0), stats.activation_host_accesses);
         std.debug.print("Laya managed resident requests={d} model_bytes={d}\n", .{ stats.requests, stats.model_bytes });
     }
-    if (backend == .metal and @import("../ops/laya_metal.zig").enabled()) {
+    if (backend == .metal and @import("../ops/metal/families/laya.zig").enabled()) {
         var denied = try Node.init(a, .{ .models_dir = root, .allow_unknown_models = true, .max_concurrent_requests = 1, .process_termination_available = true, .generation_budget_overrides = .{ .backend_limit_bytes = 1 } });
         defer denied.deinit();
         try denied.attachIo(std.testing.io);

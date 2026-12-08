@@ -81,8 +81,8 @@ test "Gemma4 CUDA host PLE declarations compile" {
     _ = @import("backends/admitted_allocator.zig");
     _ = @import("ops/cuda/host_retirement.zig");
     _ = @import("ops/cuda/buffer.zig");
-    _ = @import("ops/cuda/ple_host.zig");
-    if (build_options.enable_cuda) _ = @import("ops/cuda/ple_host_test.zig");
+    _ = @import("ops/cuda/families/gemma4/ple_host.zig");
+    if (build_options.enable_cuda) _ = @import("ops/cuda/families/gemma4/ple_host_test.zig");
 }
 
 test "generation deadline declarations compile" {
@@ -395,7 +395,7 @@ test {
         _ = cuda_ffn_diff;
         _ = cuda_nvrtc;
         _ = native_compute.cuda;
-        _ = @import("ops/cuda/a4b_prepared_pack.zig");
+        _ = @import("ops/cuda/families/gemma4/a4b_prepared_pack.zig");
         _ = @import("ops/cuda/kernels.zig");
         _ = @import("ops/cuda/encoder_multimodal.zig");
         // Keep focused boundary-kernel tests discoverable without relying on

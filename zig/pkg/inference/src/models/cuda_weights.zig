@@ -37,7 +37,7 @@ const gpt_mod = @import("gpt.zig");
 const c_file = @import("../util/c_file.zig");
 const cuda_load_plan = @import("../ops/cuda/load_plan.zig");
 const cuda_compute_mod = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
-const a4b_prepared_pack_mod = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack_mod = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 const ArchConfig = model_definition.ArchConfig;
 const SessionTask = @import("../backends/session.zig").ModelContract.Task;
 const TaskOverride = SessionTask;
@@ -830,7 +830,7 @@ pub fn prepareWithOptions(
         host_weights_owner.architecture.gpt.usesGemma4Channels() and
         !host_weights_owner.architecture.gpt.usesMoe() and !host_weights_owner.architecture.gpt.gemma4_mtp_assistant;
     try cuda_compute.configureGemma4Dense(dense_gemma4, dense_gemma4 and
-        @import("../ops/cuda/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
+        @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
     if (cuda_compute.gemma4.ple_host_lease != null and !cuda_compute.gemma4.ple_host_enabled)
         return error.InvalidCudaState;
     if (cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt) {
@@ -894,12 +894,12 @@ pub fn prepareWithOptions(
     // a diagnostic control; training and unsupported hardware keep that route.
     cuda_compute.gliner.gliner25_fast_f32_enabled = gliner_precision == .auto and required_profile_override == null and
         @import("../models/gliner25_fast_f32_policy.zig").identityEligible(host_weights_owner.boundary_identity, host_weights_owner.decision_identity) and
-        @import("../ops/cuda/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
+        @import("../ops/cuda/families/gliner/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FAST_F32");
     cuda_compute.gliner.deberta_bf16 = experimental_deberta_bf16;
     cuda_compute.gliner.bf16_reference = gliner_precision == .bf16_full;
     if (cuda_compute.gliner.bf16_reference) {
-        cuda_compute.gliner.bf16_full.flags = if (automatic_gliner_bf16) @import("../models/gliner25_bf16_policy.zig").qualified_flags else @intCast(platform.env.getenvUsize("ANTFLY_GLINER25_BF16_SEMANTIC_FLAGS") orelse @import("../ops/cuda/gliner25_bf16_full.zig").python_bf16_flags);
+        cuda_compute.gliner.bf16_full.flags = if (automatic_gliner_bf16) @import("../models/gliner25_bf16_policy.zig").qualified_flags else @intCast(platform.env.getenvUsize("ANTFLY_GLINER25_BF16_SEMANTIC_FLAGS") orelse @import("../ops/cuda/families/gliner/gliner25_bf16_full.zig").python_bf16_flags);
         try cuda_compute.gliner.bf16_full.init(&cuda_compute.ctx);
     }
     cuda_compute.qualified_decide_q8 = if (host_weights_owner.decision_identity) |identity|

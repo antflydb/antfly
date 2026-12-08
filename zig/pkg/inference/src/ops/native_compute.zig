@@ -16,19 +16,19 @@
 // Native compute backend: implements ComputeBackend using portable CPU tensors with optional system BLAS acceleration.
 
 // Model-family paths live in their own files; see each file's module doc.
-const native_compute_deberta = @import("native_compute_deberta.zig");
-const native_compute_embedding_gemma2 = @import("native_compute_embedding_gemma2.zig");
+const deberta_family = @import("native/families/deberta.zig");
+const embedding_gemma2_family = @import("native/families/embedding_gemma2.zig");
 test {
-    _ = native_compute_deberta;
-    _ = native_compute_embedding_gemma2;
+    _ = deberta_family;
+    _ = embedding_gemma2_family;
 }
 // Family entry points reached from the model-independent code below.
-const debertaDisentangledAttentionBlasMaterialized = native_compute_deberta.debertaDisentangledAttentionBlasMaterialized;
-pub const debertaDisentangledAttentionBackwardHost = native_compute_deberta.debertaDisentangledAttentionBackwardHost;
-const deinitEmbeddingGemma2F32Cache = native_compute_embedding_gemma2.deinitEmbeddingGemma2F32Cache;
-pub const reclaimEmbeddingGemma2Weights = native_compute_embedding_gemma2.reclaimEmbeddingGemma2Weights;
-const cachedEmbeddingGemma2F32Weight = native_compute_embedding_gemma2.cachedEmbeddingGemma2F32Weight;
-const embeddingGemma2VisionAttentionOp = native_compute_embedding_gemma2.embeddingGemma2VisionAttentionOp;
+const debertaDisentangledAttentionBlasMaterialized = deberta_family.debertaDisentangledAttentionBlasMaterialized;
+pub const debertaDisentangledAttentionBackwardHost = deberta_family.debertaDisentangledAttentionBackwardHost;
+const deinitEmbeddingGemma2F32Cache = embedding_gemma2_family.deinitEmbeddingGemma2F32Cache;
+pub const reclaimEmbeddingGemma2Weights = embedding_gemma2_family.reclaimEmbeddingGemma2Weights;
+const cachedEmbeddingGemma2F32Weight = embedding_gemma2_family.cachedEmbeddingGemma2F32Weight;
+const embeddingGemma2VisionAttentionOp = embedding_gemma2_family.embeddingGemma2VisionAttentionOp;
 
 const std = @import("std");
 const builtin = @import("builtin");

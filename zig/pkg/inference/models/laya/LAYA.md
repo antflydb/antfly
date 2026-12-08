@@ -350,7 +350,7 @@ Backend status:
   backend from `[type_emb; 0]`. On Metal (and WebGPU) the scorer head scores
   on the device from gathered marker and anchor rows; the pointer head and
   other backends read the hidden state back and score on the host.
-- **Fused Metal kernels:** the resident Laya kernels (`ops/laya_metal.zig`)
+- **Fused Metal kernels:** the resident Laya kernels (`ops/metal/families/laya.zig`)
   are not used for packed rows (see roadmap step 1c).
 - **CUDA:** does not select the Laya profile for packed configs, just as it
   does not for `max_len > 512`.

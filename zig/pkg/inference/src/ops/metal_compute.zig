@@ -20,22 +20,22 @@ pub const VideoGatherInput = union(enum) {
 };
 
 // Model-family paths live in their own files; see each file's module doc.
-const metal_compute_deberta = @import("metal_compute_deberta.zig");
-const metal_compute_gated_delta = @import("metal_compute_gated_delta.zig");
-const metal_compute_gemma4 = @import("metal_compute_gemma4.zig");
-const metal_compute_gliner = @import("metal_compute_gliner.zig");
-const metal_compute_lighton = @import("metal_compute_lighton.zig");
-const metal_compute_qwen = @import("metal_compute_qwen.zig");
+const deberta_family = @import("metal/families/deberta.zig");
+const gated_delta_core = @import("metal/gated_delta_core.zig");
+const gemma4_family = @import("metal/families/gemma4.zig");
+const gliner_family = @import("metal/families/gliner.zig");
+const lightonocr_family = @import("metal/families/qwen35/lightonocr.zig");
+const qwen3_family = @import("metal/families/qwen3.zig");
 test {
-    _ = metal_compute_deberta;
-    _ = metal_compute_gated_delta;
-    _ = metal_compute_gemma4;
-    _ = metal_compute_gliner;
-    _ = metal_compute_lighton;
-    _ = metal_compute_qwen;
+    _ = deberta_family;
+    _ = gated_delta_core;
+    _ = gemma4_family;
+    _ = gliner_family;
+    _ = lightonocr_family;
+    _ = qwen3_family;
 }
 // Family entry points reached from the model-independent code below.
-const A4bProjectedArenaTelemetry = metal_compute_gemma4.A4bProjectedArenaTelemetry;
+const A4bProjectedArenaTelemetry = gemma4_family.A4bProjectedArenaTelemetry;
 
 const std = @import("std");
 const source_identity = @import("../execution/source_identity.zig");
@@ -40845,42 +40845,42 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     };
 
     // Family methods still called through method syntax.
-    const debertaRelativeIndexDeviceTensor = metal_compute_deberta.debertaRelativeIndexDeviceTensor;
-    const debertaRelativeEmbeddingsOp = metal_compute_deberta.debertaRelativeEmbeddingsOp;
-    pub const stageDebertaRelativeEmbeddings = metal_compute_deberta.stageDebertaRelativeEmbeddings;
-    pub const stageDebertaRelativeProjection = metal_compute_deberta.stageDebertaRelativeProjection;
-    const debertaEmbeddingsOp = metal_compute_deberta.debertaEmbeddingsOp;
-    const debertaEncoderPlanFrameOp = metal_compute_deberta.debertaEncoderPlanFrameOp;
-    const debertaEncoderLayerOp = metal_compute_deberta.debertaEncoderLayerOp;
-    pub const finishDebertaEncoderLayer = metal_compute_deberta.finishDebertaEncoderLayer;
-    const PreparedA4bMoeLayer = metal_compute_gemma4.PreparedA4bMoeLayer;
-    pub const prepareA4bMoeLayer = metal_compute_gemma4.prepareA4bMoeLayer;
-    pub const applyPleResidual = metal_compute_gemma4.applyPleResidual;
-    const observeProjectedA4bArena = metal_compute_gemma4.observeProjectedA4bArena;
-    const prewarmA4bMappedLayer0Op = metal_compute_gemma4.prewarmA4bMappedLayer0Op;
-    const PleReadiness = metal_compute_gemma4.PleReadiness;
-    const QuantizedPlePins = metal_compute_gemma4.QuantizedPlePins;
-    const audioTapeGemma4AudioLocalAttention = metal_compute_gemma4.audioTapeGemma4AudioLocalAttention;
-    const computeDecodePleVectors = metal_compute_gemma4.computeDecodePleVectors;
-    const applyDecodePleLayer = metal_compute_gemma4.applyDecodePleLayer;
-    const applyDecodePleLayerCt = metal_compute_gemma4.applyDecodePleLayerCt;
-    pub const finishA4bMoeLayerFromAttentionOutputMt = metal_compute_gemma4.finishA4bMoeLayerFromAttentionOutputMt;
-    const runActiveA4bMoeLayerDeviceMt = metal_compute_gemma4.runActiveA4bMoeLayerDeviceMt;
-    const runGemma4MultirowDecode = metal_compute_gemma4.runGemma4MultirowDecode;
-    const runCoordinatedGemma4Rows = metal_compute_gemma4.runCoordinatedGemma4Rows;
-    const gemma4MtpMaskedSelectFromHiddenOp = metal_compute_gemma4.gemma4MtpMaskedSelectFromHiddenOp;
-    const glinerBoundaryPackedQkvOp = metal_compute_gliner.glinerBoundaryPackedQkvOp;
-    const glinerBoundaryFusedFfnOp = metal_compute_gliner.glinerBoundaryFusedFfnOp;
-    const glinerBoundaryScopeOp = metal_compute_gliner.glinerBoundaryScopeOp;
-    const glinerWordEmbeddingsOp = metal_compute_gliner.glinerWordEmbeddingsOp;
-    const glinerLabelGruCombinedOp = metal_compute_gliner.glinerLabelGruCombinedOp;
-    pub const setLightOnActivationPoolConfigured = metal_compute_lighton.setLightOnActivationPoolConfigured;
-    pub const lightOnPreparedLinearBlock = metal_compute_lighton.lightOnPreparedLinearBlock;
-    pub const lightOnPackedCore = metal_compute_lighton.lightOnPackedCore;
-    pub const gatedDeltaSideWeight = metal_compute_gated_delta.gatedDeltaSideWeight;
-    pub const gatedDeltaLinearCore = metal_compute_gated_delta.gatedDeltaLinearCore;
-    pub const QwenWorkspaceMetadata = metal_compute_qwen.QwenWorkspaceMetadata;
-    const executeQwen3DensePrefillFrame = metal_compute_qwen.executeQwen3DensePrefillFrame;
+    const debertaRelativeIndexDeviceTensor = deberta_family.debertaRelativeIndexDeviceTensor;
+    const debertaRelativeEmbeddingsOp = deberta_family.debertaRelativeEmbeddingsOp;
+    pub const stageDebertaRelativeEmbeddings = deberta_family.stageDebertaRelativeEmbeddings;
+    pub const stageDebertaRelativeProjection = deberta_family.stageDebertaRelativeProjection;
+    const debertaEmbeddingsOp = deberta_family.debertaEmbeddingsOp;
+    const debertaEncoderPlanFrameOp = deberta_family.debertaEncoderPlanFrameOp;
+    const debertaEncoderLayerOp = deberta_family.debertaEncoderLayerOp;
+    pub const finishDebertaEncoderLayer = deberta_family.finishDebertaEncoderLayer;
+    const PreparedA4bMoeLayer = gemma4_family.PreparedA4bMoeLayer;
+    pub const prepareA4bMoeLayer = gemma4_family.prepareA4bMoeLayer;
+    pub const applyPleResidual = gemma4_family.applyPleResidual;
+    const observeProjectedA4bArena = gemma4_family.observeProjectedA4bArena;
+    const prewarmA4bMappedLayer0Op = gemma4_family.prewarmA4bMappedLayer0Op;
+    const PleReadiness = gemma4_family.PleReadiness;
+    const QuantizedPlePins = gemma4_family.QuantizedPlePins;
+    const audioTapeGemma4AudioLocalAttention = gemma4_family.audioTapeGemma4AudioLocalAttention;
+    const computeDecodePleVectors = gemma4_family.computeDecodePleVectors;
+    const applyDecodePleLayer = gemma4_family.applyDecodePleLayer;
+    const applyDecodePleLayerCt = gemma4_family.applyDecodePleLayerCt;
+    pub const finishA4bMoeLayerFromAttentionOutputMt = gemma4_family.finishA4bMoeLayerFromAttentionOutputMt;
+    const runActiveA4bMoeLayerDeviceMt = gemma4_family.runActiveA4bMoeLayerDeviceMt;
+    const runGemma4MultirowDecode = gemma4_family.runGemma4MultirowDecode;
+    const runCoordinatedGemma4Rows = gemma4_family.runCoordinatedGemma4Rows;
+    const gemma4MtpMaskedSelectFromHiddenOp = gemma4_family.gemma4MtpMaskedSelectFromHiddenOp;
+    const glinerBoundaryPackedQkvOp = gliner_family.glinerBoundaryPackedQkvOp;
+    const glinerBoundaryFusedFfnOp = gliner_family.glinerBoundaryFusedFfnOp;
+    const glinerBoundaryScopeOp = gliner_family.glinerBoundaryScopeOp;
+    const glinerWordEmbeddingsOp = gliner_family.glinerWordEmbeddingsOp;
+    const glinerLabelGruCombinedOp = gliner_family.glinerLabelGruCombinedOp;
+    pub const setLightOnActivationPoolConfigured = lightonocr_family.setLightOnActivationPoolConfigured;
+    pub const lightOnPreparedLinearBlock = lightonocr_family.lightOnPreparedLinearBlock;
+    pub const lightOnPackedCore = lightonocr_family.lightOnPackedCore;
+    pub const gatedDeltaSideWeight = gated_delta_core.gatedDeltaSideWeight;
+    pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
+    pub const QwenWorkspaceMetadata = qwen3_family.QwenWorkspaceMetadata;
+    const executeQwen3DensePrefillFrame = qwen3_family.executeQwen3DensePrefillFrame;
 } else struct {
     pub fn lightOnRecurrentGroupRows(_: *const ops.ComputeBackend) usize {
         return 16;

@@ -73,5 +73,5 @@ pub fn prepareLaya(source: BackendSource, published: Session, allocator: std.mem
     var backend = try source.acquire(allocator, false);
     defer backend.deinit();
     backend.execution_control = control;
-    _ = try @import("../ops/laya_metal.zig").Owner.prepare(&backend, config, control);
+    _ = try @import("../ops/metal/families/laya.zig").Owner.prepare(&backend, config, control);
 }

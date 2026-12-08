@@ -14,59 +14,59 @@
 // limitations under the License.
 
 // Model-family paths live in their own files; see each file's module doc.
-const cuda_compute_deberta = @import("cuda_compute_deberta.zig");
-const cuda_compute_embedding_gemma2 = @import("cuda_compute_embedding_gemma2.zig");
-const cuda_compute_florence = @import("cuda_compute_florence.zig");
-const cuda_compute_gated_delta = @import("cuda_compute_gated_delta.zig");
-const cuda_compute_gemma4 = @import("cuda_compute_gemma4.zig");
-const cuda_compute_glide = @import("cuda_compute_glide.zig");
-const cuda_compute_gliner = @import("cuda_compute_gliner.zig");
-const cuda_compute_lighton = @import("cuda_compute_lighton.zig");
+const deberta_family = @import("families/deberta/compute.zig");
+const embedding_gemma2_family = @import("families/embedding_gemma2/compute.zig");
+const florence_family = @import("families/florence/compute.zig");
+const gated_delta_core = @import("gated_delta_core.zig");
+const gemma4_family = @import("families/gemma4/compute.zig");
+const glide_family = @import("families/qwen35/glide/compute.zig");
+const gliner_family = @import("families/gliner/compute.zig");
+const lightonocr_family = @import("families/qwen35/lightonocr/compute.zig");
 test {
-    _ = cuda_compute_deberta;
-    _ = cuda_compute_embedding_gemma2;
-    _ = cuda_compute_florence;
-    _ = cuda_compute_gated_delta;
-    _ = cuda_compute_gemma4;
-    _ = cuda_compute_glide;
-    _ = cuda_compute_gliner;
-    _ = cuda_compute_lighton;
+    _ = deberta_family;
+    _ = embedding_gemma2_family;
+    _ = florence_family;
+    _ = gated_delta_core;
+    _ = gemma4_family;
+    _ = glide_family;
+    _ = gliner_family;
+    _ = lightonocr_family;
 }
 // Family entry points reached from the model-independent code below.
-const debertaDisentangledAttentionCompact = cuda_compute_deberta.debertaDisentangledAttentionCompact;
-const debertaDisentangledAttention = cuda_compute_deberta.debertaDisentangledAttention;
-const debertaDisentangledAttentionBackward = cuda_compute_deberta.debertaDisentangledAttentionBackward;
-const debertaDisentangledAttentionPacked = cuda_compute_deberta.debertaDisentangledAttentionPacked;
-const debertaDisentangledAttentionBackwardPacked = cuda_compute_deberta.debertaDisentangledAttentionBackwardPacked;
-const embeddingGemma2Projection = cuda_compute_embedding_gemma2.embeddingGemma2Projection;
-const embeddingGemma2Attention = cuda_compute_embedding_gemma2.embeddingGemma2Attention;
-const runEmbeddingGemma2VisionTowerImpl = cuda_compute_embedding_gemma2.runEmbeddingGemma2VisionTowerImpl;
-const sdpaEmbeddingGemma2Vision = cuda_compute_embedding_gemma2.sdpaEmbeddingGemma2Vision;
-const cachedFlorenceImageProjectionTransposedF32 = cuda_compute_florence.cachedFlorenceImageProjectionTransposedF32;
-const florenceVisionTailSourcesOp = cuda_compute_florence.florenceVisionTailSourcesOp;
-const tryFlorenceAttentionQkv = cuda_compute_florence.tryFlorenceAttentionQkv;
-const tryFlorenceChannelTensorCore = cuda_compute_florence.tryFlorenceChannelTensorCore;
-const tryFlorenceCudnnConv = cuda_compute_florence.tryFlorenceCudnnConv;
-const CudaA4bRuntime = cuda_compute_gemma4.CudaA4bRuntime;
-const PleGatePrefillProfile = cuda_compute_gemma4.PleGatePrefillProfile;
-const gemma4MtpPreproject = cuda_compute_gemma4.gemma4MtpPreproject;
-const gemma4MtpMaskedSelect = cuda_compute_gemma4.gemma4MtpMaskedSelect;
-const gemma4MtpMaskedSelectFromHidden = cuda_compute_gemma4.gemma4MtpMaskedSelectFromHidden;
-const gemma4MtpMaskedArgmax = cuda_compute_gemma4.gemma4MtpMaskedArgmax;
-const gemma4MtpVerifyCommitDeviceResult = cuda_compute_gemma4.gemma4MtpVerifyCommitDeviceResult;
-const gemma4VisionNormRope = cuda_compute_gemma4.gemma4VisionNormRope;
-const runA4bMoeBlockOp = cuda_compute_gemma4.runA4bMoeBlockOp;
-const glideGatedFfnNoBias = cuda_compute_glide.glideGatedFfnNoBias;
-const glideEncoderSegmentAttention = cuda_compute_glide.glideEncoderSegmentAttention;
-const glideSegmentAttentionGrouped = cuda_compute_glide.glideSegmentAttentionGrouped;
-const glinerWordEmbeddings = cuda_compute_gliner.glinerWordEmbeddings;
-const glinerLabelGruCombined = cuda_compute_gliner.glinerLabelGruCombined;
-const glinerGatherConcatRelu = cuda_compute_gliner.glinerGatherConcatRelu;
-const gliner25DenseFfnLayerNorm = cuda_compute_gliner.gliner25DenseFfnLayerNorm;
-const gliner25Bf16Projections = cuda_compute_gliner.gliner25Bf16Projections;
-const lightOnCompactBf16FfnBlock = cuda_compute_lighton.lightOnCompactBf16FfnBlock;
-const lightOnGatedFfnNoBias = cuda_compute_lighton.lightOnGatedFfnNoBias;
-const tryLightOnBatchedAttention = cuda_compute_lighton.tryLightOnBatchedAttention;
+const debertaDisentangledAttentionCompact = deberta_family.debertaDisentangledAttentionCompact;
+const debertaDisentangledAttention = deberta_family.debertaDisentangledAttention;
+const debertaDisentangledAttentionBackward = deberta_family.debertaDisentangledAttentionBackward;
+const debertaDisentangledAttentionPacked = deberta_family.debertaDisentangledAttentionPacked;
+const debertaDisentangledAttentionBackwardPacked = deberta_family.debertaDisentangledAttentionBackwardPacked;
+const embeddingGemma2Projection = embedding_gemma2_family.embeddingGemma2Projection;
+const embeddingGemma2Attention = embedding_gemma2_family.embeddingGemma2Attention;
+const runEmbeddingGemma2VisionTowerImpl = embedding_gemma2_family.runEmbeddingGemma2VisionTowerImpl;
+const sdpaEmbeddingGemma2Vision = embedding_gemma2_family.sdpaEmbeddingGemma2Vision;
+const cachedFlorenceImageProjectionTransposedF32 = florence_family.cachedFlorenceImageProjectionTransposedF32;
+const florenceVisionTailSourcesOp = florence_family.florenceVisionTailSourcesOp;
+const tryFlorenceAttentionQkv = florence_family.tryFlorenceAttentionQkv;
+const tryFlorenceChannelTensorCore = florence_family.tryFlorenceChannelTensorCore;
+const tryFlorenceCudnnConv = florence_family.tryFlorenceCudnnConv;
+const CudaA4bRuntime = gemma4_family.CudaA4bRuntime;
+const PleGatePrefillProfile = gemma4_family.PleGatePrefillProfile;
+const gemma4MtpPreproject = gemma4_family.gemma4MtpPreproject;
+const gemma4MtpMaskedSelect = gemma4_family.gemma4MtpMaskedSelect;
+const gemma4MtpMaskedSelectFromHidden = gemma4_family.gemma4MtpMaskedSelectFromHidden;
+const gemma4MtpMaskedArgmax = gemma4_family.gemma4MtpMaskedArgmax;
+const gemma4MtpVerifyCommitDeviceResult = gemma4_family.gemma4MtpVerifyCommitDeviceResult;
+const gemma4VisionNormRope = gemma4_family.gemma4VisionNormRope;
+const runA4bMoeBlockOp = gemma4_family.runA4bMoeBlockOp;
+const glideGatedFfnNoBias = glide_family.glideGatedFfnNoBias;
+const glideEncoderSegmentAttention = glide_family.glideEncoderSegmentAttention;
+const glideSegmentAttentionGrouped = glide_family.glideSegmentAttentionGrouped;
+const glinerWordEmbeddings = gliner_family.glinerWordEmbeddings;
+const glinerLabelGruCombined = gliner_family.glinerLabelGruCombined;
+const glinerGatherConcatRelu = gliner_family.glinerGatherConcatRelu;
+const gliner25DenseFfnLayerNorm = gliner_family.gliner25DenseFfnLayerNorm;
+const gliner25Bf16Projections = gliner_family.gliner25Bf16Projections;
+const lightOnCompactBf16FfnBlock = lightonocr_family.lightOnCompactBf16FfnBlock;
+const lightOnGatedFfnNoBias = lightonocr_family.lightOnGatedFfnNoBias;
+const tryLightOnBatchedAttention = lightonocr_family.tryLightOnBatchedAttention;
 
 const std = @import("std");
 const structured_encoder_binding = @import("../../backends/structured_encoder_cuda.zig");
@@ -81,15 +81,15 @@ const CacheQuota = @import("cache_quota.zig").Quota;
 const CacheCleanup = @import("../../execution/cleanup_context.zig").Context;
 const driver_mod = @import("driver.zig");
 const graph_mod = @import("graph.zig");
-const embedding_gemma2_global = @import("embedding_gemma2_global.zig");
-const embedding_gemma2_policy_mod = @import("embedding_gemma2_policy.zig");
+const embedding_gemma2_global = @import("families/embedding_gemma2/global.zig");
+const embedding_gemma2_policy_mod = @import("families/embedding_gemma2/policy.zig");
 const periodic_workspace = @import("../../execution/periodic_workspace.zig");
 const kernels_mod = @import("kernels.zig");
 const cublaslt_mod = @import("cublaslt.zig");
 const cudnn_sdpa_mod = @import("cudnn_sdpa.zig");
 const cuda_artifact = @import("artifact.zig");
 const embedding_gemma2_cuda = @import("encoder_multimodal.zig");
-const embedding_gemma2_vision = @import("embedding_gemma2_vision.zig");
+const embedding_gemma2_vision = @import("families/embedding_gemma2/vision.zig");
 const embedding_gemma2_model = @import("../../models/embedding_gemma2.zig");
 const embedding_gemma2_arch = @import("../../architectures/embedding_gemma2_reference.zig");
 const InferenceExecutionControl = @import("../../execution_control.zig").InferenceExecutionControl;
@@ -97,7 +97,7 @@ const scratch_mod = @import("scratch.zig");
 const weight_source_mod = @import("../../models/weight_source.zig");
 const tensor_store_mod = @import("../../models/tensor_store.zig");
 const c_file = @import("../../util/c_file.zig");
-pub const a4b_prepared_pack = @import("a4b_prepared_pack.zig");
+pub const a4b_prepared_pack = @import("families/gemma4/a4b_prepared_pack.zig");
 const native_compute_mod = @import("../native_compute.zig");
 const run_memory = @import("../../runtime/tier/memory.zig");
 const load_plan = @import("load_plan.zig");
@@ -5060,8 +5060,8 @@ pub const CudaCompute = struct {
     shared_operation_owner: ?*@import("../../execution/operation_owner.zig").Owner = null,
     storage_retirement: ?*CudaStorageRetirement = null,
     strict_f32_weights: bool = false,
-    gliner: cuda_compute_gliner.State = .{},
-    glide: cuda_compute_glide.State = .{},
+    gliner: gliner_family.State = .{},
+    glide: glide_family.State = .{},
     /// Artifact-qualified specialty span models retain FP32 attention even
     /// when global diagnostic environment switches request reduced precision.
     qualified_span_fp32: bool = false,
@@ -5076,7 +5076,7 @@ pub const CudaCompute = struct {
     resident_training_cache: bool = false,
     allocator: std.mem.Allocator,
     capability_profile: ?CapabilityProfile = null,
-    gemma4: cuda_compute_gemma4.State = .{},
+    gemma4: gemma4_family.State = .{},
     prefill_programs: @import("../../execution/captured_forward.zig").Cache = .{},
     prefill_cache_pressure: std.atomic.Value(bool) = .init(false),
     /// Only the checked GGUF conformer declaration may bind compensated projector scratch.
@@ -5089,13 +5089,13 @@ pub const CudaCompute = struct {
     // Immutable publication fact: resolved once at actual construction, never
     // read environment variables on a scalar decoder step.
     row_selection_stats_enabled: bool = true,
-    florence: cuda_compute_florence.State = .{},
+    florence: florence_family.State = .{},
     ocr_retained_cache_bytes: usize = 0,
     ocr_retention_configured: bool = false,
     ocr_retained_cache_quota: CacheQuota = .none,
     ocr_temp_cache_budget_bytes: ?usize = null,
     ocr_deferred_free_budget_bytes: ?usize = null,
-    lighton: cuda_compute_lighton.State = .{},
+    lighton: lightonocr_family.State = .{},
     gemma_decode_head: @import("gemma_decode_head.zig").Module = .{},
     managed_external_prefill_publication: bool = false,
     external_prefill_declines: usize = 0,
@@ -5203,7 +5203,7 @@ pub const CudaCompute = struct {
     attention_mask_cache_host: std.ArrayListUnmanaged(i64) = .empty,
     bf16_activation_scratch: scratch_mod.DeviceScratch = .{},
     f16_activation_scratch: scratch_mod.DeviceScratch = .{},
-    embedding_gemma2: cuda_compute_embedding_gemma2.State = .{},
+    embedding_gemma2: embedding_gemma2_family.State = .{},
     vendor_convolution: ?@import("cudnn_conv.zig").Module = null,
     vendor_convolution_unavailable: bool = false,
     cublaslt_workspace_scratch: scratch_mod.DeviceScratch = .{},
@@ -5950,7 +5950,7 @@ pub const CudaCompute = struct {
         const Memory = @import("../../runtime/tier/memory.zig");
         const Pin = @import("../../runtime/tier/admission_domain.zig").Pin;
         const Quotas = @import("cache_retirement.zig").PreparedQuotas;
-        const Resize = @import("embedding_gemma2_resize.zig").Cache;
+        const Resize = @import("families/embedding_gemma2/resize.zig").Cache;
         const Execution = @import("../../backends/embedding_gemma2_cuda.zig").Cache;
         const Decoder = @import("video.zig").DetachedDecoder;
         const Epoch = @import("../../execution/retirement_sink.zig").Epoch;
@@ -6290,16 +6290,16 @@ pub const CudaCompute = struct {
             .ocr_retention, .auxiliary, .derived_weight, .captured_storage, .captured_arena, .external_prefill => return error.UnsupportedPreparedCacheWorkload,
             .resize => |geometry| {
                 const cache = &self.embedding_gemma2.resize;
-                const key: @import("embedding_gemma2_resize.zig").Key = .{ .width = geometry.width, .height = geometry.height, .target_width = geometry.target_width, .target_height = geometry.target_height, .resident = geometry.resident };
+                const key: @import("families/embedding_gemma2/resize.zig").Key = .{ .width = geometry.width, .height = geometry.height, .target_width = geometry.target_width, .target_height = geometry.target_height, .resident = geometry.resident };
                 for (&cache.plans) |*slot| if (slot.*) |*plan| {
                     if (std.meta.eql(plan.key, key)) return .{ .quota = &plan.quota };
                 };
-                const bytes = try @import("embedding_gemma2_resize.zig").Cache.footprint(key);
-                if (bytes.retained_bytes > @import("embedding_gemma2_resize.zig").plan_limit) return .{};
+                const bytes = try @import("families/embedding_gemma2/resize.zig").Cache.footprint(key);
+                if (bytes.retained_bytes > @import("families/embedding_gemma2/resize.zig").plan_limit) return .{};
                 return .{ .miss = true, .amounts = .{ .host_scratch_bytes = bytes.retained_bytes, .backend_scratch_bytes = bytes.retained_bytes }, .temporary_host = bytes.temporary_bytes, .victims = .{ .resize_plans = try cache.victimsFor(key) } };
             },
             .source => |source| {
-                if (source.bytes == 0 or source.bytes > @import("embedding_gemma2_resize.zig").source_limit) return error.ResourceLimitExceeded;
+                if (source.bytes == 0 or source.bytes > @import("families/embedding_gemma2/resize.zig").source_limit) return error.ResourceLimitExceeded;
                 const value = &self.embedding_gemma2.resize.sources[source.index];
                 if (value.host.len >= source.bytes) return .{ .quota = &value.quota };
                 return .{ .miss = true, .amounts = .{ .host_scratch_bytes = source.bytes }, .victims = .{ .resize_sources = if (value.host.ptr != null or value.quota.hasLease()) @as(u2, 1) << source.index else 0 } };
@@ -6648,7 +6648,7 @@ pub const CudaCompute = struct {
     }
     pub fn appendImageCacheWorkload(self: *const CudaCompute, request: ops.EmbeddingImageCacheRequest, builder: *CacheFunding.Builder) !bool {
         const layout = (try self.imageCacheLayout(request)) orelse return false;
-        try builder.add(@import("embedding_gemma2_resize.zig").Cache.request(.{ .width = request.width, .height = request.height, .target_width = request.target_width, .target_height = request.target_height, .resident = request.resident }));
+        try builder.add(@import("families/embedding_gemma2/resize.zig").Cache.request(.{ .width = request.width, .height = request.height, .target_width = request.target_width, .target_height = request.target_height, .resident = request.resident }));
         if (!request.resident) try builder.add(.{ .source = .{ .index = @intCast(self.embedding_gemma2.resize.next_source % self.embedding_gemma2.resize.sources.len), .bytes = layout.source_bytes } });
         return true;
     }
@@ -7184,7 +7184,7 @@ pub const CudaCompute = struct {
         // The adapter selects arithmetic; generic/default model constructors
         // retain their previous handles and allocations.
         const library_policy = @import("libraries.zig").Policy.current();
-        var encoder_policy = @import("embedding_gemma2_policy.zig").configured();
+        var encoder_policy = @import("families/embedding_gemma2/policy.zig").configured();
         var bf16_blas: ?@import("libraries.zig").Cublas = null;
         errdefer if (bf16_blas) |*blas| blas.deinit();
         // The audio-capable profile prepares this optional provider before any
@@ -7207,7 +7207,7 @@ pub const CudaCompute = struct {
                 };
             }
             encoder_policy.matmul_arithmetic = try @import("libraries.zig").MatmulArithmetic.select(library_policy, bf16_blas != null);
-            const AudioArithmetic = @import("embedding_gemma2_policy.zig").AudioArithmetic;
+            const AudioArithmetic = @import("families/embedding_gemma2/policy.zig").AudioArithmetic;
             if (AudioArithmetic.needsConvolution(profile == .embedding_gemma2, library_policy, bf16_blas != null, cublaslt != null)) {
                 source_audio_convolution = @import("cudnn_conv.zig").Module.init(ctx.stream) catch |err| switch (err) {
                     error.CudnnUnavailable => if (library_policy == .required) return err else null,
@@ -7222,7 +7222,7 @@ pub const CudaCompute = struct {
             std.log.info("cuda_source_audio_policy arithmetic={s} reason={s}", .{ @tagName(encoder_policy.audio_arithmetic), if (library_policy == .off) "libraries_off" else if (bf16_blas == null) "cublas_unavailable" else if (cublaslt == null) "cublaslt_unavailable" else if (source_audio_convolution == null) "cudnn_unavailable" else "complete" });
             // Match the actual cold geometry receiver's profile/Lt/device
             // predicate. The retained handle is immutable for this model.
-            encoder_policy.source_vision_geometry = @import("embedding_gemma2_policy.zig").selectSourceVisionGeometry(cublaslt != null, ctx.info.compute_major);
+            encoder_policy.source_vision_geometry = @import("families/embedding_gemma2/policy.zig").selectSourceVisionGeometry(cublaslt != null, ctx.info.compute_major);
         }
         // This property is numerical launch metadata for the selected source
         // reduction contract, not a guessed occupancy claim for other models.
@@ -7237,9 +7237,9 @@ pub const CudaCompute = struct {
                 .raw_q4_prefill = false,
                 .ple_gate_prefill_profile = ple_gate_prefill_profile,
             },
-            .lighton = try cuda_compute_lighton.State.configured(profile, &ctx.info, lighton_auto),
+            .lighton = try lightonocr_family.State.configured(profile, &ctx.info, lighton_auto),
             .temp_scan_profile = .{ .enabled = platform.env.getenvBool("ANTFLY_CUDA_PROFILE_OCR_TEMP_SCANS") },
-            .florence = cuda_compute_florence.State.configured(),
+            .florence = florence_family.State.configured(),
             .ocr_pinned_metadata_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_OCR_PINNED_METADATA", profile == .lightonocr3),
             .ocr_pinned_inputs_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_OCR_PINNED_INPUTS", profile == .lightonocr3),
             .embedding_gemma2 = .{
@@ -8530,7 +8530,7 @@ pub const CudaCompute = struct {
         if (loaded.quantized_storage) |storage| {
             if (self.gemma4.ple_host_enabled and !self.resident_training_cache and
                 storage.shape.len == 2 and storage.shape[0] > 0 and storage.shape[1] > 0 and
-                @import("ple_host.zig").eligible(owned_key, @intCast(storage.shape[0]), @intCast(storage.shape[1]), storage.tensor_type))
+                @import("families/gemma4/ple_host.zig").eligible(owned_key, @intCast(storage.shape[0]), @intCast(storage.shape[1]), storage.tensor_type))
                 return self.insertGemma4PleHostWeight(owned_key, storage);
             if (cudaShouldDequantizeQ4_0MatrixWeightToBf16OnUpload(owned_key, storage)) {
                 return self.insertBf16WeightFromQuantizedStorage(owned_key, storage);
@@ -9364,46 +9364,46 @@ pub const CudaCompute = struct {
     }
 
     // Family methods still called through method syntax.
-    pub const validateEmbeddingGemma2WeightShape = cuda_compute_embedding_gemma2.validateEmbeddingGemma2WeightShape;
-    pub const validateEmbeddingGemma2Weights = cuda_compute_embedding_gemma2.validateEmbeddingGemma2Weights;
-    pub const evictEmbeddingGemma2Caches = cuda_compute_embedding_gemma2.evictEmbeddingGemma2Caches;
-    pub const runEmbeddingGemma2 = cuda_compute_embedding_gemma2.runEmbeddingGemma2;
-    pub const florenceBartFfn = cuda_compute_florence.florenceBartFfn;
-    pub const florenceMlp = cuda_compute_florence.florenceMlp;
-    pub const florenceAppendSelfCachePair = cuda_compute_florence.florenceAppendSelfCachePair;
-    pub const retainGemma4ProjectorWeight = cuda_compute_gemma4.retainGemma4ProjectorWeight;
-    pub const configureGemma4Dense = cuda_compute_gemma4.configureGemma4Dense;
-    pub const configureGemma4RequestReplayCapacity = cuda_compute_gemma4.configureGemma4RequestReplayCapacity;
-    pub const a4bProjectionFromStorage = cuda_compute_gemma4.a4bProjectionFromStorage;
-    const a4bSourceLoadPlan = cuda_compute_gemma4.a4bSourceLoadPlan;
-    pub const a4bResolvedSourceLoadPlan = cuda_compute_gemma4.a4bResolvedSourceLoadPlan;
-    pub const tryMapA4bResidentSources = cuda_compute_gemma4.tryMapA4bResidentSources;
-    pub const loadA4bResidentSourcesLegacy = cuda_compute_gemma4.loadA4bResidentSourcesLegacy;
-    pub const prepareA4bResidentSourceDestinations = cuda_compute_gemma4.prepareA4bResidentSourceDestinations;
-    pub const buildA4bLoadChunks = cuda_compute_gemma4.buildA4bLoadChunks;
-    pub const loadA4bResidentSourcesPipeline = cuda_compute_gemma4.loadA4bResidentSourcesPipeline;
-    pub const loadA4bResidentSources = cuda_compute_gemma4.loadA4bResidentSources;
-    pub const loadA4bResidentFromHostStore = cuda_compute_gemma4.loadA4bResidentFromHostStore;
-    pub const glideDeltaProjections = cuda_compute_glide.glideDeltaProjections;
-    pub const publishLightOnNormCatalog = cuda_compute_lighton.publishLightOnNormCatalog;
-    pub const snapshotLightOnNormFunding = cuda_compute_lighton.snapshotLightOnNormFunding;
-    pub const validateLightOnNormFundingForEpoch = cuda_compute_lighton.validateLightOnNormFundingForEpoch;
-    pub const lightOnAdjustedNormWeight = cuda_compute_lighton.lightOnAdjustedNormWeight;
-    pub const lightOnBf16VisionBlock = cuda_compute_lighton.lightOnBf16VisionBlock;
-    pub const LightOnTokenBurst = cuda_compute_lighton.LightOnTokenBurst;
-    pub const beginLightOnTokenBurst = cuda_compute_lighton.beginLightOnTokenBurst;
-    pub const lightOnAttentionInputs = cuda_compute_lighton.lightOnAttentionInputs;
-    pub const lightOnProjectionResidual = cuda_compute_lighton.lightOnProjectionResidual;
-    pub const lightOnVisionNormQkv = cuda_compute_lighton.lightOnVisionNormQkv;
-    pub const lightOnVisionMlp = cuda_compute_lighton.lightOnVisionMlp;
-    pub const lightOnInputProjections = cuda_compute_lighton.lightOnInputProjections;
-    pub const canBorrowLightOnRecurrentWeight = cuda_compute_lighton.canBorrowLightOnRecurrentWeight;
-    pub const preparePackedLightOnRecurrentState = cuda_compute_lighton.preparePackedLightOnRecurrentState;
-    pub const prepareLightOnRecurrentStateWithBudget = cuda_compute_lighton.prepareLightOnRecurrentStateWithBudget;
-    pub const gatedDeltaLinearCoreBatch = cuda_compute_gated_delta.gatedDeltaLinearCoreBatch;
-    pub const gatedDeltaLinearCoreRaggedBatch = cuda_compute_gated_delta.gatedDeltaLinearCoreRaggedBatch;
-    pub const gatedDeltaLinearCorePrefillBatch = cuda_compute_gated_delta.gatedDeltaLinearCorePrefillBatch;
-    pub const gatedDeltaLinearCore = cuda_compute_gated_delta.gatedDeltaLinearCore;
+    pub const validateEmbeddingGemma2WeightShape = embedding_gemma2_family.validateEmbeddingGemma2WeightShape;
+    pub const validateEmbeddingGemma2Weights = embedding_gemma2_family.validateEmbeddingGemma2Weights;
+    pub const evictEmbeddingGemma2Caches = embedding_gemma2_family.evictEmbeddingGemma2Caches;
+    pub const runEmbeddingGemma2 = embedding_gemma2_family.runEmbeddingGemma2;
+    pub const florenceBartFfn = florence_family.florenceBartFfn;
+    pub const florenceMlp = florence_family.florenceMlp;
+    pub const florenceAppendSelfCachePair = florence_family.florenceAppendSelfCachePair;
+    pub const retainGemma4ProjectorWeight = gemma4_family.retainGemma4ProjectorWeight;
+    pub const configureGemma4Dense = gemma4_family.configureGemma4Dense;
+    pub const configureGemma4RequestReplayCapacity = gemma4_family.configureGemma4RequestReplayCapacity;
+    pub const a4bProjectionFromStorage = gemma4_family.a4bProjectionFromStorage;
+    const a4bSourceLoadPlan = gemma4_family.a4bSourceLoadPlan;
+    pub const a4bResolvedSourceLoadPlan = gemma4_family.a4bResolvedSourceLoadPlan;
+    pub const tryMapA4bResidentSources = gemma4_family.tryMapA4bResidentSources;
+    pub const loadA4bResidentSourcesLegacy = gemma4_family.loadA4bResidentSourcesLegacy;
+    pub const prepareA4bResidentSourceDestinations = gemma4_family.prepareA4bResidentSourceDestinations;
+    pub const buildA4bLoadChunks = gemma4_family.buildA4bLoadChunks;
+    pub const loadA4bResidentSourcesPipeline = gemma4_family.loadA4bResidentSourcesPipeline;
+    pub const loadA4bResidentSources = gemma4_family.loadA4bResidentSources;
+    pub const loadA4bResidentFromHostStore = gemma4_family.loadA4bResidentFromHostStore;
+    pub const glideDeltaProjections = glide_family.glideDeltaProjections;
+    pub const publishLightOnNormCatalog = lightonocr_family.publishLightOnNormCatalog;
+    pub const snapshotLightOnNormFunding = lightonocr_family.snapshotLightOnNormFunding;
+    pub const validateLightOnNormFundingForEpoch = lightonocr_family.validateLightOnNormFundingForEpoch;
+    pub const lightOnAdjustedNormWeight = lightonocr_family.lightOnAdjustedNormWeight;
+    pub const lightOnBf16VisionBlock = lightonocr_family.lightOnBf16VisionBlock;
+    pub const LightOnTokenBurst = lightonocr_family.LightOnTokenBurst;
+    pub const beginLightOnTokenBurst = lightonocr_family.beginLightOnTokenBurst;
+    pub const lightOnAttentionInputs = lightonocr_family.lightOnAttentionInputs;
+    pub const lightOnProjectionResidual = lightonocr_family.lightOnProjectionResidual;
+    pub const lightOnVisionNormQkv = lightonocr_family.lightOnVisionNormQkv;
+    pub const lightOnVisionMlp = lightonocr_family.lightOnVisionMlp;
+    pub const lightOnInputProjections = lightonocr_family.lightOnInputProjections;
+    pub const canBorrowLightOnRecurrentWeight = lightonocr_family.canBorrowLightOnRecurrentWeight;
+    pub const preparePackedLightOnRecurrentState = lightonocr_family.preparePackedLightOnRecurrentState;
+    pub const prepareLightOnRecurrentStateWithBudget = lightonocr_family.prepareLightOnRecurrentStateWithBudget;
+    pub const gatedDeltaLinearCoreBatch = gated_delta_core.gatedDeltaLinearCoreBatch;
+    pub const gatedDeltaLinearCoreRaggedBatch = gated_delta_core.gatedDeltaLinearCoreRaggedBatch;
+    pub const gatedDeltaLinearCorePrefillBatch = gated_delta_core.gatedDeltaLinearCorePrefillBatch;
+    pub const gatedDeltaLinearCore = gated_delta_core.gatedDeltaLinearCore;
 };
 
 pub fn deinitResidentWeights(self: *CudaCompute) void {
@@ -14757,7 +14757,7 @@ fn tryGliner25F32BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, in
         rows < 128 or rows > 4096 or (in_dim != 768 and in_dim != 1024) or
         (out_dim != in_dim and out_dim != 4 * in_dim)) return false;
     const blas = &(self.cublaslt orelse return false);
-    const workspace = self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("gliner25_fp32_attention.zig").workspace_limit) catch return false;
+    const workspace = self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("families/gliner/gliner25_fp32_attention.zig").workspace_limit) catch return false;
     blas.matmulF32BiasF32Out(&self.ctx, dst, input, weight, bias, workspace, rows, in_dim, out_dim) catch return false;
     self.stats.gliner25_fused_fp32_bias_calls += 1;
     return true;
@@ -24206,7 +24206,7 @@ fn tryGliner25FastF32Linear(self: *CudaCompute, device: buffer_mod.DeviceBuffer,
     // partial compute fixture and must not touch this optional state.
     if (!weight.gliner25_encoder_projection or weight.dtype != .f32 or weight.quant_type != null or
         input.buffer.ptr % 16 != 0 or weight.buffer.ptr % 16 != 0 or (if (bias) |b| b.buffer.ptr % 16 != 0 else false)) return false;
-    const fast = @import("gliner25_fast_f32.zig");
+    const fast = @import("families/gliner/gliner25_fast_f32.zig");
     if (!self.gliner.gliner25_fast_f32_enabled or self.gliner.gliner25_fast_f32_unavailable or self.resident_training_cache or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         !fast.deviceSupported(self.ctx.info.compute_major, self.ctx.info.compute_minor) or fast.plan(rows, in_dim, out_dim) == null) return false;
@@ -24376,7 +24376,7 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
     if (isBf16Weight(weight_tensor)) {
         if (self.gliner.bf16_reference and self.gliner.bf16_full.flags & 4 == 0) {
             const staged = (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) orelse return error.UnsupportedGlinerCudaPrecision;
-            const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("gliner25_bf16_attention.zig").workspace_limit);
+            const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("families/gliner/gliner25_bf16_attention.zig").workspace_limit);
             var contracted = false;
             // Serving cache misses use a vendor heuristic, never timed GEMMs.
             if (self.cublaslt.?.matmulBf16WeightBiasF32OutWithTuning(&self.ctx, device, staged, weight_tensor.buffer, bias_tensor.buffer, workspace, rows, in_dim, out_dim, .{})) |_| {
@@ -24414,7 +24414,7 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
         {
             if (try stageBf16ActivationForCublasLt(self, input_tensor, rows, in_dim)) |staged| {
                 const blas = &(self.cublaslt orelse return error.InvalidCudaState);
-                const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("gliner25_bf16_attention.zig").workspace_limit);
+                const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("families/gliner/gliner25_bf16_attention.zig").workspace_limit);
                 _ = try blas.matmulBf16WeightBiasF32OutWithTuning(&self.ctx, device, staged, weight_tensor.buffer, bias_tensor.buffer, workspace, rows, in_dim, out_dim, .{});
                 self.stats.gliner25_bf16_bias_calls += 1;
                 self.stats.bf16_cublaslt_linear_calls += 1;
@@ -32304,7 +32304,7 @@ fn gliner25BoundaryFusedFfn(ctx: *anyopaque, request: *const ops.gliner_boundary
 }
 
 pub fn tryGliner25Bf16Attention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool, native: bool) !bool {
-    const attention = @import("gliner25_bf16_attention.zig");
+    const attention = @import("families/gliner/gliner25_bf16_attention.zig");
     if (!self.gliner25Bf16CapabilitiesAvailable() or attention.planWithReference(batch, sequence, heads, 64, relative, native, self.gliner.bf16_reference) == null) return false;
     const blas = trainingBlas(self) catch return false;
     if (!blas.supportsWorkspace() or !blas.supportsBf16PointerBatches()) return false;
@@ -32316,7 +32316,7 @@ pub fn tryGliner25Bf16Attention(self: *CudaCompute, output: buffer_mod.DeviceBuf
 
 pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inputs: [7]buffer_mod.DeviceBuffer, batch: usize, sequence: usize, heads: usize, relative: usize, boundary: bool) !bool {
     if (self.gliner.deberta_bf16) return tryGliner25Bf16Attention(self, output, inputs, batch, sequence, heads, relative, boundary, false);
-    const attention = @import("gliner25_fp32_attention.zig");
+    const attention = @import("families/gliner/gliner25_fp32_attention.zig");
     if (!gliner25CompactAttentionAvailable(self)) return false;
     _ = attention.plan(batch, sequence, heads, 64, relative) orelse return false;
     // The same 32 MiB serves projection GEMMs and attention sequentially on
@@ -53457,14 +53457,14 @@ test "CUDA prepared cache producers reserve exact cold geometry before real mode
     const source = try cb.fromFloat32Shape(&.{ 1, -2, 3, 4 }, &.{ 2, 2 });
     defer cb.free(source);
     try compute.ctx.synchronize();
-    const resize_key: @import("embedding_gemma2_resize.zig").Key = .{ .width = 16, .height = 16, .target_width = 8, .target_height = 8, .resident = true };
-    const footprint = try @import("embedding_gemma2_resize.zig").Cache.footprint(resize_key);
+    const resize_key: @import("families/embedding_gemma2/resize.zig").Key = .{ .width = 16, .height = 16, .target_width = 8, .target_height = 8, .resident = true };
+    const footprint = try @import("families/embedding_gemma2/resize.zig").Cache.footprint(resize_key);
     const arena_sizes: [11]usize = @splat(16);
     const required_device = footprint.retained_bytes + 11 * 16 + 64 + 16;
     const logical_host = @import("../../backends/embedding_gemma2_cuda.zig").logicalUploadHostBytes(.encoder);
     const required_host = footprint.retained_bytes + footprint.temporary_bytes + logical_host;
     const requests = [_]Cache.Request{
-        @import("embedding_gemma2_resize.zig").Cache.request(resize_key),
+        @import("families/embedding_gemma2/resize.zig").Cache.request(resize_key),
         .{ .arena = .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = arena_sizes } },
         try Cache.Request.packedSpan("prepared.producer.fixture", 64),
         try Cache.Request.constantSpan("audio_tower.prepared.producer.fixture", 16),
@@ -56099,7 +56099,7 @@ test "CUDA warm raw frontend five owners upgrade exact SDK addresses at full cap
     var probe: Probe = .{ .model = &model };
     try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
     compute.ctx.video_cache_budget.admission = .{ .controller = pin.controller(), .limits = .{}, .check_live_memory = false };
-    const key: @import("embedding_gemma2_resize.zig").Key = .{ .width = 16, .height = 16, .target_width = 8, .target_height = 8, .resident = true };
+    const key: @import("families/embedding_gemma2/resize.zig").Key = .{ .width = 16, .height = 16, .target_width = 8, .target_height = 8, .resident = true };
     const sizes: [11]usize = @splat(16);
     const plan = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, key);
     const arena = (try compute.embedding_gemma2.execution.bindArenaRequest(&compute.ctx, .{ .kind = .encoder, .batch = 1, .sequence = 1, .mask_kind = 0, .sizes = sizes })).?;
@@ -56117,7 +56117,7 @@ test "CUDA warm raw frontend five owners upgrade exact SDK addresses at full cap
     try compute.ctx.synchronize();
     const pointers = .{ plan.device[0].ptr, arena.buffers[0].ptr, packed_span.ptr, compute.embedding_gemma2.resize.sources[ordinal].host.ptr, tensorFromCt(held).buffer.ptr };
     const requests = [_]Cache.Request{
-        @import("embedding_gemma2_resize.zig").Cache.request(key),
+        @import("families/embedding_gemma2/resize.zig").Cache.request(key),
         .{ .arena = .{ .kind = .encoder, .batch = 1, .sequence = 1, .sizes = sizes } },
         try Cache.Request.packedSpan("warm.raw.sdk.fixture", 64),
         .{ .source = .{ .index = ordinal, .bytes = 32 } },

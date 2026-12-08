@@ -201,7 +201,8 @@ Use this layout:
 | `pkg/inference/src/ops/cuda/kernels.zig` | Embedded PTX/fatbin module loading and diagnostics |
 | `pkg/inference/src/ops/cuda/quant.zig` | GGUF format descriptors for CUDA |
 | `pkg/inference/src/ops/cuda/cuda_compute.zig` | `ComputeBackend` implementation |
-| `pkg/inference/src/ops/cuda/cuda_compute_<family>.zig` | Model-family dispatch and `State` (LightOnOCR, Gemma 4, EmbeddingGemma 2, ...) |
+| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, GLiDE) under `families/qwen35/` |
+| `pkg/inference/src/ops/cuda/gated_delta_core.zig` | Gated DeltaNet linear-attention core shared by Qwen3.5 models |
 | `pkg/inference/src/ops/cuda/kernels/*.cu` | Developer kernel sources |
 | `pkg/inference/src/ops/cuda/artifacts/*.ptx` | Checked-in portable PTX |
 | `pkg/inference/src/ops/cuda/artifacts/*.fatbin` | Checked-in multi-arch fatbins |

@@ -89,7 +89,7 @@ const runtime = @import("../runtime/root.zig");
 const backend_contracts = @import("../graph/backend_contracts.zig");
 
 const cuda_compute_mod = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
-const a4b_prepared_pack_mod = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack_mod = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 pub const CudaRuntimeStats = if (build_options.enable_cuda) cuda_compute_mod.RuntimeStats else void;
 const CudaCapabilityProfile = cuda_weights.CudaCapabilityProfile;
 
@@ -273,7 +273,7 @@ pub fn isPackedLayaModel(allocator: std.mem.Allocator, model_path: []const u8) b
 pub fn layaResidentLoadAmounts(mf: manifest_mod.ModelManifest, source_bytes: usize) !?GlinerBoundaryResidentLoadAmounts {
     if (comptime !build_options.enable_metal) return null;
     // GLiDE checkpoints also grant typed_decisions but are never Laya.
-    if (!@import("../ops/laya_metal.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.glide_declared) return null;
+    if (!@import("../ops/metal/families/laya.zig").enabled() or !mf.hasCapability("typed_decisions") or mf.glide_declared) return null;
     if (!modern_bert_arch.isModernBertModel(mf.config_model_arch)) return error.UnsupportedLayaArtifact;
     const metadata: usize = 8 * 1024 * 1024;
     const resident = runtime.tier.memory.AdmissionAmounts{
@@ -292,11 +292,11 @@ pub fn prepareLayaResident(session: Session, control: ?InferenceExecutionControl
 
 fn prepareLayaResidentImpl(session: Session, published: Session, control: ?InferenceExecutionControl) !void {
     if (comptime !build_options.enable_metal) return;
-    if (session.vtable != &arch_vtable or !@import("../ops/laya_metal.zig").enabled()) return;
+    if (session.vtable != &arch_vtable or !@import("../ops/metal/families/laya.zig").enabled()) return;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
     // Packed rows use the generic masked encoder, not the fused resident kernels.
     if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self)) return;
-    if (!@import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return;
+    if (!@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return;
     try @import("../models/resident_preparation.zig").prepareLaya(.{ .ptr = self, .session = session, .create = createPreparationBackend }, published, self.allocator, self.arch_config.modern_bert, control);
 }
 
@@ -755,7 +755,7 @@ pub fn createGemma4CudaQualificationSession(allocator: std.mem.Allocator, model_
         const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
         const compute = self.backend_data.cuda.compute;
         const cfg = getGptConfig(session) orelse return error.WrongArchitecture;
-        if (compute.gemma4.dense_qualified and @import("../ops/cuda/ple_host.zig").eligibleConfig(cfg) and
+        if (compute.gemma4.dense_qualified and @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(cfg) and
             compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1)
             try compute.configureGemma4Projector(.qualification);
     }
@@ -4782,7 +4782,7 @@ fn refineGptConfigFromManifestTensorMetadata(
 }
 
 /// Arithmetic policy is frozen with the session identity, never re-read by queues.
-pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/embedding_gemma2_policy.zig").Policy {
+pub fn getEmbeddingGemma2CudaPolicy(session: Session) ?@import("../ops/cuda/families/embedding_gemma2/policy.zig").Policy {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -8219,13 +8219,13 @@ fn isQwen3GenerativeRerankerFamily(family: gpt_arch.ModelFamily) bool {
 fn archHasLayaDecisions(ptr: *anyopaque) bool {
     if (comptime !build_options.enable_metal) return false;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    return self.backend_type == .metal and self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null and !isPackedLaya(self) and @import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?);
+    return self.backend_type == .metal and self.arch_config == .modern_bert and self.arch_config.modern_bert.laya != null and !isPackedLaya(self) and @import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?);
 }
 
 fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.mem.Allocator, control: ?InferenceExecutionControl) !?[]Tensor {
     if (comptime !build_options.enable_metal) return null;
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/laya_metal.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
+    if (self.backend_type != .metal or self.arch_config != .modern_bert or self.arch_config.modern_bert.laya == null or isPackedLaya(self) or !@import("../ops/metal/families/laya.zig").enabledFor(self.arch_config.modern_bert.laya.?)) return null;
     if (inputs.len != 4) return error.InvalidLayaInputs;
     const bi = try parseBertRunInputs(inputs[0..2]);
     const kinds = try validateI64Matrix(inputs[2], .{ bi.batch, 1 });
@@ -8234,11 +8234,11 @@ fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.
     var cb = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     defer cb.deinit();
-    return try @import("../ops/laya_metal.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
+    return try @import("../ops/metal/families/laya.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
 }
 
 /// Snapshot only while holding the session lifetime and exclusive execution access.
-pub fn layaResidentStats(session: Session) ?@import("../ops/laya_metal.zig").Stats {
+pub fn layaResidentStats(session: Session) ?@import("../ops/metal/families/laya.zig").Stats {
     if (comptime !build_options.enable_metal) return null;
     if (session.vtable != &arch_vtable) return null;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -9191,8 +9191,8 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 const markers = try validateI64Matrix(inputs[3], null);
                 if (markers.shape[0] != bi.batch) return error.InvalidLayaInputs;
                 if (comptime build_options.enable_metal) {
-                    if (self.backend_type == .metal and @import("../ops/laya_metal.zig").enabledFor(cfg.laya.?)) {
-                        return @import("../ops/laya_metal.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
+                    if (self.backend_type == .metal and @import("../ops/metal/families/laya.zig").enabledFor(cfg.laya.?)) {
+                        return @import("../ops/metal/families/laya.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
                     }
                 }
                 const hidden = try modern_bert_arch.forwardCT(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
@@ -10331,8 +10331,8 @@ fn archRunGeometry(ptr: *anyopaque, inputs: @import("../backends/session.zig").S
                     try layaCudaWorkspace(batch, input_seq, count, cfg.hidden_size, cfg.intermediate_size)
                 else
                     try std.math.mul(usize, 2, try attentionFfnWorkspace(batch, input_seq, input_seq, cfg.hidden_size, @max(cfg.num_attention_heads, cfg.hidden_size / 64), cfg.hidden_size * 4));
-                if (comptime build_options.enable_metal) if (self.backend_type == .metal and @import("../ops/laya_metal.zig").enabledFor(cfg.laya.?)) {
-                    workspace_bytes = try @import("../ops/laya_metal.zig").workspaceBound(cfg, batch, input_seq, count);
+                if (comptime build_options.enable_metal) if (self.backend_type == .metal and @import("../ops/metal/families/laya.zig").enabledFor(cfg.laya.?)) {
+                    workspace_bytes = try @import("../ops/metal/families/laya.zig").workspaceBound(cfg, batch, input_seq, count);
                 };
                 break :blk count + @max(laya.n_act, 6);
             }
@@ -16199,7 +16199,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                     const old_ordinal = compute.embedding_gemma2.resize.next_source;
                     try std.testing.expectEqual(@as(u1, @intCast(old_ordinal % 2)), stage.cache_scope.?.work.requests[1].source.index);
                     if (index == 7) try std.testing.expect(stage.reusable_cache_phase.cold == null);
-                    const cache_key = @import("../ops/cuda/embedding_gemma2_resize.zig").Key{ .width = width, .height = 2, .target_width = 48, .target_height = 48, .resident = false };
+                    const cache_key = @import("../ops/cuda/families/embedding_gemma2/resize.zig").Key{ .width = width, .height = 2, .target_width = 48, .target_height = 48, .resident = false };
                     _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, cache_key);
                     try compute.embedding_gemma2.resize.uploadSource(&compute.ctx, destination, bytes[0..span]);
                     try std.testing.expectEqual(old_ordinal + 1, compute.embedding_gemma2.resize.next_source);
@@ -23441,7 +23441,7 @@ test "GLiDE CUDA admission covers chunk scratch and bounds long attention" {
     } };
     for ([_]usize{ 1, 257, 5129, 40000 }) |sequence| {
         const geometry = try glideRunGeometry(&session, 2, sequence);
-        const chunk = try @import("../ops/cuda/glide_delta.zig").layout(sequence, 16);
+        const chunk = try @import("../ops/cuda/families/qwen35/glide/delta.zig").layout(sequence, 16);
         const ordinary = 2 * sequence * 20 * 1024 * @sizeOf(f32);
         try std.testing.expect(geometry.workspace_bytes >= ordinary + (if (sequence >= 256) chunk.total else 0) + 64 * 1024 * 1024);
         try std.testing.expect(geometry.workspace_bytes <= 2 * sequence * 128 * 1024 + 320 * 1024 * 1024);
