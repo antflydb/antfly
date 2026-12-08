@@ -517,8 +517,7 @@ fn AdapterFor(comptime Group: type) type {
                 .fk_generation_publication_begin => |plan| {
                     if (!request.fk_generation_publication_authority) return error.Forbidden;
                     // This profile implements the relational shard source controls.
-                    if (plan.sql_drop == null or plan.parents.len != 0 or
-                        plan.table_retirement != null or plan.isDocumentSource()) return error.UnsupportedOperation;
+                    if (plan.sql_drop == null or plan.table_retirement != null or plan.isDocumentSource()) return error.UnsupportedOperation;
                     try session.ensureCatalogDecoderActivation(request, topology_protocol.sql_drop_generation_version);
                     return operations.mutateFkGenerationPublication(&session, a, request, .{
                         .plan_id = plan.id,

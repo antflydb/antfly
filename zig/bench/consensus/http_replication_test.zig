@@ -54,6 +54,69 @@ test "QuePaxa HTTP decoder activation requires every protected voter" {
     try std.testing.expectError(error.ApplicationDecoderUnavailable, cluster.peers[0].requireDecoderVersion(45));
 }
 
+test "QuePaxa HTTP parent retirement admits only isolated retire-only controls" {
+    const mounted = antfly.data.quepaxa_table;
+    var host: mounted.TableHost = .{
+        .alloc = a,
+        .io = std.testing.io,
+        .node = 1,
+        .metadata_group = 9,
+        .metadata_incarnation = @splat('1'),
+    };
+    defer host.deinit();
+    const route: antfly.metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = host.metadata_group,
+        .metadata_incarnation = host.metadata_incarnation,
+        .catalog_revision = 1,
+        .table_id = 41,
+        .topology_epoch = 0,
+        .route = .{ .group_id = group_id, .range_id = group_id, .identity_namespace = .{
+            .table_id = 41,
+            .shard_id = group_id,
+            .range_id = group_id,
+        } },
+    };
+    const Request = antfly.db.types.BatchRequest;
+    const Command = @typeInfo(@FieldType(Request, "relational_topology")).optional.child;
+    const Transition = std.meta.Elem(@typeInfo(@FieldType(Command, "child_generations")).optional.child);
+    var transitions = [_]Transition{.{
+        .child_table_id = 51,
+        .child_table_name = "children",
+        .constraint_name = "fk",
+        .expected_generation = @splat(5),
+        .next_generation = null,
+        .plan_id = @splat(4),
+        .decision_digest = @splat(6),
+    }};
+    var request: Request = .{ .relational_topology = .{
+        .action = .stage_child_generation,
+        .sql_drop_control = true,
+        .child_generations = &transitions,
+        .fence = .{
+            .role = .child_generation_parent,
+            .transition_id = 11,
+            .attempt = 1,
+            .admission_epoch = 1,
+            .peer_group_id = 51,
+            .owner_group_id = group_id,
+            .namespace = .{ .table_id = 41, .shard_id = group_id, .range_id = group_id },
+            .catalog_digest = @splat(7),
+        },
+    } };
+    // An authorized request reaches mount admission. Ordinary batches reject
+    // the same command before checking whether the shard is hosted.
+    try std.testing.expectError(error.UnsupportedTableCommand, host.batcher().batchGroupRoutedWithCancellation(a, route, "parents", request, .none));
+    for ([_]@FieldType(Command, "action"){ .stage_child_generation, .activate_child_generation, .acknowledge_child_generation, .cancel }) |action| {
+        request.relational_topology.?.action = action;
+        try std.testing.expectError(error.GenerationAdmissionPending, host.retireSqlDrop(a, route, "parents", request, .none));
+    }
+    transitions[0].next_generation = @splat(8);
+    try std.testing.expectError(error.InvalidBatchRequest, host.retireSqlDrop(a, route, "parents", request, .none));
+    transitions[0].next_generation = null;
+    request.sync_level = .propose;
+    try std.testing.expectError(error.UnsupportedTableCommand, host.retireSqlDrop(a, route, "parents", request, .none));
+}
+
 test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     const qp = @import("quepaxa");
     const MeasuredLog = qp.ReplicaLog(3, qp.testing.MemoryWal);

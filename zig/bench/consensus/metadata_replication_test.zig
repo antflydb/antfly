@@ -489,7 +489,19 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const stale = try std.json.Stringify.valueAlloc(tmp, .{ .sequence = 3, .report = old }, .{});
     try std.testing.expectError(error.StoreReportBaseMismatch, client.reportNodeUpdate(leader_uri, registration.store_id, stale));
     try std.testing.expectEqual(patch_cut.index, (try catalog.readCut()).index);
+    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
+    const parent_decision: CatalogCall = .{ .fk_generation_publication_decision = .{
+        .plan_id = @as([16]u8, @splat(3)),
+        .parent_table_id = @as(u64, 71),
+        .parent_group_id = @as(u64, 72),
+        .child_table_id = @as(u64, 73),
+        .child_table_name = "child",
+        .action = .stage,
+    } };
+    _ = client.withSettingAuthority("wrong-catalog-test-setting-secret", credentials.setting_authority_issuer);
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog(follower_uri, parent_decision, 5000, null));
     _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
+    try std.testing.expectError(error.GenerationPublicationNotFound, client.readSystemCatalog(follower_uri, parent_decision, 5000, null));
     var basis = try client.readSystemCatalog(follower_uri, .{ .store_report_basis = registration.store_id }, 5000, null);
     defer basis.deinit(a);
     var parsed_basis = try std.json.parseFromSlice(struct { cursor: @TypeOf(patched) }, tmp, basis.body, .{ .ignore_unknown_fields = true });
@@ -748,7 +760,6 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
     digest.update("antfly:sql-catalog-command:v1");
     digest.update(try std.json.Stringify.valueAlloc(tmp, command.value, .{}));
-    const CatalogCall = @typeInfo(@TypeOf(antfly.metadata.http_client.MetadataHttpClient.readSystemCatalog)).@"fn".param_types[2].?;
     const observation: CatalogCall = .{ .sql_catalog_outcome = .{
         .admission = admission_stamp,
         .target = .{ .kind = mutation.kind, .action = mutation.action, .database = mutation.database, .namespace = mutation.namespace, .name = mutation.name, .table_id = mutation.table_id },

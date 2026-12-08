@@ -284,9 +284,9 @@ pub const TableHost = struct {
         try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt);
     }
 
-    /// Only the source control with a validated metadata decision calls this.
+    /// Only owner controls with a validated metadata decision call this.
     pub fn retireSqlDrop(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) !void {
-        try local.storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
+        try validateRetirementControl(req);
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
@@ -724,9 +724,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 })) return error.IdentityNamespaceMismatch;
                 try validateArtifactCommand(a, req);
             } else if (req.relational_topology) |control| {
-                if (self.binding.native_first or !control.sql_drop_control or
-                    (control.action != .begin and control.action != .cancel_child_generation_source)) return error.UnsupportedTableCommand;
-                try @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
+                if (self.binding.native_first) return error.UnsupportedTableCommand;
+                try validateRetirementControl(req);
                 if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
                     .table_id = fence.table_id,
                     .shard_id = fence.route.identity_namespace.shard_id,
@@ -1283,6 +1282,16 @@ fn validateArtifactCommand(a: std.mem.Allocator, req: types.BatchRequest) !void 
     }
     if (req.artifact_publication != null) return local.storage_db_artifact_publication.validateRequest(a, req);
     return local.storage_db_artifact_publication_transport.validateBatchRequest(req);
+}
+
+fn validateRetirementControl(req: types.BatchRequest) !void {
+    const control = req.relational_topology orelse return error.InvalidBatchRequest;
+    if (control.fence.role == .document_retirement_source or req.sync_level != .write)
+        return error.UnsupportedTableCommand;
+    if ((control.child_generation_reference_coverage_required and control.action != .activate_child_generation) or
+        (control.child_reference_coverage_ready and control.action != .acknowledge_child_generation))
+        return error.InvalidBatchRequest;
+    try local.storage_db_relational_integrity_topology_contract.validateSqlDropBatch(req);
 }
 
 fn writeProtocol(req: types.BatchRequest) u16 {

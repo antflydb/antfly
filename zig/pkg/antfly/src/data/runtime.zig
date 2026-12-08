@@ -14577,13 +14577,29 @@ pub const DataServer = struct {
         return (try self.ensureKernelOwnerSource()).attestNativeFkReceipt(a, group, table, receipt, applied, root, context);
     }
 
-    fn fkGenerationControlTerm(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, context: antfly.public_api.operation.RequestContext) !?u64 {
+    const FkGenerationControlTarget = union(enum) {
+        raft: u64,
+        native,
+        native_retirement: *antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope,
+        quepaxa: *@import("quepaxa_table.zig").TableHost,
+    };
+
+    fn fkGenerationControlTarget(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, sql_drop: bool, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !FkGenerationControlTarget {
         try context.ensureActive();
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                if (native != null or !sql_drop) return error.UnsupportedOperation;
+                return .{ .quepaxa = mounted };
+            },
+            .unavailable => return error.GenerationAdmissionPending,
+            .raft => {},
+        };
+        if (scope) |retirement| return .{ .native_retirement = retirement };
         if (native) |captured| {
             const source = try self.ensureKernelOwnerSource();
             const proof = (try source.nativeGroupProofAtRoot(self.alloc, group_id, table_name, context)) orelse return error.SqlRelationOwnerChanged;
             if (!proof.initialized.descriptor.eql(captured)) return error.SqlRelationOwnerChanged;
-            return null;
+            return .native;
         }
         const term = blk: {
             lockAtomic(&self.data_raft_mutex);
@@ -14599,12 +14615,29 @@ pub const DataServer = struct {
             self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
             self.hot_standby_cfg.standby_replication != null or self.hot_standby_promoted_primary != null)
             return error.UnsupportedOperation;
-        return term;
+        return if (term) |value| .{ .raft = value } else .native;
     }
 
-    fn applyFkGenerationControl(self: *DataServer, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: antfly.db.types.BatchRequest, term: ?u64) !void {
-        if (term) |value| return self.proposeRaftBatchGroup(alloc, group_id, table_name, req, .{ .discovery = .cached, .required_local_term = value });
-        return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(alloc, group_id, table_name, req);
+    fn applyFkGenerationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext) !void {
+        switch (target) {
+            .raft => |term| return self.proposeRaftBatchGroup(a, group, table, req, .{ .discovery = .cached, .required_local_term = term }),
+            .native => return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(a, group, table, req),
+            .native_retirement => |retirement| return retirement.apply(a, req, context),
+            .quepaxa => |mounted| {
+                const catalog = self.write_source.catalog;
+                var budget = catalog.budget(null);
+                budget.deadline_ns = @min(
+                    budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
+                    budget.nowNs() +| 5 * std.time.ns_per_s,
+                );
+                budget.cancellation = context.cancellation;
+                var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
+                fence.admission_deadline_ns = budget.deadline_ns;
+                fence.admission_deadline_io = budget.io;
+                fence.admission_cancellation = context.cancellation;
+                return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
+            },
+        }
     }
 
     fn nativeRelationMaintenanceControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, request: antfly.public_api.native_relation_maintenance.Request, context: antfly.public_api.operation.RequestContext) !antfly.public_api.native_relation_maintenance.Result {
@@ -14702,7 +14735,7 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
-        const leader_term = try self.fkGenerationControlTerm(group_id, table_name, decision.parent_table.sql_persistence, context);
+        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, decision.sql_drop_control, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
             decision.parent_range.group_id != group_id or
@@ -14768,10 +14801,13 @@ pub const DataServer = struct {
                     true)
         else
             false;
+        var apply_context = context;
+        // A worker can recover parent controls from the durable metadata phase.
+        apply_context.cancellation = .none;
         if (request.action == .stage and !already_completed and (prior.fence == null or !prior.fence.?.eql(decision.fence))) {
             if (decision.fence.role == .child_generation_dual) return error.GenerationAdmissionPending;
             // Admission is durable before the staged accepted-generation CAS.
-            try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, leader_term);
+            try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, target, apply_context);
         }
         const action: @FieldType(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Command, "action") = switch (request.action) {
             .stage => .stage_child_generation,
@@ -14789,7 +14825,7 @@ pub const DataServer = struct {
             .child_generation_reference_coverage_required = request.action == .activate and decision.historical_reference_coverage,
             .child_reference_coverage_ready = decision.reference_coverage_ready,
             .sql_drop_control = decision.sql_drop_control,
-        } }, leader_term);
+        } }, target, apply_context);
         var status_response = (try self.fkGenerationLookup(scratch, group_id, table_name, native_lane, .publication, context)) orelse return error.GenerationAdmissionPending;
         defer status_response.deinit(scratch);
         const status = try std.json.parseFromSliceLeaky(admission.OwnerStatus, scratch, status_response.json, .{ .allocate = .alloc_always });
@@ -14829,28 +14865,6 @@ pub const DataServer = struct {
         if (scope) |retirement| return retirement.lookup(a, kind, context);
         return self.fkGenerationLookup(a, group, table, native_lane, kind, context);
     }
-    fn applyFkGenerationSourceControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, request: antfly.db.types.BatchRequest, term: ?u64, context: antfly.public_api.operation.RequestContext) !void {
-        if (scope) |retirement| return retirement.apply(a, request, context);
-        if (self.quepaxa_shards) |host| switch (host.route(group)) {
-            .mounted => |mounted| {
-                const catalog = self.write_source.catalog;
-                var budget = catalog.budget(null);
-                budget.deadline_ns = @min(
-                    budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64),
-                    budget.nowNs() +| 5 * std.time.ns_per_s,
-                );
-                budget.cancellation = context.cancellation;
-                var fence = try captureQuePaxaWriteFence(a, catalog, group, table, budget);
-                fence.admission_deadline_ns = budget.deadline_ns;
-                fence.admission_deadline_io = budget.io;
-                fence.admission_cancellation = context.cancellation;
-                return mounted.retireSqlDrop(a, fence, table, request, context.cancellation);
-            },
-            .unavailable => return error.GenerationAdmissionPending,
-            .raft => {},
-        };
-        return self.applyFkGenerationControl(a, group, table, request, term);
-    }
     fn attestFkGenerationSourceReceipt(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, receipt: antfly.public_api.relational_fk_generation_publication.SourceReceipt, applied: @import("antfly_local_sources").storage_db_relational_integrity_generation_admission.AppliedReceipt, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.SourceReceipt {
         const retirement = scope orelse return self.attestFkGenerationReceipt(a, group, table, receipt, applied, context);
         const runtime = try self.ensureBackendRuntime();
@@ -14859,7 +14873,7 @@ pub const DataServer = struct {
         return retirement.attest(a, receipt, applied, root, context);
     }
 
-    fn documentRetirementSourceControl(self: *DataServer, scratch: std.mem.Allocator, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_fk_generation_publication.SourceRequest, decision: @import("../metadata/fk_generation_publication.zig").SourceDecision, leader_term: ?u64, native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.SourceReceipt {
+    fn documentRetirementSourceControl(self: *DataServer, scratch: std.mem.Allocator, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: antfly.public_api.relational_fk_generation_publication.SourceRequest, decision: @import("../metadata/fk_generation_publication.zig").SourceDecision, target: FkGenerationControlTarget, native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !antfly.public_api.relational_fk_generation_publication.SourceReceipt {
         const local = @import("antfly_local_sources");
         const native_lane = decision.child_before.sql_persistence != null;
         const admission = local.storage_db_relational_integrity_generation_admission;
@@ -14897,7 +14911,7 @@ pub const DataServer = struct {
         std.crypto.hash.Blake3.hash(decision.child_before.schema_json, &schema_digest, .{});
         // Replaying begin is idempotent and returns the original committed
         // receipt after a lost reply or process restart.
-        try self.applyFkGenerationSourceControl(alloc, group_id, table_name, native_scope, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = true, .document_schema_digest = schema_digest } }, leader_term, context);
+        try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = true, .document_schema_digest = schema_digest } }, target, context);
         var drained_response = (try self.fkGenerationSourceLookup(scratch, group_id, table_name, native_lane, native_scope, if (native_lane) .retirement_status else .status, context)) orelse return error.GenerationAdmissionPending;
         defer drained_response.deinit(scratch);
         const drained = try std.json.parseFromSliceLeaky(local.storage_db_relational_integrity_topology_contract.Status, scratch, drained_response.json, .{});
@@ -14959,16 +14973,8 @@ pub const DataServer = struct {
             null;
         defer if (retirement_scope) |*retirement| retirement.deinit();
         const native_scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope = if (retirement_scope) |*retirement| retirement else null;
-        const quepaxa_drop = if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
-            .mounted => supported: {
-                if (native_lane or !decision.sql_drop_control) return error.UnsupportedOperation;
-                break :supported true;
-            },
-            .unavailable => return error.GenerationAdmissionPending,
-            .raft => false,
-        } else false;
-        const leader_term = if (native_scope != null or quepaxa_drop) null else try self.fkGenerationControlTerm(group_id, table_name, decision.child_before.sql_persistence, context);
-        if (decision.document_source) return self.documentRetirementSourceControl(scratch, alloc, table_name, group_id, request, decision, leader_term, native_scope, context);
+        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.child_before.sql_persistence, decision.sql_drop_control, native_scope, context);
+        if (decision.document_source) return self.documentRetirementSourceControl(scratch, alloc, table_name, group_id, request, decision, target, native_scope, context);
         if (decision.sql_drop_control and request.action == .install) return error.InvalidGenerationPublication;
         if (decision.child_before.table_id != request.child_table_id or
             decision.child_after.table_id != request.child_table_id or
@@ -15039,7 +15045,7 @@ pub const DataServer = struct {
         if (!std.mem.eql(u8, observed_schema_json, if (request.action == .install and already_completed) decision.child_after.schema_json else decision.child_before.schema_json))
             return error.IntegrityCatalogChanged;
         if (request.action == .fence and !already_completed) {
-            try self.applyFkGenerationSourceControl(alloc, group_id, table_name, native_scope, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, leader_term, context);
+            try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .begin, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, target, context);
         }
         if (request.action == .fence) {
             var drained_response = (try self.fkGenerationSourceLookup(scratch, group_id, table_name, native_lane, native_scope, if (native_lane and decision.sql_drop_control) .retirement_status else .status, context)) orelse return error.GenerationAdmissionPending;
@@ -15047,20 +15053,20 @@ pub const DataServer = struct {
             const topology_status = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Status, scratch, drained_response.json, .{ .allocate = .alloc_always });
             try antfly.public_api.relational_fk_generation_publication.requireDrainedSource(topology_status, decision.fence);
         } else if (request.action == .install and !already_completed) {
-            try self.applyFkGenerationSourceControl(alloc, group_id, table_name, native_scope, .{ .relational_topology = .{ .action = .install_child_schema, .fence = decision.fence, .child_schema_install = .{
+            try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .install_child_schema, .fence = decision.fence, .child_schema_install = .{
                 .schema_json = decision.child_after.schema_json,
                 .before_schema_json_digest = before_schema_json_digest,
                 .schema_json_digest = schema_json_digest,
                 .before_catalog_digest = old_digest,
                 .after_catalog_digest = next_digest,
-            } } }, leader_term, context);
+            } } }, target, context);
         } else if (request.action == .cancel and !already_completed) {
             // A self-referential owner must roll back its staged parent
             // admission before the shared source fence can reopen writes.
             if (decision.fence.role == .child_generation_dual and
                 (prior.cancel_receipt == null or prior.completed == null or !prior.completed.?.eql(decision.fence)))
                 return error.GenerationAdmissionPending;
-            try self.applyFkGenerationSourceControl(alloc, group_id, table_name, native_scope, .{ .relational_topology = .{ .action = .cancel_child_generation_source, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, leader_term, context);
+            try self.applyFkGenerationControl(alloc, group_id, table_name, .{ .relational_topology = .{ .action = .cancel_child_generation_source, .fence = decision.fence, .sql_drop_control = decision.sql_drop_control } }, target, context);
         }
         var status_response = (try self.fkGenerationSourceLookup(scratch, group_id, table_name, native_lane, native_scope, .publication, context)) orelse return error.GenerationAdmissionPending;
         defer status_response.deinit(scratch);
