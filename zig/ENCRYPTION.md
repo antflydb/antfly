@@ -454,9 +454,15 @@ For example, set `"fields":["patient.notes","patient.diagnosis"]` in the
 named table's `managed_encryption` declaration. Each ciphertext
 authenticates its row and path. The policy rejects duplicate paths and
 paths that contain another protected leaf. Public reads omit all enrolled
-leaves and keep their public siblings. The existing distributed enrollment
-protocol supports single-field policies. A metadata capability upgrade is
-needed before cluster enrollment can accept a path list.
+leaves and keep their public siblings. Cluster enrollment requires the
+[metadata and replica decoder checks](#distributed-managed-table-enrollment).
+
+A local Python SDK smoke run on macOS used 120 rows per policy after a
+20-row warmup. It kept the total protected payload at 4 KiB per row.
+Median redacted reads took 175, 189 and 225 µs for 1, 4 and 16 leaves.
+Median decrypting reads took 304, 332 and 431 µs. Median writes ranged
+from 2.83 to 3.10 ms. This run measured sequential point operations on
+one embedded owner.
 
 A managed document writer can patch a row without a decrypt grant. Pass
 native transform operations to `ProtectedTable.patch`. Public scalar fields
@@ -637,6 +643,8 @@ and restored a selected managed table after its initial file and field keys
 were retired. Missing or incorrect credentials, stale authorization revisions
 and a damaged final frame left the destination empty across a cold reopen.
 [Embedded recovery test](../py/packages/embedded/tests/test_protected_archives.py)
+
+### Distributed managed table enrollment
 
 The managed file owner binds its reservation, wrapped keys and installed
 receipt to the enrolled store root and the table, shard and range. The
