@@ -14,6 +14,11 @@
 
 \* TLC config for TraceAntflyDistributedTransactionRecovery.tla. Constants
 \* are derived from the trace (JSON env var). Run with -workers 1.
+\* positive: pass/fail (POSTCONDITION TraceAccepted; on rejection TLC prints
+\*   <<"TraceUnmatched", index, name, shardId>> for the first unmatched event).
+\* witness: same, plus INVARIANT TraceNotFinished, which the shortest
+\*   explaining behavior violates; its counterexample labels each step with
+\*   the model action (act). Used by scripts/tla-conformance.py.
 
 ==== positive
 CONSTANTS
@@ -44,6 +49,45 @@ CHECK_DEADLOCK FALSE
 
 INVARIANTS
     MarkAccepted
+    TypeOK
+    Agreement
+    PreparedAbortJustified
+    DecisionNeverReverses
+    NoFalseFailure
+    DecisionOutlivesPrepared
+
+POSTCONDITION TraceAccepted
+
+==== witness
+CONSTANTS
+    Participants <- TraceParticipants
+    Coord <- TraceCoord
+    Lanes = {"coord"}
+    RetainedModes = {FALSE, TRUE}
+    CoordinatorWrites = FALSE
+    FollowerPresumeAbort = TRUE
+    MaxEpoch = 1
+    MaxRetry = 1
+    BuggyFollowerPresumesAbort = FALSE
+    BuggyAutoAbortExternal = FALSE
+    BuggyCleanupDuringRetryWindow = FALSE
+    BuggyNoApplyEpochFence = FALSE
+    BuggyFailOnPendingProbe = FALSE
+    BuggyMetaFailOnLostPrepare = FALSE
+    BuggyEarlyLockRelease = FALSE
+    BuggyCleanupBeforeAcks = FALSE
+    BuggyNoAbortTombstone = FALSE
+    BuggyCoordNeverPresumesAbort = FALSE
+    BuggyHandoffSkipsLocks = FALSE
+    BuggyUnfencedMissingAbortAck = FALSE
+
+SPECIFICATION TraceSpec
+VIEW TraceView
+CHECK_DEADLOCK FALSE
+
+INVARIANTS
+    MarkAccepted
+    TraceNotFinished
     TypeOK
     Agreement
     PreparedAbortJustified

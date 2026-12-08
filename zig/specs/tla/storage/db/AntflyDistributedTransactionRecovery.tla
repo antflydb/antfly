@@ -122,7 +122,8 @@
 
   Correspondence tier: hand-modeled from code; TraceAntflyDistributedTransactionRecovery
   consumes the VOPR "distributed-transaction-lifecycle" export
-  (vopr tla --domain transaction), which exercises the coord lane only.
+  (vopr tla --domain transaction), which exercises the coord lane only;
+  `make tla-conformance` runs it over generated histories.
 
   Trace event vocabulary (TxnManager trace writer, shardId = participant):
     InitTransaction(s)                 BEGIN applied on s (driver or delayed)
