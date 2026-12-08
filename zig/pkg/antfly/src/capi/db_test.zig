@@ -3736,7 +3736,7 @@ test "capi SQL hierarchy columns read a document's units in position order" {
     var compiled = try sql.compiler.compile(a,
         \\SELECT s._id, s._hierarchy_level, s._hierarchy_parent, s._hierarchy_artifact, s._hierarchy_position
         \\FROM antfly_search('docs', '{}') s
-        \\WHERE s._hierarchy_parent = 'doc:h' AND s._hierarchy_level = 'unit'
+        \\WHERE s._hierarchy_parent = 'doc:h' AND s._hierarchy_level = 'unit' AND s._hierarchy_artifact = 'document_units_v1'
         \\ORDER BY s._hierarchy_position LIMIT 200
     , .{});
     defer compiled.deinit();

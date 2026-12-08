@@ -1330,7 +1330,6 @@ pub fn Adapter(comptime native: type) type {
             var parent: ?[]const u8 = null;
             var level: ?[]const u8 = null;
             var artifact: ?[]const u8 = null;
-            var leaves = std.json.Array.init(alloc);
             for (conditions) |condition| {
                 const field = hierarchyQueryField(condition.column) orelse continue;
                 // The navigation scan reads one parent set at a time; a
@@ -1344,12 +1343,17 @@ pub fn Adapter(comptime native: type) type {
                     continue;
                 }
                 slot.* = value.string;
-                try leaves.append(try native.public_api.query.predicate.toJson(alloc, .{ .term = .{ .target = .{ .field = field }, .value = value } }));
             }
-            if (parent == null) return false;
-            if (level) |level_name| {
-                if (!std.mem.eql(u8, level_name, if (artifact == null) "unit" else "member")) return false;
-            }
+            const parent_id = parent orelse return false;
+            const unit = if (level) |name| std.mem.eql(u8, name, "unit") else artifact == null;
+            if (!unit and (artifact == null or (level != null and !std.mem.eql(u8, level.?, "member")))) return false;
+
+            // An explicit unit level selects position-ordered units. The SQL
+            // artifact comparison then applies to the producing extraction.
+            const ir = native.public_api.query.predicate;
+            var leaves = std.json.Array.init(alloc);
+            try leaves.append(try ir.toJson(alloc, .{ .term = .{ .target = .{ .field = "_hierarchy.parent" }, .value = .{ .string = parent_id } } }));
+            if (!unit) try leaves.append(try ir.toJson(alloc, .{ .term = .{ .target = .{ .field = "_hierarchy.artifact" }, .value = .{ .string = artifact.? } } }));
             var bool_body = std.json.ObjectMap.empty;
             try bool_body.put(alloc, "filter", .{ .array = leaves });
             try body.put(alloc, "query", try jsonObject1(alloc, "bool", .{ .object = bool_body }));

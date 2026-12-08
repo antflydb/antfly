@@ -275,7 +275,7 @@ LIMIT 20;
 
 The first argument is a literal table name. The second is query-string text or the JSON body of a search request (full-text, vector, or hybrid). The third caps the candidate window (1 to 10,000) before the outer filters run, so a selective `WHERE` can return fewer rows than `LIMIT`. The relation carries the table's columns plus `_id`, `_score`, and `_highlights`. `score` is the pre-v0.5 spelling of `_score` and carries the same value.
 
-The relation also carries the document hierarchy as columns: `_hierarchy_level` (`source`, `unit`, `chunk`, `artifact`, or `embedding`), `_hierarchy_parent`, `_hierarchy_artifact`, and `_hierarchy_position`. Equality on the parent, level, and artifact reads a document's units or artifact members in order, with the same cursor the query API uses:
+The relation also carries the document hierarchy as columns: `_hierarchy_level` (`source`, `unit`, `member`, `chunk`, `artifact`, or `embedding`), `_hierarchy_parent`, `_hierarchy_artifact`, and `_hierarchy_position`. Equality on the parent, level, and artifact reads a document's units or artifact members in order, with the same cursor the query API uses:
 
 ```sql
 SELECT s._id, s.text
