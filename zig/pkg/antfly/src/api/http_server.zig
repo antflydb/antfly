@@ -15106,8 +15106,7 @@ pub const ApiHttpServer = struct {
         if (comptime !builtin.link_libc) return null;
         var enabled = batch_phase_profile_enabled.load(.monotonic);
         if (enabled == 0) {
-            const raw = std.c.getenv("ANTFLY_BENCH_BATCH_PROFILE");
-            enabled = if (raw != null and std.mem.eql(u8, std.mem.span(raw.?), "1")) 2 else 1;
+            enabled = if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE")) 2 else 1;
             batch_phase_profile_enabled.store(enabled, .monotonic);
         }
         if (enabled == 1) return null;
