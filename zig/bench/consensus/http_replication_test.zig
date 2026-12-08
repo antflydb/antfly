@@ -825,3 +825,114 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
     try file.setLength(io, end);
     try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
 }
+
+test "QuePaxa HTTP table snapshot restores one authenticated cut and original command outcomes" {
+    const raft = @import("raft_engine");
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    const App = struct {
+        const io = std.testing.io;
+        const checkpoint = "quepaxa-applied.v1";
+        dir: std.Io.Dir,
+        cut: enum { projection, checkpoint, none } = .projection,
+        installs: usize = 0,
+
+        fn apply(_: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !Cursor.Observation {
+            try machine.applyReady(group, null, &.{entry}, &.{});
+            return if (std.mem.eql(u8, entry.data, "reject")) .{ .rejection = "intent_conflict", .primary_effect_absent = true } else .{};
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "intent_conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+
+        fn install(raw: *anyopaque, images: Cursor.SnapshotImages) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(2, images.index);
+            self.installs += 1;
+            try self.dir.writeFile(io, .{ .sub_path = "projection", .data = images.projection });
+            if (self.cut == .projection) return error.InterruptedSnapshot;
+            try self.dir.writeFile(io, .{ .sub_path = "native", .data = images.native });
+            if (self.cut == .checkpoint) {
+                try self.dir.rename(checkpoint, self.dir, "prior-checkpoint", io);
+                try self.dir.createDir(io, checkpoint, .default_dir);
+            }
+        }
+    };
+
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 48);
+    defer cluster.deinit();
+    const peer = &cluster.peers[0];
+    var random = std.Random.DefaultPrng.init(42);
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const state = machine.stateMachine();
+    const io = std.testing.io;
+    var target = std.testing.tmpDir(.{});
+    defer target.cleanup();
+    var app: App = .{ .dir = target.dir };
+    const observer: Cursor.Observer = .{ .ptr = &app, .native_first_application = 48, .apply = App.apply, .rejection = App.rejection };
+    const key: [32]u8 = @splat(13);
+    const limit = 8192;
+    const images: Cursor.SnapshotImages = .{ .index = 2, .projection = "raw at two", .native = "native at two" };
+    var source = try Cursor.openWithResults(io, cluster.dir.dir, peer.log, state, .create, observer);
+    defer source.deinit();
+    try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &source, 2));
+    try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &source, 2));
+    const bytes = try source.exportSnapshot(a, peer.log, images, key, limit);
+    defer a.free(bytes);
+    try std.testing.expectError(error.SnapshotTooLarge, source.exportSnapshot(a, peer.log, images, key, bytes.len - 1));
+    const changed = try source.exportSnapshot(a, peer.log, .{ .index = 2, .projection = "wrong raw", .native = "native at two" }, key, limit);
+    defer a.free(changed);
+    var empty = try Cursor.openWithResults(io, target.dir, peer.log, state, .create, observer);
+    empty.deinit();
+
+    const installer: Cursor.SnapshotInstaller = .{ .ptr = &app, .install = App.install };
+    try std.testing.expectError(error.InvalidApplicationSnapshot, Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, @splat(14), limit, installer));
+    {
+        var crossed: Cluster = undefined;
+        try crossed.initWithApplication(group_id, 48);
+        defer crossed.deinit();
+        const other = &crossed.peers[0];
+        _ = try other.submit(1, "different", random.random(), 32);
+        _ = try other.submit(2, "reject", random.random(), 32);
+        try std.testing.expectError(error.WrongApplicationHistory, Cursor.restoreSnapshot(io, target.dir, other.log, state, observer, bytes, key, limit, installer));
+    }
+    try std.testing.expectEqual(0, app.installs);
+    try std.testing.expectError(error.InterruptedSnapshot, Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer));
+    var checkpoint_bytes: [132]u8 = undefined;
+    const pending = try target.dir.readFile(io, App.checkpoint, &checkpoint_bytes);
+    try std.testing.expectEqualStrings("QPR1", pending[0..4]);
+    try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer));
+    try std.testing.expectError(error.ConflictingApplicationSnapshot, Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, changed, key, limit, installer));
+    try std.testing.expectEqual(1, app.installs);
+
+    app.cut = .checkpoint;
+    if (Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer)) |_| return error.ExpectedCheckpointFailure else |_| {}
+    try target.dir.deleteDir(io, App.checkpoint);
+    try target.dir.rename("prior-checkpoint", target.dir, App.checkpoint, io);
+    try std.testing.expectError(error.ApplicationSnapshotRecoveryRequired, Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer));
+    app.cut = .none;
+    try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
+    try std.testing.expectEqual(3, app.installs);
+    const installed = try target.dir.readFile(io, App.checkpoint, &checkpoint_bytes);
+    try std.testing.expectEqualStrings("QPC3", installed[0..4]);
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(images.projection, try target.dir.readFile(io, "projection", &buf));
+    try std.testing.expectEqualStrings(images.native, try target.dir.readFile(io, "native", &buf));
+    {
+        var restored = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+        defer restored.deinit();
+        try std.testing.expectEqual(2, try restored.appliedIndex(group_id));
+        try std.testing.expectEqual(1, try peer.submitResult(1, "success", random.random(), 32, &restored, 0));
+        try std.testing.expectError(error.IntentConflict, peer.submitResult(2, "reject", random.random(), 32, &restored, 0));
+        const rejection = try restored.commandResult(group_id, 2, Log.digest(2, "reject"), try peer.log.prefixHash(2));
+        try std.testing.expect(rejection.primary_effect_absent);
+        try std.testing.expectEqual(3, try peer.submitResult(3, "later", random.random(), 32, &restored, 1));
+    }
+    try Cursor.restoreSnapshot(io, target.dir, peer.log, state, observer, bytes, key, limit, installer);
+    try std.testing.expectEqual(3, app.installs);
+    var advanced = try Cursor.openWithResults(io, target.dir, peer.log, state, .recover, observer);
+    defer advanced.deinit();
+    try std.testing.expectEqual(3, try advanced.appliedIndex(group_id));
+}

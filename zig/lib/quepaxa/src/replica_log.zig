@@ -648,6 +648,16 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return hash;
         }
 
+        /// Walk a retained, committed prefix without reading the commands.
+        /// The supplied hash must be the preceding prefix in this walk.
+        pub fn extendCommittedPrefix(self: *const Self, index: u64, prior: [32]u8) !struct { value: u256, hash: [32]u8 } {
+            try self.checkReady();
+            if (index <= self.baseIndex()) return error.SnapshotRequired;
+            if (index > self.committed) return error.AppliedIndexAheadOfLog;
+            const value = self.decisions.get(index).?;
+            return .{ .value = value, .hash = qp.membership.extend(prior, self.originalEpoch(index), value) };
+        }
+
         fn originalEpoch(self: *const Self, index: u64) u64 {
             // Each cut ends one old epoch, starting with genesis epoch one.
             const parent = self.config.parent orelse return self.config.epoch;

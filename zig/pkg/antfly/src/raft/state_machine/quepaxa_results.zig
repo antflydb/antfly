@@ -89,6 +89,29 @@ pub const Results = struct {
             !valid(frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
     }
 
+    pub fn prefixBytes(index: u64) !usize {
+        return std.math.cast(usize, try std.math.mul(u64, index, @sizeOf(Frame))) orelse error.SnapshotTooLarge;
+    }
+
+    pub fn validatePrefix(self: Results, log: anytype, index: u64, bytes: []const u8) !void {
+        if (bytes.len != try prefixBytes(index)) return error.InvalidApplicationResultsLength;
+        var hash = try log.prefixHash(0);
+        var frames = std.mem.window(u8, bytes, @sizeOf(Frame), @sizeOf(Frame));
+        var slot: u64 = 0;
+        while (frames.next()) |raw| {
+            slot += 1;
+            const frame: *const Frame = raw[0..@sizeOf(Frame)];
+            if (!valid(frame) or !self.matches(slot, frame)) return error.InvalidApplicationResult;
+            const committed = try log.extendCommittedPrefix(slot, hash);
+            if (std.mem.readInt(u256, frame[28..60], .big) != committed.value or
+                !std.mem.eql(u8, frame[60..92], &committed.hash)) return error.WrongApplicationHistory;
+            if (frame[92] != 0 and self.observer.rejection(frame[93..][0..frame[92]]) == error.UnsupportedApplicationResult)
+                return error.UnsupportedApplicationResult;
+            hash = committed.hash;
+        }
+        if (!std.mem.eql(u8, &hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
+    }
+
     pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
         var frame: Frame = undefined;
         try self.read(index, &frame);

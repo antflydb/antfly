@@ -21,13 +21,22 @@ const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
 const application_entry = @import("quepaxa_apply.zig");
 const results_mod = @import("quepaxa_results.zig");
+const Snapshot = @import("quepaxa_application_snapshot.zig").Snapshot;
 
 pub const CheckpointedApply = struct {
     pub const Observer = results_mod.Observer;
     pub const Observation = results_mod.Observation;
+    pub const SnapshotImages = Snapshot.Images;
+    pub const SnapshotInstaller = struct {
+        ptr: *anyopaque,
+        /// Durably install both images. An interrupted call can resume with
+        /// the identical images. The destination must be offline and fresh.
+        install: *const fn (*anyopaque, SnapshotImages) anyerror!void,
+    };
     pub const Mode = enum { create, recover };
     const filename = "quepaxa-applied.v1";
     const size = 92;
+    const snapshot_size = size + SnapshotClaim.encoded_size;
     io: std.Io,
     dir: std.Io.Dir,
     lock: std.Io.File,
@@ -39,19 +48,20 @@ pub const CheckpointedApply = struct {
     uncertain: bool = false,
     results: ?results_mod.Results = null,
     resume_result: bool = false,
+    snapshot_state: union(enum) { none, pending: SnapshotClaim, restored: SnapshotClaim } = .none,
 
     /// Caller owns the directory handle and supplies the log while it is
     /// quiescent. Only provision an empty projection with create. Reopen an
     /// existing dataset with recover, even when its checkpoint is at zero.
     pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode) !CheckpointedApply {
-        return openInternal(io, dir, log, machine, mode, null);
+        return openInternal(io, dir, log, machine, mode, null, null);
     }
 
     pub fn openWithResults(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: Observer) !CheckpointedApply {
-        return openInternal(io, dir, log, machine, mode, observer);
+        return openInternal(io, dir, log, machine, mode, observer, null);
     }
 
-    fn openInternal(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: ?Observer) !CheckpointedApply {
+    fn openInternal(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: ?Observer, restoring: ?SnapshotClaim) !CheckpointedApply {
         if (observer) |obs| if (obs.native_first_application) |application| {
             if (application == 0 or application != log.config.application) return error.WrongApplicationCheckpoint;
         };
@@ -76,20 +86,37 @@ pub const CheckpointedApply = struct {
             }
             try self.publish(0, try log.prefixHash(0), false);
         } else {
-            var buffer: [size + 1]u8 = undefined;
+            var buffer: [snapshot_size + 1]u8 = undefined;
             const bytes = try dir.readFile(io, filename, &buffer);
-            if (bytes.len != size or !std.mem.eql(u8, bytes[0..4], if (observer != null) "QPC2" else "QPC1")) return error.InvalidApplicationCheckpoint;
+            if (bytes.len != size and bytes.len != snapshot_size) return error.InvalidApplicationCheckpoint;
+            const digest_at = bytes.len - 32;
             var digest: [32]u8 = undefined;
-            std.crypto.hash.Blake3.hash(bytes[0..60], &digest, .{});
-            if (!std.mem.eql(u8, &digest, bytes[60..92])) return error.InvalidApplicationCheckpoint;
+            std.crypto.hash.Blake3.hash(bytes[0..digest_at], &digest, .{});
+            if (!std.mem.eql(u8, &digest, bytes[digest_at..])) return error.InvalidApplicationCheckpoint;
             if (std.mem.readInt(u64, bytes[4..12], .little) != self.group or std.mem.readInt(u64, bytes[12..20], .little) != self.application) return error.WrongApplicationCheckpoint;
             self.index = std.mem.readInt(u64, bytes[20..28], .little);
             self.hash = bytes[28..60].*;
+            if (bytes.len == snapshot_size) {
+                const obs = observer orelse return error.InvalidApplicationCheckpoint;
+                if (obs.native_first_application != @as(?u64, self.application)) return error.WrongApplicationCheckpoint;
+                const claim = try SnapshotClaim.decode(bytes[60..][0..SnapshotClaim.encoded_size]);
+                if (restoring) |incoming| if (!std.meta.eql(claim, incoming)) return error.ConflictingApplicationSnapshot;
+                if (std.mem.eql(u8, bytes[0..4], "QPR1")) {
+                    if (self.index != 0) return error.InvalidApplicationCheckpoint;
+                    if (restoring == null) return error.ApplicationSnapshotRecoveryRequired;
+                    self.snapshot_state = .{ .pending = claim };
+                } else if (std.mem.eql(u8, bytes[0..4], "QPC3")) {
+                    if (self.index < claim.index) return error.InvalidApplicationCheckpoint;
+                    self.snapshot_state = .{ .restored = claim };
+                } else {
+                    return error.InvalidApplicationCheckpoint;
+                }
+            } else if (!std.mem.eql(u8, bytes[0..4], if (observer != null) "QPC2" else "QPC1")) return error.InvalidApplicationCheckpoint;
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
             if (observer) |obs| {
                 const file = try dir.openFile(io, results_mod.Results.filename, .{ .mode = .read_write });
                 self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application };
-                self.resume_result = try self.results.?.recover(log, self.index, self.hash);
+                if (self.snapshot_state != .pending) self.resume_result = try self.results.?.recover(log, self.index, self.hash);
             }
             // A previous process may have stopped after rename and before
             // directory fsync. Settle that publication before serving a read.
@@ -97,6 +124,76 @@ pub const CheckpointedApply = struct {
         }
         return self;
     }
+
+    /// Call at a pinned application boundary before allowing another apply.
+    /// The caller supplies images taken at the specified published index.
+    pub fn exportSnapshot(self: *const CheckpointedApply, alloc: std.mem.Allocator, log: anytype, images: SnapshotImages, key: [32]u8, limit: usize) ![]u8 {
+        const index = try self.appliedIndex(log.config.group);
+        if (index == 0 or index != images.index or self.nativeFirstApplication() != @as(?u64, log.config.application))
+            return error.InvalidApplicationSnapshot;
+        if (!std.mem.eql(u8, &self.hash, &try log.prefixHash(index))) return error.WrongApplicationHistory;
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        const count = try results_mod.Results.prefixBytes(index);
+        if (try Snapshot.encodedSize(images.projection.len, images.native.len, count) > limit) return error.SnapshotTooLarge;
+        const bytes = try alloc.alloc(u8, count);
+        defer alloc.free(bytes);
+        if (try results.file.readPositionalAll(self.io, bytes, 0) != count) return error.InvalidApplicationResultsLength;
+        try results.validatePrefix(log, index, bytes);
+        return Snapshot.seal(alloc, .{ .group = self.group, .application = self.application, .index = index, .prefix = self.hash }, images, bytes, key);
+    }
+
+    /// Offline installation into a provisioned index-zero checkpoint. The
+    /// retained log and configured key must come from an independent source.
+    /// A durable claim fences ordinary startup until both images and results
+    /// are durable. Only this same authenticated package can resume a cut.
+    pub fn restoreSnapshot(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, observer: Observer, encoded: []const u8, key: [32]u8, limit: usize, installer: SnapshotInstaller) !void {
+        const snapshot = try Snapshot.open(encoded, key, limit);
+        if (snapshot.cut.group != log.config.group or snapshot.cut.application != log.config.application or
+            observer.native_first_application != @as(?u64, log.config.application)) return error.WrongApplicationCheckpoint;
+        const index = snapshot.cut.index;
+        if (!std.mem.eql(u8, &snapshot.cut.prefix, &try log.prefixHash(index))) return error.WrongApplicationHistory;
+        const claim: SnapshotClaim = .{ .index = index, .tag = snapshot.tag };
+        var self = try openInternal(io, dir, log, machine, .recover, observer, claim);
+        defer self.deinit();
+        const results = self.results.?;
+        try results.validatePrefix(log, index, snapshot.results);
+        switch (self.snapshot_state) {
+            .restored => return,
+            .pending => {},
+            .none => {
+                if (self.index != 0 or try results.file.length(io) != 0) return error.ExistingApplicationSnapshot;
+                // Publish the package claim and the older-reader fence with
+                // one rename, before modifying either application store.
+                self.snapshot_state = .{ .pending = claim };
+                try self.publish(0, self.hash, true);
+            },
+        }
+        // The installer can resume a partially published image of this cut.
+        // Do not make the result journal or shared cursor visible first.
+        try installer.install(installer.ptr, snapshot.images);
+        try results.file.writePositionalAll(io, snapshot.results, 0);
+        try results.file.setLength(io, snapshot.results.len);
+        try results.file.sync(io);
+        self.snapshot_state = .{ .restored = claim };
+        try self.publish(index, snapshot.cut.prefix, true);
+    }
+
+    const SnapshotClaim = struct {
+        const encoded_size = 40;
+        index: u64,
+        tag: [32]u8,
+
+        fn decode(bytes: *const [encoded_size]u8) !SnapshotClaim {
+            const index = std.mem.readInt(u64, bytes[0..8], .big);
+            if (index == 0) return error.InvalidApplicationCheckpoint;
+            return .{ .index = index, .tag = bytes[8..40].* };
+        }
+
+        fn encode(self: SnapshotClaim, bytes: *[encoded_size]u8) void {
+            std.mem.writeInt(u64, bytes[0..8], self.index, .big);
+            bytes[8..40].* = self.tag;
+        }
+    };
 
     pub fn deinit(self: *CheckpointedApply) void {
         if (self.results) |results| results.file.close(self.io);
@@ -160,16 +257,26 @@ pub const CheckpointedApply = struct {
     }
 
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
-        var bytes: [size]u8 = undefined;
-        bytes[0..4].* = if (self.results != null) "QPC2".* else "QPC1".*;
+        var buffer: [snapshot_size]u8 = undefined;
+        const bytes = buffer[0..if (self.snapshot_state == .none) size else snapshot_size];
+        bytes[0..4].* = switch (self.snapshot_state) {
+            .none => if (self.results != null) "QPC2".* else "QPC1".*,
+            .pending => "QPR1".*,
+            .restored => "QPC3".*,
+        };
         std.mem.writeInt(u64, bytes[4..12], self.group, .little);
         std.mem.writeInt(u64, bytes[12..20], self.application, .little);
         std.mem.writeInt(u64, bytes[20..28], index, .little);
         bytes[28..60].* = hash;
-        std.crypto.hash.Blake3.hash(bytes[0..60], bytes[60..92], .{});
+        switch (self.snapshot_state) {
+            .none => {},
+            .pending, .restored => |claim| claim.encode(bytes[60..][0..SnapshotClaim.encoded_size]),
+        }
+        const digest_at = bytes.len - 32;
+        std.crypto.hash.Blake3.hash(bytes[0..digest_at], bytes[digest_at..][0..32], .{});
         var atomic = try self.dir.createFileAtomic(self.io, filename, .{ .replace = replace });
         defer atomic.deinit(self.io);
-        try atomic.file.writeStreamingAll(self.io, &bytes);
+        try atomic.file.writeStreamingAll(self.io, bytes);
         try atomic.file.sync(self.io);
         if (replace) try atomic.replace(self.io) else try atomic.link(self.io);
         try fs.syncDirectoryHandlePortable(self.io, self.dir);
