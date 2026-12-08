@@ -828,13 +828,10 @@ pub const Store = struct {
         {
             return error.InvalidVectorBlockGeneration;
         }
-        // The input is resident here. Check its payload before issuing a
-        // durable receipt; opening a published generation remains lazy.
-        for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
         try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
-        return .{
+        return self.verifyStagedReceipt(.{
             .generation = generation,
             .covered_source_sequence = covered_source_sequence,
             .shard_id = shard_id,
@@ -850,7 +847,30 @@ pub const Store = struct {
                 else
                     .bounded_float16,
             },
+        });
+    }
+
+    // Verify the file that CURRENT would name before releasing its WAL or
+    // predecessor. A fresh mapping avoids validating a cached previous inode
+    // when an unpublished generation number is reused after a failed attempt.
+    fn verifyStagedReceipt(self: *const Store, receipt: StagedBlock) !StagedBlock {
+        const path = try self.blockPathAlloc(receipt.generation, receipt.shard_id);
+        defer self.alloc.free(path);
+        var mapped = self.storage.mapFreshImmutableArtifact(self.alloc, path, .preserve_cached) catch |err| switch (err) {
+            error.MappedArtifactUnsupported, error.MappedArtifactUnavailable => null,
+            else => return err,
         };
+        defer if (mapped) |*artifact| artifact.deinit();
+        const bytes: []const u8 = if (mapped) |artifact| artifact.bytes else try self.storage.readFileAlloc(self.alloc, path, boundedReadLimit(@intCast(receipt.bytes)));
+        defer if (mapped == null) self.alloc.free(bytes);
+        const reader = try validateBlockBytes(bytes, stagedDescriptor(receipt));
+        for (0..reader.count) |i| _ = reader.entryAt(i) catch |err| {
+            std.log.warn("staged vector block failed verification generation={d} shard={d} entry={d} error={s}", .{
+                receipt.generation, receipt.shard_id, i, @errorName(err),
+            });
+            return err;
+        };
+        return receipt;
     }
 
     /// Removes an unpublished build reservation. Staged block names are never
@@ -861,6 +881,7 @@ pub const Store = struct {
     }
 
     pub const StreamingBlock = struct {
+        store: *const Store,
         sink: lsm_backend.storage_io.AtomicWriteSink,
         writer: vector_block.StreamingWriter,
         active: bool = true,
@@ -877,7 +898,7 @@ pub const Store = struct {
             self.active = false; // finish consumes the sink on failure as well
             try self.sink.finish();
             const page = &self.writer.page;
-            return .{
+            return self.store.verifyStagedReceipt(.{
                 .generation = page.generation,
                 .covered_source_sequence = page.covered_source_sequence,
                 .shard_id = page.shard_id,
@@ -886,7 +907,7 @@ pub const Store = struct {
                 .admission_checksum = result.admission_checksum,
                 .encoding = page.encoding,
                 .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
-            };
+            });
         }
     };
 
@@ -911,7 +932,7 @@ pub const Store = struct {
         sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else cache_intent);
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
-        return .{ .sink = sink, .writer = writer };
+        return .{ .store = self, .sink = sink, .writer = writer };
     }
 
     pub fn publishStagedGeneration(
@@ -7392,4 +7413,27 @@ test "storage.vector_block_store offline recovery requires the original artifact
     try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
     try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
     try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
+}
+
+test "vector block streaming rejects damaged payload before replacing the committed WAL" {
+    const alloc = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const root = "/stream-integrity";
+    var store = try Store.open(alloc, memory.storage(), root);
+    defer store.deinit();
+    try store.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
+    try store.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{3.0} }}, 1, .{});
+
+    var output = try store.beginStreamingBlock(2, 1, 0, 1, .float32);
+    defer output.deinit();
+    try output.writer.page.appendVector("a", 1, 1, &.{3.0});
+    output.writer.page.vector_data.items[0] ^= 1;
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, output.finish());
+
+    var reopened = try Store.openWithBlocks(alloc, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.store.manifest.?.latest_generation);
+    var scratch: [1]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{3.0}, try (try reopened.get("a", 1, 1)).vector.decodeInto(&scratch));
 }

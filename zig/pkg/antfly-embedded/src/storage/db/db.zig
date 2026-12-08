@@ -72427,6 +72427,19 @@ fn applyDerivedBatchToIndexReplay(ctx_ptr: *anyopaque, batch: derived_types.Deri
                 return error.ArtifactRepairRequired;
             return error.ReplayDocumentNotVisible;
         } else return err,
+        error.VectorBlockPayloadChecksumMismatch, error.VectorBlockResidualChecksumMismatch => {
+            if (index_ref.kind != .dense_vector or builtin.os.tag == .freestanding) return err;
+            // Persist a blocking repair before letting owner open proceed.
+            // The failing journal record retains its original replay boundary.
+            const cfg = self.core.index_manager.get(index_ref.name) orelse return error.NotFound;
+            _ = try self.ensureAutomaticDenseGenerationRepairIntent(
+                self.alloc,
+                cfg.*,
+                .projection_generation_invalid,
+                @errorName(err),
+            );
+            return error.ArtifactRepairRequired;
+        },
         error.ArtifactRepairRequired => if (index_ref.kind == .dense_vector) {
             try self.markDenseReplayArtifactCoverageRepairRequired(self.alloc, index_ref.name);
             return err;
@@ -122920,6 +122933,67 @@ test "db replay skips a missing dense artifact after its source document was del
     defer types.freeEmbeddingArtifactRepairIssues(alloc, issues);
     try std.testing.expectEqual(@as(usize, 0), issues.len);
     try std.testing.expectEqual(appended_sequence, try reopened.core.loadAppliedSequence(alloc, "dv_v1"));
+}
+
+test "db dense checksum failure on reopen preserves primary reads and journal debt" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try TestDirectory.init("dense-checksum-replay");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const opts: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const doc = try internal_keys.documentKeyAlloc(a, "doc:a");
+    defer a.free(doc);
+    var sequence: u64 = undefined;
+    {
+        var db = try DB.open(a, path, opts);
+        defer db.close();
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        try db.core.store.put(doc, "{}");
+        const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc:a", "vec");
+        defer a.free(key);
+        try putDenseEmbeddingArtifactForTest(&db, a, key, null, &.{ 1, 0 });
+        try db.local_execution.source_vectors.load(.acquire).?.checkpoint();
+        sequence = try appendDerivedBatchRecord(&db, .{ .dense_embeddings = &.{.{
+            .index_name = "vec",
+            .doc_key = "doc:a",
+            .artifact_key = key,
+            .vector = &.{ 1, 0 },
+        }} });
+    }
+    const root = try std.fs.path.join(a, &.{ path, "source-vectors" });
+    defer a.free(root);
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var damaged = false;
+    while (try it.next(io)) |file| {
+        if (!std.mem.endsWith(u8, file.name, ".afvb")) continue;
+        const bytes = try dir.readFileAlloc(io, file.name, a, .unlimited);
+        defer a.free(bytes);
+        const reader = try @import("antfly_vectorindex").vector_block.Reader.init(bytes);
+        if (reader.count == 0) continue;
+        bytes[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+        try dir.writeFile(io, .{ .sub_path = file.name, .data = bytes });
+        damaged = true;
+    }
+    try std.testing.expect(damaged);
+    var reopened = try DB.open(a, path, opts);
+    defer reopened.close();
+    const primary = try reopened.core.store.get(a, doc);
+    defer a.free(primary);
+    try std.testing.expectEqualStrings("{}", primary);
+    try std.testing.expect(reopened.core.index_manager.repairUnavailable("vec"));
+    const id = (try reopened.indexRepairIdForIndex(a, "vec")).?;
+    var repair = try reopened.loadIndexRepairEntryById(a, id);
+    defer repair.deinit(a);
+    try std.testing.expectEqualStrings("VectorBlockPayloadChecksumMismatch", repair.intent.last_error.?);
+    try std.testing.expect(try reopened.core.loadAppliedSequence(a, "vec") < sequence);
 }
 
 test "db replay blocks and preserves corrupt dense embedding artifacts" {
