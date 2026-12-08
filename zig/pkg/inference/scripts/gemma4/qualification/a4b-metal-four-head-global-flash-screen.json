@@ -1,0 +1,511 @@
+{
+  "host": "Wolfspider",
+  "advanced_to_cli": false,
+  "two_and_four_heads_256_threads": {
+    "host": "wolfspider",
+    "scope": "Existing Metal paired-head control versus two or four query heads per KV tile with head-major F16 Q. Candidate timing includes packing Q. All arms use actual captured pages, safe Metal math and independent captured FP32 outputs. Twelve alternating dispatch pairs per case.",
+    "captures": [
+      {
+        "width": 512,
+        "case": "896-0",
+        "capture": {
+          "physical_rows": 896,
+          "scratch": 13888,
+          "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+          "rows": 896,
+          "position": 0,
+          "kv_rows": 896
+        },
+        "arms": {
+          "packed_q_two_heads": {
+            "words": 7340032,
+            "exact": 7340032,
+            "pairs_ms": [
+              [
+                2.285,
+                2.440917
+              ],
+              [
+                2.169333,
+                2.7155
+              ],
+              [
+                2.15975,
+                2.659167
+              ],
+              [
+                2.163333,
+                2.365625
+              ],
+              [
+                2.147125,
+                2.620333
+              ],
+              [
+                2.098917,
+                2.690542
+              ],
+              [
+                2.165375,
+                2.547833
+              ],
+              [
+                2.016833,
+                2.663875
+              ],
+              [
+                2.182625,
+                2.342542
+              ],
+              [
+                2.197833,
+                2.373375
+              ],
+              [
+                2.14525,
+                2.589375
+              ],
+              [
+                2.104125,
+                2.365125
+              ]
+            ],
+            "control_ms": 2.1615415000000002,
+            "candidate_ms": 2.5686039999999997
+          },
+          "packed_q_four_heads": {
+            "words": 7340032,
+            "exact": 7340032,
+            "pairs_ms": [
+              [
+                2.26925,
+                7.65925
+              ],
+              [
+                2.017959,
+                7.887125
+              ],
+              [
+                2.136875,
+                7.93725
+              ],
+              [
+                2.026125,
+                8.11075
+              ],
+              [
+                2.0185,
+                7.561375
+              ],
+              [
+                2.017458,
+                7.50775
+              ],
+              [
+                2.018166,
+                8.072792
+              ],
+              [
+                2.015167,
+                7.560625
+              ],
+              [
+                2.020875,
+                7.513292
+              ],
+              [
+                2.1745,
+                7.246875
+              ],
+              [
+                2.10025,
+                7.26825
+              ],
+              [
+                2.020542,
+                7.424667
+              ]
+            ],
+            "control_ms": 2.0207085,
+            "candidate_ms": 7.561
+          }
+        },
+        "files_sha256": {
+          "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+          "capture.log": "12bbb80b150d0555704165bb6c155a64b12ed512d68c390f489cdd0ddf8ed2ab",
+          "capture.json": "4436840d27333ab28e881a1bc713cdc30f3ab4ed5467587c59ee059a00873d24",
+          "params.bin": "2f91979f1eafb1431a328081485e2673635afd0301aa9d0bc2c12715a845153f",
+          "k.f16": "f24e7bd95789fa27173de4015919dc1c4a6fff767026f733b66c96ebcf51a12d",
+          "v.f16": "9d408be5ac5b44615346d842152dd0333ac6a0db6b068992b3942f1005f9c98f",
+          "output.f32": "0e8fb2a2bcc1591faec322fc0229899685a6be39bb05acb6f2f039f009d4aa82",
+          "q.f32": "e9c6095d8afbed88a778b39bc74ebdcc459e8ddf6d74f6831dad4c7e3b1caa69"
+        }
+      },
+      {
+        "width": 512,
+        "case": "896-2688",
+        "capture": {
+          "physical_rows": 3584,
+          "scratch": 13888,
+          "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+          "rows": 896,
+          "position": 2688,
+          "kv_rows": 3584
+        },
+        "arms": {
+          "packed_q_two_heads": {
+            "words": 7340032,
+            "exact": 7340032,
+            "pairs_ms": [
+              [
+                12.86925,
+                14.55425
+              ],
+              [
+                12.727584,
+                15.268917
+              ],
+              [
+                13.253208,
+                14.559125
+              ],
+              [
+                12.736667,
+                15.008708
+              ],
+              [
+                12.729375,
+                15.759875
+              ],
+              [
+                13.347125,
+                14.555583
+              ],
+              [
+                12.725625,
+                14.755625
+              ],
+              [
+                12.722917,
+                14.570125
+              ],
+              [
+                13.621375,
+                14.558708
+              ],
+              [
+                12.746625,
+                14.78175
+              ],
+              [
+                12.721083,
+                15.725375
+              ],
+              [
+                13.916625,
+                14.559417
+              ]
+            ],
+            "control_ms": 12.741646,
+            "candidate_ms": 14.662875
+          },
+          "packed_q_four_heads": {
+            "words": 7340032,
+            "exact": 7340032,
+            "pairs_ms": [
+              [
+                12.86775,
+                45.101417
+              ],
+              [
+                12.724167,
+                46.189167
+              ],
+              [
+                13.38375,
+                46.567958
+              ],
+              [
+                12.724417,
+                46.9025
+              ],
+              [
+                12.725167,
+                46.673583
+              ],
+              [
+                13.109792,
+                46.154083
+              ],
+              [
+                12.73975,
+                46.742292
+              ],
+              [
+                12.735458,
+                48.995625
+              ],
+              [
+                13.389583,
+                45.843125
+              ],
+              [
+                13.404292,
+                46.68475
+              ],
+              [
+                12.724042,
+                47.352
+              ],
+              [
+                12.726875,
+                46.711667
+              ]
+            ],
+            "control_ms": 12.737604000000001,
+            "candidate_ms": 46.6791665
+          }
+        },
+        "files_sha256": {
+          "pages.u32": "e308463aaef2514696cd3c966e106e6841daee1a336a8f8997ff18af5a18cdaa",
+          "capture.log": "1ab1e76afbc1ba25985cb1304f50af3a25616ea8d6128e7d8a9ff89a3e13cb92",
+          "capture.json": "a8c78162aba5463518e3c88a60ae9aa6dbfafff8bd90f811baa3a4cf41123e0d",
+          "params.bin": "080667722f30f189eda36e495227cf62f4c61cf7fa739f0cf6d6b074ae981881",
+          "k.f16": "86f450c4d3aeddd4aed10aa2cb95c4d2b6e9014def89c3aa8b7ee2451ab60aa9",
+          "v.f16": "ed5bd595f4452de600331569ae67f62935344fa672450e7f3a9765b5a3e6066b",
+          "output.f32": "684661657c72fe418e36f4ddbfa2e45a0658e97d44abab55f4652c023f4c25e0",
+          "q.f32": "c59819d9993dc9dfab2c7d7e716ae6d0c24935cf9aeda9e6843a3744a1df732f"
+        }
+      },
+      {
+        "width": 512,
+        "case": "166-3584",
+        "capture": {
+          "physical_rows": 3750,
+          "scratch": 13888,
+          "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+          "rows": 166,
+          "position": 3584,
+          "kv_rows": 3750
+        },
+        "arms": {
+          "packed_q_two_heads": {
+            "words": 1359872,
+            "exact": 1359872,
+            "pairs_ms": [
+              [
+                4.037542,
+                4.015584
+              ],
+              [
+                3.427625,
+                3.93925
+              ],
+              [
+                3.430708,
+                3.924125
+              ],
+              [
+                3.642917,
+                3.925167
+              ],
+              [
+                3.463167,
+                3.850833
+              ],
+              [
+                3.427375,
+                3.846125
+              ],
+              [
+                3.433875,
+                3.841292
+              ],
+              [
+                3.427542,
+                3.848083
+              ],
+              [
+                3.719292,
+                3.85325
+              ],
+              [
+                3.428875,
+                3.847375
+              ],
+              [
+                3.4275,
+                3.845667
+              ],
+              [
+                3.428125,
+                3.847875
+              ]
+            ],
+            "control_ms": 3.4297915000000003,
+            "candidate_ms": 3.8494580000000003
+          },
+          "packed_q_four_heads": {
+            "words": 1359872,
+            "exact": 1359872,
+            "pairs_ms": [
+              [
+                3.471,
+                10.866375
+              ],
+              [
+                3.441292,
+                10.879
+              ],
+              [
+                3.426125,
+                11.448917
+              ],
+              [
+                3.443125,
+                10.989792
+              ],
+              [
+                3.426333,
+                11.459333
+              ],
+              [
+                3.440292,
+                10.890625
+              ],
+              [
+                3.42625,
+                11.0485
+              ],
+              [
+                3.443917,
+                10.8335
+              ],
+              [
+                3.42575,
+                11.237542
+              ],
+              [
+                3.442417,
+                10.87825
+              ],
+              [
+                3.427667,
+                10.806
+              ],
+              [
+                3.44475,
+                11.412375
+              ]
+            ],
+            "control_ms": 3.440792,
+            "candidate_ms": 10.9402085
+          }
+        },
+        "files_sha256": {
+          "pages.u32": "366bfc59146f94617ad0ac0090b088d34ef15d90eabfee176a5163b4aaa548f0",
+          "capture.log": "366097c111a7a615b03f016e9cac51e038994f29b4ef4bc91375bd706fb10d06",
+          "capture.json": "3e1eadef673c885aac46484dc125a352d985e87da0b806d737f9fcc7971fabc1",
+          "params.bin": "8b7454a494e8ee7a7d939bfb334345aca62f8491d3ed73fd5d32198850bc4be0",
+          "k.f16": "77aa10ae34abaf6c80cc1dc1da8fff0dcb8580f7ba8604d8590d7bf58e5bc21c",
+          "v.f16": "c9b4b1d302c89c32ea854fb63dd3bbb2754d402eab4dd9d4d5b09a5808e46145",
+          "output.f32": "a3a64fabe6b53f946964484d49f9b88d9fde40c7b6d06bbf15ed17c2b1af5f51",
+          "q.f32": "83f8245f60adb8973bb881581bb1a9c386b4e2dc85ac334cd4da0ff41399c63f"
+        }
+      }
+    ],
+    "source_sha256": {
+      "512/packed_q_two_heads": "e42a6866e91d76b0f93fd2d010e221964f8c090dd80806ed201f7a9bf80d30a7",
+      "512/packed_q_four_heads": "22160505c834cc90f87606bf08b8bd2e55f9bb9d1edf18a42ba35bc980e3c964"
+    }
+  },
+  "four_heads_512_threads": {
+    "host": "wolfspider",
+    "scope": "Existing Metal paired-head control versus four query heads per KV tile with head-major F16 Q and 512 threads per group. Candidate timing includes packing Q. All arms use actual captured pages, safe Metal math and independent captured FP32 outputs. Twelve alternating dispatch pairs per case.",
+    "captures": [
+      {
+        "width": 512,
+        "case": "896-2688",
+        "capture": {
+          "physical_rows": 3584,
+          "scratch": 13888,
+          "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+          "rows": 896,
+          "position": 2688,
+          "kv_rows": 3584
+        },
+        "arms": {
+          "packed_q_four_heads": {
+            "words": 7340032,
+            "exact": 7340032,
+            "pairs_ms": [
+              [
+                12.945,
+                14.555875
+              ],
+              [
+                12.73425,
+                15.4245
+              ],
+              [
+                13.416958,
+                14.622792
+              ],
+              [
+                12.74275,
+                15.178125
+              ],
+              [
+                12.744458,
+                16.384917
+              ],
+              [
+                13.316292,
+                14.663583
+              ],
+              [
+                12.73825,
+                15.297708
+              ],
+              [
+                12.747167,
+                14.699333
+              ],
+              [
+                13.454333,
+                14.650125
+              ],
+              [
+                12.74,
+                15.255208
+              ],
+              [
+                13.196625,
+                14.65325
+              ],
+              [
+                13.36825,
+                14.693875
+              ]
+            ],
+            "control_ms": 12.846083499999999,
+            "candidate_ms": 14.696604
+          }
+        },
+        "files_sha256": {
+          "pages.u32": "e308463aaef2514696cd3c966e106e6841daee1a336a8f8997ff18af5a18cdaa",
+          "capture.log": "b789e78ae19f44a7b8d5bb3b2f6d03b63e7b5b71aa275734b4a298f46e460330",
+          "capture.json": "a8c78162aba5463518e3c88a60ae9aa6dbfafff8bd90f811baa3a4cf41123e0d",
+          "params.bin": "080667722f30f189eda36e495227cf62f4c61cf7fa739f0cf6d6b074ae981881",
+          "k.f16": "86f450c4d3aeddd4aed10aa2cb95c4d2b6e9014def89c3aa8b7ee2451ab60aa9",
+          "v.f16": "ed5bd595f4452de600331569ae67f62935344fa672450e7f3a9765b5a3e6066b",
+          "output.f32": "684661657c72fe418e36f4ddbfa2e45a0658e97d44abab55f4652c023f4c25e0",
+          "q.f32": "c59819d9993dc9dfab2c7d7e716ae6d0c24935cf9aeda9e6843a3744a1df732f"
+        }
+      }
+    ],
+    "source_sha256": {
+      "512/packed_q_four_heads": "8cc73e0cdf2c5b28f0895f39ebab9234783cd0cb2b8bd7c6c6be66322f09fed5"
+    }
+  }
+}

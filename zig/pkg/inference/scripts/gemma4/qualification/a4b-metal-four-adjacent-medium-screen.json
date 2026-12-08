@@ -1,0 +1,117 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "8536ceee5dbc082477dda9d01cedc842520c0591f8ddff10a2f28cb6eb261871",
+    "revision": "41c876246925aad786d796734f3bada188710c64",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "shaders": {
+    "frozen": "4432160780d26f605090b8bb285ff084680e61e44e5b4116ac4e07aee0ae71d8",
+    "four": "099f73b3eb892e2aef8f0650415aadd20928dfea827863239b976637a2e27152"
+  },
+  "cases": [
+    {
+      "case": "medium",
+      "rows": 870,
+      "position": 0,
+      "prompt_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "precise.metal": "33a728f88178c999f2842d364e26fc2a7b32d5cb58422a1d3caa6a9f7c541b4f"
+      },
+      "results": [
+        {
+          "arm": "frozen",
+          "gpu_ms": [
+            2.1854168735444546,
+            2.1842082496732473,
+            2.183958189561963,
+            2.236749976873398,
+            2.178916707634926,
+            2.1786666475236416,
+            2.1810417529195547
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "four",
+          "gpu_ms": [
+            3.079458139836788,
+            2.9824997764080763,
+            3.041874850168824,
+            3.0343751423060894,
+            3.0337499920278788,
+            3.005166770890355,
+            3.379249945282936
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 32160,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "four",
+          "gpu_ms": [
+            3.0409167520701885,
+            3.0421665869653225,
+            2.9408750124275684,
+            3.0141249299049377,
+            3.0132916290313005,
+            2.994666574522853,
+            2.9462918173521757
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 32160,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "frozen",
+          "gpu_ms": [
+            2.1816666703671217,
+            2.343874890357256,
+            2.253625076264143,
+            2.183375181630254,
+            2.187083475291729,
+            2.1807497832924128,
+            2.1801248658448458
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      ],
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "median_gpu_ms": {
+        "frozen": 2.1836666855961084,
+        "four": 3.0239374609664083
+      },
+      "advance_operator": []
+    }
+  ]
+}
