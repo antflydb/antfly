@@ -69,6 +69,34 @@ static double dispatch(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pi
 
 #include "a4b-metal-prefill-residual.h"
 
+// Coalesce adjacent V dimensions while preserving each element's FP32 operands
+// and chronological key order.
+static NSString *vector_value_variant(NSString *name, NSUInteger dimensions) {
+  NSString *source = @(ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_vector_value",
+      ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4));
+  NSRange tail = [source rangeOfString:@"    const device half *v ="];
+  if (tail.location == NSNotFound) abort();
+  NSString *head = [[source substringToIndex:tail.location]
+      stringByReplacingOccurrencesOfString:@"replay_vector_value" withString:name];
+  return [head stringByAppendingString:[NSString stringWithFormat:
+      @"    if (tid >= width / %luu) return;\n"
+       "    const uint dim = tid * %luu;\n"
+       "    const device half *v = reinterpret_cast<const device half *>(value_bytes) + kv_head + dim;\n"
+       "    float%lu a = 0.0f, b = 0.0f;\n"
+       "    for (uint key = begin - aligned; key < span; ++key) {\n"
+       "        const float%lu value = float%lu(*reinterpret_cast<const device packed_half%lu *>(v + physical[key] * p.v_row_stride));\n"
+       "        const float wa = weights_a[key], wb = weights_b[key];\n"
+       "        a += wa * select(value, float%lu(0.0f), wa == 0.0f);\n"
+       "        b += wb * select(value, float%lu(0.0f), wb == 0.0f);\n"
+       "    }\n"
+       "    for (uint component = 0; component < %luu; ++component) {\n"
+       "        output[q_base + dim + component] = a[component];\n"
+       "        output[q_base + width + dim + component] = b[component];\n"
+       "    }\n"
+       "}\n", dimensions, dimensions, dimensions, dimensions, dimensions,
+       dimensions, dimensions, dimensions, dimensions]];
+}
+
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc != 2) return 1;
@@ -104,6 +132,10 @@ int main(int argc, const char **argv) {
         ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE1),
         ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_value4", ANTFLY_MSL_PAGED_GQA2_TREE, ANTFLY_MSL_PAGED_GQA2_VALUE4),
         ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle_value4", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)];
+    NSString *value2 = @"replay_gqa2_value_dim2";
+    NSString *value4 = @"replay_gqa2_value_dim4";
+    source = [source stringByAppendingFormat:@"\n%@\n%@",
+        vector_value_variant(value2, 2), vector_value_variant(value4, 4)];
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = [NSJSONSerialization JSONObjectWithData:read_input(directory, @"macros.json")
@@ -115,7 +147,9 @@ int main(int argc, const char **argv) {
       return 1;
     }
     BOOL flash_control = [capture[@"function"] isEqualToString:@"antfly_paged_attention_prefill_flash_generated_msl_v1"];
-    NSDictionary *control = @{@"name":capture[@"function"], @"tile":flash_control ? @8 : @1, @"scratch":capture[@"scratch"]};
+    BOOL grouped_control = [capture[@"function"] hasPrefix:@"paged_attention_f16_gqa2_fp32_ordered"];
+    NSDictionary *control = @{@"name":capture[@"function"], @"tile":flash_control ? @8 : @1,
+                              @"heads":grouped_control ? @2 : @1, @"scratch":capture[@"scratch"]};
     const NSUInteger compact_keys = MIN(p->kv_tokens, 1024 + 255);
     const NSUInteger ordered_scratch = ((compact_keys * 3 + 512) * sizeof(float) + 15) & ~15UL;
     NSArray *arms = @[control,
@@ -131,7 +165,9 @@ int main(int argc, const char **argv) {
         @{@"name":@"paged_attention_f16_gqa2_fp32_ordered", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":@"replay_gqa2_shuffle", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":@"replay_gqa2_value4", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
-        @{@"name":@"replay_gqa2_shuffle_value4", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)}];
+        @{@"name":@"replay_gqa2_shuffle_value4", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
+        @{@"name":value2, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
+        @{@"name":value4, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)}, control];
     NSArray *inputs = @[upload(device, read_input(directory, @"q.f32"), 0),
                       upload(device, read_input(directory, @"k.f16"), 7 * p->key_row_bytes),
                       upload(device, read_input(directory, @"v.f16"), 0),
@@ -168,7 +204,7 @@ int main(int argc, const char **argv) {
         delta += err * err;
         max_absolute = fmax(max_absolute, fabs(err));
       }
-      if (i == 0 && identical != words) {
+      if ((i == 0 || i == arms.count - 1) && identical != words) {
         fprintf(stderr, "Replay control reproduced %lu of %lu output words\n", identical, words);
         return 1;
       }

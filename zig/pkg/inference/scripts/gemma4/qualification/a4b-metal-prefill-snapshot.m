@@ -61,6 +61,8 @@ static BOOL wanted(NSString *name) {
   return [name isEqualToString:@"termite_paged_attention_kv_1x"] ||
       [name isEqualToString:@"antfly_paged_attention_1x_generated_msl_v1"] ||
       [name isEqualToString:@"paged_attention_f16_compact_window"] ||
+      [name isEqualToString:@"paged_attention_f16_gqa2_fp32_ordered"] ||
+      [name isEqualToString:@"paged_attention_f16_gqa2_fp32_ordered_value4"] ||
       [name isEqualToString:@"antfly_paged_attention_prefill_flash_generated_msl_v1"];
 }
 
@@ -232,12 +234,14 @@ static void observe_encoder(Class c) {
     if (directory && b && !b->replaying && wanted(b->function) && !atomic_load(&captured)) {
       const AttentionParams p = b->params;
       const BOOL flash = [b->function isEqualToString:@"antfly_paged_attention_prefill_flash_generated_msl_v1"];
+      const BOOL grouped = [b->function hasPrefix:@"paged_attention_f16_gqa2_fp32_ordered"];
       const BOOL capture = p.q_len == want_rows && p.query_position_offset == want_position &&
           p.head_dim == 256 && p.num_heads == 16 && p.num_kv_heads == 8 &&
           p.format == 3 && p.sliding_window == 1024 && p.page_size &&
           p.v_element_bytes == 2 && !p.has_sinks && !p.has_explicit_positions &&
           !p.contiguous_blocks && p.softcap == 0 &&
-          grid.width == (flash ? (p.q_len + 7) / 8 : p.q_len) && grid.height == p.num_heads &&
+          grid.width == (flash ? (p.q_len + 7) / 8 : p.q_len) &&
+          grid.height == (grouped ? p.num_kv_heads : p.num_heads) &&
           grid.depth == 1 && threads.width == (flash ? 128u : 256u);
       if (capture) snapshot(self, b);
     }
