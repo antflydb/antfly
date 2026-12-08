@@ -30,8 +30,11 @@ test "build or verify a managed Raft rollback fixture" {
     const plain = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_PLAIN") != null;
     const fenced = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_FENCED") != null;
     const reaffirmed = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_REAFFIRMED") != null;
+    const operation = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_OPERATION") != null;
     const checkpoint = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_DELTA") == null;
-    if ((plain and fenced) or (reaffirmed and !fenced)) return error.InvalidArgument;
+    if ((plain and fenced) or ((reaffirmed or operation) and !fenced) or (reaffirmed and operation))
+        return error.InvalidArgument;
+    const protocol: Activation.Protocol = if (operation) .operation_wal else if (reaffirmed) .reaffirmed_wal else .protected_wal;
     const key = try std.fs.path.join(a, &.{ dir, "wrap.json" });
     defer a.free(key);
     const catalog_file = try std.fs.path.join(a, &.{ dir, "replicas.txt" });
@@ -73,7 +76,7 @@ test "build or verify a managed Raft rollback fixture" {
                 .cohort_digest = @splat(31),
                 .term = 2,
                 .nonce = @splat(42),
-                .protocol = if (reaffirmed) .reaffirmed_wal else .protected_wal,
+                .protocol = protocol,
             };
             const transcript = try challenge.transcript();
             const signatures = [_][64]u8{(try pair.sign(&transcript, null)).toBytes()};
@@ -98,6 +101,7 @@ test "build or verify a managed Raft rollback fixture" {
     defer voter.deinit();
     try std.testing.expectEqual(fenced, voter.row_decoder_floor != .ordinary);
     try std.testing.expectEqual(reaffirmed, voter.row_decoder_floor == .reaffirmed);
+    try std.testing.expectEqual(operation, voter.row_decoder_floor == .operation);
     try std.testing.expectEqual(@as(u64, 1), voter.completedAppliedIndex());
     const entries = try voter.storage().entries(a, 1, 2, 0);
     defer raft.core.types.freeEntries(a, entries);
@@ -111,7 +115,7 @@ test "build or verify a managed Raft rollback fixture" {
             try std.testing.expectEqual(@as(usize, 0), suffix[0].data.len);
         } else {
             const proof = try Activation.decode(suffix[0].data);
-            try std.testing.expectEqual(reaffirmed, proof.challenge.protocol == .reaffirmed_wal);
+            try std.testing.expectEqual(protocol, proof.challenge.protocol);
         }
     }
 }

@@ -425,43 +425,37 @@ def test_previous_package_opens_only_plain_consensus_wal(managed_raft_driver, ma
                     time.sleep(0.1)
 
 
-@pytest.mark.skipif(
-    "ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN" not in os.environ,
-    reason="set ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN to an encrypted WAL driver without the conditional decoder floor",
+@pytest.mark.parametrize(
+    ("driver_env", "compatible", "advanced"),
+    [
+        pytest.param(
+            "ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN",
+            "ordinary",
+            "conditional",
+            id="pre-conditional",
+        ),
+        pytest.param(
+            "ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN",
+            "conditional",
+            "reaffirmed",
+            id="pre-reaffirmation",
+        ),
+        pytest.param(
+            "ANTFLY_PRE_OPERATION_RAFT_TEST_BIN",
+            "reaffirmed",
+            "operation",
+            id="pre-operation",
+        ),
+    ],
 )
 @pytest.mark.parametrize("wal_format", ["unchanged", "delta", "checkpoint"])
-def test_previous_encrypted_wal_reader_obeys_conditional_decoder_floor(
-    managed_raft_driver, tmp_path, wal_format
+def test_previous_encrypted_wal_reader_obeys_format_floor(
+    request, tmp_path, wal_format, driver_env, compatible, advanced
 ):
-    check_managed_wal_floor(
-        managed_raft_driver,
-        os.environ["ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN"],
-        tmp_path,
-        wal_format,
-        reaffirmation=False,
-    )
-
-
-@pytest.mark.skipif(
-    "ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN" not in os.environ,
-    reason="set ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN to a conditional WAL driver without the reaffirmation floor",
-)
-@pytest.mark.parametrize("wal_format", ["unchanged", "delta", "checkpoint"])
-def test_previous_conditional_wal_reader_obeys_reaffirmation_floor(
-    managed_raft_driver, tmp_path, wal_format
-):
-    check_managed_wal_floor(
-        managed_raft_driver,
-        os.environ["ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN"],
-        tmp_path,
-        wal_format,
-        reaffirmation=True,
-    )
-
-
-def check_managed_wal_floor(
-    current, previous_binary, tmp_path, wal_format, reaffirmation
-):
+    previous_binary = os.environ.get(driver_env)
+    if previous_binary is None:
+        pytest.skip(f"set {driver_env} to the preserved reader")
+    current = request.getfixturevalue("managed_raft_driver")
     previous = resolve_binary_path(previous_binary)
     fixture_args = [
         "--test-filter",
@@ -469,10 +463,13 @@ def check_managed_wal_floor(
         "--require-no-skips",
     ]
     env = {**os.environ, "ANTFLY_TEST_RAFT_ROLLBACK_ROOT": str(tmp_path)}
-    if reaffirmation or wal_format != "unchanged":
+    floor = compatible if wal_format == "unchanged" else advanced
+    if floor != "ordinary":
         env["ANTFLY_TEST_RAFT_ROLLBACK_FENCED"] = "1"
-    if reaffirmation and wal_format != "unchanged":
+    if floor == "reaffirmed":
         env["ANTFLY_TEST_RAFT_ROLLBACK_REAFFIRMED"] = "1"
+    if floor == "operation":
+        env["ANTFLY_TEST_RAFT_ROLLBACK_OPERATION"] = "1"
     if wal_format == "delta":
         env["ANTFLY_TEST_RAFT_ROLLBACK_DELTA"] = "1"
     subprocess.run(

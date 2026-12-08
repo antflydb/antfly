@@ -895,7 +895,9 @@ leave the encrypted WAL unchanged, and allow a current reader to reopen it.
 Set `ANTFLY_PRE_ROW_DECODER_RAFT_TEST_BIN` to the previous
 `managed-raft-recovery-tests` driver to run these cases. Set
 `ANTFLY_PRE_REAFFIRMED_RAFT_TEST_BIN` to a driver that supports conditional
-rows and the first WAL fence to test both reaffirmation formats.
+rows and the first WAL fence to test both reaffirmation formats. Set
+`ANTFLY_PRE_OPERATION_RAFT_TEST_BIN` to a reader that supports reaffirmation
+to test the operation-receipt delta and checkpoint.
 [Mixed-package WAL tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 A cold reopen checks the proof against the activation entry in the encrypted
