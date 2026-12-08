@@ -967,6 +967,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_leaf_input_overflow_members_total += profileDelta(after.split_leaf_input_overflow_members_total, before.split_leaf_input_overflow_members_total);
             total.hbc_save_node_calls += profileDelta(after.save_node_calls, before.save_node_calls);
             total.hbc_split_leaf_calls += profileDelta(after.split_leaf_calls, before.split_leaf_calls);
+            total.hbc_nonroot_split_leaf_calls += profileDelta(after.nonroot_split_leaf_calls, before.nonroot_split_leaf_calls);
             total.hbc_split_internal_calls += profileDelta(after.split_internal_calls, before.split_internal_calls);
             total.hbc_range_put_calls += profileDelta(after.range_put_calls, before.range_put_calls);
             total.hbc_range_delete_calls += profileDelta(after.range_delete_calls, before.range_delete_calls);

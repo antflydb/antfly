@@ -1006,6 +1006,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (preparation.write_plan == null and (S.ownerField(self, "core").*.index_manager.hasGroupSources() or opts.group_source_command != null) and
                 (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or opts.group_source_command != null))
                 preparation.write_plan = try S.ownerField(self, "core").*.index_manager.acquireWritePlanSnapshot();
+            const stall_batch = types.write_stall_trace.batch(req.writes);
+            const previous_trace = types.write_stall_trace.enter(stall_batch);
+            defer _ = types.write_stall_trace.enter(previous_trace);
+            types.write_stall_trace.phase(stall_batch, "apply_lock");
             const apply_lock_wait_start_ns = monotonicTimeNs();
             if (opts.ordered_apply_receipt != null) {
                 // A committed Raft entry must yield its progress mutex when
@@ -1014,6 +1018,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else {
                 try self.lockApplyForPortableRuntime();
             }
+            types.write_stall_trace.phase(stall_batch, "apply_acquired");
             if (profile) |active_profile| active_profile.apply_lock_wait_ns += monotonicTimeNs() - apply_lock_wait_start_ns;
             if (S.ownerField(self, "local_execution").*.source_vectors.load(.acquire)) |source| source.recordBatchLockWait(monotonicTimeNs() -| apply_lock_wait_start_ns);
             var filtered_cleanup_edges: ?[]types.GraphEdgeDelete = null;
@@ -2937,6 +2942,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.build_derived_ns, build_derived_start_ns);
 
+            types.write_stall_trace.phase(stall_batch, "store_prepare");
             const store_write_start_ns = monotonicTimeNs();
             if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
             const store_batch_options: backend_types.BatchOptions = if (opts.store_batch_options.mode != .default)
@@ -3316,6 +3322,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try effect_budget.checkpoint(write_buffers.store_writes.items, write_buffers.delete_keys.items);
                 if (replay_append) |entry| try effect_budget.reserve(entry.payload.len, 1);
             }
+            types.write_stall_trace.phase(stall_batch, "primary_submit");
             const primary_submit_started_ns = if (profile != null) monotonicTimeNs() else 0;
             const transaction_applied = if (opts.transaction_resolution) |resolution| blk: {
                 const outcome = try S.ownerField(self, "core").*.resolveTransactionIntentsWithExtraBatch(
@@ -3352,6 +3359,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
+            types.write_stall_trace.phase(stall_batch, "primary_submitted");
             if (profile) |active_profile| {
                 active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
                 recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);

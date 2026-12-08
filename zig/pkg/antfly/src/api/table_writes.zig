@@ -21602,6 +21602,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         cancellation: db_mod.types.CancellationToken,
     ) !void {
+        db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "owner_open");
         if (comptime control_only_storage_sources) {
             const local_source = self.groupLocalWriteSource() orelse
                 return error.StorageKernelOwnerUnavailable;
@@ -21792,6 +21793,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
 
         for (grouped.items) |group| {
+            db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "group_admission");
             if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
                 if (self.writeCoalescerActive(table_name, group.group_id)) {
                     try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);

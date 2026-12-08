@@ -15123,6 +15123,9 @@ pub const ApiHttpServer = struct {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
+        const stall_batch = db_mod.types.write_stall_trace.batch(req.writes);
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_schema");
+        defer db_mod.types.write_stall_trace.phase(stall_batch, "public_return");
         const profile_id = beginBatchPhaseProfile();
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
         defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
@@ -15166,6 +15169,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
