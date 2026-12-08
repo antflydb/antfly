@@ -1,0 +1,210 @@
+\* All TLC check configs for AntflyIndexLifecycle.tla, one section per check.
+\* Sections are verbatim TLC config syntax; scripts/tla-check.sh extracts them.
+
+==== positive tier=fast
+\* Two accepted writes, two crashes, one candidate load failure, a retryable
+\* trigger (coverage lag resumes from detected).
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 2
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    TypeOK
+    NoFreshServeBehind
+    ServedWatermarkNeverAheadOfData
+    ActivatedCandidateCoversFenceTarget
+    IncompleteGenerationNeverActivates
+    RolledBackCandidateNeverReactivated
+
+PROPERTIES
+    LostWakeEventuallyRediscovered
+    BuildEventuallyConverges
+
+==== heavy tier=heavy
+\* Three writes, three crashes, two load failures, longer discovery interval.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 3
+    MaxCrashes = 3
+    MaxLoadFailures = 2
+    MaxFallbackTicks = 2
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    TypeOK
+    NoFreshServeBehind
+    ServedWatermarkNeverAheadOfData
+    ActivatedCandidateCoversFenceTarget
+    IncompleteGenerationNeverActivates
+    RolledBackCandidateNeverReactivated
+
+PROPERTIES
+    LostWakeEventuallyRediscovered
+    BuildEventuallyConverges
+
+==== BadSwapIncomplete
+\* The fenced activation skips `reached_target < final_target ->
+\* ShadowIncomplete`: the candidate is certified below the final target.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = TRUE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    ActivatedCandidateCoversFenceTarget
+
+==== BadSwapIncompleteServesBehind
+\* Same mutant, pinned to the query-facing contract: the committed applied
+\* key (final_target) claims writes the activated candidate lacks.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = TRUE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    NoFreshServeBehind
+
+==== BadIgnoreCoverage
+\* Activation skips the dense coverage check (RepairSourceCoverageIncomplete).
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = TRUE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    IncompleteGenerationNeverActivates
+
+==== BadRollbackKeepsCandidateWatermark
+\* After rollback the restored predecessor resumes from the per-name applied
+\* key that CommitCheckpoint (or the candidate's worker) advanced, not from
+\* its own durable boundary.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = TRUE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    ServedWatermarkNeverAheadOfData
+
+==== BadRollbackResumesCandidate
+\* After the predecessor pointer is restored, the owner treats `rolling_back`
+\* like a not-yet-published `activating` intent and resumes convergence of
+\* the same candidate, which is later published again.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = TRUE
+    BuggyNoFirstDiscovery = FALSE
+
+INVARIANTS
+    RolledBackCandidateNeverReactivated
+
+==== BadNoFirstDiscovery
+\* indexRepairScanDue before 2868e99aa6: with last_run_at_ms == 0 only a
+\* dirty wake admits the executor, so a wake lost before the first run (or
+\* after a restart) is never rediscovered.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = TRUE
+
+PROPERTIES
+    LostWakeEventuallyRediscovered
+
+==== BadNoFirstDiscoveryConverge
+\* Same mutant, pinned to build convergence.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    MaxSeq = 2
+    MaxCrashes = 1
+    MaxLoadFailures = 1
+    MaxFallbackTicks = 1
+    RetryableTrigger = TRUE
+    BuggySwapIncompleteShadow = FALSE
+    BuggyIgnoreCoverage = FALSE
+    BuggyRollbackKeepsCandidateWatermark = FALSE
+    BuggyRollbackResumesCandidate = FALSE
+    BuggyNoFirstDiscovery = TRUE
+
+PROPERTIES
+    BuildEventuallyConverges
+
