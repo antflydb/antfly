@@ -36207,11 +36207,29 @@ test "bulk ingest uses kway kmeans for large deferred oversized leaf" {
     try std.testing.expectEqual(@as(u64, 0), idx.getWriteProfile().split_leaf_calls);
     try std.testing.expectEqual(@as(u32, 1), idx.deferred_oversized_leaves.count());
 
+    const SplitSource = struct {
+        seed: []const [2]f32,
+        appended: []const [2]f32,
+        max_batch: usize = 0,
+
+        fn load(ctx: *anyopaque, ids: []const u64, _: []const ?[]const u8, positions: []const usize, matrix: []f32, _: []f32, dims: usize, index: *HBCIndex, transform: HBCIndex.ExternalVectorTransformFn) !void {
+            const source: *@This() = @ptrCast(@alignCast(ctx));
+            source.max_batch = @max(source.max_batch, ids.len);
+            for (ids, positions) |id, pos| {
+                const i: usize = @intCast(id - 1);
+                const vector = if (i < source.seed.len) &source.seed[i] else &source.appended[i - source.seed.len];
+                _ = transform(index, vector, matrix[pos * dims ..][0..dims]);
+            }
+        }
+    };
+    var source = SplitSource{ .seed = &seed_vectors, .appended = &vectors };
+    idx.setExternalVectorBatchTransformedMatrixLoader(&source, SplitSource.load);
     try idx.finishBulkIngestSessionWithOptions(.{
         .compact = false,
         .bulk_rebuild_hbc_leaf_min_members = 999,
     });
     session_open = false;
+    try std.testing.expect(source.max_batch > 1);
 
     const profile = idx.getWriteProfile();
     try std.testing.expectEqual(@as(u32, 0), idx.deferred_oversized_leaves.count());

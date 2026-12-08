@@ -4799,6 +4799,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try effect_budget.checkpoint(write_buffers.store_writes.items, write_buffers.delete_keys.items);
                 if (replay_append) |entry| try effect_budget.reserve(entry.payload.len, 1);
             }
+            const primary_submit_started_ns = if (profile != null) monotonicTimeNs() else 0;
             const transaction_applied = if (opts.transaction_resolution) |resolution| blk: {
                 const staged = try S.ownerField(self, "core").*.resolveTransactionIntentsWithExtraBatchStagedAndLegacy(
                     resolution.txn_id,
@@ -4869,6 +4870,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
+            if (profile) |active_profile| {
+                active_profile.store_prepare_ns += primary_submit_started_ns -| store_write_start_ns;
+                recordProfileNs(profile, &active_profile.primary_submit_ns, primary_submit_started_ns);
+            }
             // The write is staged regardless of what happens next in this
             // function: once `putBatchWithReplayStagedAndParticipant`
             // returns a ticket, it will become durable on its own (WS2's
