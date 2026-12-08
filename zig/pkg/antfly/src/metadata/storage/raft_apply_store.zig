@@ -89928,6 +89928,26 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         defer document.deinit(a);
         try std.testing.expectEqualStrings("{\"notes\":\"original\",\"public\":1}", document.bytes);
     }
+    {
+        var handle: ?*anyopaque = null;
+        var open_document = prepare;
+        open_document.has_selection_generation = 0;
+        open_document.selection_generation = 0;
+        try std.testing.expectEqual(.ok, server_owner.managedFileOpen(&open_document, &handle));
+        defer server_owner.managedFileClose(handle);
+        const proof = try protected.principal_authority.sign(scratch, secret, definition.issuer, .{
+            .principal = "versioned-doc-reader",
+            .roles = &.{"reader"},
+            .auth_revision = 1,
+        }, definition.policy.principalScope(.read), @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        var row: abi.ManagedFileReadResult = .{};
+        defer server_owner.managedFileReadResultDestroy(&row);
+        var version: abi.ManagedFileReadVersion = .{};
+        try std.testing.expectEqual(.ok, server_owner.managedFileReadVersioned(handle, &.{ .token = .fromSlice(proof), .key = .fromSlice("ordered-doc") }, &row, &version));
+        try std.testing.expectEqual(@as(u8, 1), row.found);
+        try std.testing.expectEqualDeep(abi.ManagedFileReadVersion{ .present = 1, .value = 100 }, version);
+        try std.testing.expectEqualStrings("{\"public\":1}", row.json.slice());
+    }
     try tmp.dir.deleteFile(io, relative_file);
     try std.testing.expect(server_owner.managedFilePrepare(&prepare, &output) != .ok);
     try std.testing.expectEqual(@as(usize, 0), output.slice().len);

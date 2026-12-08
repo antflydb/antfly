@@ -10175,6 +10175,20 @@ pub const ApiHttpServer = struct {
         var parsed = try self.resolveManagedPointRoute(alloc, serving_lookup, context);
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
+        return self.readResolvedManagedDocumentPoint(alloc, identity, serving_lookup, route, minimum_index, decrypt, context);
+    }
+
+    pub fn readResolvedManagedDocumentPoint(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        route: managed_birth.PointRoute,
+        minimum_index: u64,
+        decrypt: bool,
+        context: api_operation.RequestContext,
+    ) !?managed_client.OwnedRow {
+        if (!lookup.require_serving) return error.Forbidden;
         const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt);
         defer {
             std.crypto.secureZero(u8, grant);
@@ -10182,7 +10196,7 @@ pub const ApiHttpServer = struct {
         }
         const client = try self.managedPointClient();
         return client.read(alloc, route, .{
-            .lookup = serving_lookup,
+            .lookup = lookup,
             .expected = route.range,
             .grant = grant,
             .minimum_index = minimum_index,

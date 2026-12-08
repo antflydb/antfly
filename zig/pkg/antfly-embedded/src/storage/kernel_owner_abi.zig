@@ -495,6 +495,11 @@ pub const ManagedFileReadResult = extern struct {
     private_value: OwnedBytes = .{},
 };
 
+pub const ManagedFileReadVersion = extern struct {
+    present: u8 = 0,
+    value: u64 = 0,
+};
+
 pub const ManagedFileApplyRowsRequest = extern struct {
     version: u32 = abi_version,
     term: u64,
@@ -2446,6 +2451,13 @@ pub extern fn antfly_managed_file_read(
     owner: ?*anyopaque,
     request: *const ManagedFileReadRequest,
     out_row: *ManagedFileReadResult,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_read_versioned(
+    owner: ?*anyopaque,
+    request: *const ManagedFileReadRequest,
+    out_row: *ManagedFileReadResult,
+    out_version: *ManagedFileReadVersion,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read_result_destroy(out_row: *ManagedFileReadResult) callconv(.c) void;

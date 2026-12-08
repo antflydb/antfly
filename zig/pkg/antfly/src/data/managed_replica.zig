@@ -352,6 +352,7 @@ pub const ManagedReadRow = struct {
 
     json: Secret,
     private_value: ?Secret = null,
+    version: ?u64 = null,
 
     pub fn deinit(self: *ManagedReadRow, a: std.mem.Allocator) void {
         self.json.deinit(a);
@@ -411,9 +412,14 @@ pub const ManagedFileOwner = struct {
         apply: local.storage_lite_protected_documents.CommittedPosition,
     };
 
-    pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool) !?ManagedReadRow {
+    pub fn readRow(self: *ManagedFileOwner, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool) !?ManagedReadRow {
         return switch (self.selected.owner) {
-            .document => |owner| .{ .json = (try owner.get(a, token, key, decrypt)) orelse return null },
+            .document => |owner| blk: {
+                if (!versioned) break :blk .{ .json = (try owner.get(a, token, key, decrypt)) orelse return null };
+                var version: u64 = undefined;
+                const json = (try owner.getVersioned(a, token, key, decrypt, &version)) orelse return null;
+                break :blk .{ .json = json, .version = version };
+            },
             .relational => |owner| blk: {
                 const row = (try owner.get(a, token, key, decrypt)) orelse return null;
                 break :blk .{ .json = .{ .bytes = row.public_json }, .private_value = row.private_value };
@@ -518,18 +524,27 @@ pub const ManagedFileOwnerRef = struct {
         return @import("kernel_error_identity").statusToError(@import("kernel_owner_abi").antfly_managed_file_advance_grant(self.native, revision));
     }
 
-    pub fn readRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool) !?ManagedReadRow {
-        if (!linked) return self.native.readRow(a, token, key, decrypt);
+    pub fn readRow(self: ManagedFileOwnerRef, a: std.mem.Allocator, token: []const u8, key: []const u8, decrypt: bool, versioned: bool) !?ManagedReadRow {
+        if (!linked) return self.native.readRow(a, token, key, decrypt, versioned);
         const abi = @import("kernel_owner_abi");
         var row: abi.ManagedFileReadResult = .{};
         defer abi.antfly_managed_file_read_result_destroy(&row);
-        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_read(self.native, &.{
+        const request: abi.ManagedFileReadRequest = .{
             .decrypt = @intFromBool(decrypt),
             .token = .fromSlice(token),
             .key = .fromSlice(key),
-        }, &row));
+        };
+        var version: abi.ManagedFileReadVersion = .{};
+        const status = if (versioned)
+            abi.antfly_managed_file_read_versioned(self.native, &request, &row, &version)
+        else
+            abi.antfly_managed_file_read(self.native, &request, &row);
+        try @import("kernel_error_identity").statusToError(status);
         if (row.found == 0) return null;
-        var result: ManagedReadRow = .{ .json = .{ .bytes = try a.dupe(u8, row.json.slice()) } };
+        var result: ManagedReadRow = .{
+            .json = .{ .bytes = try a.dupe(u8, row.json.slice()) },
+            .version = if (version.present != 0) version.value else null,
+        };
         errdefer result.deinit(a);
         if (row.has_private_value != 0) result.private_value = .{ .bytes = try a.dupe(u8, row.private_value.slice()) };
         return result;

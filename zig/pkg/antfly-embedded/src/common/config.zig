@@ -258,12 +258,10 @@ pub const Config = struct {
     pub const ManagedRangeFiles = struct {
         field_keyring: []u8,
         operator_secret_file: []u8,
-        grant_secret_file: ?[]u8 = null,
 
         fn deinit(self: ManagedRangeFiles, a: std.mem.Allocator) void {
             a.free(self.field_keyring);
             a.free(self.operator_secret_file);
-            if (self.grant_secret_file) |path| a.free(path);
         }
     };
 
@@ -276,6 +274,7 @@ pub const Config = struct {
         primary_keyring_dir: ?[]u8 = null,
         snapshot_keyring_dir: ?[]u8 = null,
         managed_range_files: ?ManagedRangeFiles = null,
+        managed_grant_secret_file: ?[]u8 = null,
         object_connection: ?[]u8 = null,
         object_bucket: ?[]u8 = null,
         object_prefix: ?[]u8 = null,
@@ -290,6 +289,17 @@ pub const Config = struct {
             return .{ .directory = self.primary_keyring_dir };
         }
 
+        pub fn loadManagedGrantSecret(self: *const StorageConfig, a: std.mem.Allocator, io: std.Io) !?[]u8 {
+            const path = self.managed_grant_secret_file orelse return null;
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096));
+            errdefer {
+                std.crypto.secureZero(u8, bytes);
+                a.free(bytes);
+            }
+            if (bytes.len < 32) return error.InvalidConfig;
+            return bytes;
+        }
+
         pub fn deinit(self: *StorageConfig, alloc: std.mem.Allocator) void {
             if (self.lite_path) |value| alloc.free(value);
             if (self.lite_file_keyring) |value| alloc.free(value);
@@ -297,6 +307,7 @@ pub const Config = struct {
             if (self.primary_keyring_dir) |value| alloc.free(value);
             if (self.snapshot_keyring_dir) |value| alloc.free(value);
             if (self.managed_range_files) |files| files.deinit(alloc);
+            if (self.managed_grant_secret_file) |path| alloc.free(path);
             if (self.object_connection) |value| alloc.free(value);
             if (self.object_bucket) |value| alloc.free(value);
             if (self.object_prefix) |value| alloc.free(value);
@@ -1207,18 +1218,19 @@ pub const Config = struct {
                     parsed.primary_keyring_dir = try alloc.dupe(u8, dir);
                     try parsed.primaryKeyRegistry().validate();
                 }
-                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null or local.managed_grant_secret_file != null) {
+                if (local.managed_grant_secret_file) |path| {
+                    if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null)
+                        return error.InvalidConfig;
+                    if (local.managed_operator_secret_file) |operator| if (std.mem.eql(u8, operator, path)) return error.InvalidConfig;
+                    parsed.managed_grant_secret_file = try alloc.dupe(u8, path);
+                }
+                if (local.managed_field_keyring != null or local.managed_operator_secret_file != null) {
                     if (parsed.primary_keyring_dir == null) return error.InvalidConfig;
                     const field_path = local.managed_field_keyring orelse return error.InvalidConfig;
                     const operator_path = local.managed_operator_secret_file orelse return error.InvalidConfig;
                     for ([_][]const u8{ field_path, operator_path }) |path| {
                         if (!std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or
                             std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
-                    }
-                    if (local.managed_grant_secret_file) |grant_path| {
-                        if (!std.fs.path.isAbsolute(grant_path) or grant_path.len >= std.fs.max_path_bytes or
-                            std.mem.indexOfScalar(u8, grant_path, 0) != null or std.mem.eql(u8, operator_path, grant_path))
-                            return error.InvalidConfig;
                     }
                     const owned_field = try alloc.dupe(u8, field_path);
                     errdefer alloc.free(owned_field);
@@ -1227,7 +1239,6 @@ pub const Config = struct {
                     parsed.managed_range_files = .{
                         .field_keyring = owned_field,
                         .operator_secret_file = owned_operator,
-                        .grant_secret_file = if (local.managed_grant_secret_file) |path| try alloc.dupe(u8, path) else null,
                     };
                 }
             },
@@ -1659,12 +1670,21 @@ test "common config requires paired absolute managed range key files and a prima
     const files = cfg.storage.managed_range_files.?;
     try std.testing.expectEqualStrings("/run/antfly/fields.json", files.field_keyring);
     try std.testing.expectEqualStrings("/run/antfly/operator", files.operator_secret_file);
-    try std.testing.expect(files.grant_secret_file == null);
+    try std.testing.expect(cfg.storage.managed_grant_secret_file == null);
     var separated = try Config.parseFromSlice(a,
         \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json","managed_operator_secret_file":"/run/antfly/operator","managed_grant_secret_file":"/run/antfly/grant"}}}
     );
     defer separated.deinit();
-    try std.testing.expectEqualStrings("/run/antfly/grant", separated.storage.managed_range_files.?.grant_secret_file.?);
+    try std.testing.expectEqualStrings("/run/antfly/grant", separated.storage.managed_grant_secret_file.?);
+    var serving = try Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"/run/antfly/grant"}}}
+    );
+    defer serving.deinit();
+    try std.testing.expect(serving.storage.managed_range_files == null);
+    try std.testing.expectEqualStrings("/run/antfly/grant", serving.storage.managed_grant_secret_file.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a,
+        \\{"storage":{"engine":"local","local":{"managed_grant_secret_file":"relative"}}}
+    ));
     for ([_][]const u8{
         \\{"storage":{"engine":"local","local":{"primary_keyring_dir":"/run/antfly/primary","managed_field_keyring":"/run/antfly/fields.json"}}}
         ,

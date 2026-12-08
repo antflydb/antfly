@@ -4006,14 +4006,26 @@ pub fn managedFileApplyRows(owner: ?*anyopaque, request: *const kernel_owner_abi
 }
 
 pub fn managedFileRead(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult) callconv(.c) kernel_owner_abi.Status {
+    return managedFileReadImpl(owner, request, out_row, null);
+}
+
+pub fn managedFileReadVersioned(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult, out_version: *kernel_owner_abi.ManagedFileReadVersion) callconv(.c) kernel_owner_abi.Status {
+    out_version.* = .{};
+    return managedFileReadImpl(owner, request, out_row, out_version);
+}
+
+fn managedFileReadImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult, out_version: ?*kernel_owner_abi.ManagedFileReadVersion) kernel_owner_abi.Status {
     out_row.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024)
         return .invalid_argument;
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     const a = std.heap.c_allocator;
-    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1) catch |err|
+    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1, out_version != null) catch |err|
         return storageOwnerStatusFromError(err)) orelse return .ok;
+    if (out_version) |version| if (row.version) |observed| {
+        version.* = .{ .present = 1, .value = observed };
+    };
     out_row.found = 1;
     out_row.json = .{ .ptr = if (row.json.bytes.len != 0) row.json.bytes.ptr else null, .len = row.json.bytes.len };
     if (row.private_value) |value| {

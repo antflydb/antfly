@@ -1521,6 +1521,7 @@ fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: an
     if (s.frozen.load(.acquire)) return error.FileBusy;
     var request = prepared.request();
     request.source_producer = .ordinary;
+    request.timestamp_ns = @intCast(position.committed_at_ns);
     try s.connection.db.applyOrderedTimestampedMutation(request, receipt, position.committed_at_ns, true);
 }
 

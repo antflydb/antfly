@@ -129,37 +129,46 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
 }
 
 const magic = "AFMREAD1";
+const versioned_magic = "AFMREAD2";
 const header_len = magic.len + 8;
 const missing = std.math.maxInt(u32);
 
 pub const Row = struct {
     json: []const u8,
     private_value: ?[]const u8,
+    version: ?u64 = null,
 
     pub fn encode(self: Row, a: std.mem.Allocator) ![]u8 {
         const private = self.private_value orelse "";
-        if (self.json.len == 0 or self.json.len > max_response_bytes - header_len or
-            private.len > max_response_bytes - header_len - self.json.len) return error.InvalidManagedReadResult;
-        const output = try a.alloc(u8, header_len + self.json.len + private.len);
-        @memcpy(output[0..magic.len], magic);
+        const prefix_len = header_len + @as(usize, if (self.version != null) 8 else 0);
+        if (self.json.len == 0 or self.json.len > max_response_bytes - prefix_len or
+            private.len > max_response_bytes - prefix_len - self.json.len) return error.InvalidManagedReadResult;
+        const output = try a.alloc(u8, prefix_len + self.json.len + private.len);
+        @memcpy(output[0..magic.len], if (self.version != null) versioned_magic else magic);
         std.mem.writeInt(u32, output[magic.len..][0..4], @intCast(self.json.len), .big);
         std.mem.writeInt(u32, output[magic.len..][4..8], if (self.private_value != null) @intCast(private.len) else missing, .big);
-        @memcpy(output[header_len..][0..self.json.len], self.json);
-        @memcpy(output[header_len + self.json.len ..], private);
+        if (self.version) |version| std.mem.writeInt(u64, output[header_len..][0..8], version, .big);
+        @memcpy(output[prefix_len..][0..self.json.len], self.json);
+        @memcpy(output[prefix_len + self.json.len ..], private);
         return output;
     }
 
     pub fn decode(bytes: []const u8) !Row {
-        if (bytes.len < header_len or bytes.len > max_response_bytes or !std.mem.startsWith(u8, bytes, magic))
+        if (bytes.len < header_len or bytes.len > max_response_bytes) return error.InvalidManagedReadResult;
+        const versioned = std.mem.startsWith(u8, bytes, versioned_magic);
+        const prefix_len = header_len + @as(usize, if (versioned) 8 else 0);
+        if (bytes.len < prefix_len or (!versioned and !std.mem.startsWith(u8, bytes, magic)))
             return error.InvalidManagedReadResult;
+        const version: ?u64 = if (versioned) std.mem.readInt(u64, bytes[header_len..][0..8], .big) else null;
         const json_len = std.mem.readInt(u32, bytes[magic.len..][0..4], .big);
         const private_len = std.mem.readInt(u32, bytes[magic.len..][4..8], .big);
-        const body = bytes[header_len..];
+        const body = bytes[prefix_len..];
         if (json_len == 0 or json_len > body.len or body.len - json_len != (if (private_len == missing) @as(u32, 0) else private_len))
             return error.InvalidManagedReadResult;
         return .{
             .json = body[0..json_len],
             .private_value = if (private_len == missing) null else body[json_len..],
+            .version = version,
         };
     }
 };

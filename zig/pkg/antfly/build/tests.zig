@@ -3843,6 +3843,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "resolves snapshot policy for only the selected group",
             "linked metadata owner resolves a Raft snapshot format",
             "managed hidden table staging rolls back",
+            "HTTP managed public document lookup",
+            "httpx antfly lookup route preserves projection and headers",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

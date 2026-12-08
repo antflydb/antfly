@@ -10713,7 +10713,23 @@ pub const AntflyApiHandler = struct {
         return binding.physical;
     }
 
+    const managed_birth = @import("../metadata/managed_table_birth.zig");
+
+    const PublicLookupSelection = union(enum) {
+        ordinary: PublicTableBinding,
+        managed: struct {
+            routing: std.json.Parsed(?managed_birth.PointRoute),
+            logical: []u8,
+            key_hex: []u8,
+        },
+    };
+
     fn resolvePublicTableBinding(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity) !?PublicTableBinding {
+        const resolved = (try self.resolvePublicTable(ctx, encoded, identity, null)) orelse return null;
+        return resolved.ordinary;
+    }
+
+    fn resolvePublicTable(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity, lookup_key: ?[]const u8) !?PublicLookupSelection {
         const alloc = ctx.allocator;
         const name = (try decodePathParamOrBadRequest(ctx, encoded)) orelse {
             _ = try ctx.response.text("invalid path parameter");
@@ -10729,7 +10745,7 @@ pub const AntflyApiHandler = struct {
         defer if (route) |value| value.deinit(alloc);
         if (route == null and self.api_server.source.vtable.system_catalog == null) {
             name_owned = false;
-            return .{ .physical = name };
+            return .{ .ordinary = .{ .physical = name } };
         }
         const target: system_catalog.Target = (if (route) |value| value.target() else system_catalog.Target.literal(name)) catch {
             _ = try ctx.response.status(400).text("invalid path parameter");
@@ -10738,7 +10754,7 @@ pub const AntflyApiHandler = struct {
         const bytes = self.api_server.source.systemCatalog(alloc, operationContext(ctx, identity.*), .{ .resolve = target }) catch |err| {
             if (route == null and err == error.UnsupportedOperation) {
                 name_owned = false;
-                return .{ .physical = name };
+                return .{ .ordinary = .{ .physical = name } };
             }
             _ = try ctx.response.status(system_catalog.httpStatus(err)).text(@errorName(err));
             return null;
@@ -10747,6 +10763,26 @@ pub const AntflyApiHandler = struct {
         const parsed = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const table = parsed.value orelse {
+            if (lookup_key) |key| {
+                if (self.api_server.cfg.managed_grant_secret != null) {
+                    const managed = self.resolvePublicManagedDocument(ctx, target, key, identity.*) catch |err| switch (err) {
+                        error.InvalidArgument => {
+                            _ = try ctx.response.status(400).text("invalid path parameter");
+                            return null;
+                        },
+                        error.ReadUnavailable, error.InvalidCatalogRecord, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => {
+                            _ = try ctx.response.status(503).text("managed document routing unavailable");
+                            return null;
+                        },
+                        error.DeadlineExceeded, error.Timeout => {
+                            _ = try ctx.response.status(504).text("request deadline exceeded");
+                            return null;
+                        },
+                        else => return err,
+                    };
+                    if (managed) |selection| return selection;
+                }
+            }
             _ = try ctx.response.status(404).text("not found");
             return null;
         };
@@ -10754,7 +10790,42 @@ pub const AntflyApiHandler = struct {
         errdefer alloc.free(logical);
         if (identity.*) |*value| try http_server_mod.projectCatalogIdentity(self.api_server.alloc, value, logical, table.name);
         const physical = try alloc.dupe(u8, table.name);
-        return .{ .physical = physical, .logical = logical, .table_id = table.table_id };
+        return .{ .ordinary = .{ .physical = physical, .logical = logical, .table_id = table.table_id } };
+    }
+
+    fn resolvePublicManagedDocument(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        target: system_catalog.Target,
+        encoded_key: []const u8,
+        identity: ?AuthenticatedIdentity,
+    ) !?PublicLookupSelection {
+        const a = ctx.allocator;
+        const key = try http_route_helpers.decodePercentEncodedPathComponentAlloc(a, encoded_key);
+        defer a.free(key);
+        if (key.len == 0 or key.len > managed_birth.PointRouteRequest.max_key_bytes or key[0] == 0) return null;
+        const key_hex = try a.alloc(u8, key.len * 2);
+        var keep_key = false;
+        defer if (!keep_key) a.free(key_hex);
+        for (key, 0..) |byte, index| {
+            key_hex[index * 2 ..][0..2].* = std.fmt.bytesToHex([1]u8{byte}, .lower);
+        }
+        const request: managed_birth.PointRouteRequest = .{ .target = target, .key_hex = key_hex, .require_serving = true };
+        // An ordinary binding has already been ruled out. Failure to obtain
+        // an authoritative managed route cannot trigger an ordinary read.
+        var routing = self.api_server.resolveManagedPointRoute(a, request, operationContext(ctx, identity)) catch |err| switch (err) {
+            error.InvalidCatalogMutation, error.UnsupportedOperation, error.Forbidden, error.SettingAuthorityUnavailable => return error.ReadUnavailable,
+            else => return err,
+        };
+        var keep_route = false;
+        defer if (!keep_route) routing.deinit();
+        const route = routing.value orelse return null;
+        const authority = route.grant_authority orelse return error.ReadUnavailable;
+        if (authority.kind != .document) return null;
+        const logical = try target.resourceNameAlloc(a);
+        keep_key = true;
+        keep_route = true;
+        return .{ .managed = .{ .routing = routing, .logical = logical, .key_hex = key_hex } };
     }
 
     fn resolveRestoreTableName(self: *AntflyApiHandler, ctx: *httpx.Context, encoded: []const u8, identity: *?AuthenticatedIdentity) !?[]u8 {
@@ -12670,7 +12741,11 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const alloc = ctx.allocator;
-        const binding = (try self.resolvePublicTableBinding(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, key)) orelse return ctx.response.build();
+        const binding = switch (resolved) {
+            .ordinary => |ordinary| ordinary,
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null),
+        };
         defer binding.deinit(alloc);
         const decoded_table_name = binding.physical;
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
@@ -12810,11 +12885,63 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("not found");
             }
         }
+        return formatDocumentLookup(ctx, result.json, result.version);
+    }
+
+    fn lookupManagedDocument(
+        self: *AntflyApiHandler,
+        ctx: *httpx.Context,
+        selection: @FieldType(PublicLookupSelection, "managed"),
+        identity: ?*const AuthenticatedIdentity,
+    ) !httpx.Response {
+        const a = ctx.allocator;
+        var routing = selection.routing;
+        defer routing.deinit();
+        defer a.free(selection.logical);
+        defer a.free(selection.key_hex);
+        const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
+        const query = ctx.request.uri.query orelse "";
+        var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
+            else => return err,
+        };
+        defer options.deinit(a);
+        _ = http_server_mod.parseLookupReadConsistency(query) catch return textResponse(ctx, 400, "invalid read consistency");
+        const lookup: managed_birth.PointRouteRequest = .{
+            .target = try system_catalog.Target.parse(selection.logical),
+            .key_hex = selection.key_hex,
+            .require_serving = true,
+        };
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, false, operationContext(ctx, user.*)) catch |err| switch (err) {
+            error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
+            error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
+            error.ReadUnavailable, error.HttpExecutorUnavailable, error.SettingAuthorityUnavailable, error.InvalidResponse, error.InvalidManagedReadResult => return textResponse(ctx, 503, "managed document read unavailable"),
+            error.DeadlineExceeded, error.Timeout => return textResponse(ctx, 504, "request deadline exceeded"),
+            error.Cancelled, error.Canceled => return textResponse(ctx, 408, "request canceled"),
+            else => return err,
+        }) orelse return textResponse(ctx, 404, "not found");
+        defer owned.deinit();
+        const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
+        return if (options.opts.fields.len == 0)
+            formatDocumentLookup(ctx, owned.row.json, version)
+        else blk: {
+            var decoded = try std.json.parseFromSlice(std.json.Value, a, owned.row.json, .{});
+            defer decoded.deinit();
+            const document_query = @import("antfly_local_sources").storage_db_document_query;
+            var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
+            defer document_query.deinitProjectionView(a, &projected);
+            const json = try std.json.Stringify.valueAlloc(a, projected, .{});
+            defer a.free(json);
+            break :blk formatDocumentLookup(ctx, json, version);
+        };
+    }
+
+    fn formatDocumentLookup(ctx: *httpx.Context, json: []const u8, version: u64) !httpx.Response {
         try ctx.setHeader("content-type", "application/json");
-        const version = try std.fmt.allocPrint(alloc, "{d}", .{result.version});
-        defer alloc.free(version);
-        try ctx.setHeader("X-Antfly-Version", version);
-        _ = ctx.response.body(result.json);
+        const header = try std.fmt.allocPrint(ctx.allocator, "{d}", .{version});
+        defer ctx.allocator.free(header);
+        try ctx.setHeader("X-Antfly-Version", header);
+        _ = ctx.response.body(json);
         return ctx.response.build();
     }
 
@@ -22252,6 +22379,148 @@ test "httpx relational row query mutation endpoints enforce exact versions and s
     var stale_schema = try requestWithRetry(&client, io.io(), .POST, query_url, "{\"fields\":[],\"schema_version\":99}", &headers, 20);
     defer stale_schema.deinit();
     try std.testing.expectEqual(@as(u16, 409), stale_schema.status.code);
+}
+
+test "HTTP managed public document lookup projects redacted versioned rows" {
+    const a = std.testing.allocator;
+    const birth = @import("../metadata/managed_table_birth.zig");
+    const point = @import("managed_point_operations.zig");
+    const Fixture = struct {
+        const target: system_catalog.Target = .{ .database = "medical", .namespace = "trial", .table = "records" };
+        const issuer = "hospital";
+        const grant_secret = "0123456789abcdef0123456789abcdef";
+        const service_secret = "different-managed-service-secret";
+        const service_issuer = "nodes";
+        const stored_version = 9007199254740993;
+
+        route: birth.PointRoute,
+        state: enum { pending, active, missing_row, old_peer } = .pending,
+        calls: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation_contract.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const requested = switch (call) {
+                .resolve => |target_request| target_request,
+                .managed_table_point_route => |point_request| blk: {
+                    try std.testing.expect(context.setting_admin and point_request.require_serving and point_request.include_data_urls and point_request.include_grant_authority);
+                    try std.testing.expectEqualStrings("646f633a61", point_request.key_hex);
+                    break :blk point_request.target;
+                },
+                else => return error.UnexpectedTestCall,
+            };
+            try std.testing.expectEqualDeep(target, requested);
+            if (call == .resolve or self.state == .pending) return alloc.dupe(u8, "null");
+            return std.json.Stringify.valueAlloc(alloc, self.route, .{});
+        }
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("https://data.invalid" ++ point.read_path, request.uri);
+            const internal = @import("internal_service_auth.zig");
+            const service_grant = request.header(internal.header_name) orelse return error.UnexpectedTestCall;
+            const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            try internal.verifyToken(alloc, service_grant, .{ .issuer = service_issuer, .secret = service_secret }, now);
+            var decoded = try std.json.parseFromSlice(point.Request, alloc, request.body, .{});
+            defer decoded.deinit();
+            const read = decoded.value;
+            try std.testing.expect(read.lookup.require_serving and !read.decrypt);
+            try std.testing.expectEqualStrings("646f633a61", read.lookup.key_hex);
+            try std.testing.expectEqualDeep(self.route.range, read.expected);
+            var token = try usermgr.row_policy_authority.verify(alloc, grant_secret, issuer, self.route.scope, now, read.grant);
+            defer token.deinit();
+            try std.testing.expectEqualStrings("clinician", token.value.principal);
+            if (self.state == .missing_row) return .{ .status = 404, .body = try alloc.dupe(u8, "row not found") };
+            const row: point.Row = .{
+                .json = "{\"title\":\"alpha\",\"details\":{\"public\":\"safe\"}}",
+                .private_value = null,
+                .version = if (self.state == .old_peer) null else stored_version,
+            };
+            return .{ .status = 200, .body = try row.encode(alloc) };
+        }
+
+        fn lookup(h: *AntflyApiHandler, authorization: []const u8, query: []const u8) !httpx.Response {
+            const path = try std.fmt.allocPrint(a, "/db/v1/databases/medical/namespaces/trial/tables/records/documents/doc%3Aa{s}", .{query});
+            defer a.free(path);
+            var request = try httpx.Request.init(a, .GET, path);
+            defer request.deinit();
+            try request.headers.append("authorization", authorization);
+            var ctx = httpx.Context.init(a, std.testing.io, &request);
+            defer ctx.deinit();
+            return h.lookupNamespaceTableDocument(&ctx, "medical", "trial", "records", "doc%3Aa", .{});
+        }
+    };
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    const logical = try Fixture.target.resourceNameAlloc(a);
+    defer a.free(logical);
+    var permission = try usermgr.Permission.initOwned(a, .table, logical, .read);
+    defer permission.deinit(a);
+    var clinician = try auth.manager.createUser("clinician", "secret", &.{permission});
+    defer clinician.deinit(a);
+    const authorization = try encodeBasicAuthorization(a, "clinician", "secret");
+    defer a.free(authorization);
+    const incarnation = "01010101010101010101010101010101".*;
+    const group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(3);
+    var fixture: Fixture = .{ .route = .{
+        .publication = .{ .table_id = 7, .policy_id = @splat(8), .catalog_epoch = 3, .ranges = 1, .copies = 1, .installation = @splat(9), .grant_revision = 5 },
+        .range = .{ .metadata_incarnation = incarnation, .metadata_group_id = 1, .group_id = group, .namespace = .{ .table_id = 7, .shard_id = group, .range_id = group } },
+        .cohort_digest = @splat(1),
+        .primary_policy = @splat(2),
+        .policy_digest = @splat(3),
+        .scope = .{ .table_id = 7, .table = "records", .database = "medical", .policy_generation = 1, .catalog_epoch = 3, .managed_table = .{ .policy_id = @splat(8), .physical_name = "table:7", .namespace = "trial" } },
+        .replicas = &.{.{ .metadata_incarnation = incarnation, .node_id = 3, .store_id = 4, .root_incarnation = 5, .public_key = @splat(2) }},
+        .data_urls = &.{"https://data.invalid"},
+        .grant_authority = .{ .kind = .document, .issuer = Fixture.issuer, .read_role = "reader", .write_role = "writer", .decrypt_role = "clinical" },
+    } };
+    var server = ApiHttpServer.init(a, .{
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .managed_grant_secret = Fixture.grant_secret,
+        .internal_service_secret = Fixture.service_secret,
+        .internal_service_issuer = Fixture.service_issuer,
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &server };
+    for ([_]u16{ 404, 403 }) |expected| {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(expected, response.status.code);
+        fixture.state = .active;
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try auth.manager.addRoleToUser("clinician", "reader");
+    try auth.manager.addRoleToUser("clinician", "clinical");
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?fields=title%2Cdetails.private&decrypt=true");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        try std.testing.expectEqualStrings("application/json", response.contentType().?);
+        try std.testing.expectEqualStrings("9007199254740993", response.header("X-Antfly-Version").?);
+        try std.testing.expectEqualStrings("{\"title\":\"alpha\",\"details\":{}}", response.body.?);
+    }
+    fixture.state = .missing_row;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 404), response.status.code);
+    }
+    fixture.state = .old_peer;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 503), response.status.code);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
 
 test "httpx antfly lookup route preserves projection and headers" {

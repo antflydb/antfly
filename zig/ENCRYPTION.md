@@ -690,14 +690,15 @@ On each enrolled data node, set `storage.local.primary_keyring_dir`,
 `storage.local.managed_operator_secret_file` to absolute paths. The last
 file contains the exact operator-secret bytes used for enrollment. Antfly
 reads 32 to 4096 bytes without trimming and clears its copy at shutdown.
-Set `storage.local.managed_grant_secret_file` to a distinct file on
-each enrolled data node to verify row grants with a separate credential.
-The enrolled file and its proofs keep their original operator-secret
-binding after the change. New mounts with this setting accept row
-grants signed with the separate key. Existing deployments without the
-setting retain their original grant verifier. The field keyring and
-operator secret stay on the data node. The
-reservation worker mounts the hosts and the Raft progress loop advances
+Set `storage.local.managed_grant_secret_file` to a distinct absolute file
+on each enrolled data node to verify row grants with a separate credential.
+Give API servers that serve managed document lookups the same grant key.
+A metadata-only API server can load it without the enrollment files.
+The grant file contains 32 to 4096 exact bytes. The enrolled file and
+its proofs keep their original operator-secret binding. Existing data
+nodes without the grant file retain their original verifier. The field
+keyring and operator secret stay on the data node. The reservation
+worker mounts the hosts and the Raft progress loop advances
 them while the catalog table stays hidden. The physical kernel can keep
 either a document or relational Lite owner open with its enrolled file
 and field key providers. The relational owner uses the schema epoch
@@ -771,10 +772,17 @@ operations can enforce those filters. Metadata topology protocol 277
 lets an administrator promote the exact sealed installation from a
 reserved name to an active managed relation. The installation digest
 and namespace claim commit together. Managed coordinator operations
-require that active claim. The existing ordinary catalog and range
-paths cannot route it through a different storage owner. Public HTTP
-and pgwire routing still need to resolve the active managed relation.
-Relational grant issuance needs typed SQL role admission. A permission change blocks new grants as
+require that active claim. Public HTTP document lookups use the qualified
+managed route for published document tables. They return the redacted
+document and its stored `X-Antfly-Version` from the same quorum read.
+Managed Raft writes use the committed timestamp for the version across
+replicas. A row written by an earlier experimental build keeps its
+stored version until the next write. Field projection applies to the
+redacted JSON. The read requires local
+authentication, permission on the qualified table and its live reader
+role. Unpublished relations stay absent. Public writes, explicit
+decrypting HTTP reads, pgwire routing and typed relational grant issuance
+remain open. A permission change blocks new grants as
 soon as the local user manager observes it. An already issued grant can
 remain valid until it expires or the table's grant revision advances.
 Automatic revision updates from role changes remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)

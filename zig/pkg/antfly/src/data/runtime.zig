@@ -4966,7 +4966,7 @@ pub const ManagedRangeKeys = struct {
     grant_secret: ?[]const u8 = null,
     field_keyring_path: []const u8,
 
-    fn load(a: std.mem.Allocator, io: std.Io, files: antfly.common.config.Config.ManagedRangeFiles) !ManagedRangeKeys {
+    fn load(a: std.mem.Allocator, io: std.Io, files: antfly.common.config.Config.ManagedRangeFiles, grant: ?[]const u8) !ManagedRangeKeys {
         var field_keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{
             .alloc = a,
             .io = io,
@@ -4976,17 +4976,12 @@ pub const ManagedRangeKeys = struct {
         const secret = try std.Io.Dir.cwd().readFileAlloc(io, files.operator_secret_file, a, .limited(4096));
         errdefer clearSecret(a, secret);
         if (secret.len < 32) return error.InvalidConfig;
-        const grant = if (files.grant_secret_file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) else null;
-        errdefer if (grant) |bytes| clearSecret(a, bytes);
-        if (grant) |bytes| {
-            if (bytes.len < 32 or std.mem.eql(u8, bytes, secret)) return error.InvalidConfig;
-        }
+        if (grant) |bytes| if (std.mem.eql(u8, bytes, secret)) return error.InvalidConfig;
         return .{ .operator_secret = secret, .grant_secret = grant, .field_keyring_path = files.field_keyring };
     }
 
     fn deinit(self: ManagedRangeKeys, a: std.mem.Allocator) void {
         clearSecret(a, self.operator_secret);
-        if (self.grant_secret) |bytes| clearSecret(a, bytes);
     }
 
     fn clearSecret(a: std.mem.Allocator, secret: []const u8) void {
@@ -5011,16 +5006,16 @@ test "managed range operator keys load exact bytes and reject missing files" {
         .field_keyring = fields,
         .operator_secret_file = operator,
     };
-    try std.testing.expectError(error.Unavailable, ManagedRangeKeys.load(a, io, files));
+    try std.testing.expectError(error.Unavailable, ManagedRangeKeys.load(a, io, files, null));
     try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
         \\{"active":"field","keys":[{"id":"field","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
-    try std.testing.expectError(error.FileNotFound, ManagedRangeKeys.load(a, io, files));
+    try std.testing.expectError(error.FileNotFound, ManagedRangeKeys.load(a, io, files, null));
     try tmp.dir.writeFile(io, .{ .sub_path = "operator", .data = "short" });
-    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, files));
+    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, files, null));
     const secret = "0123456789abcdef0123456789abcdef\x00\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "operator", .data = secret });
-    const loaded = try ManagedRangeKeys.load(a, io, files);
+    const loaded = try ManagedRangeKeys.load(a, io, files, null);
     defer loaded.deinit(a);
     try std.testing.expectEqualStrings(secret, loaded.operator_secret);
     try std.testing.expectEqualStrings(fields, loaded.field_keyring_path);
@@ -5028,14 +5023,14 @@ test "managed range operator keys load exact bytes and reject missing files" {
 
     const grant_path = try std.fs.path.join(a, &.{ parent, "grant" });
     defer a.free(grant_path);
-    var with_grant = files;
-    with_grant.grant_secret_file = grant_path;
-    try std.testing.expectError(error.FileNotFound, ManagedRangeKeys.load(a, io, with_grant));
-    try tmp.dir.writeFile(io, .{ .sub_path = "grant", .data = secret });
-    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, with_grant));
+    const storage: antfly.common.config.Config.StorageConfig = .{ .managed_grant_secret_file = grant_path };
+    try std.testing.expectError(error.FileNotFound, storage.loadManagedGrantSecret(a, io));
+    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, files, secret));
     const grant = "abcdefghijklmnopqrstuvwxyz012345\x00\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "grant", .data = grant });
-    const isolated = try ManagedRangeKeys.load(a, io, with_grant);
+    const bytes = (try storage.loadManagedGrantSecret(a, io)).?;
+    defer ManagedRangeKeys.clearSecret(a, bytes);
+    const isolated = try ManagedRangeKeys.load(a, io, files, bytes);
     defer isolated.deinit(a);
     try std.testing.expectEqualStrings(grant, isolated.grant_secret.?);
 }
@@ -5056,6 +5051,7 @@ pub const ManagedRaftRanges = struct {
         prefix: antfly.raft.ReadSafetyBarrier.CompletedPrefix,
         quorum: ?u64 = null,
         completed: bool = false,
+        versioned: bool = false,
     };
 
     pub const ReadResult = union(enum) { pending, complete: ?ReadRow };
@@ -5319,15 +5315,17 @@ pub const ManagedRaftRanges = struct {
             retained.mount.readers -= 1;
             if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
         }
-        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt) };
+        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
     }
 
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
         return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, controls);
     }
 
-    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
-        return self.waitRead(a, try self.beginPointRead(route, minimum_index, key), grant, key, decrypt, controls);
+    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, versioned: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+        var pending = try self.beginPointRead(route, minimum_index, key);
+        pending.versioned = versioned;
+        return self.waitRead(a, pending, grant, key, decrypt, controls);
     }
 
     fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
@@ -9712,7 +9710,7 @@ pub const DataServer = struct {
         const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
         const remaining = try context.remainingTimeoutMs();
-        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, .{
+        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, .{
             .timeout_ms = @min(remaining orelse 1000, 1000),
             .cancellation = context.cancellation,
         })) orelse return null;
@@ -9720,6 +9718,7 @@ pub const DataServer = struct {
         const reply: @import("../api/managed_point_operations.zig").Row = .{
             .json = row.json.bytes,
             .private_value = if (row.private_value) |private| private.bytes else null,
+            .version = row.version,
         };
         return try reply.encode(a);
     }
@@ -41627,9 +41626,11 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
+    const managed_grant_secret = if (loaded_config) |*cfg| try cfg.storage.loadManagedGrantSecret(alloc, setup_io.io()) else null;
+    defer if (managed_grant_secret) |bytes| ManagedRangeKeys.clearSecret(alloc, bytes);
     const managed_range_keys = if (loaded_config) |*cfg| if (cfg.storage.managed_range_files) |files| blk: {
         if (cli.node_id == null or cli.store_id == null) return error.StoreRegistrationRequired;
-        break :blk try ManagedRangeKeys.load(alloc, setup_io.io(), files);
+        break :blk try ManagedRangeKeys.load(alloc, setup_io.io(), files, managed_grant_secret);
     } else null else null;
     defer if (managed_range_keys) |keys| keys.deinit(alloc);
     const process_memory_resolution = process_memory_budget.resolveSystemWithConfig(
@@ -41914,7 +41915,7 @@ pub fn runFromIterator(
             .backup_operation_timeout_ms = if (loaded_config) |*cfg| cfg.backup.operation_timeout_ms else antfly.common.config.default_backup_operation_timeout_ms,
             .sql_preparation_secret = if (sql_preparation_authority) |authority| authority.secret else null,
             .sql_preparation_issuer = if (sql_preparation_authority) |authority| authority.issuer else null,
-            .managed_grant_secret = if (managed_range_keys) |keys| keys.grant_secret else null,
+            .managed_grant_secret = managed_grant_secret,
             .trusted_principal_secret = trusted_principal_secret,
             .trusted_principal_issuer = trusted_principal_issuer,
             .setting_authority_secret = setting_authority_secret,
