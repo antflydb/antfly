@@ -14988,10 +14988,11 @@ export interface components {
             };
             fusion?: components["schemas"]["QueryFusion"];
             /**
-             * @description Ordered stages over the fused candidates. Supported orders are a
-             *     `graph_metric` blend, then a `model` cross-encoder, then an `evaluate`
-             *     stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the
-             *     candidate window of `evaluate`.
+             * @description Ordered stages over the fused candidates, each at most once. A
+             *     `graph_metric` blend, when present, comes first; a `model`
+             *     cross-encoder and an `evaluate` stage then run in the order given.
+             *     Replaces `graph_metric_rerank`, `reranker` and the candidate window of
+             *     `evaluate`.
              */
             rerank?: components["schemas"]["QueryRerankStage"][];
             /**

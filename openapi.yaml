@@ -38368,13 +38368,15 @@ components:
           items:
             $ref: '#/components/schemas/QueryRerankStage'
           description: >
-            Ordered stages over the fused candidates. Supported orders are a
+            Ordered stages over the fused candidates, each at most once. A
 
-            `graph_metric` blend, then a `model` cross-encoder, then an `evaluate`
+            `graph_metric` blend, when present, comes first; a `model`
 
-            stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the
+            cross-encoder and an `evaluate` stage then run in the order given.
 
-            candidate window of `evaluate`.
+            Replaces `graph_metric_rerank`, `reranker` and the candidate window of
+
+            `evaluate`.
         computed:
           type: object
           minProperties: 1
