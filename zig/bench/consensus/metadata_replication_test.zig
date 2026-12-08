@@ -255,10 +255,11 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
 
     const survivor = hosts[1].?;
     const httpx = @import("httpx");
-    var routing = antfly.metadata.http_server.MetadataHttpServer.init(a, .{}, antfly.metadata.quepaxa_catalog_http.routingSource(&survivor.voter.catalog));
+    var routing = antfly.metadata.http_server.MetadataHttpServer.init(a, .{}, antfly.metadata.quepaxa_catalog_http.adminSource(&survivor.voter.catalog));
     var server = httpx.Server.initWithConfig(a, io, .{ .host = "127.0.0.1", .port = 0, .borrow_http_runtime_io = true, .h1_disconnect_cancellation = .disabled });
     defer server.deinit();
     try routing.registerAuthoritativeRoutingReads(&server);
+    try routing.registerTableLifecycleMutations(&server);
     var listener = httpx.ListenerTask.init(&server);
     try listener.start();
     defer {
@@ -310,6 +311,29 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     hosts[0] = try Host.openOnRouter(a, io, profile, addresses[0].node_id, &addresses, roots[0], key, null, &cluster.routers[0]);
     try std.testing.expectEqual(receipt.index, (try hosts[0].?.voter.catalog.waitForApplied(receipt)).applied_index);
     try std.testing.expectEqualDeep(token, try hosts[0].?.voter.catalog.acquireWork());
+
+    const name = "through-http";
+    const definition = "{\"num_shards\":2}";
+    try client.createTable(uri, name, definition);
+    var first = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
+    defer first.deinit();
+    try std.testing.expectEqual(1, first.value.tables.len);
+    try std.testing.expectEqual(2, first.value.ranges.len);
+    var dropped = try client.dropTableExact(uri, name);
+    defer dropped.deinit(a);
+    try std.testing.expectEqual(first.value.tables[0].table_id, dropped.table_id);
+    var absent = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
+    defer absent.deinit();
+    try std.testing.expectEqual(0, absent.value.tables.len);
+    try std.testing.expectEqual(0, absent.value.ranges.len);
+    try std.testing.expectError(error.TableNotFound, client.dropTableExact(uri, name));
+    try client.createTable(uri, name, definition);
+    var recreated = try client.fetchLinearizableTableRoutingSnapshot(uri, name, null);
+    defer recreated.deinit();
+    try std.testing.expectEqual(2, recreated.value.ranges.len);
+    for (first.value.ranges) |prior| for (recreated.value.ranges) |current| {
+        try std.testing.expect(prior.group_id != current.group_id);
+    };
 }
 
 // Match the document worker's persisted outer job and inner run record.

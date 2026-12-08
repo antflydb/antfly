@@ -2246,8 +2246,7 @@ pub const MetadataHttpServer = struct {
             httpx.Handler.bind(self, metadataTableMutationForwarded),
         );
         const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
-        try server.postWithBodyLimit(table_path, tables_api.max_table_create_body_bytes, httpx.Handler.bind(self, metadataCreateTable));
-        try server.delete(table_path, httpx.Handler.bind(self, metadataDropTable));
+        try self.registerTableLifecycleMutations(server);
         try server.put(table_path ++ routes.Routes.internal_table_definition_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinition));
         try server.put(table_path ++ routes.Routes.internal_table_definition_stamped_suffix, httpx.Handler.bind(self, metadataReplaceTableDefinitionStamped));
         try server.put(table_path ++ routes.Routes.internal_table_schema_suffix, httpx.Handler.bind(self, metadataUpdateTableSchema));
@@ -3972,6 +3971,12 @@ pub const MetadataHttpServer = struct {
         self.source.preflightTableMutationAuthority() catch |err| return metadataMutationError(ctx, err);
         const table_name = requiredParam(ctx, "table_name") catch return ctx.status(400).text("invalid table name");
         return self.executeMetadataCreateTable(ctx, requestContext(ctx), table_name, (try ctx.body()) orelse "");
+    }
+
+    pub fn registerTableLifecycleMutations(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const table_path = routes.Routes.internal_tables_prefix ++ ":table_name";
+        try server.postWithBodyLimit(table_path, tables_api.max_table_create_body_bytes, httpx.Handler.bind(self, metadataCreateTable));
+        try server.delete(table_path, httpx.Handler.bind(self, metadataDropTable));
     }
 
     fn metadataTableMutationForwarded(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
