@@ -186,10 +186,15 @@ break silently. The recurring traps:
   `localhost` resolves to IPv6 first on some systems.
 - The local inference provider is `antfly` (not `termite`); the CLI namespace is
   `antfly inference` and the local server command is `antfly standalone`.
-- Fusion is configured with `merge_config: {strategy, weights, window_size,
-  rank_constant}`. `strategy` is `rrf` (default) or `rsf`; `failover` parses but is
-  rejected with a 422. There is no `merge_strategy` field.
-- A `reranker` takes `provider`, `field` (or `template`), `candidate_count` (the
+- Queries use the stage keys: named `retrievers` (`text`, `semantic`,
+  `graph_metric`, `traverse`), `fusion`, `rerank`, `graph`, and a `query` that only
+  filters when retrievers are present. Write examples in that shape; the older
+  top-level fields (`full_text_search`, `semantic_search`, `indexes`,
+  `merge_config`, `reranker`, `graph_queries`) still parse through v0.4 but no guide
+  should lead with them.
+- Fusion is configured with `fusion: {method, weights, window_size, k}`. `method`
+  is `rrf` (default) or `rsf`; `weights` are keyed by retriever name.
+- A `model` rerank stage takes `provider`, `field` (or `template`), `candidate_count` (the
   scoring window, at least `offset + limit`, capped at 1,000 and at 200 on Vertex),
   and `model`, which the `antfly` provider can omit when one reranker is installed.
   The providers that execute are `antfly`, `cohere`, and `vertex`. Pruning runs
@@ -205,7 +210,7 @@ break silently. The recurring traps:
 - Retrieval-agent generation runs via `steps.generation` and accepts providers
   `gemini`, `vertex`, `openai`, `ollama`, `antfly` only; `stream` defaults to
   `true`, so responses are SSE unless `stream: false`.
-- `semantic_search` requires `indexes: [...]`; omitting it is an HTTP 422.
+- A `semantic` retriever names exactly one `index`.
 - `sync_level: "full_index"` for read-after-write vector queries.
 - Model refs are owner-qualified; a bare name is rejected.
 

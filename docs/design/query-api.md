@@ -652,30 +652,17 @@ Implemented:
   `semantic` (one shared query text per request; per-index `k`), `graph_metric`, and
   `traverse`, which runs before fusion from another retriever's list, including another
   traversal (1 / (1 + path distance)), and keeps the request's membership filter.
-- `traverse` retrievers on a multi-shard table: a dedicated coordinator path
-  (`api/distributed_graph_retrievers.zig`, gated by
-  `requiresDistributedGraphRetrieverCoordinator`, group count > 1 only; one group keeps
-  the shard-local executor unchanged) fetches every retrieval list globally -- one
-  single-list fanout per list, merged across shards by score, which is exact because a
-  single-list shard response is never locally fused -- runs each traversal across every
-  shard from that global list through
-  `distributed_graph.executeCrossRangeGraphRetriever` (reusing the cross-range traversal
-  engine `graph` operations already use, seeded with `.identities` instead of a
-  `result_ref`), and fuses every named set once, globally, with the same
-  `graph_exec.fuseNamedSets` the shard-local executor calls. This is also the first
-  general-purpose global fusion for a multi-list distributed request: every other
-  multi-list path still fuses per shard and merges the fused hits by score, which is only
-  exact when the shards' top-k lists for each component already agree (see "Remaining").
-  Request membership (`query`, `filter_query_json`/`exclusion_query_json`) is pushed down
-  as the traversal's node filter rather than the shard-local ordinal admission check,
-  since candidate ordinals are a shard-local concept; one consequence is that the filter
-  also prunes intermediate hops, not only the returned nodes, which is stricter than the
-  shard-local path for `max_depth` > 1 through an excluded document. This path does not
-  support combining `graph` operations with multi-shard `graph_retrievers` in the same
-  request, a structured text filter, highlighting, hit evaluation, or hierarchy children
-  (each fails closed); and each retrieval list and the traversal read is its own fanout
-  round rather than one, so a concurrent write can become visible to one list and not
-  another, which the single round trip shard-local path does not allow.
+- `traverse` retrievers on a multi-shard table run at the coordinator
+  (`api/distributed_graph_retrievers.zig`; one group keeps the shard-local executor):
+  one fanout returns every shard's lists with per-list scores, the coordinator rebuilds
+  each list's global ranking, runs each traversal across every shard from the global
+  list through `distributed_graph.executeCrossRangeGraphRetriever` (the cross-range
+  engine `graph` operations use, seeded with `.identities`), and fuses every named set
+  once with the same `graph_exec.fuseNamedSets` the shard-local executor calls.
+  Request membership reaches traversal results through one id lookup across the
+  groups, so it applies to the returned nodes only, as on one shard. Field sorts,
+  cursors, text filters and hierarchy children fail closed with traversals, as they do
+  on one shard.
 - Per-retriever `filter` on text and semantic lists, resolved as the request filter AND
   the list filter; components with their own filter run unbatched.
 - `fusion`, `rerank` (graph metric, then model, then evaluate), `computed`, `post_filter`
@@ -757,11 +744,18 @@ Implemented:
   one ranked list fuses once at the coordinator (`distributed_graph_retrievers.zig`
   `executeCoordinatorFusion`) in one round trip: shards keep their list windows but
   return their fused union with per-list scores (`fusion_union`), and the coordinator
-  rebuilds each list's global ranking, cut to the window one node keeps
-  (`control_contract.componentPaging`), before traversals and fusion. Bodies come from
-  the union; only nodes reached by traversal alone are read again. Requests with graph
-  operations, text filters, highlighting, hit evaluation, sort cursors or hierarchy
-  children keep per-shard fusion.
+  rebuilds each list's global ranking, cut to the window one node keeps, before
+  traversals and fusion. Bodies and highlights come from the union; only nodes reached
+  by traversal alone are read again. Coordinator stages (hit evaluation, a leading
+  graph metric blend, a model reranker, pruning) take the candidate window
+  (`control_contract.distributedShardLimit`) and run once after fusion; a leading
+  graph metric blend moves from retrieval to the coordinator
+  (`RerankOrder.graph_metric_at_coordinator`). `graph` operations fuse their base
+  retrieval the same way before they run, and grouped hierarchy matches select their
+  parent page with it before expanding the selected groups. Requests that never fuse
+  several lists per shard keep the ordinary path: shards refuse field sorts and cursors
+  with more than one list or any vector list, and `count_only` sums each shard's count
+  of its own documents, which does not depend on ranking.
 - Filters parsed once everywhere. Per-list filters, doc-filter bindings and graph node
   filters are parsed at admission into a set found by content
   (`SearchRequest.parsed_filters`); per-list filters compose their parsed parts, the
@@ -770,9 +764,32 @@ Implemented:
   sources, embedded SQL and Cypher search, internal fan-outs). Privacy reads parse
   documents and policies, not query filters.
 
+- Named relations. `$matches`, `$retrievers.<name>`, `$fused`, `$candidates`, `$hits` and
+  `$graph.<name>` name the relations a request produces, as CTE names do in SQL;
+  `hits`, `aggregations` and `graph` are outputs computed from them. A top-level
+  aggregation reads one with `from` (`$matches` by default; `$candidates` for
+  `_computed.<name>`). Lowering moves every other `from` into the coordinator-only
+  `_relation_aggregations` (`SearchRequest.relation_aggregations_json`); the
+  coordinator captures each relation's members where it exists
+  (`SearchResult.relation_members`: retriever lists and the fused window in
+  `executeCoordinatorFusion`, which a retriever reference routes through even on one
+  group; the candidate window in `applyHitPostProcessing`), keeps the candidate window
+  through retrieval when one is read, and after post-processing aggregates each
+  relation with one id-filtered read through the ordinary aggregation engine
+  (`query_post_processing.applyRelationAggregations`), so every aggregation type works
+  over every relation.
+- Foreign PostgreSQL sources take `query` as membership (with `filter_query`) and
+  translate the shared typed predicate (`foreign/filter.zig`), so the canonical
+  `term`, `terms`, `range`, `exists`, `prefix` and `bool` forms push down as SQL; ranking
+  stages are refused there.
+- Docs, guides, the MCP `describe_query_request` examples and the retrieval skill
+  lead with the stage keys.
+
 Remaining:
 
-- searchaf still sends the retired v0.2 hierarchy keys.
+- searchaf moves off the retired v0.2 hierarchy keys in antflydb/searchaf#197, which
+  lands with its bundled runtime's upgrade (member traversal is newer than its current
+  bundle).
 
 ## Compatibility
 

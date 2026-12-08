@@ -16,7 +16,8 @@ class QueryRetrieverTraverse:
     including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
     count for unweighted traversals, and the list fuses with the others. Nodes keep
     the request's `query` membership filter; nodes in other tables are dropped.
-    Runs on each shard from that shard's seeds.
+    On a multi-shard table the coordinator runs it across every shard from the
+    global list and fuses once.
 
     """
 

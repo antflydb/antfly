@@ -105,7 +105,7 @@ Each document in the table points at a recording. Antfly transcribes it once, st
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/calls/query \
   -H "Content-Type: application/json" \
-  -d '{"full_text_search":{"field":"text","match":"billing migration"},"hierarchy":{},"limit":3}'
+  -d '{"retrievers":{"text":{"text":{"query":{"match":{"field":"text","text":"billing migration"}}}}},"hierarchy":{},"limit":3}'
 ```
 
 ```json
@@ -207,7 +207,7 @@ Chunk hits include the timing fields, so a result can open the recording at the 
 ```bash
 curl -X POST http://127.0.0.1:8080/db/v1/tables/calls/query \
   -H "Content-Type: application/json" \
-  -d '{"full_text_search":{"field":"text","match":"hiring"},"hierarchy":{},"limit":3}'
+  -d '{"retrievers":{"text":{"text":{"query":{"match":{"field":"text","text":"hiring"}}}}},"hierarchy":{},"limit":3}'
 ```
 
 ```json

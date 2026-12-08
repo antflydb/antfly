@@ -18312,7 +18312,18 @@ pub const ApiHttpServer = struct {
         defer query_api.freeAggregationRequests(alloc, aggregation_requests);
         try ensureRequestDeadline(request_deadline_ns);
 
-        const raw_filter_query_json = if (request.filter_query) |query|
+        // `query` only decides membership here, so it joins `filter_query`.
+        const membership_query_json = if (request.query) |query|
+            try std.json.Stringify.valueAlloc(alloc, query, .{})
+        else
+            null;
+        defer if (membership_query_json) |json| alloc.free(json);
+        const combined_filter_json = if (request.filter_query != null and membership_query_json != null)
+            try std.fmt.allocPrint(alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ request.filter_query.?.bytes, membership_query_json.? })
+        else
+            null;
+        defer if (combined_filter_json) |json| alloc.free(json);
+        const raw_filter_query_json = combined_filter_json orelse membership_query_json orelse if (request.filter_query) |query|
             query.bytes
         else
             null;
@@ -18502,6 +18513,11 @@ pub const ApiHttpServer = struct {
         if (request.pruner != null) return error.UnsupportedQueryRequest;
         if (request.search_after != null) return error.UnsupportedQueryRequest;
         if (request.search_before != null) return error.UnsupportedQueryRequest;
+        // Ranking stages need Antfly indexes, which a foreign table has none of.
+        if (request.retrievers != null) return error.UnsupportedQueryRequest;
+        if (request.fusion != null) return error.UnsupportedQueryRequest;
+        if (request.rerank != null) return error.UnsupportedQueryRequest;
+        if (request.graph != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {

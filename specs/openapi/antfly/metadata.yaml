@@ -5679,6 +5679,18 @@ components:
       properties:
         type:
           $ref: "#/components/schemas/AggregationType"
+        from:
+          type: string
+          pattern: '^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$'
+          description: |
+            Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default and only choice for `_computed.<name>`
+            aggregations), the candidate window the rerank stages and `post_filter`
+            see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
@@ -10799,7 +10811,8 @@ components:
             including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
             count for unweighted traversals, and the list fuses with the others. Nodes keep
             the request's `query` membership filter; nodes in other tables are dropped.
-            Runs on each shard from that shard's seeds.
+            On a multi-shard table the coordinator runs it across every shard from the
+            global list and fuses once.
         filter:
           type: object
           x-zig-type: std.json.Value
@@ -11272,11 +11285,10 @@ components:
           items:
             $ref: "#/components/schemas/QueryRerankStage"
           description: |
-            Ordered stages over the fused candidates, each at most once. A
-            `graph_metric` blend, when present, comes first; a `model`
-            cross-encoder and an `evaluate` stage then run in the order given.
-            Replaces `graph_metric_rerank`, `reranker` and the candidate window of
-            `evaluate`.
+            Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
         computed:
           type: object
           minProperties: 1

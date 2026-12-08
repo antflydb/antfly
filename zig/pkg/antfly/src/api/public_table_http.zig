@@ -1096,7 +1096,7 @@ pub fn topologyChangedBody(alloc: std.mem.Allocator) ![]u8 {
 pub const UnsupportedHierarchyGroupingError = struct {
     status: u16 = 422,
     @"error": []const u8 = "unsupported_hierarchy_grouping",
-    message: []const u8 = "the selected index contains members without durable unit identity; use hierarchy.group_by.level=source, omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
+    message: []const u8 = "the selected index contains members without durable unit identity; group by _hierarchy.source (hierarchy.group_by.field), omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
     reason: []const u8 = "unit_identity_unavailable",
     field: []const u8 = "hierarchy.group_by.level",
     action: []const u8 = "use_source_grouping_or_direct_members",

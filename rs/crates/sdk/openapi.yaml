@@ -31779,6 +31779,25 @@ components:
       properties:
         type:
           $ref: '#/components/schemas/AggregationType'
+        from:
+          type: string
+          pattern: ^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$
+          description: >
+            Relation a top-level aggregation reads, like a CTE name:
+
+            `$matches` (default for field aggregations), every document the request
+
+            matches; `$candidates` (default and only choice for `_computed.<name>`
+
+            aggregations), the candidate window the rerank stages and `post_filter`
+
+            see; `$fused`, the fused window before reranking; `$hits`, the returned
+
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+
+            nodes a graph operation returned in this table. Every aggregation type
+
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms
@@ -37699,7 +37718,9 @@ components:
 
             the request's `query` membership filter; nodes in other tables are dropped.
 
-            Runs on each shard from that shard's seeds.
+            On a multi-shard table the coordinator runs it across every shard from the
+
+            global list and fuses once.
         filter:
           type: object
           x-zig-type: std.json.Value
@@ -38368,15 +38389,13 @@ components:
           items:
             $ref: '#/components/schemas/QueryRerankStage'
           description: >
-            Ordered stages over the fused candidates, each at most once. A
+            Ordered stages over the fused candidates, each at most once, run in the
 
-            `graph_metric` blend, when present, comes first; a `model`
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
 
-            cross-encoder and an `evaluate` stage then run in the order given.
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
 
-            Replaces `graph_metric_rerank`, `reranker` and the candidate window of
-
-            `evaluate`.
+            candidate window of `evaluate`.
         computed:
           type: object
           minProperties: 1
@@ -59428,6 +59447,16 @@ components:
             - derived
             - estimated
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -59605,6 +59634,44 @@ components:
             type: integer
             minimum: 0
             maximum: 1000
+    InferenceReaderAttribution:
+      type: object
+      required:
+        - model
+        - revision
+        - revision_source
+      description: Configured immutable identity of the reader that supplied the attributed text or evidence.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Configured model revision.
+        revision_source:
+          type: string
+          enum:
+            - configured
+          description: The coordinator resolved this revision from its immutable binding.
+    InferenceReaderEvidence:
+      type: object
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - native_text
+            - independent_reader
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     InferenceReadResult:
       type: object
       required:
@@ -59647,6 +59714,28 @@ components:
             - complete
             - unresolved
             - truncated
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require
+            separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/InferenceReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution
+            overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed
+            page.
         origin:
           type: string
           enum:
@@ -75174,6 +75263,50 @@ components:
       oneOf:
         - $ref: '#/components/schemas/ExtractionRequest'
         - $ref: '#/components/schemas/GeneratedExtractionRequest'
+    ExtractionModelAttribution:
+      type: object
+      required:
+        - alias
+        - provider
+        - model
+      properties:
+        alias:
+          type: string
+          description: Model selector configured for the producing or verifying leaf.
+        provider:
+          type: string
+        model:
+          type: string
+          description: Concrete model and variant when verified or reported by the execution owner.
+        revision:
+          type: string
+        revision_source:
+          type: string
+          enum:
+            - configured
+            - verified_installation
+            - user_declared
+        identity:
+          type: string
+          description: Model configuration fingerprint captured for the execution.
+    ExtractionProvenance:
+      type: object
+      required:
+        - version
+        - producer
+      properties:
+        version:
+          type: integer
+          enum:
+            - 1
+        producer:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+        verifiers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Independent models that corroborated the accepted result.
     ExtractionAttributeLabel:
       type: object
       required:
@@ -75389,6 +75522,9 @@ components:
       properties:
         model:
           type: string
+        extraction_provenance:
+          $ref: '#/components/schemas/ExtractionProvenance'
+          description: Model attribution for the accepted extraction row and its fields.
         probability_source:
           type: string
           enum:
@@ -75453,6 +75589,9 @@ components:
             - extraction
         model:
           type: string
+        model_attribution:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Shared producing model for direct extraction rows without per-row provenance.
         schema_version:
           allOf:
             - $ref: '#/components/schemas/ExtractionSchemaVersion'

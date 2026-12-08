@@ -20,7 +20,7 @@ Every request to your instance carries a credential, and what it returns depends
 curl -s -X POST http://127.0.0.1:8080/db/v1/tables/docs/query \
   -H "Authorization: Bearer $ALICE_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"full_text_search": {"match_all": {}}, "limit": 10}'
+  -d '{"query": {"match_all": {}}, "limit": 10}'
 ```
 
 ```json
@@ -156,7 +156,7 @@ To see the cost on your instance, request timing on a query. This example prints
 curl --fail-with-body -sS -i -w '\nclient_seconds=%{time_total}\n' \
   -H "Authorization: Bearer $ALICE_KEY" -H 'X-Antfly-Server-Timing: 1' \
   -H 'Content-Type: application/json' \
-  -d '{"full_text_search":{"match_all":{}},"limit":10}' \
+  -d '{"query":{"match_all":{}},"limit":10}' \
   http://127.0.0.1:8080/db/v1/tables/docs/query
 ```
 

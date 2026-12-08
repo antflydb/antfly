@@ -52,6 +52,8 @@ pub const ManagedReadRuntimeConfig = struct {
     /// Reads published graph metric scores for a window of hits, for a
     /// graph metric blend placed after another rerank stage.
     graph_metric_scores: ?GraphMetricScoreReader = null,
+    /// Aggregates a relation's members (`aggregations.<name>.from`).
+    relation_aggregations: ?RelationAggregationReader = null,
     source_table: []const u8 = "",
 
     pub fn forTable(self: ManagedReadRuntimeConfig, table_name: []const u8) ManagedReadRuntimeConfig {
@@ -66,6 +68,12 @@ pub const GraphMetricScoreReader = struct {
     /// Returns one score per id, null when the node has none; also the
     /// published generation the scores came from.
     read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, ids: []const []const u8) anyerror!GraphMetricScores,
+};
+
+pub const RelationAggregationReader = struct {
+    ctx: *anyopaque,
+    /// Runs `aggregations_json` over the documents `ids` names.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
 };
 
 pub const GraphMetricScores = struct {
@@ -95,11 +103,17 @@ pub fn applyHitPostProcessing(
 ) !void {
     if (req.evaluation_graph) return;
     // The rerank stages in the request's order; a graph metric blend that
-    // comes first already ran inside retrieval.
+    // comes first already ran inside retrieval, unless retrieval fused
+    // globally and left it to the coordinator.
     var stage_buf: [3]db_mod.types.RerankStage = undefined;
     var stages = req.rerank_order.present(req, &stage_buf);
-    if (stages.len > 0 and stages[0] == .graph_metric) stages = stages[1..];
-    if (stages.len == 0 and (req.pruner == null or result.hits.len == 0)) return;
+    if (stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(req)) stages = stages[1..];
+    // Relations aggregations read: the fused window as retrieval returned it,
+    // and the candidates `post_filter` and paging narrow.
+    const records = req.relation_aggregations_json.len > 0;
+    if (records) try result.recordRelationMembers("$fused_results", result.hits);
+    const keeps_window = req.relationAggregationsNeedWindow();
+    if (stages.len == 0 and !keeps_window and (req.pruner == null or result.hits.len == 0)) return;
     const query_eval = @import("antfly_local_sources").functions_query_eval;
     // Hits after the last model stage that it did not score stay unpruned.
     var candidate_count = result.hits.len;
@@ -114,6 +128,7 @@ pub fn applyHitPostProcessing(
                 candidate_count = result.hits.len;
             },
             .evaluate => {
+                if (records) try result.recordRelationMembers("$candidates", result.hits);
                 if (last) {
                     // Evaluation pages its own output and reports the window.
                     try query_eval.apply(alloc, req, result, meta, runtime_cfg);
@@ -127,6 +142,7 @@ pub fn applyHitPostProcessing(
             },
         }
     }
+    if (records) try result.recordRelationMembers("$candidates", result.hits);
     const pruned_count = pruneSearchHitPrefix(req, result.hits[0..@min(candidate_count, result.hits.len)]).len;
     try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
 }
@@ -192,6 +208,70 @@ pub fn applyGraphPostProcessing(
 ) !void {
     if (req.evaluation_limit > 0 and req.evaluation_graph)
         try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
+    try applyRelationAggregations(alloc, req, result, meta, runtime_cfg);
+}
+
+/// `aggregations.<name>.from`: each relation's members aggregate with the
+/// ordinary engine, one read per relation, after the page and the graph
+/// results exist. `$hits` is the returned page; `$graph.<name>` its nodes in
+/// this table; the others were captured where they exist.
+pub fn applyRelationAggregations(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    if (req.relation_aggregations_json.len == 0) return;
+    const reader = runtime_cfg.relation_aggregations orelse return error.UnsupportedQueryRequest;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.relation_aggregations_json, .{});
+    // Group the aggregations by relation, in request order.
+    var groups = std.StringArrayHashMapUnmanaged(std.json.ObjectMap).empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        const from = entry.value_ptr.object.get("from").?.string;
+        const group = try groups.getOrPut(arena, from);
+        if (!group.found_existing) group.value_ptr.* = .empty;
+        try group.value_ptr.put(arena, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
+    }
+    for (groups.keys(), groups.values()) |from, aggregations| {
+        const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
+        const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
+        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, ids, aggregations_json);
+        errdefer db_mod.aggregations.deinitResults(alloc, read);
+        const combined = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, meta.aggregation_results.len + read.len);
+        @memcpy(combined[0..meta.aggregation_results.len], meta.aggregation_results);
+        @memcpy(combined[meta.aggregation_results.len..], read);
+        if (meta.aggregation_results.len > 0) alloc.free(meta.aggregation_results);
+        if (read.len > 0) alloc.free(read);
+        meta.aggregation_results = combined;
+    }
+}
+
+fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) ![]const []const u8 {
+    if (std.mem.eql(u8, from, "$query_results")) {
+        const ids = try arena.alloc([]const u8, result.hits.len);
+        for (result.hits, ids) |hit, *id| id.* = hit.id;
+        return ids;
+    }
+    if (std.mem.startsWith(u8, from, "$graph_results.")) {
+        const name = from["$graph_results.".len..];
+        for (result.graph_results) |graph| {
+            if (!std.mem.eql(u8, graph.name, name)) continue;
+            var ids = std.ArrayListUnmanaged([]const u8).empty;
+            for (graph.nodes) |node| {
+                // Nodes in other tables are not this table's documents.
+                if (node.table) |table| if (!std.mem.eql(u8, table, source_table)) continue;
+                try ids.append(arena, node.key);
+            }
+            return ids.items;
+        }
+        return error.InvalidQueryRequest;
+    }
+    return result.relationMembers(from) orelse error.UnsupportedQueryRequest;
 }
 
 fn resolveQueryReranker(
