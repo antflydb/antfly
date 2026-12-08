@@ -1,0 +1,101 @@
+{
+  "model_memory_mib": 2048,
+  "expert_slots": 8,
+  "cache_dtype": "f16",
+  "native_environment": {
+    "TERMITE_METAL_ENABLE_A4B_EXPERT_SLOT_ARENA": "1",
+    "TERMITE_METAL_DISABLE_A4B_EXPERT_SLOT_CHECKPOINT_REPLAY": "0"
+  },
+  "screens": [
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 3750,
+      "output_tokens": 128,
+      "hashes": {
+        "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+      },
+      "runs": [
+        {
+          "arm": "128-control",
+          "prefill_ms": 15442,
+          "decode_ms": 16720,
+          "fresh_s": 32.40941004198976,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_ids_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+          "model_memory_mib": 2048,
+          "slot_arena_successes": 0,
+          "checkpoint_attempts": 0,
+          "checkpoint_all_hit_tokens": 0,
+          "checkpoint_miss_tokens": 0,
+          "checkpoint_replays": 0,
+          "slot_upload_bytes": 0
+        },
+        {
+          "arm": "128-candidate",
+          "prefill_ms": 15455,
+          "decode_ms": 21867,
+          "fresh_s": 37.61247591697611,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_ids_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+          "model_memory_mib": 2048,
+          "slot_arena_successes": 3810,
+          "checkpoint_attempts": 0,
+          "checkpoint_all_hit_tokens": 0,
+          "checkpoint_miss_tokens": 0,
+          "checkpoint_replays": 0,
+          "slot_upload_bytes": 62438604800
+        }
+      ],
+      "exact_control_ids": true,
+      "advance": false,
+      "mode": "default"
+    },
+    {
+      "host": "Stinkbug",
+      "prompt_tokens": 3750,
+      "output_tokens": 16,
+      "mode": "eager",
+      "hashes": {
+        "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+        "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+        "p2-chat-4k.txt": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e"
+      },
+      "runs": [
+        {
+          "arm": "16-control",
+          "prefill_ms": 15440,
+          "decode_ms": 2025,
+          "fresh_s": 17.76299041591119,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+          "model_memory_mib": 2048,
+          "slot_arena_successes": 0,
+          "checkpoint_attempts": 0,
+          "checkpoint_all_hit_tokens": 0,
+          "checkpoint_miss_tokens": 0,
+          "checkpoint_replays": 0,
+          "slot_upload_bytes": 0
+        },
+        {
+          "arm": "16-candidate",
+          "prefill_ms": 15470,
+          "decode_ms": 2834,
+          "fresh_s": 18.612994999974035,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+          "model_memory_mib": 2048,
+          "slot_arena_successes": 450,
+          "checkpoint_attempts": 0,
+          "checkpoint_all_hit_tokens": 0,
+          "checkpoint_miss_tokens": 0,
+          "checkpoint_replays": 0,
+          "slot_upload_bytes": 7889633280
+        }
+      ],
+      "exact_control_ids": true,
+      "advance": false
+    }
+  ]
+}
