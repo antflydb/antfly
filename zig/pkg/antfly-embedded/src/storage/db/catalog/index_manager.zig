@@ -30592,6 +30592,7 @@ pub const IndexManager = struct {
                 }
                 if (detailed_profile_enabled) memory_after_analyzer_merge = process_memory.snapshot();
 
+                const contribution_cache = self.analysisContributionCache(projection_batch.docs);
                 var start: usize = 0;
                 while (start < projection_batch.docs.len) {
                     const split = try introducer_mod.splitTextDocumentsForBuildBudget(projection_alloc, projection_batch.docs, start, .{
@@ -30612,6 +30613,7 @@ pub const IndexManager = struct {
                         .observed_field_analyzers = &.{},
                     };
                     const build_options = introducer_mod.BuildTextOptions{
+                        .contribution_cache = contribution_cache,
                         .profile = if (metrics_enabled) &text_build_profile else null,
                         .resource_manager = self.resource_manager,
                         .build_memory_target_bytes = target_build_memory_bytes,
@@ -44986,6 +44988,45 @@ test "full text single artifact name accepts textual asset source" {
     try std.testing.expect(entry.chunk_name == null);
     try std.testing.expectEqual(@as(usize, 1), entry.source_artifact_names.len);
     try std.testing.expectEqualStrings("document_units_v1", entry.source_artifact_names[0]);
+}
+
+test "streamed full text projection reuses analyzed text across OCR proof revisions" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    try manager.addEnrichment(&store, .{ .name = "units", .kind = .asset, .field = "text" });
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "document_text",
+        .kind = .full_text,
+        .config_json = "{\"artifact_name\":\"units\",\"field\":\"text\"}",
+    }});
+
+    const key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, "doc:1", "units", "page-1");
+    defer alloc.free(key);
+    const token = "archivedtranscription ";
+    const text = try alloc.alloc(u8, token.len * 512);
+    defer alloc.free(text);
+    for (0..512) |i| @memcpy(text[i * token.len ..][0..token.len], token);
+
+    var hits_before_last: u64 = 0;
+    for ([_][]const u8{ "{\"verifier\":\"first\"}", "{\"verifier\":\"second\"}", "{\"verifier\":\"third\"}" }, 0..) |proof, i| {
+        if (i == 2) {
+            const cache = manager.analysis_contributions orelse return error.TestUnexpectedResult;
+            hits_before_last = cache.hits.load(.monotonic);
+        }
+        const raw = try std.json.Stringify.valueAlloc(alloc, .{ .text = text, .reader_provenance_json = proof }, .{});
+        defer alloc.free(raw);
+        try store.put(key, raw);
+        try manager.indexTextBatchByNameWithOptions(&store, "document_text", &.{.{ .key = key, .value = raw }}, .{ .defer_text_compaction = true });
+    }
+    const cache = manager.analysis_contributions orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cache.hits.load(.monotonic) > hits_before_last);
 }
 
 test "parseTextConfig accepts multiple artifact sources and rejects mixed aliases" {

@@ -8555,6 +8555,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "ordered artifact inventory legacy direct sparse writes fence the source and model generation",
             "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
             "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes",
+            "ordered chunk vectors carry externally stored payloads across unrelated row changes",
+            "OCR proof-only chunk revisions reuse the text vector and fence its exact payload",
             "ordered artifact inventory chunk vector callback publishes and retires without reinference after acceptance",
             "templated dense artifact reuse follows the resolved model revision",
             "source vector table rejects delayed enrichment",

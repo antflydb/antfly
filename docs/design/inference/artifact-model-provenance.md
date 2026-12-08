@@ -63,6 +63,24 @@ Antfly records supplied revision and identity evidence as `user_declared`
 for the producer and each verifier. This also applies to batch envelopes.
 Seeds without attribution remain unknown.
 
+## Reuse by consumers
+
+The unit fingerprint still covers the complete published unit. A change to
+reader evidence therefore advances the unit revision and remains visible to
+consumers that read the evidence. Text embeddings identify their computation
+by the exact input text, embedding recipe, provider revision and reprocess
+generation. An unchanged computation can publish the existing vector under
+the new causal receipt. An externally stored vector is loaded only after
+its metadata matches the computation. Its exact key-bound digest must match
+the reference captured with the publication guard.
+
+Full-text publication still produces a current source revision and coverage
+obligation. Both prepared and streaming publication can reuse cached
+contributions for identical text and analyzer settings. The bounded cache
+admits repeated inputs and rebuilds contributions on misses. A mapping that
+indexes provenance can consume the updated fields through the ordinary
+publication path.
+
 ## Shared contract
 
 - A model reference identifies the provider, concrete model, variant,
