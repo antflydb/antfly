@@ -1,0 +1,40 @@
+{
+  "original_entries": 3,
+  "compared_entries": 3,
+  "retired": [],
+  "candidate_entries": 3,
+  "architectures": [
+    "sm_89"
+  ],
+  "added": [],
+  "changed_instructions": [],
+  "changed_resources": [],
+  "original_image_sha256": "98e075b65e33e7936c5e3bd59356febcdffdaa1842154d89c32fbe2ba053d12c",
+  "candidate_image_sha256": "9f401799f609b30afc027e9d1cac2d71932eae59d06aad393b9f5f7140c793fe",
+  "programs": [
+    {
+      "arch": "sm_89",
+      "function": "antfly_q4_0_mm_f32_v1",
+      "original_instructions_sha256": "5a09a5b1b53955fc27404f6c9fe8f57f7256c66d89b142fd7c8e7013a8a0d295",
+      "candidate_instructions_sha256": "5a09a5b1b53955fc27404f6c9fe8f57f7256c66d89b142fd7c8e7013a8a0d295",
+      "original_resources_sha256": "bfb1a2a7406c8db7566b92c49105417b0e3eba43fb676c7c34f75bee90383708",
+      "candidate_resources_sha256": "bfb1a2a7406c8db7566b92c49105417b0e3eba43fb676c7c34f75bee90383708"
+    },
+    {
+      "arch": "sm_89",
+      "function": "antfly_q4_0_mmv_f32_v1",
+      "original_instructions_sha256": "4783d05c6ae488d9220027b3befe2aeacc679587f6cabe3a82be3307f2d00bfa",
+      "candidate_instructions_sha256": "4783d05c6ae488d9220027b3befe2aeacc679587f6cabe3a82be3307f2d00bfa",
+      "original_resources_sha256": "2a7990a324b2c8630d7076621fd5a23b2c18ec5521a78eb54ca79ae43782ebe9",
+      "candidate_resources_sha256": "2a7990a324b2c8630d7076621fd5a23b2c18ec5521a78eb54ca79ae43782ebe9"
+    },
+    {
+      "arch": "sm_89",
+      "function": "antfly_q4_0_pair_mmv_f32_v1",
+      "original_instructions_sha256": "0ba2e3e8e1ebfbc4240626cf8df86b7b4ad0ccc22f5252e82b744fefd6757f87",
+      "candidate_instructions_sha256": "0ba2e3e8e1ebfbc4240626cf8df86b7b4ad0ccc22f5252e82b744fefd6757f87",
+      "original_resources_sha256": "cd9ee2a99b6a4e647dba50da2966b6881e0549e5a7749a63f06ff32ac91ed230",
+      "candidate_resources_sha256": "cd9ee2a99b6a4e647dba50da2966b6881e0549e5a7749a63f06ff32ac91ed230"
+    }
+  ]
+}

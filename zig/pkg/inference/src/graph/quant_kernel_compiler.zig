@@ -14166,8 +14166,10 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         const proof = parsed.value.source_refactor_equivalence orelse continue;
         const artifact = generatedArtifactForKernel(.cuda, parsed.value.kernel_id).?;
         try std.testing.expectEqual(artifactSourceFingerprint(artifact), proof.candidate_source_fingerprint);
-        try std.testing.expect(proof.image_byte_identical);
         try std.testing.expect(proof.all_seven_targets_native_instructions_and_resources_identical);
+        // A rename elsewhere in the module changes its bytes without changing
+        // this program. That proof must bind the current image to a receipt.
+        if (!proof.image_byte_identical) try std.testing.expect(proof.current_image_binding != null);
         const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proof.candidate_image_path, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(bytes);
         var digest: [32]u8 = undefined;
@@ -14175,7 +14177,7 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         const hash = std.fmt.bytesToHex(digest, .lower);
         // Preserve the historical whole-image proof. Later unrelated kernels
         // may change the module without changing either qualified program.
-        try std.testing.expectEqualStrings(proof.candidate_image_sha256, proof.baseline_image_sha256);
+        if (proof.image_byte_identical) try std.testing.expectEqualStrings(proof.candidate_image_sha256, proof.baseline_image_sha256);
         if (proof.current_image_binding) |binding| {
             try std.testing.expectEqualStrings(&hash, binding.image_sha256);
             const receipt_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, binding.receipt_path, allocator, .limited(1024 * 1024));
@@ -14197,7 +14199,10 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
             };
             const receipt = try std.json.parseFromSlice(Receipt, allocator, receipt_bytes, .{ .ignore_unknown_fields = true });
             defer receipt.deinit();
-            try std.testing.expectEqualStrings(proof.candidate_image_sha256, receipt.value.original_image_sha256);
+            // Without a byte-identical image, the receipt compares against the
+            // qualified baseline image itself.
+            const receipt_original = if (proof.image_byte_identical) proof.candidate_image_sha256 else proof.baseline_image_sha256;
+            try std.testing.expectEqualStrings(receipt_original, receipt.value.original_image_sha256);
             try std.testing.expectEqualStrings(&hash, receipt.value.candidate_image_sha256);
             var matches: usize = 0;
             for (receipt.value.programs) |program| {
@@ -14219,5 +14224,5 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         try std.testing.expectEqualStrings(&source_hash, proof.candidate_expanded_source_sha256);
         validated += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), validated);
+    try std.testing.expectEqual(@as(usize, 5), validated);
 }
