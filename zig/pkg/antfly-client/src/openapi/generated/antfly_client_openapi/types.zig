@@ -35917,6 +35917,10 @@ pub const InferenceReadObject = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -35949,6 +35953,8 @@ pub const InferenceReadObject = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -36011,6 +36017,28 @@ pub const InferenceReadObject = struct {
         if (self.status) |value| {
             try jw.objectField("status");
             try jw.write(value);
+        }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
         }
         if (self.origin) |value| {
             try jw.objectField("origin");
@@ -36236,6 +36264,10 @@ pub const InferenceReadResult = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -36265,6 +36297,8 @@ pub const InferenceReadResult = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -36326,6 +36360,28 @@ pub const InferenceReadResult = struct {
             try jw.objectField("status");
             try jw.write(value);
         }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
         if (self.origin) |value| {
             try jw.objectField("origin");
             try jw.write(value);
@@ -36380,6 +36436,16 @@ pub const InferenceReadResult = struct {
         }
         try jw.endObject();
     }
+};
+
+/// Configured immutable identity of the reader that supplied the whole-page text.
+pub const InferenceReaderAttribution = struct {
+    /// Concrete model identifier including its artifact variant when configured.
+    model: []const u8,
+    /// Configured model revision.
+    revision: []const u8,
+    /// The coordinator resolved this revision from its immutable binding.
+    revision_source: []const u8,
 };
 
 /// Deployment request ceilings only narrow model capabilities. Applied equally to direct calls, HTTP and discovery. Omitted values retain native limits.

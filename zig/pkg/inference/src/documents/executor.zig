@@ -25,6 +25,7 @@ pub const Action = c.Action;
 pub const Candidate = struct {
     audio: ?@import("antfly_documents").types.AudioMetadata = null,
     model: ?[]const u8 = null,
+    reader_attribution: ?@import("antfly_documents").types.ReaderAttribution = null,
     status: ?c.Status = null,
     origin: c.Origin = .transcription,
     text: []const u8,
@@ -177,6 +178,8 @@ pub fn readPageReported(a: A, def: c.Definition, driver: Driver, page_index: usi
             else => return err,
         };
         if (std.mem.indexOfScalar(bool, revisions, true) != null) {
+            // Whole-page attribution cannot represent independently revised regions.
+            page.reader_attribution = null;
             page.blocks = &.{};
             try ir.finding(a, &page, "unresolved_table_markup", false);
             try ir.finding(a, &page, "table_reference_unresolved", false);
@@ -365,6 +368,11 @@ fn applyPage(a: A, supplied: c.Page, candidate: Candidate, model: []const u8, li
     try addReaderFindings(a, &page, candidate.findings);
     page.fields = try ir.cloneValue(a, candidate.fields);
     page.model = model;
+    page.reader_attribution = if (candidate.reader_attribution) |ref| .{
+        .model = try a.dupe(u8, ref.model),
+        .revision = try a.dupe(u8, ref.revision),
+        .revision_source = ref.revision_source,
+    } else null;
     page.origin = candidate.origin;
     page.status = if (candidate.truncated) .truncated else candidate.status orelse if (meaningful(page.text)) .complete else .unresolved;
     return page;
@@ -508,8 +516,13 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
             const names = [_][]const u8{ "fast", "accurate", "fallback" };
             try std.testing.expectEqualStrings(names[self.calls], binding.model);
             self.calls += 1;
-            if (self.calls != 3) return .{ .text = "incomplete", .truncated = true, .status = .truncated };
-            return .{ .text = "Total 12.50", .status = .complete };
+            const attribution: @import("antfly_documents").types.ReaderAttribution = .{
+                .model = binding.model,
+                .revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c",
+                .revision_source = .configured,
+            };
+            if (self.calls != 3) return .{ .text = "incomplete", .truncated = true, .status = .truncated, .reader_attribution = attribution };
+            return .{ .text = "Total 12.50", .status = .complete, .reader_attribution = attribution };
         }
 
         fn validate(raw: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
@@ -545,6 +558,8 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
     try std.testing.expectEqual(@as(usize, 1), fake.verifications);
     try std.testing.expectEqual(c.Status.complete, page.status);
     try std.testing.expectEqualStrings("Total 12.50", page.text);
+    try std.testing.expectEqualStrings("fallback", page.reader_attribution.?.model);
+    try std.testing.expectEqual(.configured, page.reader_attribution.?.revision_source);
     var decisions: std.ArrayList(Action) = .empty;
     for (run.events.items) |event| {
         if (event.phase == .decision) try decisions.append(arena.allocator(), event.action.?);

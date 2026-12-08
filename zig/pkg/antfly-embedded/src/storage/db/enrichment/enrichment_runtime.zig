@@ -29075,6 +29075,7 @@ fn applyParsedRuntimeGeneratedUnitText(
             alloc.free(unit.method);
             unit.method = owned_method;
             unit.ocr_used = false;
+            clearRuntimeReaderAttribution(alloc, unit);
             return;
         }
         // Selection and quality are independent: useful short OCR is better
@@ -29088,6 +29089,8 @@ fn applyParsedRuntimeGeneratedUnitText(
             parsed.warning = quality_warning;
         }
         if (text_choice == .ocr_with_embedded_numeric_rows) {
+            // The published text has both native and OCR contributors.
+            parsed.clearReaderAttribution(alloc);
             const source_ocr_text = parsed.text;
             const exact_prefix = std.mem.trimEnd(u8, source_ocr_text, &std.ascii.whitespace);
             const merged = try document_extraction_mod.mergeOcrWithEmbeddedNumericRowsAlloc(alloc, unit.text, source_ocr_text);
@@ -29147,6 +29150,13 @@ fn applyParsedRuntimeGeneratedUnitText(
             unit.ocr_used = !reader_no_text;
             unit.ocr_confidence = parsed.confidence;
             unit.ocr_bbox = parsed.bbox;
+            clearRuntimeReaderAttribution(alloc, unit);
+            if (!reader_no_text) {
+                unit.reader_model = parsed.reader_model;
+                unit.reader_revision = parsed.reader_revision;
+                parsed.reader_model = null;
+                parsed.reader_revision = null;
+            }
             if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
             unit.text_regions = mapped_regions;
             if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -29169,6 +29179,13 @@ fn applyParsedRuntimeGeneratedUnitText(
     const start = unit.char_start orelse 0;
     unit.char_start = start;
     unit.char_end = std.math.cast(u32, @as(usize, @intCast(start)) + unit.text.len);
+}
+
+fn clearRuntimeReaderAttribution(alloc: Allocator, unit: *document_extraction_mod.Unit) void {
+    if (unit.reader_model) |value| alloc.free(value);
+    if (unit.reader_revision) |value| alloc.free(value);
+    unit.reader_model = null;
+    unit.reader_revision = null;
 }
 
 fn isDocumentWideOcrFailure(err: anyerror) bool {
@@ -29301,6 +29318,8 @@ fn runtimeGeneratedTextFailureStage(err: anyerror) []const u8 {
 
 const RuntimeParsedGeneratedUnitText = struct {
     text: []u8,
+    reader_model: ?[]u8 = null,
+    reader_revision: ?[]u8 = null,
     confidence: ?f64 = null,
     bbox: ?[4]f64 = null,
     warning: ?[]u8 = null,
@@ -29316,7 +29335,15 @@ const RuntimeParsedGeneratedUnitText = struct {
         }
         if (self.regions.len > 0) alloc.free(self.regions);
         if (self.spans.len > 0) alloc.free(self.spans);
+        self.clearReaderAttribution(alloc);
         self.* = undefined;
+    }
+
+    fn clearReaderAttribution(self: *RuntimeParsedGeneratedUnitText, alloc: Allocator) void {
+        if (self.reader_model) |value| alloc.free(value);
+        if (self.reader_revision) |value| alloc.free(value);
+        self.reader_model = null;
+        self.reader_revision = null;
     }
 };
 
@@ -29425,7 +29452,34 @@ fn parseStructuredReaderUnitTextOutputAlloc(
     if (runtimeGeneratedTextJsonStringField(result.object, "regions_json")) |regions_json| {
         out.regions = try parseRuntimeReaderRegionsAlloc(alloc, regions_json);
     }
+    if (runtimeGeneratedTextJsonStringField(result.object, "document_json")) |document_json| {
+        try readRuntimeReaderAttribution(alloc, document_json, &out);
+    }
     return out;
+}
+
+fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out: *RuntimeParsedGeneratedUnitText) !void {
+    const Metadata = struct {
+        text: ?[]const u8 = null,
+        status: ?[]const u8 = null,
+        reader_attribution: ?struct { model: []const u8, revision: []const u8, revision_source: []const u8 } = null,
+    };
+    const decoded = std.json.parseFromSlice(Metadata, alloc, document_json, .{ .ignore_unknown_fields = true }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return;
+    };
+    defer decoded.deinit();
+    const metadata = decoded.value;
+    const attribution = metadata.reader_attribution orelse return;
+    const text = metadata.text orelse return;
+    if (!std.mem.eql(u8, metadata.status orelse "", "complete") or !std.mem.eql(u8, text, out.text) or
+        !std.mem.eql(u8, attribution.revision_source, "configured") or
+        attribution.model.len == 0 or attribution.model.len > 512 or
+        (attribution.revision.len != 40 and attribution.revision.len != 64)) return;
+    for (attribution.revision) |byte| if (!std.ascii.isHex(byte)) return;
+    for (attribution.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return;
+    out.reader_model = try alloc.dupe(u8, attribution.model);
+    out.reader_revision = try alloc.dupe(u8, attribution.revision);
 }
 
 fn parseRuntimeReaderRegionsAlloc(
@@ -46736,6 +46790,38 @@ test "structured Reader output enforces singleton identity without guessing plai
     );
     defer explicit_plain.deinit(alloc);
     try std.testing.expectEqualStrings("[{\"text\":\"plain clients keep their wire contract\"}]", explicit_plain.text);
+}
+
+test "structured Reader stores attribution only for its matching complete text" {
+    const a = std.testing.allocator;
+    const revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+    const Model = struct { model: []const u8, revision: []const u8, revision_source: []const u8 };
+    for ([_]struct { text: []const u8, status: []const u8, expected: bool }{
+        .{ .text = "Invoice total USD 42.50", .status = "complete", .expected = true },
+        .{ .text = "Different text", .status = "complete", .expected = false },
+        .{ .text = "Invoice total USD 42.50", .status = "truncated", .expected = false },
+    }) |fixture| {
+        const document = try std.json.Stringify.valueAlloc(a, .{
+            .text = fixture.text,
+            .status = fixture.status,
+            .reader_attribution = Model{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = "configured" },
+        }, .{});
+        defer a.free(document);
+        const produced = try std.json.Stringify.valueAlloc(a, .{.{ .text = "Invoice total USD 42.50", .document_json = document }}, .{});
+        var unit: document_extraction_mod.Unit = .{
+            .unit_id = try a.dupe(u8, "page:000001"),
+            .unit_type = try a.dupe(u8, "page"),
+            .method = try a.dupe(u8, "pdf_text"),
+            .text = try a.dupe(u8, ""),
+        };
+        defer unit.deinit(a);
+        try applyRuntimeGeneratedUnitText(a, a, &unit, produced, "ocr_text", "completed", .ocr, .structured_reader, .{}, "");
+        try std.testing.expectEqual(fixture.expected, unit.reader_model != null);
+        if (fixture.expected) {
+            try std.testing.expectEqualStrings("google/gemma:gguf:Q4_0", unit.reader_model.?);
+            try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
+        } else try std.testing.expect(unit.reader_revision == null);
+    }
 }
 
 test "structured Reader regions survive OCR application and allocation failures" {

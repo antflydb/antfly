@@ -182,6 +182,13 @@ pub const AudioMetadata = struct {
     speakers: ?[]const []const u8 = null,
 };
 
+/// Identity of the model that supplied the accepted whole-page text.
+pub const ReaderAttribution = struct {
+    model: []const u8,
+    revision: []const u8,
+    revision_source: enum { configured },
+};
+
 pub const Page = struct {
     audio: ?AudioMetadata = null,
     object: []const u8 = "read",
@@ -204,6 +211,7 @@ pub const Page = struct {
     raster_to_source: ?Transform = null,
     findings: []const []const u8 = &.{},
     model: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
 };
 pub const Event = struct {
     phase: enum { source, native_text, reading, decision, verification, extracting, accepted, unresolved, complete },

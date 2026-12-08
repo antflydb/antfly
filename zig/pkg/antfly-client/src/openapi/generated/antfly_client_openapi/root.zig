@@ -745,6 +745,7 @@ pub const InferenceReadObject = types.InferenceReadObject;
 pub const InferenceReadRequest = types.InferenceReadRequest;
 pub const InferenceReadResponse = types.InferenceReadResponse;
 pub const InferenceReadResult = types.InferenceReadResult;
+pub const InferenceReaderAttribution = types.InferenceReaderAttribution;
 pub const InferenceRequestLimitsConfig = types.InferenceRequestLimitsConfig;
 pub const InferenceRerankObject = types.InferenceRerankObject;
 pub const InferenceRerankRequest = types.InferenceRerankRequest;

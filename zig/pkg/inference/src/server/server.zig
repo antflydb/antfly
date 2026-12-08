@@ -24477,6 +24477,8 @@ pub const Node = struct {
             const durable = @import("../documents/durable.zig");
             const configured_model = cfg.model.?;
             const model = if (std.mem.startsWith(u8, configured_model, "hf:")) configured_model[3..] else configured_model;
+            // The named-reader registry has already validated the immutable pin.
+            const revision = std.mem.lastIndexOfScalar(u8, model, '@') orelse return error.InvalidReaderConfig;
             const model_identity = durable.hash(model);
             var policy = std.crypto.hash.sha2.Sha256.init(.{});
             policy.update("antfly document image reader v1");
@@ -24498,6 +24500,7 @@ pub const Node = struct {
                 .path = binding.model,
                 .identity = identity,
                 .independence_identity = model_identity,
+                .reader_attribution = .{ .model = model[0..revision], .revision = model[revision + 1 ..], .revision_source = .configured },
                 .max_total_tokens = ceiling,
                 .token_usage = .unavailable,
             };
@@ -52646,6 +52649,8 @@ test "composed OCR remote reader requires a concrete immutable model and token c
     try std.testing.expectEqual(@as(u64, 16384), snapshot.max_total_tokens);
     try std.testing.expectEqualStrings(binding.model, snapshot.path);
     try std.testing.expectEqual(@import("../documents/durable.zig").hash(model), snapshot.independence_identity.?);
+    try std.testing.expectEqualStrings("google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0", snapshot.reader_attribution.?.model);
+    try std.testing.expectEqualStrings("4b4a2c1d584be7264f87aac328a1bc739ce81b6c", snapshot.reader_attribution.?.revision);
     var changed = config;
     changed.prompt = "Preserve table cells";
     var alias = [_]NamedImageReader{.{ .name = "document/ocr-slow", .config = changed }};

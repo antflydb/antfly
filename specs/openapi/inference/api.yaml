@@ -3204,6 +3204,21 @@ components:
           minItems: 4
           maxItems: 4
           items: {type: integer, minimum: 0, maximum: 1000}
+    ReaderAttribution:
+      type: object
+      required: [model, revision, revision_source]
+      description: Configured immutable identity of the reader that supplied the whole-page text.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Configured model revision.
+        revision_source:
+          type: string
+          enum: [configured]
+          description: The coordinator resolved this revision from its immutable binding.
     ReadResult:
       type: object
       required:
@@ -3238,6 +3253,15 @@ components:
         status:
           type: string
           enum: [complete, unresolved, truncated]
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require separate attribution.
         origin:
           type: string
           enum: [native, transcription, interpretation, derived, estimated]
