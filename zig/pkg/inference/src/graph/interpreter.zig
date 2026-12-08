@@ -8742,6 +8742,9 @@ test "native GatherND widens floating weight slices when exact import is unavail
         // only the legacy F32 download API. Both decline exact float import.
         for ([_]bool{ true, false }) |raw_export| {
             var vtable = backend.vtable.*;
+            // Native now imports these dtypes exactly; the exact path has its
+            // own test. Decline import here to exercise the F32 fallback.
+            vtable.fromConstantBytes = null;
             if (!raw_export) vtable.exportTensorData = null;
             var cb = backend;
             cb.vtable = &vtable;

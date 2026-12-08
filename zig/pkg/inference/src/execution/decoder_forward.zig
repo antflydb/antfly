@@ -2620,7 +2620,11 @@ fn checkActualEagerStep(backend_value: ComputeBackend, _: ComputeBackend) !void 
                 .logits => |values| values,
             };
             defer a.free(logits);
-            try std.testing.expectEqualSlices(f32, expected[(query_rows - 1) * config.vocab_size ..], logits);
+            // The eager step projects only the last row; the oracle projects
+            // every query row. GEMM row tiling may round those differently.
+            const want = expected[(query_rows - 1) * config.vocab_size ..];
+            try std.testing.expectEqual(want.len, logits.len);
+            for (want, logits) |w, got| try std.testing.expectApproxEqRel(w, got, 1e-6);
             try std.testing.expectEqual(before, state.total_tokens);
         }
     }
