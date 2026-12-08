@@ -376,6 +376,15 @@ pub const Call = union(enum) {
             // Reader-floor admission is independent control work. It must not
             // acquire the caller's statement effect identity at serialization.
             .sql_graph_preparation_admit => return error.Forbidden,
+            .reserve_managed_table => |*request| {
+                if (request.command_fence) |old| {
+                    if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                } else {
+                    if (!bind) return error.InvalidCatalogMutation;
+                    request.command_fence = value;
+                }
+                return result;
+            },
             .sql_catalog_mutate => |*request| {
                 try @import("catalog_mutations.zig").validate(request.*);
                 // Prepared commands already have an exact digest. Binding at

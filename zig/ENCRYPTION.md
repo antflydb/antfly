@@ -847,6 +847,11 @@ returns the next shard when work remains in that pass. Once metadata
 observes every required installation, the operation commits the seal and
 publishes the exact installation. A retry can finish from an existing seal
 and recover a published result without a new round of replica reports.
+Protocol 278 adds reservation admission for a durable SQL command. Metadata
+checks the command's catalog and database identity and verifies that the
+command still owns the accepting lease before it stages a new reservation.
+An exact retry by the same SQL principal observes the original reservation
+after the accepting command closes.
 [Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [Managed SQL point reads](pkg/antfly/src/api/sql/execution/managed_relation.zig)
 
 #### Upgrading databases with a previously ignored declaration

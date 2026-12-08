@@ -4583,7 +4583,14 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
             defer parsed.deinit();
             return parsed.value.scope.requiredVersion();
         },
-        .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
+        .reserve_managed_table => |bytes| {
+            const parsed = std.json.parseFromSlice(@import("managed_table_birth.zig").Pending, a, bytes, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return metadata_topology_protocol.managed_sql_reservation_version,
+            };
+            defer parsed.deinit();
+            return @max(parsed.value.protocolVersion(), metadata_topology_protocol.managed_table_range_reservation_version);
+        },
         .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
         .publish_managed_table => return metadata_topology_protocol.managed_table_publish_version,
         .advance_managed_table_grants => return metadata_topology_protocol.managed_table_grant_revision_version,
@@ -5017,7 +5024,11 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     try context.ensureActive();
     try request.validate();
     const group = service.metadata_group_id;
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_range_reservation_version);
+    const version = if (request.command_fence != null)
+        metadata_topology_protocol.managed_sql_reservation_version
+    else
+        metadata_topology_protocol.managed_table_range_reservation_version;
+    try ensureDurableDecoderActivation(service, context, version);
     try service.ensureLinearizableReadWithContext(context);
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     service.lockCatalogMutation();
@@ -5025,6 +5036,11 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     defer if (locked) service.unlockCatalogMutation();
     const bytes = try store.prepareManagedTableReservation(a, group, request);
     errdefer a.free(bytes);
+    if (request.command_fence != null) {
+        if (store.managedTableReservationControl(group, bytes, true)) |_| {
+            return bytes;
+        } else |err| if (err != error.MetadataMutationOutcomeUnknown) return err;
+    }
     try store.managedTableReservationControl(group, bytes, false);
     const receipt = try proposeCatalogWithContext(service, context, .{ .reserve_managed_table = bytes });
     service.unlockCatalogMutation();

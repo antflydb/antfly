@@ -27,6 +27,8 @@ const keys = local.common_config.primary_key_policy;
 const A = std.mem.Allocator;
 const sql = local.system_catalog_privileges;
 
+const CommandFence = local.storage_pessimistic_lock_authority.CommandFence;
+
 pub const max_command_bytes = 256 * 1024;
 
 pub const Request = struct {
@@ -39,7 +41,21 @@ pub const Request = struct {
     primary_policy: [16]u8,
     schema_json: []const u8,
 
+    command_fence: ?CommandFence = null,
+
+    pub fn jsonStringify(self: Request, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Request).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "command_fence") or self.command_fence != null) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn validate(self: Request) !void {
+        if (self.command_fence) |fence| try fence.validate();
         if (self.namespace_id == 0 or self.logical_name.len == 0 or self.logical_name.len > names.max_name_bytes or
             self.issuer.len == 0 or self.issuer.len > 256 or self.schema_json.len == 0 or self.schema_json.len > 64 * 1024 or
             std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;
@@ -374,13 +390,30 @@ pub const Pending = struct {
     reserve_ranges: bool = false,
     serving_installation: ?[32]u8 = null,
 
+    command_fence: ?CommandFence = null,
+
+    pub fn protocolVersion(self: Pending) u16 {
+        const protocol = @import("topology_protocol.zig");
+        return if (self.command_fence != null)
+            protocol.managed_sql_reservation_version
+        else if (self.serving_installation != null)
+            protocol.managed_table_publish_version
+        else if (self.reserve_ranges)
+            protocol.managed_table_range_reservation_version
+        else if (self.placement != null)
+            protocol.managed_table_placement_version
+        else
+            protocol.managed_table_birth_version;
+    }
+
     /// Preserve protocol 267 records and the exact signed retry bytes.
     pub fn jsonStringify(self: Pending, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (@typeInfo(Pending).@"struct".field_names) |name| {
             if ((!std.mem.eql(u8, name, "placement") or self.placement != null) and
                 (!std.mem.eql(u8, name, "reserve_ranges") or self.reserve_ranges) and
-                (!std.mem.eql(u8, name, "serving_installation") or self.serving_installation != null))
+                (!std.mem.eql(u8, name, "serving_installation") or self.serving_installation != null) and
+                (!std.mem.eql(u8, name, "command_fence") or self.command_fence != null))
             {
                 try stream.objectField(name);
                 try stream.write(@field(self, name));
@@ -414,7 +447,7 @@ pub const Pending = struct {
         const physical_id = std.hash.Wyhash.hash(0x54424c45, physical_name);
         var input = (try definitions.Input.parse(a, request.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
         const decl = try input.declaration(a);
-        const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .definition = .{
+        const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .command_fence = request.command_fence, .definition = .{
             .issuer = request.issuer,
             .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
             .relational_schema = decl.relational_schema,
@@ -424,6 +457,11 @@ pub const Pending = struct {
     }
 
     pub fn validate(self: Pending, a: A) !void {
+        if (self.command_fence) |fence| {
+            try fence.validate();
+            if (fence.group != self.group or !std.mem.eql(u8, &std.fmt.bytesToHex(fence.backend.incarnation, .lower), &self.cluster))
+                return error.InvalidProtectedFieldPolicy;
+        }
         const policy = self.definition.policy;
         const binding = policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
         if (self.group == 0 or !incarnation.isValid(self.cluster) or self.namespace_id == 0 or self.catalog_id < 3 or self.previous_revision == std.math.maxInt(u64) or
