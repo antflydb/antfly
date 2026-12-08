@@ -1,0 +1,162 @@
+{
+  "host": "Stinkbug",
+  "builder": "Wolfspider",
+  "package": {
+    "sha256": "f0bfdf04561fdfa17137b6cc4eaba0c6d0f98fcc09a530f402625d7ebaac6535",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "7d7b96be819463578d8d68c7f56e1945fac8683af2e4b3a487ecb227894e9561"
+    ]
+  },
+  "compiler_default_reservation_bytes": 15032385536,
+  "compiler_measured_peak_bytes": 15224963072,
+  "workload": {
+    "prompt_tokens": 870,
+    "model": "Gemma 4 26B-A4B Q4_0",
+    "kv_dtype": "f16",
+    "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "output_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+    "pinned_revision": "217ccb20a8"
+  },
+  "scope": "Fresh processes with warmed checkpoint bytes. Native used the development CLI with automatic backend selection, default memory reservations, natural greedy tokens, and no injected library. Pinned replay forced the frozen native history. The first sustained pair launched Antfly then pinned. The second launched pinned then Antfly.",
+  "decision": "The combination passed the 10% short-prefill cutoff and preserved all 512 output IDs. Pinned led both loaded phases in both orders. The slower first pinned launch reversed the fresh-process ordering, so the pair does not establish a fresh-process win. The five-pair trial did not advance.",
+  "runs": [
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 6.596317125018686,
+      "settings": {},
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1255,
+      "decode_ms": 456,
+      "dispatch": []
+    },
+    {
+      "case": "ordered",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.9078860410954803,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1172,
+      "decode_ms": 456,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    },
+    {
+      "case": "paired-ordered",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.884889250039123,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+      },
+      "phase": "screen",
+      "exact": true,
+      "prefill_ms": 1117,
+      "decode_ms": 457,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    },
+    {
+      "case": "paired-ordered",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.8813142919680104,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+      },
+      "phase": "confirm",
+      "exact": true,
+      "prefill_ms": 1115,
+      "decode_ms": 457,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    },
+    {
+      "case": "public",
+      "code": 0,
+      "cap": 32,
+      "wall_s": 1.983452665968798,
+      "settings": {},
+      "phase": "confirm",
+      "exact": true,
+      "prefill_ms": 1252,
+      "decode_ms": 457,
+      "dispatch": []
+    },
+    {
+      "case": "paired-ordered",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 8.187906124978326,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+      },
+      "phase": "frozen",
+      "exact": true,
+      "prefill_ms": 1115,
+      "decode_ms": 6765,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    },
+    {
+      "case": "pinned",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 10.133541000075638,
+      "settings": {},
+      "phase": "pair-0",
+      "exact": true,
+      "prefill_ms": 705.65,
+      "decode_ms": 5336.64,
+      "fixed_history": true
+    },
+    {
+      "case": "pinned",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 6.935660041985102,
+      "settings": {},
+      "phase": "pair-1",
+      "exact": true,
+      "prefill_ms": 674.36,
+      "decode_ms": 5318.28,
+      "fixed_history": true
+    },
+    {
+      "case": "paired-ordered",
+      "code": 0,
+      "cap": 512,
+      "wall_s": 8.14474474999588,
+      "settings": {
+        "ANTFLY_INFERENCE_METAL_ORDERED_GQA2_PREFILL": "1",
+        "ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS": "1",
+        "ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS": "1"
+      },
+      "phase": "pair-1",
+      "exact": true,
+      "prefill_ms": 1115,
+      "decode_ms": 6773,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496"
+      ]
+    }
+  ]
+}
