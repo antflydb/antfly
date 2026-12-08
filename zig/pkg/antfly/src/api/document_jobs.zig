@@ -170,7 +170,13 @@ fn handleBounded(server: anytype, ctx: *httpx.Context, principal: []const u8, us
         var nodes: usize = 1_000_000;
         try validateTree(request, 0, &nodes);
         try validateSubmission(a, operation, request);
-        _ = try @import("inference_media.zig").normalize(a, a, &request, null, if (operation == .read) .read else .extract);
+        var media_budget = gateway.source_media.allocationBudget(ctx.allocator);
+        var media_arena = std.heap.ArenaAllocator.init(media_budget.allocator());
+        defer media_arena.deinit();
+        _ = @import("inference_media.zig").normalize(a, media_arena.allocator(), &request, null, if (operation == .read) .read else .extract) catch |err| {
+            if (err == error.OutOfMemory and media_budget.isLocallyExhausted()) return error.InferenceCapacityUnavailable;
+            return err;
+        };
         // Persist the effective selector and defaults. Hosted ASR retains its
         // deployment-owned runtime identity, never inline provider settings.
         const selector = request.object.get("model") orelse return error.ModelRequired;

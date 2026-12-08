@@ -27210,6 +27210,10 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
             try std.testing.expectEqual(@as(usize, 1), record.inputs.len);
             const submitted = try store.read(work, record.inputs[0], 1024 * 1024);
             try std.testing.expectEqualStrings(submitted, call.body.slice());
+            const request = try std.json.parseFromSliceLeaky(std.json.Value, work, submitted, .{});
+            const document = request.object.get("documents").?.array.items[0].object;
+            try std.testing.expectEqualStrings("application/pdf", document.get("media_type").?.string);
+            try std.testing.expectEqualStrings("data:application/octet-stream;base64,JVBERi0xLjc=", document.get("url").?.string);
             const lease: runs.Lease = .{ .run_id = client.id, .owner = client.owner, .attempt = record.attempt, .nonce = record.nonce };
             try store.prepare(work, lease, record.identity, record.limits, record.inputs, research_jobs.nowMillis());
             const key: runs.Digest = @splat(17);
@@ -27240,7 +27244,7 @@ test "httpx inference gateway document jobs persist before dispatch and publish 
     {
         var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/read/jobs");
         defer request.deinit();
-        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"https://example.invalid/receipt.pdf\",\"media_type\":\"application/pdf\"}]},\"retention_seconds\":60}";
+        request.body = "{\"request\":{\"model\":\"local/native-reader\",\"documents\":[{\"id\":\"receipt\",\"url\":\"data:application/octet-stream;base64,JVBERi0xLjc=\"}]},\"retention_seconds\":60}";
         var ctx = httpx.Context.init(a, std.testing.io, &request);
         defer ctx.deinit();
         var response = try handler.documentReadCreate(&ctx);
