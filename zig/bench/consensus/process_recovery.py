@@ -33,6 +33,7 @@ class Replica:
         *,
         peer_timeout_ms=2000,
         max_response_bytes=65536,
+        local_batch_limit=None,
     ):
         self.binary = binary
         self.root = root / str(node)
@@ -40,6 +41,7 @@ class Replica:
         self.group = group
         self.peer_timeout_ms = peer_timeout_ms
         self.max_response_bytes = max_response_bytes
+        self.local_batch_limit = local_batch_limit
         self.node = node
         self.process = None
         self.url = None
@@ -65,6 +67,11 @@ class Replica:
                 **os.environ,
                 "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
                 "ANTFLY_TEST_PEER_TIMEOUT_MS": str(self.peer_timeout_ms),
+                **(
+                    {"ANTFLY_TEST_QUEPAXA_LOCAL_BATCH": str(self.local_batch_limit)}
+                    if self.local_batch_limit is not None
+                    else {}
+                ),
             },
         )
         self.buffer = bytearray()

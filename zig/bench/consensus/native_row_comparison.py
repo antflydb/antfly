@@ -93,8 +93,11 @@ def trial(
     require_follower_wal,
     clients=None,
     raft_routed=False,
+    local_batch_limit=None,
 ):
-    nodes = [Replica(binary, root, i) for i in range(3)]
+    nodes = [
+        Replica(binary, root, i, local_batch_limit=local_batch_limit) for i in range(3)
+    ]
     values = {
         f"doc-{i:06d}": {
             "count": i,
@@ -222,6 +225,12 @@ def main():
     parser.add_argument("--batches", type=int, default=96)
     parser.add_argument("--rows-per-batch", type=int, nargs="+", default=[1, 8])
     parser.add_argument(
+        "--local-batch-limits",
+        type=int,
+        nargs="+",
+        help="sweep these QuePaxa server-side batch limits on the candidate binary",
+    )
+    parser.add_argument(
         "--clients",
         type=int,
         nargs="+",
@@ -241,17 +250,21 @@ def main():
         )
     if args.raft_routed and not args.raft:
         parser.error("--raft-routed requires --raft")
+    if args.local_batch_limits and any(
+        not 1 <= limit <= 16 for limit in args.local_batch_limits
+    ):
+        parser.error("--local-batch-limits requires values between 1 and 16")
     candidate = args.binary.resolve()
-    executables = [(candidate, "quepaxa", "routed")]
+    executables = [(candidate, "quepaxa", "routed", None)]
     if args.previous:
-        executables.insert(0, (args.previous.resolve(), "quepaxa", "routed"))
+        executables.insert(0, (args.previous.resolve(), "quepaxa", "routed", None))
     if args.raft:
         raft = args.raft.resolve()
-        executables.insert(0, (raft, "raft", "fixed"))
+        executables.insert(0, (raft, "raft", "fixed", None))
         if args.raft_routed:
-            executables.insert(1, (raft, "raft", "routed"))
+            executables.insert(1, (raft, "raft", "routed", None))
     digests = {}
-    for binary, _, _ in executables:
+    for binary, _, _, _ in executables:
         if binary in digests:
             continue
         digest = hashlib.sha256()
@@ -261,10 +274,15 @@ def main():
         digests[binary] = digest.hexdigest()
     if len(set(digests.values())) != len(executables) - int(args.raft_routed):
         parser.error("the previous and candidate executables must differ")
+    if args.local_batch_limits:
+        executables.pop()
+        executables.extend(
+            (candidate, "quepaxa", "routed", limit) for limit in args.local_batch_limits
+        )
     for pair in range(args.pairs):
         order = executables if pair % 2 == 0 else list(reversed(executables))
         for size, clients in product(args.rows_per_batch, args.clients or [None]):
-            for binary, protocol, write_path in order:
+            for binary, protocol, write_path, local_batch_limit in order:
                 with tempfile.TemporaryDirectory(
                     prefix="antfly-native-row-"
                 ) as directory:
@@ -278,6 +296,7 @@ def main():
                         args.require_follower_wal and binary == candidate,
                         clients,
                         protocol == "raft" and write_path == "routed",
+                        local_batch_limit,
                     )
                 print(
                     json.dumps(
@@ -287,6 +306,11 @@ def main():
                             "protocol": protocol,
                             **({"write_path": write_path} if args.raft_routed else {}),
                             **({"clients": clients} if clients is not None else {}),
+                            **(
+                                {"local_batch_limit": local_batch_limit}
+                                if local_batch_limit is not None
+                                else {}
+                            ),
                             **result,
                         }
                     ),

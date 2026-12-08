@@ -5,7 +5,6 @@ import argparse
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import re
 import tempfile
@@ -25,7 +24,8 @@ FIRST = slice(130, 167)
 
 
 class Cohort:
-    def __init__(self):
+    def __init__(self, minimum_size):
+        self.minimum_size = minimum_size
         self.lock = Lock()
         self.ready = Event()
         self.release = Event()
@@ -44,7 +44,7 @@ class Cohort:
         ):
             return
         keys = tuple(sorted(set(KEY.findall(request))))
-        if len(keys) < 2:
+        if len(keys) < self.minimum_size:
             return
         identity = (int.from_bytes(request[SLOT], "little"), keys)
         with self.lock:
@@ -88,9 +88,12 @@ class Relay(BaseHTTPRequestHandler):
         pass
 
 
-def exercise(candidate, recovery_binary, root):
-    nodes = [Replica(candidate, root, voter) for voter in range(3)]
-    cohort = Cohort()
+def exercise(candidate, recovery_binary, root, local_batch_limit, minimum_size):
+    nodes = [
+        Replica(candidate, root, voter, local_batch_limit=local_batch_limit)
+        for voter in range(3)
+    ]
+    cohort = Cohort(minimum_size)
     relays = []
     try:
         for voter, node in enumerate(nodes):
@@ -105,12 +108,12 @@ def exercise(candidate, recovery_binary, root):
 
         leader = nodes[0]
         write(leader, {"inserts": {"a-warmup": {"count": 0}}})
-        leader.send("batch-stream docs 16 32")
-        for i in range(32):
+        leader.send("batch-stream docs 32 64")
+        for i in range(64):
             leader.send(batch_body({"inserts": {f"b-durable-{i:03d}": {"count": i}}}))
         if not cohort.ready.wait(10):
             raise AssertionError(
-                "both follower votes for the same cohort were not captured"
+                f"both follower votes for a cohort of at least {minimum_size} rows were not captured"
             )
         slot, keys = cohort.captured
         # Both durable votes are still held by the relay at the crash.
@@ -143,16 +146,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--previous-binary", type=Path)
+    parser.add_argument("--local-batch-limit", type=int, default=4)
+    parser.add_argument("--minimum-cohort-size", type=int, default=2)
     args = parser.parse_args()
+    if not 2 <= args.minimum_cohort_size <= args.local_batch_limit <= 16:
+        parser.error("expected 2 <= minimum cohort size <= local batch limit <= 16")
     binary = args.binary.resolve()
     recovery_binary = args.previous_binary.resolve() if args.previous_binary else binary
-    os.environ["ANTFLY_TEST_QUEPAXA_LOCAL_BATCH"] = "4"
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(
         prefix="quepaxa-local-batch-recovery-", dir=cache
     ) as root:
-        exercise(binary, recovery_binary, Path(root).resolve())
+        exercise(
+            binary,
+            recovery_binary,
+            Path(root).resolve(),
+            args.local_batch_limit,
+            args.minimum_cohort_size,
+        )
 
 
 if __name__ == "__main__":

@@ -474,9 +474,9 @@ Relative to one-row requests, the median matched throughput multipliers were 1.9
 
 #### Server-side local batching
 
-The opt-in mount limit lets a queued proposer share one native command among up to four waiting single-row writes with the same route and distinct keys. The fixture enables it with `ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=4`. The experiment admits simple local tables and uses the earliest caller deadline. Each caller gets a success response after shared durable application. A proposal that may have entered consensus can produce an unknown outcome for the whole cohort. Replaying richer table profiles and delivering individual semantic rejections still need qualification.
+The opt-in mount limit lets a queued proposer share one native command among waiting single-row writes with the same route and distinct keys. The experiment admits simple local tables and uses the earliest caller deadline. Each caller gets a success response after shared durable application. A proposal that may have entered consensus can produce an unknown outcome for the whole cohort. A native rejection alone cannot certify that the durable shard projection left every row untouched, so an automatic retry requires evidence from both apply paths.
 
-Four interleaved trials per load sent 96 independent inserts and 96 independent increment updates through the candidate, its prior QuePaxa build, and both Raft fixture modes. The thirty-two trials recovered all 3,072 documents on cold majorities. At sixteen clients the candidate used 49 or 50 proposer slots for 192 requests. The median matched gains were 3.69× on inserts and 3.85× on updates, with p99 down 69.2% and 68.0%. The one-client trials used one slot per request and changed throughput by +1.0% and −1.4%. [Per-trial results and executable digests](results/native-rows-local-batching-experiment-macos-arm64.jsonl)
+Four interleaved trials per load sent 96 independent inserts and 96 independent increment updates through the candidate with `ANTFLY_TEST_QUEPAXA_LOCAL_BATCH=4`, its prior QuePaxa build, and both Raft fixture modes. The thirty-two trials recovered all 3,072 documents on cold majorities. At sixteen clients the candidate used 49 or 50 proposer slots for 192 requests. The median matched gains were 3.69× on inserts and 3.85× on updates, with p99 down 69.2% and 68.0%. The one-client trials used one slot per request and changed throughput by +1.0% and −1.4%. [Per-trial results and executable digests](results/native-rows-local-batching-experiment-macos-arm64.jsonl)
 
 | Sixteen-client path | Inserts/s | Updates/s | Insert p99 | Update p99 |
 | --- | ---: | ---: | ---: | ---: |
@@ -485,3 +485,22 @@ Four interleaved trials per load sent 96 independent inserts and 96 independent 
 | Routed Raft | 1,379.2 | 1,458.0 | 22.0 ms | 26.7 ms |
 
 The opt-in process test recovered 64 same-key updates and 64 independent inserts from a cold majority running the previous executable. The updates each used their own slot, and the inserts used 17 slots. The `quepaxa-local-batch-recovery-test` target also withholds both follower vote replies for a cohort, kills its proposer, and verifies every row of that cohort from the cold majority. Pass `-- --previous-binary /path/to/quepaxa-test-replica` to exercise cold recovery with an older executable.
+
+#### Server-side batch limit sweep
+
+The experimental mount accepts up to sixteen rows per batch and defaults to one. The queue takes only writes that are already waiting, including at the largest limit. The mixed-version process suite with limit sixteen recovered 64 overlapping updates written to separate slots and 64 independent inserts written in eight slots. The crash test withheld both durable follower replies for a full sixteen-row batch and killed the proposer. An older cold majority recovered every row. The crash case can be reproduced with `quepaxa-local-batch-recovery-test -- --local-batch-limit 16 --minimum-cohort-size 16 --previous-binary /path/to/quepaxa-test-replica`.
+
+Four interleaved ReleaseSafe trials per configuration exercised server-side limits of 1, 2, 4, 8, and 16 on the same QuePaxa binary alongside fixed and routed Raft. Each cluster ran on a shared macOS workstation with three voters on loopback. It processed 96 independent one-row inserts followed by 96 one-row increments and verified the final documents after cold restart without the proposer. Across the 112 trials, the cold majorities verified all 10,752 documents. Run `native_row_comparison.py` with `--local-batch-limits 1 2 4 8 16 --clients 1 4 16 32 --rows-per-batch 1 --raft-routed` and the QuePaxa and Raft fixture binaries. [Per-trial results and executable digests](results/native-rows-local-batch-limit-sweep-macos-arm64.jsonl)
+
+| Clients | Write path | Inserts/s | Updates/s | Insert p99 | Update p99 | QuePaxa slots per 192 writes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | QuePaxa limit 4 | 1,175.8 | 1,116.8 | 16.59 ms | 21.25 ms | 49–50 |
+| 16 | QuePaxa limit 8 | 2,192.3 | 2,228.3 | 10.71 ms | 10.40 ms | 26 |
+| 16 | QuePaxa limit 16 | 2,268.7 | 2,001.5 | 10.13 ms | 12.38 ms | 21–23 |
+| 16 | Routed Raft | 1,404.7 | 1,294.1 | 23.03 ms | 29.95 ms | |
+| 32 | QuePaxa limit 4 | 1,056.5 | 1,155.4 | 33.85 ms | 32.58 ms | 49–50 |
+| 32 | QuePaxa limit 8 | 1,898.8 | 1,999.4 | 20.25 ms | 20.72 ms | 26 |
+| 32 | QuePaxa limit 16 | 3,756.2 | 3,764.2 | 11.56 ms | 9.84 ms | 14 |
+| 32 | Routed Raft | 1,409.1 | 1,782.1 | 49.03 ms | 33.56 ms | |
+
+The table shows medians of trial summaries. Compared with limit four, limit sixteen had median matched throughput gains of 2.06× for inserts and 2.05× for updates at sixteen clients, and 3.29× and 3.28× at thirty-two clients. At thirty-two clients it achieved 2.36× routed Raft insert throughput and 2.03× update throughput. At four clients the throughput gains were already realized at a limit of two to four. At one client every QuePaxa limit used 192 slots, and limit sixteen still delivered about two-thirds of routed Raft throughput.

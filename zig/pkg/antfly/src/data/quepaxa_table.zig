@@ -717,7 +717,7 @@ const QueuedRows = struct {
 };
 
 const RowBatch = struct {
-    const capacity = 4;
+    const capacity = 16;
     first: QueuedRows,
     followers: [capacity - 1]*WriteQueue.Waiter = undefined,
     keys: [capacity][]const u8 = undefined,
