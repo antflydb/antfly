@@ -701,6 +701,13 @@ successor leader published five ranges after key delivery. Read tests
 verified that both protected leaves were omitted without a decrypt grant
 and that the nested public sibling remained visible.
 
+The metadata coordinator persists the highest protocol supported by every
+required member when it activates topology capabilities. An all-current
+cohort can therefore advance the catalog floor during another guarded
+operation before creating a multi-path table. In testing, restarting one
+such follower on the previous build failed with `InvalidCatalogRecord`.
+Plan the rollback around the group's durable catalog floor.
+
 An administrative coordinator can reserve the missing files after cohort
 admission. Each assigned data node confirms its exact voter slot with
 metadata, derives a stable file identity for that slot, and signs an offer
