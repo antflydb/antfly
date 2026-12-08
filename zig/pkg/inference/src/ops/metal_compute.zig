@@ -2840,6 +2840,25 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.lighton_prefill_stream_layers = layers;
     }
 
+    pub const ShortResidentPrefill = struct {
+        runtime: *metal_runtime_mod.RawMetalDecodeRuntime,
+        previous: bool,
+
+        pub fn finish(self: ShortResidentPrefill) void {
+            _ = metal_runtime_mod.antfly_metal_set_short_resident_prefill(self.runtime, self.previous);
+        }
+    };
+
+    pub fn beginShortResidentPrefill(cb: *const ops.ComputeBackend, rows: usize) ?ShortResidentPrefill {
+        if (cb.kind() != .metal or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const config = self.data.a4b_inference orelse return null;
+        if (!a4bConfigAllowsPreparedResidentMoe(config)) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (!metal_runtime_mod.antfly_metal_short_resident_prefill_available(runtime, rows)) return null;
+        return .{ .runtime = runtime, .previous = metal_runtime_mod.antfly_metal_set_short_resident_prefill(runtime, true) };
+    }
+
     pub fn lightOnPrefillStreamLayers(cb: *const ops.ComputeBackend) u8 {
         if (cb.kind() != .metal or cb.vtable.regions.commands.beginFrame != &decoderRuntimeBeginFrameOp) return 0;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

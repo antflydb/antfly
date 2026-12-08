@@ -3637,11 +3637,26 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
         !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
-    const prefill_frame_layers: usize = if (a4b_metal_prefill)
-        std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
-            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
-    else
-        1;
+    const short_resident_prefill = if (comptime build_options.enable_metal) blk: {
+        if (!a4b_metal_prefill or !layer0DecoderOverridesEmpty(provided_overrides)) break :blk null;
+        const context = decode_context.?;
+        if (context.total_sequence_len != query_seq_len or context.kv_position_offset != 0) break :blk null;
+        const cache = context.kv_cache orelse break :blk null;
+        const manager = context.kv_manager orelse break :blk null;
+        const pool = manager.getPool(cache.pool_id) orelse break :blk null;
+        if (pool.config.dtype != .f16) break :blk null;
+        break :blk metal_compute_mod.MetalCompute.beginShortResidentPrefill(cb, query_seq_len);
+    } else null;
+    defer if (short_resident_prefill) |scope| scope.finish();
+    const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
+        const default_layers: usize = if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS"))
+            2
+        else if (short_resident_prefill != null)
+            8
+        else
+            1;
+        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse default_layers, 1, 8);
+    } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
     var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();

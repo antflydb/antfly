@@ -2123,6 +2123,7 @@ typedef struct termite_metal_decode_runtime {
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
     BOOL grouped_flash_prefill;
+    BOOL short_resident_prefill;
     BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
@@ -43635,10 +43636,11 @@ int termite_metal_decode_runtime_apply_layer_norm(
 // Resident prefill can keep the owned F32 snapshots directly in unified
 // memory. Each private upload otherwise ends in a synchronous command buffer.
 static bool antfly_metal_shared_resident_prefill_slot(termite_metal_decode_runtime *runtime) {
+    const char *setting = getenv("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS");
     return antfly_metal_resident_decode_request &&
         runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL &&
         runtime->device.hasUnifiedMemory &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS"));
+        (setting != NULL ? termite_metal_env_flag_enabled(setting) : runtime->short_resident_prefill);
 }
 
 static int termite_metal_decode_runtime_prepare_rms_norm_storage(
@@ -57692,12 +57694,33 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
 
 int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
 
+bool antfly_metal_short_resident_prefill_available(termite_metal_decode_runtime *runtime, size_t rows) {
+    if (!runtime || rows != 29 || !antfly_metal_resident_decode_request ||
+        runtime->grouped_flash_prefill || !runtime->device.hasUnifiedMemory ||
+        ![runtime->device.name isEqualToString:@"Apple M4 Max"]) return false;
+    const char *schedule = getenv("ANTFLY_INFERENCE_METAL_SHORT_RESIDENT_PREFILL");
+    const char *routes = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
+    return (schedule == NULL || termite_metal_env_flag_enabled(schedule)) &&
+        (routes == NULL || termite_metal_env_flag_enabled(routes)) &&
+        termite_metal_a4b_high_memory_feature_enabled(
+            "TERMITE_METAL_ENABLE_A4B_MODEL_BUFFER", "TERMITE_METAL_DISABLE_A4B_MODEL_BUFFER") &&
+        termite_metal_a4b_high_memory_feature_enabled(
+            "TERMITE_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "TERMITE_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
+}
+
+bool antfly_metal_set_short_resident_prefill(termite_metal_decode_runtime *runtime, bool enabled) {
+    const bool previous = runtime->short_resident_prefill;
+    runtime->short_resident_prefill = enabled;
+    return previous;
+}
+
 // The resident 870-row request uses the ordinary attention schedule. The
 // two long-prompt chunk sizes were qualified with separate prefill encoders.
 int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows) {
     if (!runtime) return 0;
     const char *setting = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
     if (setting != NULL) return termite_metal_env_flag_enabled(setting);
+    if (runtime->short_resident_prefill && rows == 29) return 1;
     if (rows == 870 && !runtime->grouped_flash_prefill) return antfly_metal_resident_decode_request;
     return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
         (rows == 896 || rows == 166);

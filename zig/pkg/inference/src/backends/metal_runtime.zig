@@ -7132,6 +7132,8 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
 
 pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
 pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
+pub extern fn antfly_metal_short_resident_prefill_available(runtime: *RawMetalDecodeRuntime, rows: usize) bool;
+pub extern fn antfly_metal_set_short_resident_prefill(runtime: *RawMetalDecodeRuntime, enabled: bool) bool;
 
 extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
 
