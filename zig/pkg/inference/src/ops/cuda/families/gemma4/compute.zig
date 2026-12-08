@@ -2005,10 +2005,7 @@ test "CUDA A4B pipeline rolls back partial worker startup and drains blocked pro
 
 test "Gemma4 CUDA dense defaults preserve explicit rollbacks and unrelated models" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.kernels.gqa_prefill_profile = .off;
     compute.kernels.gqa_score_prework_mode = .disabled;
@@ -2073,10 +2070,7 @@ test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
     const a = std.testing.allocator;
     var setting = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES");
     defer setting.restore(a);
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9 or compute.cublaslt == null) return error.SkipZigTest;
     const blas = &compute.cublaslt.?;
@@ -2145,10 +2139,7 @@ test "Gemma4 CUDA projector qualification shares GB10 weights without enabling S
     defer cache.restore(a);
     var lossless = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_LOSSLESS_F16");
     defer lossless.restore(a);
-    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
     try compute.configureGemma4Dense(true, true);
@@ -2171,10 +2162,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
     const a = std.testing.allocator;
     var controller = @import("../../../../runtime/tier/memory.zig").AdmissionController{};
     var replacement = @import("../../../../runtime/tier/memory.zig").AdmissionController{};
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     // Ordinary request budgeting is not a managed numerical boundary. Keep
     // the existing independently admitted zero-copy cache available to these
@@ -2261,10 +2249,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
 test "Gemma4 CUDA spatial norm rope matches independent F32 pairs and rejects other towers" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     const gb10 = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
     if (!gb10 and (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9)) return error.SkipZigTest;
@@ -2348,10 +2333,7 @@ test "Gemma4 CUDA adaptive replay binds reserved page tables and resets request 
     defer adaptive.restore(a);
     var forced = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY");
     defer forced.restore(a);
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
     const native_automatic = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
@@ -2446,10 +2428,7 @@ test "Gemma4 CUDA explicit auto replay falls back outside qualified capacity" {
     defer adaptive.restore(a);
     var forced = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY");
     defer forced.restore(a);
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
     if (!compute.gemma4.e4b_sm89_qualified) return error.SkipZigTest;
@@ -2499,10 +2478,7 @@ test "Gemma4 CUDA native F16 PLE preserves checkpoint bytes and exact F32 single
     defer bf16.restore(a);
     var half_env = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_F16");
     defer half_env.restore(a);
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
     if (!compute.gemma4.e4b_sm89_qualified or !canUseF16TensorCoreWeights(&compute)) return error.SkipZigTest;
@@ -2588,10 +2564,7 @@ test "Gemma4 CUDA prepared shared prefill consumes owned embeddings on pruned an
     var prepared = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_E4B_PREPARED_SHARED_KV_PREFILL");
     defer prepared.restore(a);
     _ = setenv("ANTFLY_INFERENCE_CUDA_PREPARED_DECODER_SLOTS", "0", 1);
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
     const cb = compute.computeBackend();

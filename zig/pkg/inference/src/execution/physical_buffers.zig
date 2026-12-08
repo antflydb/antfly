@@ -5678,7 +5678,7 @@ test "mixed Native Metal owned admission executes the declared transfer without 
 
 test "mixed Native CUDA owned admission executes the declared transfer without fallback" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    try mixedOwnedTransferCase(.cuda);
+    mixedOwnedTransferCase(.cuda) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
 }
 
 fn mixedOwnedTransferCase(comptime target_kind: ops.BackendKind) !void {

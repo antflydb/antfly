@@ -727,10 +727,7 @@ test "LightOnOCR3 CUDA 128 page recurrent partitioning preserves both original 6
     const a = std.testing.allocator;
     const recurrent = @import("gated_delta.zig");
     for ([_]usize{ 16, 32 }) |vh| {
-        var compute = CudaCompute.init(a) catch |err| switch (err) {
-            error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-            else => return err,
-        };
+        var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
         defer compute.deinit();
         if (!lightOnDevice(&compute).portableKernels()) return error.SkipZigTest;
         compute.capability_profile = .lightonocr3;
@@ -1085,10 +1082,7 @@ test "CUDA actual temporary recurrent producer reuses one cold peak only after c
 test "GLiDE CUDA chunked linear core matches recurrence and resets row history" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.glide.cuda = true;
     compute.lighton.cached_recurrent_gates = true;

@@ -1590,10 +1590,7 @@ test "CUDA immutable resident eligibility follows metadata identity rather than 
 test "LightOnOCR3 CUDA batched attention preserves page bindings and validates before KV mutation" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .lightonocr3;
     const cb = compute.computeBackend();
@@ -2473,10 +2470,7 @@ test "LightOnOCR3 CUDA compact vision norm QKV preserves rounded normalization F
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_]usize{ 768, 1024 }) |dim| {
-        var compute = CudaCompute.init(a) catch |err| switch (err) {
-            error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-            else => return err,
-        };
+        var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
         defer compute.deinit();
         if (!lightOnDevice(&compute).portableKernels()) return error.SkipZigTest;
         compute.capability_profile = .lightonocr3;

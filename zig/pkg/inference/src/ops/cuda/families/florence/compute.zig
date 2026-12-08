@@ -774,10 +774,7 @@ test "LightOnOCR3 CUDA Florence fused DaViT MLP preserves exact GELU and residua
 test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layouts and rejects padding and other profiles" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .florence2;
     compute.florence.f16_weights_enabled = true;
@@ -842,10 +839,7 @@ test "LightOnOCR3 CUDA Florence fused attention QKV matches both original layout
 test "LightOnOCR3 CUDA Florence fused KV append preserves exact bits active prefixes and unused pages" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = CudaCompute.init(a) catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_REQUIRE_CUDA_TESTS", false)) return err else return error.SkipZigTest,
-        else => return err,
-    };
+    var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .florence2;
     compute.florence.fused_append_enabled = true;

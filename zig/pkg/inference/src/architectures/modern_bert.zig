@@ -1224,7 +1224,7 @@ fn glideCudaGeGluFfn(cb: *const ComputeBackend, input: CT, wi: CT, wo: CT, rows:
 test "GLiDE CUDA encoder GeGLU tiles preserve row tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| return @import("../ops/cuda/testing/device.zig").unavailable(err);
     defer compute.deinit();
     const cb = compute.computeBackend();
     const hidden = 64;

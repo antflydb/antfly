@@ -59869,7 +59869,7 @@ test "GLiDE CUDA packed allocation declines when only the individual weight fits
 test "GLiDE CUDA packed BF16 weights roll back errors and preserve each storage dtype" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     const bits = [_]u16{ 0x3f80, 0xc000, 0x3380, 0x8000 };
     const shape = [_]i64{4};
@@ -59925,7 +59925,7 @@ test "GLiDE CUDA weight upload consumes keys on early allocation failure" {
 
 test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = try CudaCompute.init(std.testing.allocator);
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.glide.cuda = true;
     const backend = compute.computeBackend();
@@ -59958,7 +59958,7 @@ test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors"
 test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.glide.cuda = true;
     const cb = compute.computeBackend();
@@ -60029,7 +60029,7 @@ test "GLiDE CUDA tiled FFN matches separate operations across tile tails" {
 test "GLiDE CUDA encoder reuses deferred storage without crossing model scope" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     if (!cudaDeferredFreeEnabled() or cudaDeferredFreeConfiguredBytes() == 0) return error.SkipZigTest;
-    var compute = try CudaCompute.init(std.testing.allocator);
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .gliner25_modern_bert;
     compute.runtime_policy.max_temp_buffers = 1;
@@ -60335,19 +60335,19 @@ test "CUDA functional F16 KV prefix captures current values against frozen and F
 }
 
 test "CUDA device ingress reuses owned F32 banks without host staging or duplicate replay copies" {
-    try qualifyFunctionalGroupedProgram(false, true, 0);
+    qualifyFunctionalGroupedProgram(false, true, 0) catch |err| return @import("testing/device.zig").unavailable(err);
 }
 
 test "CUDA device ingress preserves compact F16 attention and passive controlled replay" {
-    try qualifyFunctionalGroupedProgram(true, true, 0);
+    qualifyFunctionalGroupedProgram(true, true, 0) catch |err| return @import("testing/device.zig").unavailable(err);
 }
 
 test "CUDA device ingress preserves windowed F16 warp suffix replay" {
-    try qualifyFunctionalGroupedProgram(true, true, 1);
+    qualifyFunctionalGroupedProgram(true, true, 1) catch |err| return @import("testing/device.zig").unavailable(err);
 }
 
 test "CUDA device ingress preserves global F16 warp suffix replay" {
-    try qualifyFunctionalGroupedProgram(true, true, 2);
+    qualifyFunctionalGroupedProgram(true, true, 2) catch |err| return @import("testing/device.zig").unavailable(err);
 }
 
 test "CUDA replay retains packed model weights across lookup relocation without admission credit" {
@@ -60937,7 +60937,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
 test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.kernels.linear_gemma4_q4_0_bf16_raw == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
@@ -61026,7 +61026,7 @@ test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode"
 test "Gemma4 CUDA short F32 prefill uses strict SGEMM with singleton and unqualified fallbacks" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.cublaslt == null) return error.SkipZigTest;
     const cb = compute.computeBackend();
@@ -61071,7 +61071,7 @@ test "Gemma4 CUDA short F32 prefill uses strict SGEMM with singleton and unquali
 test "Gemma4 CUDA compact projector linear preserves weights and F32 outputs" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     const cb = compute.computeBackend();
     const rows = 17;
@@ -61116,7 +61116,7 @@ test "Gemma4 CUDA compact projector linear preserves weights and F32 outputs" {
 test "Gemma4 CUDA vision FP16 attention preserves scaled bidirectional rows and tile tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     const gb10 = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
     if (!gb10 and (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9)) return error.SkipZigTest;
@@ -61221,7 +61221,7 @@ test "Gemma4 CUDA vision FP16 attention preserves scaled bidirectional rows and 
 test "Gemma4 CUDA temporary LRU bounds bytes and entries while preserving live tensors" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .gemma4;
     compute.runtime_policy.stable_temp_reuse = true;
@@ -61280,7 +61280,7 @@ test "Gemma4 CUDA temporary LRU bounds bytes and entries while preserving live t
 }
 test "Gemma4 CUDA projector required scratch reclaims the quota deficit and preserves impossible allocations" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = try CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .gemma4);
+    var compute = CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .gemma4) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     var buffers: [8]buffer_mod.DeviceBuffer = undefined;
     var initialized: usize = 0;
@@ -61319,7 +61319,7 @@ test "CUDA projector declines optional workspace during context capture" {
 
 test "Gemma4 CUDA projector optional scratch leaves graph slots available after admission and denial" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = try CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .gemma4);
+    var compute = CudaCompute.initWithKernelJitForProfile(std.testing.allocator, .{}, .gemma4) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.temp_slot_config = .{ .configured_period = 1 };
     const seq = compute.temp_trace_seq;
@@ -61357,7 +61357,7 @@ test "Gemma4 CUDA projector optional scratch leaves graph slots available after 
 test "Gemma4 CUDA projector fits the weight-only budget and falls back under residual scratch pressure" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4);
+    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.gemma4.projector_lossless_f16 = true;
     const cb = compute.computeBackend();
@@ -61411,7 +61411,7 @@ test "Gemma4 CUDA projector fits the weight-only budget and falls back under res
 test "Gemma4 CUDA projector residual workspace preserves two and three term rectangular products" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4);
+    var compute = CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (!canUseF16TensorCoreWeights(&compute)) return error.SkipZigTest;
     const cb = compute.computeBackend();
@@ -61479,7 +61479,7 @@ test "Gemma4 CUDA projector residual workspace preserves two and three term rect
 
 test "Gemma4 CUDA projector residual recovery handles a partial warp and overflowing products" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = try CudaCompute.init(std.testing.allocator);
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     inline for (.{ 64, 127, 128, 2560 }) |inner| {
         const cols = 35;
@@ -61578,7 +61578,7 @@ test "Gemma4 CUDA chunked mapped uploads preserve bytes and reject short destina
     var mapped = try c_file.MmapRegion.init(a, path);
     defer mapped.deinit();
     const bytes = mapped.data[17..][0..length];
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.capability_profile = .gemma4;
     compute.gemma4.chunked_upload = true;
@@ -61680,7 +61680,7 @@ test "CUDA model constant retirement preserves physical dtype byte accounting" {
 
 test "CUDA configured decoder schedule shares the aligned workspace and reproves its geometry" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var compute = try CudaCompute.init(std.testing.allocator);
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
     compute.temp_slot_config = .{ .autoplan_enabled = true, .configured_period = 2 };
     compute.runtime_policy.temp_cache_mb = 1;
