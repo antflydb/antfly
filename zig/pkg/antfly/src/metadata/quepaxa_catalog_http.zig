@@ -116,6 +116,23 @@ fn AdapterFor(comptime Group: type) type {
             return snapshot(@ptrCast(@alignCast(raw)), name, request);
         }
 
+        fn matchesPublication(raw: *anyopaque, contract: anytype) !bool {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            // Publication compares authored definitions and exact ranges. The
+            // compact table routing projection carries only identity and bounds.
+            var view = try snapshot(self, null, .{});
+            defer freeSnapshot(self, &view);
+            return contract.matchesProjection(view.metadata_group_id, view.metadata_incarnation, view.tables, view.ranges);
+        }
+
+        fn validatePublication(raw: *anyopaque, contract: api.CatalogPublicationContract) !bool {
+            return matchesPublication(raw, contract);
+        }
+
+        fn validateTablePublication(raw: *anyopaque, contract: api.CatalogTablePublicationContract) !bool {
+            return matchesPublication(raw, contract);
+        }
+
         fn observedTableSnapshot(raw: *anyopaque, name: []const u8, deadline_ns: ?u64) !api.CatalogRoutingSnapshot {
             return tableSnapshot(raw, name, .{ .deadline_ns = deadline_ns });
         }
@@ -687,6 +704,8 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .free_routing_snapshot = Adapter.freeSnapshot,
             .owner_readiness = Adapter.ownerReadiness,
             .decision_admission = Adapter.decisionAdmission,
+            .validate_publication = Adapter.validatePublication,
+            .validate_table_publication = Adapter.validateTablePublication,
             .create_table_with_context = Adapter.createTable,
             .drop_table_exact_with_context = Adapter.dropTable,
             .replace_table_definition_stamped_with_context = Adapter.replaceTableDefinition,

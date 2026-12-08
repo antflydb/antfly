@@ -42,7 +42,7 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
             if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
         },
-        .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve => {},
+        .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .table_status, .list_tables => {},
         else => return error.UnsupportedOperation,
     }
 }
@@ -68,6 +68,8 @@ pub fn project(
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
         .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
         .quepaxa_replica_admission => |query| store.quepaxaReplicaAdmissionJson(a, group, query),
+        .table_status => |target| store.listSystemCatalogTables(a, group, target.listing()),
+        .list_tables => |query| store.listSystemCatalogTables(a, group, query),
         .query_definition => |name| blk: {
             const definition = try store.queryTableDefinition(a, group, name);
             defer if (definition) |value| value.deinit(a);

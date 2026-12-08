@@ -2693,15 +2693,6 @@ pub fn resolve(svc: anytype, alloc: std.mem.Allocator, context: operation.Reques
     return store.resolveSystemCatalogTable(alloc, svc.metadata_group_id, target);
 }
 
-fn listTablesJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: domain.TableList) ![]u8 {
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const result = try store.listSystemCatalogTables(alloc, svc.metadata_group_id, request);
-    errdefer alloc.free(result);
-    try context.ensureActive();
-    return result;
-}
-
 pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, unbound: @import("server_call.zig").Call) anyerror![]u8 {
     const input = try unbound.requireCommandFence(context.sql_command_fence);
     return switch (input) {
@@ -3014,7 +3005,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
@@ -3022,8 +3013,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             const identity = if (input == .write_validation_revision) try svc.metadataIncarnation() else null;
             break :blk reads.project(store, alloc, svc.metadata_group_id, identity, context, input);
         },
-        .table_status => |target| listTablesJson(svc, alloc, context, target.listing()),
-        .list_tables => |request| listTablesJson(svc, alloc, context, request),
         .export_snapshot => blk: {
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;

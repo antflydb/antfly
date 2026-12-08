@@ -132,6 +132,7 @@ pub const Server = struct {
         try self.admin.registerStoreReadiness(&self.http_server);
         try self.admin.registerStoreReporting(&self.http_server);
         try self.admin.registerSystemCatalog(&self.http_server);
+        try self.admin.registerCatalogPublicationChecks(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
         try self.admin.registerTableDefinitionMutations(&self.http_server);

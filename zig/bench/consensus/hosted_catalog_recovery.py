@@ -195,13 +195,74 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
         assert [json.loads(line) for line in body.splitlines()] == [
             {"_id": "first", "count": count}
         ], body
-        status, body = json_request(query_node + query_path, "POST", query)
+        deadline = time.monotonic() + 8
+        while True:
+            status, body = json_request(query_node + query_path, "POST", query)
+            if not (
+                status == 503
+                and b'"code":"storage_read_temporarily_unavailable"' in body
+                and time.monotonic() < deadline
+            ):
+                break
+            time.sleep(0.1)
         assert status == 200, (status, body)
         result = json.loads(body)["responses"][0]
         assert result["status"] == 200, result
         hits = result["hits"]["hits"]
         assert [hit["_id"] for hit in hits] == ["first"], result
         assert hits[0]["_source"]["count"] == count, result
+
+    def assert_public_schema_update(api_url):
+        status, body = request(cluster, node, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        catalog = json.loads(body)
+        table = next(table for table in catalog["tables"] if table["name"] == "placed")
+        contract = {
+            field: catalog["status"][field]
+            for field in ("metadata_group_id", "metadata_incarnation")
+        }
+        contract.update(
+            table_id=table["table_id"],
+            table_name=table["name"],
+            schema_json=table["schema_json"],
+            indexes_json=table["indexes_json"],
+            range=next(
+                r for r in catalog["ranges"] if r["table_id"] == table["table_id"]
+            ),
+        )
+        check_path = "/internal/v1/catalog/publication-check"
+        status, body = request(cluster, node, "POST", check_path, contract)
+        assert status == 204, (status, body)
+
+        table_url = api_url + "/db/v1/tables/placed"
+        patch = {
+            "document_schemas": {
+                "doc": {"schema": {"properties": {"label": {"type": "string"}}}}
+            }
+        }
+        status, body = json_request(
+            table_url + "/schema",
+            "PATCH",
+            patch,
+            headers={"Content-Type": "application/merge-patch+json"},
+            timeout=35,
+        )
+        assert status == 200, (status, body)
+        status, error_body = request(cluster, node, "POST", check_path, contract)
+        assert status == 409, (status, error_body)
+        applied = json.loads(body)["schema"]
+        assert applied["version"] == 1, applied
+        properties = applied["document_schemas"]["doc"]["schema"]["properties"]
+        assert properties == {
+            "count": {"type": "integer"},
+            "label": {"type": "string"},
+        }, applied
+        status, body = json_request(table_url, "GET")
+        assert status == 200 and json.loads(body)["schema"] == applied, (status, body)
+        status, body = json_request(api_url + "/db/v1/tables?prefix=placed", "GET")
+        assert status == 200 and [table["name"] for table in json.loads(body)] == [
+            "placed"
+        ], (status, body)
 
     def start_data(node_id):
         home = cluster.root / f"data-{node_id}"
@@ -380,6 +441,7 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                             body,
                         )
                         assert_scan_and_query(left, right, 2)
+                        assert_public_schema_update(left)
                         status, body = json_request(
                             left + batch_path,
                             "POST",
@@ -453,6 +515,7 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                     assert_scan_and_query(
                         stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )
+                    assert_public_schema_update(stores[leader]["api_url"])
                     return intents
             time.sleep(0.2)
         observed = None if last is None else last["placement_intents"]
@@ -693,9 +756,9 @@ if __name__ == "__main__":
     )
     if args.quepaxa_data:
         print(
-            "Production QuePaxa data voters verified cold quorum recovery, row mutations, point reads, scans, queries, and rejection of strong reads after quorum loss."
+            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, point reads, scans, queries, and rejection of strong reads after quorum loss."
         )
     elif args.data_binary:
         print(
-            "Production Raft data voters verified a replicated insert, a follower point read, a scan, and a query on a shard placed by QuePaxa metadata."
+            "Production Raft data voters verified an insert, follower point read, scan, query, and schema mutation on a shard placed by QuePaxa metadata."
         )
