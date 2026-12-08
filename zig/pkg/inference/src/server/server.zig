@@ -54263,9 +54263,12 @@ test "model selection nested dispatch preserves a pinned installation path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const revision = "0123456789abcdef0123456789abcdef01234567";
-    const relative_path = "models/acme/demo/gguf%3AQ4_0@" ++ revision;
+    // The maintenance line stores pinned variants as siblings. A model root
+    // with a literal '@' exercises the same trusted absolute-path boundary.
+    const model_root = "models@" ++ revision;
+    const relative_path = model_root ++ "/acme/demo--antfly-0123456789abcdef";
     try installModelSelectionFixture(tmp.dir, relative_path, "gguf:Q4_0@" ++ revision, revision);
-    const root = try tmp.dir.realPathFileAlloc(io, "models", a);
+    const root = try tmp.dir.realPathFileAlloc(io, model_root, a);
     defer a.free(root);
     var node: Node = undefined;
     node.selector_cache = null;
