@@ -319,6 +319,16 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     defer first.deinit();
     try std.testing.expectEqual(1, first.value.tables.len);
     try std.testing.expectEqual(2, first.value.ranges.len);
+    // Remove a derived row while leaving its version marker and authoritative
+    // record intact. The HTTP mutation must repair the index before admission.
+    if (comptime @hasField(@TypeOf(survivor.store), "store")) {
+        const name_key = try std.fmt.allocPrint(tmp, "\x00\x00__metadata_derived__:table_name:{d}:{d}:{s}", .{ catalog_group, name.len, name });
+        var txn = try survivor.store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.delete(name_key);
+        try txn.commit();
+        try std.testing.expectError(error.InvalidDerivedCatalogIndex, survivor.store.captureTableDropProjection(a, catalog_group, name));
+    }
     var dropped = try client.dropTableExact(uri, name);
     defer dropped.deinit(a);
     try std.testing.expectEqual(first.value.tables[0].table_id, dropped.table_id);

@@ -29,6 +29,7 @@ const extension_domain = @import("../extensions/mod.zig");
 const metadata_api = @import("api.zig");
 const metadata_authority = @import("authority.zig");
 const catalog_projection_reader = @import("catalog_projection_reader.zig");
+const table_topology_projection = @import("table_topology_projection.zig");
 const metadata_http_client = @import("http_client.zig");
 const raft_engine = @import("raft_engine");
 const metadata_control_loop = @import("control_loop.zig");
@@ -1067,23 +1068,7 @@ test "privacy table definition stamp distinguishes rejection from all post-admis
     try std.testing.expectEqual(@as(usize, 1), settled.store.reads);
 }
 
-/// A compact drop command derived from one coherent storage read transaction.
-/// Keeping the range membership and its generation together prevents a newly
-/// applied range from being orphaned without making the Raft entry grow with
-/// the table's shard count.
-pub const TableDropAdmission = struct {
-    table_id: u64,
-    expected_name: []u8,
-    expected_transition_generation: u64,
-    range_membership: metadata_topology_protocol.RangeMembership,
-    range_group_ids: []u64,
-
-    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        alloc.free(self.range_group_ids);
-        alloc.free(self.expected_name);
-        self.* = undefined;
-    }
-};
+pub const TableDropAdmission = table_topology_projection.DropAdmission;
 
 fn initialPlacementProofForGroup(service: anytype, range_group_id: u64) !?fk_generation_publication.InitialPlacementProof {
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
@@ -1862,77 +1847,6 @@ test "metadata reconciliation plan hides retryable errors after admission" {
             std.testing.allocator,
             &plan,
             .{},
-        ),
-    );
-}
-
-fn tableDropAdmissionFromProjection(
-    alloc: std.mem.Allocator,
-    table: *const metadata_table_manager.TableRecord,
-    fence: metadata_storage.raft_apply_store.TableTransitionFence,
-    extension_owned: bool,
-    range_group_ids: []const u64,
-) !TableDropAdmission {
-    if (fence.active()) return error.TableTransitionActive;
-    if (extension_owned) return error.ExtensionOwnedObject;
-    const expected_name = try alloc.dupe(u8, table.name);
-    errdefer alloc.free(expected_name);
-    const owned_range_group_ids = try alloc.dupe(u64, range_group_ids);
-    return .{
-        .table_id = table.table_id,
-        .expected_name = expected_name,
-        .expected_transition_generation = fence.generation,
-        .range_membership = fence.membership(table.table_id),
-        .range_group_ids = owned_range_group_ids,
-    };
-}
-
-test "metadata service table drop admission binds compact range membership to one fence" {
-    const tables = [_]metadata_table_manager.TableRecord{
-        .{ .table_id = 7, .name = "docs" },
-        .{ .table_id = 8, .name = "other" },
-    };
-    var membership: metadata_topology_protocol.RangeMembershipAccumulator = .{};
-    try membership.add(302);
-    try membership.add(301);
-    const fence: metadata_storage.raft_apply_store.TableTransitionFence = .{
-        .generation = 9,
-        .range_membership = membership,
-    };
-    const admission = try tableDropAdmissionFromProjection(
-        std.testing.allocator,
-        &tables[0],
-        fence,
-        false,
-        &.{ 301, 302 },
-    );
-    defer {
-        var owned_admission = admission;
-        owned_admission.deinit(std.testing.allocator);
-    }
-    try std.testing.expectEqual(@as(u64, 7), admission.table_id);
-    try std.testing.expectEqual(@as(u64, 9), admission.expected_transition_generation);
-    try std.testing.expectEqualStrings("docs", admission.expected_name);
-    try std.testing.expect(admission.range_membership.eql(membership.finish(7)));
-
-    try std.testing.expectError(
-        error.TableTransitionActive,
-        tableDropAdmissionFromProjection(
-            std.testing.allocator,
-            &tables[0],
-            .{ .generation = 9, .active_count = 1 },
-            false,
-            &.{},
-        ),
-    );
-    try std.testing.expectError(
-        error.ExtensionOwnedObject,
-        tableDropAdmissionFromProjection(
-            std.testing.allocator,
-            &tables[0],
-            fence,
-            true,
-            &.{},
         ),
     );
 }
@@ -8239,37 +8153,7 @@ pub const MetadataService = struct {
         table_name: []const u8,
     ) !TableDropAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            var projection = (store.captureTableDropProjection(
-                alloc,
-                self.metadata_group_id,
-                table_name,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            }) orelse return error.TableNotFound;
-            defer projection.deinit(alloc);
-            if (projection.fence.active()) return error.TableTransitionActive;
-            if (projection.extension_owned) return error.ExtensionOwnedObject;
-            const expected_name = try alloc.dupe(u8, projection.table.name);
-            errdefer alloc.free(expected_name);
-            const range_group_ids = projection.range_group_ids;
-            projection.range_group_ids = &.{};
-            return .{
-                .table_id = projection.table.table_id,
-                .expected_name = expected_name,
-                .expected_transition_generation = projection.fence.generation,
-                .range_membership = projection.fence.membership(projection.table.table_id),
-                .range_group_ids = range_group_ids,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureDrop(store, alloc, self.metadata_group_id, table_name);
     }
 
     pub fn captureTableCreateGeneration(
@@ -8278,23 +8162,7 @@ pub const MetadataService = struct {
         table_id: u64,
     ) !u64 {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            return store.captureTableCreateGeneration(
-                alloc,
-                self.metadata_group_id,
-                table_id,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureCreateGeneration(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn resolveTableCreateIdentity(self: *MetadataService, initial: u64) !u64 {
@@ -8309,20 +8177,7 @@ pub const MetadataService = struct {
         expected_ranges: []const metadata_table_manager.RangeRecord,
     ) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.verifyTableCreateProjectionExact(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-                expected_ranges,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.verifyCreate(store, alloc, self.metadata_group_id, expected_table, expected_ranges);
     }
 
     pub fn captureTableRestoreAdmission(
@@ -8331,27 +8186,12 @@ pub const MetadataService = struct {
         expected_table: metadata_table_manager.TableRecord,
     ) !metadata_storage.raft_apply_store.TableRestoreAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.captureTableRestoreAdmission(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureRestore(store, alloc, self.metadata_group_id, expected_table);
     }
 
     pub fn verifyTableDropProjection(self: *MetadataService, alloc: std.mem.Allocator, table_id: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        if (try store.getTable(alloc, self.metadata_group_id, table_id)) |projected| {
-            metadata_table_manager.freeTable(alloc, projected);
-            return error.TableTransitionActive;
-        }
+        return table_topology_projection.verifyDrop(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn verifyTableDropRangesProjection(self: *MetadataService, alloc: std.mem.Allocator, range_group_ids: []const u64) !void {
@@ -15278,40 +15118,7 @@ pub const MetadataHttpService = struct {
         table_name: []const u8,
     ) !TableDropAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            var projection = (store.captureTableDropProjection(
-                alloc,
-                self.metadata_group_id,
-                table_name,
-            ) catch |err| switch (err) {
-                // Snapshot install atomically removes local indexes, while a
-                // damaged row can disagree with a still-current marker. Force
-                // one authoritative rebuild instead of repeating ensure.
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            }) orelse return error.TableNotFound;
-            defer projection.deinit(alloc);
-            if (projection.fence.active()) return error.TableTransitionActive;
-            if (projection.extension_owned) return error.ExtensionOwnedObject;
-            const expected_name = try alloc.dupe(u8, projection.table.name);
-            errdefer alloc.free(expected_name);
-            const range_group_ids = projection.range_group_ids;
-            projection.range_group_ids = &.{};
-            return .{
-                .table_id = projection.table.table_id,
-                .expected_name = expected_name,
-                .expected_transition_generation = projection.fence.generation,
-                .range_membership = projection.fence.membership(projection.table.table_id),
-                .range_group_ids = range_group_ids,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureDrop(store, alloc, self.metadata_group_id, table_name);
     }
 
     pub fn captureTableCreateGeneration(
@@ -15320,23 +15127,7 @@ pub const MetadataHttpService = struct {
         table_id: u64,
     ) !u64 {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) {
-                try store.ensureDerivedCatalogIndexes(self.metadata_group_id);
-            } else {
-                try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            }
-            return store.captureTableCreateGeneration(
-                alloc,
-                self.metadata_group_id,
-                table_id,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureCreateGeneration(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn resolveTableCreateIdentity(self: *MetadataHttpService, initial: u64) !u64 {
@@ -15351,20 +15142,7 @@ pub const MetadataHttpService = struct {
         expected_ranges: []const metadata_table_manager.RangeRecord,
     ) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.verifyTableCreateProjectionExact(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-                expected_ranges,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.verifyCreate(store, alloc, self.metadata_group_id, expected_table, expected_ranges);
     }
 
     pub fn captureTableRestoreAdmission(
@@ -15373,27 +15151,12 @@ pub const MetadataHttpService = struct {
         expected_table: metadata_table_manager.TableRecord,
     ) !metadata_storage.raft_apply_store.TableRestoreAdmission {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var attempt: u8 = 0;
-        while (attempt < 2) : (attempt += 1) {
-            if (attempt == 0) try store.ensureDerivedCatalogIndexes(self.metadata_group_id) else try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
-            return store.captureTableRestoreAdmission(
-                alloc,
-                self.metadata_group_id,
-                expected_table,
-            ) catch |err| switch (err) {
-                error.InvalidDerivedCatalogIndex => continue,
-                else => return err,
-            };
-        }
-        return error.InvalidDerivedCatalogIndex;
+        return table_topology_projection.captureRestore(store, alloc, self.metadata_group_id, expected_table);
     }
 
     pub fn verifyTableDropProjection(self: *MetadataHttpService, alloc: std.mem.Allocator, table_id: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        if (try store.getTable(alloc, self.metadata_group_id, table_id)) |projected| {
-            metadata_table_manager.freeTable(alloc, projected);
-            return error.TableTransitionActive;
-        }
+        return table_topology_projection.verifyDrop(store, alloc, self.metadata_group_id, table_id);
     }
 
     pub fn verifyTableDropRangesProjection(self: *MetadataHttpService, alloc: std.mem.Allocator, range_group_ids: []const u64) !void {

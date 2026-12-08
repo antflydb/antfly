@@ -20,6 +20,7 @@ const http = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const RoutingBudget = @import("../api/table_catalog.zig").RoutingBudget;
 const topology = @import("table_topology_mutations.zig");
+const topology_projection = @import("table_topology_projection.zig");
 const Catalog = @import("quepaxa_catalog.zig");
 const tables = @import("../api/tables.zig");
 const manager = @import("table_manager.zig");
@@ -179,35 +180,19 @@ pub fn adminSource(group: anytype) http.AdminSource {
             }
 
             pub fn captureTableCreateGeneration(self: *@This(), a: std.mem.Allocator, table_id: u64) !u64 {
-                return self.group.store.captureTableCreateGeneration(a, self.group.peer.log.config.group, table_id);
+                return topology_projection.captureCreateGeneration(self.group.store, a, self.group.peer.log.config.group, table_id);
             }
 
-            pub fn captureTableDropAdmission(self: *@This(), a: std.mem.Allocator, name: []const u8) !service.TableDropAdmission {
-                var projected = (try self.group.store.captureTableDropProjection(a, self.group.peer.log.config.group, name)) orelse return error.TableNotFound;
-                defer projected.deinit(a);
-                if (projected.fence.active()) return error.TableTransitionActive;
-                if (projected.extension_owned) return error.ExtensionOwnedObject;
-                const expected_name = try a.dupe(u8, projected.table.name);
-                const range_group_ids = projected.range_group_ids;
-                projected.range_group_ids = &.{};
-                return .{
-                    .table_id = projected.table.table_id,
-                    .expected_name = expected_name,
-                    .expected_transition_generation = projected.fence.generation,
-                    .range_membership = projected.fence.membership(projected.table.table_id),
-                    .range_group_ids = range_group_ids,
-                };
+            pub fn captureTableDropAdmission(self: *@This(), a: std.mem.Allocator, name: []const u8) !topology_projection.DropAdmission {
+                return topology_projection.captureDrop(self.group.store, a, self.group.peer.log.config.group, name);
             }
 
             pub fn verifyTableCreateProjection(self: *@This(), a: std.mem.Allocator, table: manager.TableRecord, ranges: []const manager.RangeRecord) !void {
-                return self.group.store.verifyTableCreateProjectionExact(a, self.group.peer.log.config.group, table, ranges);
+                return topology_projection.verifyCreate(self.group.store, a, self.group.peer.log.config.group, table, ranges);
             }
 
             pub fn verifyTableDropProjection(self: *@This(), a: std.mem.Allocator, table_id: u64) !void {
-                if (try self.group.store.getTable(a, self.group.peer.log.config.group, table_id)) |row| {
-                    manager.freeTable(a, row);
-                    return error.TableTransitionActive;
-                }
+                return topology_projection.verifyDrop(self.group.store, a, self.group.peer.log.config.group, table_id);
             }
 
             pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
