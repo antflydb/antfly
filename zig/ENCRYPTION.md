@@ -836,7 +836,18 @@ roles on each execution. Protected reads disable SQL spill, close their
 pgwire stream at exhaustion, and exclude SQL cursors that can materialize
 results to disk. A wildcard projection returns the public columns.
 Protected predicates and expressions, range and multi-source snapshots, and
-SQL row mutations remain open. Cluster pgwire supports autocommit managed
+SQL row mutations remain open. SQL writes need to carry the expected row
+version or an absence condition to the enrolled Raft owner. The committed
+command must check that condition against the ordered state and record
+whether it changed the row. A conflicting command advances the applied
+position without changing the row. Replay and follower promotion must
+recover the same outcome, and a client that loses its reply must be able to
+distinguish that conflict from a successful write. Keep the row mutation
+and its outcome in the same protected primary commit. An update to a public
+column should preserve the sealed private value. The write grant can replace
+a private value, and reading the previous value requires the decrypt grant.
+
+Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are
 configured. Set `antfly.primary_key_policy` to the 32-digit hexadecimal
 wrapping policy ID provisioned on the data nodes. Set `antfly.enrollment_id`

@@ -580,6 +580,18 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             result = select(reader_conn, private_query)
             assert result.description[0].type_code == 17
             assert result.fetchall() == [(notes,)]
+            wildcard = select(
+                reader_conn, "SELECT * FROM enrolled_records WHERE _id = 'visit-1'"
+            )
+            fields = [column.name for column in wildcard.description]
+            assert "notes" not in fields
+            assert wildcard.fetchone()[fields.index("visits")] == 7
+            for unsupported in (
+                "SELECT encode(notes, 'hex') FROM enrolled_records WHERE _id = 'visit-1'",
+                "SELECT visits FROM enrolled_records WHERE _id = 'visit-1' AND notes IS NOT NULL",
+            ):
+                with pytest.raises(psycopg.errors.UndefinedColumn):
+                    select(reader_conn, unsupported)
             assert select(reader_conn, private_query, prepare=True).fetchall() == [
                 (notes,)
             ]
