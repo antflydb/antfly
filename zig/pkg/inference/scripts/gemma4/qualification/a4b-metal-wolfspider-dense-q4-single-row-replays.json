@@ -1,0 +1,1281 @@
+{
+  "host": "Wolfspider",
+  "production_math_mode": "Fast",
+  "operand_scope": "Eight real Q4_0 checkpoint tensors with deterministic generated FP32 input. Results compare the same tensor and lane accumulation schedule. Each arm has ten rotating samples. Prepared-input timings charge the input packing dispatch. Layout timings use already packed checkpoint bytes.",
+  "screens": {
+    "replay": {
+      "identity": {
+        "cases": [
+          [
+            "blk.5.attn_k.weight",
+            2816,
+            1024,
+            2917624544
+          ],
+          [
+            "blk.0.attn_k.weight",
+            2816,
+            2048,
+            621388864
+          ],
+          [
+            "blk.0.attn_output.weight",
+            4096,
+            2816,
+            624645184
+          ],
+          [
+            "blk.5.attn_output.weight",
+            8192,
+            2816,
+            2919259872
+          ],
+          [
+            "blk.0.attn_q.weight",
+            2816,
+            4096,
+            631133248
+          ],
+          [
+            "blk.5.attn_q.weight",
+            2816,
+            8192,
+            2932236000
+          ],
+          [
+            "blk.0.attn_v.weight",
+            2816,
+            2048,
+            637622336
+          ],
+          [
+            "blk.0.ffn_down.weight",
+            2112,
+            2816,
+            640866368
+          ]
+        ],
+        "files": {
+          "replay.mm": "dd7504e7b88b945946522db6c278fca29488c71cc41a4032bc8203c5c465b0f7",
+          "replay.metal": "9ec9129aa103ab7aea503545202974656eb7d1e7ec162ff0d3339ba20f807f7a"
+        },
+        "model": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+      },
+      "summaries": [
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 20.89575,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 20.145899999999997,
+          "checked_words": 10240,
+          "exact_words": 1156
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 20.7501,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 19.5417,
+          "checked_words": 10240,
+          "exact_words": 1156
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 22.479100000000003,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 32.7709,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 31.9375,
+          "checked_words": 10240,
+          "exact_words": 1156
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 32.35415,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 32.083349999999996,
+          "checked_words": 10240,
+          "exact_words": 1156
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 34.6251,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 21.8751,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 21.2083,
+          "checked_words": 20480,
+          "exact_words": 2491
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 22.22915,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 20.75,
+          "checked_words": 20480,
+          "exact_words": 2491
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 23.06245,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 32.6249,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 32.2291,
+          "checked_words": 20480,
+          "exact_words": 2491
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 32.895849999999996,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 32.2916,
+          "checked_words": 20480,
+          "exact_words": 2491
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 34.875,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 30.6249,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 29.291600000000003,
+          "checked_words": 28160,
+          "exact_words": 3373
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 30.6875,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 29.125,
+          "checked_words": 28160,
+          "exact_words": 3373
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 37.1459,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 42.7917,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 41.5,
+          "checked_words": 28160,
+          "exact_words": 3373
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 42.8959,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 41.5,
+          "checked_words": 28160,
+          "exact_words": 3373
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 44.0624,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 53.93755,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 51.6875,
+          "checked_words": 28160,
+          "exact_words": 3350
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 54.2083,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 51.520799999999994,
+          "checked_words": 28160,
+          "exact_words": 3350
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 65.12504999999999,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 79.18745,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 77.1042,
+          "checked_words": 28160,
+          "exact_words": 3350
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 79.04159999999999,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 76.8334,
+          "checked_words": 28160,
+          "exact_words": 3350
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 78.83330000000001,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 26.104149999999997,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 25.1875,
+          "checked_words": 40960,
+          "exact_words": 5072
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 26.4583,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 24.89575,
+          "checked_words": 40960,
+          "exact_words": 5072
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 32.5834,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 26.2083,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 25.31255,
+          "checked_words": 40960,
+          "exact_words": 5072
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 26.4376,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 25.458399999999997,
+          "checked_words": 40960,
+          "exact_words": 5072
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 27.75005,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 34.6249,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 34.39595,
+          "checked_words": 81920,
+          "exact_words": 9985
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 34.833349999999996,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 33.7708,
+          "checked_words": 81920,
+          "exact_words": 9985
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 41.5002,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 32.68745,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 32.354,
+          "checked_words": 81920,
+          "exact_words": 9985
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 32.729150000000004,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 32.125,
+          "checked_words": 81920,
+          "exact_words": 9985
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 44.229200000000006,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 12.60415,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 12.2292,
+          "checked_words": 20480,
+          "exact_words": 2522
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 12.75,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 12.0415,
+          "checked_words": 20480,
+          "exact_words": 2522
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 13.833400000000001,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 18.02095,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 17.97905,
+          "checked_words": 20480,
+          "exact_words": 2522
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 18.166600000000003,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 17.9999,
+          "checked_words": 20480,
+          "exact_words": 2522
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 19.645899999999997,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 11.3749,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "vector",
+          "median_gpu_us": 11.10415,
+          "checked_words": 28160,
+          "exact_words": 3123
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "vector_words",
+          "median_gpu_us": 11.37495,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "vector_both",
+          "median_gpu_us": 10.97905,
+          "checked_words": 28160,
+          "exact_words": 3123
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "prepared",
+          "median_gpu_us": 14.395800000000001,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 15.1042,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "vector",
+          "median_gpu_us": 14.60405,
+          "checked_words": 28160,
+          "exact_words": 3123
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "vector_words",
+          "median_gpu_us": 15.125,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "vector_both",
+          "median_gpu_us": 14.625,
+          "checked_words": 28160,
+          "exact_words": 3123
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "prepared",
+          "median_gpu_us": 16.229100000000003,
+          "checked_words": 28160,
+          "exact_words": 28160
+        }
+      ]
+    },
+    "layouts": {
+      "identity": {
+        "cases": [
+          [
+            "blk.5.attn_k.weight",
+            2816,
+            1024,
+            2917624544
+          ],
+          [
+            "blk.0.attn_k.weight",
+            2816,
+            2048,
+            621388864
+          ],
+          [
+            "blk.0.attn_output.weight",
+            4096,
+            2816,
+            624645184
+          ],
+          [
+            "blk.5.attn_output.weight",
+            8192,
+            2816,
+            2919259872
+          ],
+          [
+            "blk.0.attn_q.weight",
+            2816,
+            4096,
+            631133248
+          ],
+          [
+            "blk.5.attn_q.weight",
+            2816,
+            8192,
+            2932236000
+          ],
+          [
+            "blk.0.attn_v.weight",
+            2816,
+            2048,
+            637622336
+          ],
+          [
+            "blk.0.ffn_down.weight",
+            2112,
+            2816,
+            640866368
+          ]
+        ],
+        "files": {
+          "replay.mm": "7b18761aa1366082197248679d029b8fbedeff675e0d32b53a25efff708dc1d4",
+          "replay.metal": "bdc33a50abaefed12335536433631cc5f275c0c4214f957ad242b7de258c7bd5"
+        },
+        "model": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+      },
+      "summaries": [
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 16.5624,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 20.6458,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 16.4792,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 20.25,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 28.0417,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 32.1873,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 22.41655,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.5.attn_k.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 31.8333,
+          "checked_words": 10240,
+          "exact_words": 10240
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 19.52085,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 22.04175,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 21.25,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 21.9792,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 29.687649999999998,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 33.18745,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 25.5208,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_k.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 32.4374,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 29.3333,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 32.06255,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 34.791650000000004,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 31.4375,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 40.6875,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 46.0417,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 38.39595,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_output.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 44.4375,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 52.3749,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 59.7709,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 65.64580000000001,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 59.479150000000004,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 80.2084,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 89.29169999999999,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 70.2707,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.5.attn_output.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 88.41665,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 29.7292,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 31.1458,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 35.833349999999996,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 30.791600000000003,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 34.50005,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 37.14565,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 39.5001,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.0.attn_q.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 35.8542,
+          "checked_words": 40960,
+          "exact_words": 40960
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 50.4792,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 53.9583,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 63.1041,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 53.25,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 50.72925,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 41.3542,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 49.60395,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.5.attn_q.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 41.6668,
+          "checked_words": 81920,
+          "exact_words": 81920
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 13.91665,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 16.1459,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 15.39595,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 15.4375,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 18.6876,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 20.83325,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 15.770900000000001,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.attn_v.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 20.2083,
+          "checked_words": 20480,
+          "exact_words": 20480
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "blocks",
+          "median_gpu_us": 12.0625,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "panel",
+          "median_gpu_us": 12.37505,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "planes",
+          "median_gpu_us": 12.854099999999999,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 4,
+          "arm": "scalar",
+          "median_gpu_us": 12.25005,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "blocks",
+          "median_gpu_us": 15.5,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "panel",
+          "median_gpu_us": 16.1874,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "planes",
+          "median_gpu_us": 14.5626,
+          "checked_words": 28160,
+          "exact_words": 28160
+        },
+        {
+          "tensor": "blk.0.ffn_down.weight",
+          "tile": 8,
+          "arm": "scalar",
+          "median_gpu_us": 15.52085,
+          "checked_words": 28160,
+          "exact_words": 28160
+        }
+      ]
+    }
+  }
+}

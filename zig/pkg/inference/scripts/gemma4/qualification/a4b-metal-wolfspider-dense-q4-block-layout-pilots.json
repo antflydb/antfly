@@ -1,0 +1,1432 @@
+{
+  "cpu_packing": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+      "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.4783778749406338,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1822,
+          "total": 1994,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 997,
+          "decode_inner": 824,
+          "text_decode_inner": 0,
+          "total_inner": 1994
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 4.439297541975975,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 2299,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1918,
+          "total": 4219,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 998,
+          "decode_inner": 919,
+          "text_decode_inner": 0,
+          "total_inner": 4219
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 82.1015,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.2237956249155104,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 166,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1880,
+          "total": 2047,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 992,
+          "decode_inner": 887,
+          "text_decode_inner": 0,
+          "total_inner": 2047
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 66.7192,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.159111291868612,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 165,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1817,
+          "total": 1985,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 991,
+          "decode_inner": 826,
+          "text_decode_inner": 0,
+          "total_inner": 1985
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.247828458901495,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4955,
+          "total": 5130,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4118,
+          "decode_inner": 836,
+          "text_decode_inner": 0,
+          "total_inner": 5130
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.526620749849826,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 165,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 5068,
+          "total": 5238,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4053,
+          "decode_inner": 1015,
+          "text_decode_inner": 0,
+          "total_inner": 5238
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 183.5892,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.275675582932308,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 165,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4965,
+          "total": 5135,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4055,
+          "decode_inner": 909,
+          "text_decode_inner": 0,
+          "total_inner": 5135
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 80.0488,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.1584970420226455,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4879,
+          "total": 5055,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4045,
+          "decode_inner": 834,
+          "text_decode_inner": 0,
+          "total_inner": 5055
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.219984332798049,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4856,
+          "total": 5032,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4017,
+          "decode_inner": 838,
+          "text_decode_inner": 0,
+          "total_inner": 5032
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.4806025410071015,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 166,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 5102,
+          "total": 5273,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4050,
+          "decode_inner": 1052,
+          "text_decode_inner": 0,
+          "total_inner": 5273
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 232.5101,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.371462459210306,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4961,
+          "total": 5133,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4045,
+          "decode_inner": 915,
+          "text_decode_inner": 0,
+          "total_inner": 5133
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 79.1271,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.265638625016436,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4887,
+          "total": 5061,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4045,
+          "decode_inner": 841,
+          "text_decode_inner": 0,
+          "total_inner": 5061
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "native_long_flags": [
+      "--backend",
+      "metal",
+      "--mode",
+      "eager",
+      "--a4b-metal-long-prefill",
+      "--a4b-residency-mode",
+      "resident",
+      "--a4b-memory-budget-mb",
+      "13440",
+      "--a4b-kv-budget-mb",
+      "64"
+    ],
+    "scope": "Runtime replacement of single-row dense Q4 projection. Weight banks are repacked lazily on the host. Control loads the same observer and records the same dispatch census.",
+    "gates": {
+      "medium": {
+        "decode_ms": {
+          "control": 825.0,
+          "blocks": 903.0
+        },
+        "passed": false
+      },
+      "original": {
+        "decode_ms": {
+          "control": 835.0,
+          "blocks": 962.0
+        },
+        "passed": false
+      },
+      "alternate": {
+        "decode_ms": {
+          "control": 839.5,
+          "blocks": 983.5
+        },
+        "passed": false
+      }
+    }
+  },
+  "gpu_packing": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+      "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.3705010830890387,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 185,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1834,
+          "total": 2021,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1007,
+          "decode_inner": 826,
+          "text_decode_inner": 0,
+          "total_inner": 2021
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 4.329957165988162,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 2328,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1828,
+          "total": 4158,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1005,
+          "decode_inner": 823,
+          "text_decode_inner": 0,
+          "total_inner": 4158
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.5788,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.298630792181939,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1830,
+          "total": 2002,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 996,
+          "decode_inner": 834,
+          "text_decode_inner": 0,
+          "total_inner": 2002
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.5596,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 2.140336709097028,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 169,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1826,
+          "total": 1996,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 999,
+          "decode_inner": 827,
+          "text_decode_inner": 0,
+          "total_inner": 1996
+        },
+        "output_sha256": "5f699443161c2f5faab1b6c01e07276369fcf06099604fd40242a2f70d9424ec",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.220648583956063,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4890,
+          "total": 5063,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4052,
+          "decode_inner": 838,
+          "text_decode_inner": 0,
+          "total_inner": 5063
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.405979292001575,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 5026,
+          "total": 5200,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4070,
+          "decode_inner": 956,
+          "text_decode_inner": 0,
+          "total_inner": 5200
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.7308,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.431914624990895,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 5016,
+          "total": 5191,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4060,
+          "decode_inner": 955,
+          "text_decode_inner": 0,
+          "total_inner": 5191
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.5578,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.342217291938141,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 168,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4889,
+          "total": 5062,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4046,
+          "decode_inner": 843,
+          "text_decode_inner": 0,
+          "total_inner": 5062
+        },
+        "output_sha256": "c3a65b968187fafd2937519d0ff88ec8633c25df9390bd2c3c0351f4753754e8",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.221508749993518,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4888,
+          "total": 5064,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4041,
+          "decode_inner": 846,
+          "text_decode_inner": 0,
+          "total_inner": 5064
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.484431707998738,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 5046,
+          "total": 5222,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4036,
+          "decode_inner": 1009,
+          "text_decode_inner": 0,
+          "total_inner": 5222
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.5995,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "blocks",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.219447999959812,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4920,
+          "total": 5095,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4041,
+          "decode_inner": 878,
+          "text_decode_inner": 0,
+          "total_inner": 5095
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 0.6231,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 64,
+        "code": 0,
+        "fresh_s": 5.228141125058755,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 177,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4872,
+          "total": 5053,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4034,
+          "decode_inner": 837,
+          "text_decode_inner": 0,
+          "total_inner": 5053
+        },
+        "output_sha256": "6a2814993850626dbdf55a3f098f47a6425960b819e284fc13fe724a69d8579c",
+        "common_prefix_tokens": 64,
+        "layout": {
+          "dispatches": 8820,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 1890,
+            "2816x4096": 1575,
+            "2816x2048": 3150,
+            "2816x1024": 630,
+            "4096x2816": 1575
+          }
+        }
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "native_long_flags": [
+      "--backend",
+      "metal",
+      "--mode",
+      "eager",
+      "--a4b-metal-long-prefill",
+      "--a4b-residency-mode",
+      "resident",
+      "--a4b-memory-budget-mb",
+      "13440",
+      "--a4b-kv-budget-mb",
+      "64"
+    ],
+    "scope": "Runtime replacement of single-row dense Q4 projection. Weight banks are lazily repacked on the GPU in the consuming command encoder. Control loads the same observer and records the same dispatch census.",
+    "gates": {
+      "medium": {
+        "decode_ms": {
+          "control": 826.5,
+          "blocks": 828.5
+        },
+        "passed": false
+      },
+      "original": {
+        "decode_ms": {
+          "control": 840.5,
+          "blocks": 955.5
+        },
+        "passed": false
+      },
+      "alternate": {
+        "decode_ms": {
+          "control": 841.5,
+          "blocks": 943.5
+        },
+        "passed": false
+      }
+    }
+  },
+  "gpu_projections_with_cpu_packing": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+      "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "control",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 1.8432858330197632,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 182,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1167,
+          "total": 1351,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 1006,
+          "decode_inner": 161,
+          "text_decode_inner": 0,
+          "total_inner": 1351
+        },
+        "output_sha256": "d6e687e1ff6281a5f2316d9c4c6baf8bfcbd7f8ded6812e66016f810a6a7871b",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "termite_q4_0_linear_1x_reduce_small",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 20.40167099999998,
+          "sha256": "651e7ad02e1db1e0d9a8efa93449023dc16f04dc827b660000e547171bd5343e"
+        }
+      },
+      {
+        "case": "medium",
+        "arm": "blocks",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 1.4974859580397606,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 1,
+          "decode_setup": 0,
+          "generate": 1227,
+          "total": 1398,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 1,
+          "prefill_inner": 994,
+          "decode_inner": 232,
+          "text_decode_inner": 0,
+          "total_inner": 1398
+        },
+        "output_sha256": "d6e687e1ff6281a5f2316d9c4c6baf8bfcbd7f8ded6812e66016f810a6a7871b",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 66.4569,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "linear_blocks_4",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 19.60691199999999,
+          "sha256": "519f2ab75c4a8f7985158d0711ea1c2f91b34fc383149519f54c905dae7584ab"
+        }
+      },
+      {
+        "case": "original",
+        "arm": "control",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 4.519771124934778,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 167,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4188,
+          "total": 4359,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4023,
+          "decode_inner": 165,
+          "text_decode_inner": 0,
+          "total_inner": 4359
+        },
+        "output_sha256": "47563cbeb6a198230165024b78e20d8c4cca843fc21804d7e64eefa2e8a2b277",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "termite_q4_0_linear_1x_reduce_small",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 20.94283300000003,
+          "sha256": "ab48ec1a14907fc2767fb79694e27ce98a521742fa46b78f56ceaa7de55ae74a"
+        }
+      },
+      {
+        "case": "original",
+        "arm": "blocks",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 4.624480375088751,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4255,
+          "total": 4429,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4018,
+          "decode_inner": 236,
+          "text_decode_inner": 0,
+          "total_inner": 4429
+        },
+        "output_sha256": "47563cbeb6a198230165024b78e20d8c4cca843fc21804d7e64eefa2e8a2b277",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 66.2696,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "linear_blocks_4",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 19.181989999999953,
+          "sha256": "ceec3154fa3d531d9dcd66b5413abbeb911038ecd8c88ef335c55ccca19ffd7d"
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "control",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 4.742851540911943,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 171,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 4,
+          "decode_setup": 0,
+          "generate": 4352,
+          "total": 4528,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 4,
+          "prefill_inner": 4160,
+          "decode_inner": 191,
+          "text_decode_inner": 0,
+          "total_inner": 4528
+        },
+        "output_sha256": "47563cbeb6a198230165024b78e20d8c4cca843fc21804d7e64eefa2e8a2b277",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 0,
+          "bytes": 0,
+          "preparation_ms": 0.0,
+          "pipeline": false,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "termite_q4_0_linear_1x_reduce_small",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 20.42760800000002,
+          "sha256": "90181b8833d2890b5119ed4280e4dd5e9d8ee275851cb5e622375014202c3024"
+        }
+      },
+      {
+        "case": "alternate",
+        "arm": "blocks",
+        "cap": 9,
+        "code": 0,
+        "fresh_s": 4.581973833031952,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "exact": true,
+        "timings": {
+          "load_model": 170,
+          "prompt_prep": 0,
+          "scheduler": 0,
+          "backend_setup": 3,
+          "decode_setup": 0,
+          "generate": 4249,
+          "total": 4423,
+          "prompt_format_inner": 0,
+          "tokenize_inner": 0,
+          "multimodal_prepare_inner": 0,
+          "runtime_prepare_inner": 3,
+          "prefill_inner": 4013,
+          "decode_inner": 235,
+          "text_decode_inner": 0,
+          "total_inner": 4423
+        },
+        "output_sha256": "47563cbeb6a198230165024b78e20d8c4cca843fc21804d7e64eefa2e8a2b277",
+        "common_prefix_tokens": 9,
+        "layout": {
+          "dispatches": 1120,
+          "packs": 135,
+          "bytes": 595077120,
+          "preparation_ms": 67.1799,
+          "pipeline": true,
+          "shapes": {
+            "2112x2816": 240,
+            "2816x4096": 200,
+            "2816x2048": 400,
+            "2816x1024": 80,
+            "4096x2816": 200
+          }
+        },
+        "dense_q4_trace": {
+          "kernel": "linear_blocks_4",
+          "dispatches": 1120,
+          "continued_steps": 8,
+          "gpu_encoder_ms": 19.27221999999998,
+          "sha256": "2a28e696f485e63bae72327d08a02cc7d25718d0c5b134ce01a8c4fa5f285456"
+        }
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "native_long_flags": [
+      "--backend",
+      "metal",
+      "--mode",
+      "eager",
+      "--a4b-metal-long-prefill",
+      "--a4b-residency-mode",
+      "resident",
+      "--a4b-memory-budget-mb",
+      "13440",
+      "--a4b-kv-budget-mb",
+      "64"
+    ],
+    "scope": "Runtime replacement of single-row dense Q4 projection. Weight banks are repacked lazily on the host. Control loads the same observer and records the same dispatch census.",
+    "gates": {}
+  }
+}
