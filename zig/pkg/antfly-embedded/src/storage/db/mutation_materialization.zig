@@ -8512,7 +8512,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(state_value);
 
             const json_content = @import("document_collectors.zig").assetContentTypeIsJson(request.content_type);
-            const bytes = try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
+            const bytes = if (json_content and producer_cfg.type == .extractor)
+                try artifact_seeds.extractorAssetBytesAlloc(alloc, seed_value)
+            else
+                try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
             // Output accepted for this same input is recorded by its state.
             const existing: ?artifact_seeds.Result = existing: {

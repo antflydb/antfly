@@ -58,9 +58,10 @@ OCR reader attribution and evidence alongside those text spans.
 
 Graph mappings can project the extractor identity into edge metadata through
 `_artifact.value.extraction_provenance.producer`. Existing artifacts remain
-readable with unknown attribution. When importing a JSON extraction artifact,
-use `user_declared` for supplied model evidence and consult the artifact
-origin to distinguish seeded values from runtime observations.
+readable with unknown attribution. When an extractor artifact is seeded,
+Antfly records supplied revision and identity evidence as `user_declared`
+for the producer and each verifier. This also applies to batch envelopes.
+Seeds without attribution remain unknown.
 
 ## Shared contract
 
