@@ -1,0 +1,1337 @@
+{
+  "assets": {
+    "antfly": {
+      "sha256": "d57a121a00b1530ddeee75577b8cd8fc3fcbd560acf980ed6a65acdfa7704cb3",
+      "bytes": 68030008
+    },
+    "llama-completion-replay": {
+      "sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "bytes": 16625144
+    },
+    "short.txt": {
+      "sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+      "bytes": 143
+    },
+    "medium.txt": {
+      "sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "bytes": 4833
+    },
+    "long.txt": {
+      "sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+      "bytes": 20913
+    },
+    "short.i32": {
+      "sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641",
+      "bytes": 2048
+    },
+    "medium.i32": {
+      "sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "bytes": 2048
+    },
+    "long.i32": {
+      "sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "bytes": 2048
+    },
+    "gemma-4-26B_q4_0-it.gguf": {
+      "sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "bytes": 14439363584
+    }
+  },
+  "text_grid": {
+    "host": "local M4 Max",
+    "runs": [
+      {
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 22.465436084000032,
+        "other_compute_before": [
+          [
+            55997,
+            99.4,
+            "zig"
+          ],
+          [
+            56179,
+            99.8,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            101.2,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 3957,
+        "decode_ms": 6270,
+        "load_ms": 11373,
+        "diagnostics": [
+          "+2026-12-08T14:26:56Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 10.466016665999973,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            99.8,
+            "zig"
+          ],
+          [
+            56280,
+            18.3,
+            "maker"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.1,
+            "zig"
+          ],
+          [
+            56179,
+            98.5,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 125.94,
+        "decode_ms": 5121.85,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 1.4542986249999785,
+        "other_compute_before": [
+          [
+            55997,
+            99.3,
+            "zig"
+          ],
+          [
+            56179,
+            99.6,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.4,
+            "zig"
+          ],
+          [
+            56179,
+            99.6,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 81.75,
+        "decode_ms": 147.53,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 0.9463331669999206,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.5,
+            "zig"
+          ],
+          [
+            56179,
+            99.9,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 319,
+        "decode_ms": 222,
+        "load_ms": 243,
+        "diagnostics": [
+          "+2026-12-08T14:27:32Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 128,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 2.2080346250000957,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            99.9,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.0,
+            "zig"
+          ],
+          [
+            56179,
+            99.6,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 313,
+        "decode_ms": 1538,
+        "load_ms": 230,
+        "diagnostics": [
+          "+2026-12-08T14:27:33Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331",
+        "frozen_stinkbug_prefix": 128
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 128,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 2.5826975830000265,
+        "other_compute_before": [
+          [
+            55997,
+            99.4,
+            "zig"
+          ],
+          [
+            56179,
+            99.4,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 79.51,
+        "decode_ms": 1242.69,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331",
+        "frozen_stinkbug_prefix": 128
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 512,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 8.47911120799995,
+        "other_compute_before": [
+          [
+            55997,
+            99.3,
+            "zig"
+          ],
+          [
+            56179,
+            99.7,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.1,
+            "zig"
+          ],
+          [
+            56179,
+            99.3,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 1378,
+        "decode_ms": 6706,
+        "load_ms": 243,
+        "diagnostics": [
+          "+2026-12-08T14:27:40Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 7.8175932919999696,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            102.1,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.4,
+            "zig"
+          ],
+          [
+            56179,
+            98.1,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 715.83,
+        "decode_ms": 5548.24,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 2.295929874999956,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            99.5,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.5,
+            "zig"
+          ],
+          [
+            56179,
+            99.2,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 737.46,
+        "decode_ms": 162.84,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 2.064607625000008,
+        "other_compute_before": [
+          [
+            55997,
+            99.3,
+            "zig"
+          ],
+          [
+            56179,
+            99.4,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.1,
+            "zig"
+          ],
+          [
+            56179,
+            99.8,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 1344,
+        "decode_ms": 277,
+        "load_ms": 263,
+        "diagnostics": [
+          "+2026-12-08T14:28:00Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 128,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 3.6417461249999405,
+        "other_compute_before": [
+          [
+            55997,
+            99.7,
+            "zig"
+          ],
+          [
+            56179,
+            100.1,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            99.6,
+            "zig"
+          ],
+          [
+            56179,
+            99.6,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 1327,
+        "decode_ms": 1719,
+        "load_ms": 445,
+        "diagnostics": [
+          "+2026-12-08T14:28:04Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+        "frozen_stinkbug_prefix": 128
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 128,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 3.5491451249999955,
+        "other_compute_before": [
+          [
+            55997,
+            99.5,
+            "zig"
+          ],
+          [
+            56179,
+            98.3,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            97.7,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 730.88,
+        "decode_ms": 1363.23,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66",
+        "frozen_stinkbug_prefix": 128
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 87.9252600000001,
+        "other_compute_before": [
+          [
+            55997,
+            100.0,
+            "zig"
+          ],
+          [
+            56179,
+            99.8,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 17434,
+        "decode_ms": 69661,
+        "load_ms": 190,
+        "diagnostics": [
+          "+2026-12-08T14:28:12Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "+2026-12-08T14:28:13Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 "
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+        "frozen_stinkbug_prefix": 17
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 14.506850292000081,
+        "other_compute_before": [
+          [
+            56179,
+            98.8,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            97.8,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 4857.06,
+        "decode_ms": 7645.59,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+        "frozen_stinkbug_prefix": 17
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 6.811542082999949,
+        "other_compute_before": [
+          [
+            56179,
+            99.4,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            99.1,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 3357.6,
+        "decode_ms": 177.13,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 23.84791695900003,
+        "other_compute_before": [
+          [
+            56179,
+            99.4,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 20754,
+        "decode_ms": 2193,
+        "load_ms": 156,
+        "diagnostics": [
+          "+2026-12-08T14:30:04Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "+2026-12-08T14:30:04Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 "
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 128,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 36.590977834,
+        "other_compute_before": [
+          [
+            56179,
+            99.5,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 18610,
+        "decode_ms": 17283,
+        "load_ms": 543,
+        "diagnostics": [
+          "+2026-12-08T14:30:29Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 "
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+        "frozen_stinkbug_prefix": 17
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 128,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 6.07845695900005,
+        "other_compute_before": [
+          [
+            56179,
+            98.5,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            99.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 3167.05,
+        "decode_ms": 1418.4,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "b13208fe69f4e521e85d0c31172fbf610de48ea046493dedee488fcb10e1d46f",
+        "frozen_stinkbug_prefix": 17
+      }
+    ],
+    "scope": "Default native memory and execution options with raw greedy generation and F16 cache. Pinned requests full Metal offload with 512-row batches and startup warmup disabled. The comparison fixes the pinned token history to the local native 512-token output for each input. The frozen Stinkbug continuation is checked separately. Current-package pilots across all nine cells with repeated pairs for cells within 7% in every phase."
+  },
+  "quiet_rechecks": {
+    "host": "local M4 Max",
+    "runs": [
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 0.8842069160000001,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 300,
+        "decode_ms": 221,
+        "load_ms": 241,
+        "diagnostics": [
+          "+2026-12-08T14:34:43Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 1.4406166249999997,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 77.84,
+        "decode_ms": 150.11,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 1.4333264159999999,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 78.72,
+        "decode_ms": 151.8,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 0.9156384160000002,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 295,
+        "decode_ms": 221,
+        "load_ms": 241,
+        "diagnostics": [
+          "+2026-12-08T14:34:49Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 0.9157189580000011,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 298,
+        "decode_ms": 221,
+        "load_ms": 238,
+        "diagnostics": [
+          "+2026-12-08T14:34:50Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 1.472900082999999,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 77.7,
+        "decode_ms": 151.27,
+        "placement": "31/31",
+        "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 1.8697905000000006,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1223,
+        "decode_ms": 248,
+        "load_ms": 231,
+        "diagnostics": [
+          "+2026-12-08T14:34:54Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 1.993917875000001,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 701.67,
+        "decode_ms": 157.95,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 2.039828709000002,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 703.89,
+        "decode_ms": 154.46,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 1.8395476250000016,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1235,
+        "decode_ms": 250,
+        "load_ms": 225,
+        "diagnostics": [
+          "+2026-12-08T14:35:02Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "native",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 1.7873225829999981,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1205,
+        "decode_ms": 242,
+        "load_ms": 224,
+        "diagnostics": [
+          "+2026-12-08T14:35:05Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 16,
+        "engine": "pinned",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 2.022715917000003,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 700.42,
+        "decode_ms": 156.52,
+        "placement": "31/31",
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+        "frozen_stinkbug_prefix": 16
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 32,
+        "engine": "native",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 2.0070844999999977,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1216,
+        "decode_ms": 438,
+        "load_ms": 229,
+        "diagnostics": [
+          "+2026-12-08T14:35:10Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 32,
+        "engine": "grouped",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 1.9203827910000015,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1101,
+        "decode_ms": 441,
+        "load_ms": 221,
+        "diagnostics": [
+          "+2026-12-08T14:35:13Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 870,
+        "output_tokens": 32,
+        "engine": "native",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 2.027879042000002,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 1196,
+        "decode_ms": 444,
+        "load_ms": 219,
+        "diagnostics": [
+          "+2026-12-08T14:35:15Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "native",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 11.525031958000007,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 4465,
+        "decode_ms": 6684,
+        "load_ms": 221,
+        "diagnostics": [
+          "+2026-12-08T14:35:18Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 "
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 10.102173084,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 3123.35,
+        "decode_ms": 5673.15,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      }
+    ],
+    "scope": "Local repetition after the previous unrelated compilation cleared. Alternating 29/16 and 870/16 fixed-history launches for fresh-process latency, one default long resident-admission check, and a bracketed 870/32 grouping screen. The medium grouping candidate advances to 512 only after a measured 10% whole-prefill improvement."
+  },
+  "named_admission_control": {
+    "host": "local M4 Max",
+    "runs": [
+      {
+        "input_tokens": 3750,
+        "output_tokens": 32,
+        "engine": "resident",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 5.568591999999999,
+        "other_compute_before": [
+          [
+            56179,
+            98.5,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 4663,
+        "decode_ms": 457,
+        "load_ms": 236,
+        "diagnostics": [
+          "+2026-12-08T14:31:14Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 32,
+        "engine": "resident-896",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 6.366195916999999,
+        "other_compute_before": [
+          [
+            56179,
+            99.1,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            98.5,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 5353,
+        "decode_ms": 565,
+        "load_ms": 276,
+        "diagnostics": [
+          "+2026-12-08T14:31:21Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=896 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "frozen_stinkbug_prefix": 32
+      }
+    ],
+    "scope": "Local long-prompt admission diagnostic. Explicit resident mode and 13,440 MiB device envelope in both arms, with the ordinary admission ceiling versus a chunk ceiling matching the 896-row named schedule. No global memory overrides. Each result checks the previously qualified resident output."
+  },
+  "named_contended_pair": {
+    "host": "local M4 Max",
+    "runs": [
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "resident",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 13.299358667,
+        "other_compute_before": [
+          [
+            56179,
+            99.1,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            98.5,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 5565,
+        "decode_ms": 7214,
+        "load_ms": 306,
+        "diagnostics": [
+          "+2026-12-08T14:32:07Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 12.758651209000002,
+        "other_compute_before": [
+          [
+            56179,
+            100.0,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [
+          [
+            56179,
+            88.6,
+            "zig"
+          ]
+        ],
+        "prefill_ms": 3434.32,
+        "decode_ms": 7661.31,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      }
+    ],
+    "scope": "Same local Mac, model, 3,750 prompt IDs and 512 exact frozen resident output IDs. Named Metal long-prefill route with explicit 13,440 MiB resident model envelope; global memory limits stay at their defaults. Pinned uses full Metal offload. One 512-output pilot on the resident route."
+  },
+  "named_quiet_rotations": {
+    "host": "local M4 Max",
+    "runs": [
+      {
+        "input_tokens": 3750,
+        "output_tokens": 32,
+        "engine": "resident",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 5.6754634170000005,
+        "other_compute_before": [
+          [
+            57625,
+            99.7,
+            "zig"
+          ]
+        ],
+        "other_compute_after": [],
+        "prefill_ms": 4765,
+        "decode_ms": 434,
+        "load_ms": 303,
+        "diagnostics": [
+          "+2026-12-08T14:33:16Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 32,
+        "engine": "resident-tuned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 5.192977458,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 4252,
+        "decode_ms": 416,
+        "load_ms": 406,
+        "diagnostics": [
+          "+2026-12-08T14:33:23Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 32,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 4.692596249999999,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 3124.56,
+        "decode_ms": 332.87,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "frozen_stinkbug_prefix": 32
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "resident-tuned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 11.075705,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 4170,
+        "decode_ms": 6539,
+        "load_ms": 237,
+        "diagnostics": [
+          "+2026-12-08T14:33:34Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 0,
+        "code": 0,
+        "fresh_s": 10.446501874999996,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 3161.14,
+        "decode_ms": 5890.02,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 10.140638082999999,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 3129.96,
+        "decode_ms": 5626.06,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "resident-tuned",
+        "index": 1,
+        "code": 0,
+        "fresh_s": 10.981866250000003,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 4238,
+        "decode_ms": 6372,
+        "load_ms": 222,
+        "diagnostics": [
+          "+2026-12-08T14:34:08Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "resident-tuned",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 11.071787416000006,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 4197,
+        "decode_ms": 6505,
+        "load_ms": 229,
+        "diagnostics": [
+          "+2026-12-08T14:34:19Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 ",
+          "metal_a4b_resident_decode: enabled",
+          "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      },
+      {
+        "input_tokens": 3750,
+        "output_tokens": 512,
+        "engine": "pinned",
+        "index": 2,
+        "code": 0,
+        "fresh_s": 10.790445333000008,
+        "other_compute_before": [],
+        "other_compute_after": [],
+        "prefill_ms": 3274.24,
+        "decode_ms": 6096.52,
+        "placement": "31/31",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "frozen_stinkbug_prefix": 512
+      }
+    ],
+    "scope": "Local Mac, 3,750 prompt IDs, explicit resident Metal model envelope and unchanged global limits. The combined tuned candidate enables paired-head prefill and unrolled routing. Every native continuation is checked against the qualified resident history. Repeated matched pairs advance only if the 32-output candidate is at least 8% faster than the native control in prefill or decode."
+  }
+}
