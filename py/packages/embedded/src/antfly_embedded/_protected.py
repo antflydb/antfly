@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import ctypes
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from . import _ffi, errors
@@ -89,6 +89,66 @@ class ProtectedTable:
             encode_json_input(value),
             private_bytes,
         )
+
+    def _relational_policy(self) -> dict:
+        enrollment = self.policy()
+        if enrollment.get("relational_schema") is None:
+            raise ValueError("protected column operations require a relational table")
+        return enrollment["policy"]
+
+    def put_columns(
+        self, proof: str | bytes, key: str | bytes, value: JSONInput, *, private_columns: Mapping[str, bytes]
+    ) -> None:
+        """Write a public row and every enrolled private column as one mutation."""
+        policy = self._relational_policy()
+        names = policy.get("fields") or [policy["field"]]
+        if private_columns.keys() != set(names):
+            raise ValueError("private_columns must match the enrolled columns exactly")
+        if any(not isinstance(cell, bytes) for cell in private_columns.values()):
+            raise TypeError("protected column values must be bytes")
+        if "fields" not in policy:
+            self.put(proof, key, value, private_bytes=private_columns[names[0]])
+            return
+        parts = [b"AFPC1"]
+        size = len(parts[0])
+        for name in names:
+            label = name.encode("ascii")
+            cell = private_columns[name]
+            size += 3 + len(label) + len(cell)
+            if size > 64 * 1024:
+                raise ValueError("private column payload exceeds the size limit")
+            parts.extend((bytes((len(label),)), len(cell).to_bytes(2, "big"), label, cell))
+        self.put(proof, key, value, private_bytes=b"".join(parts))
+
+    def get_columns(
+        self, proof: str | bytes, key: str | bytes, *, decrypt: bool = False, raw: bool = False
+    ) -> tuple[Any, dict[str, bytes] | None]:
+        """Return a public row and its private columns by name when requested and authorized."""
+        policy = self._relational_policy()
+        row, private = self.get(proof, key, decrypt=decrypt, raw=raw)
+        if private is None:
+            return row, None
+        if "fields" not in policy:
+            return row, {policy["field"]: private}
+        if not private.startswith(b"AFPC1") or len(private) > 64 * 1024:
+            raise ValueError("invalid private column payload")
+        values = {}
+        offset = 5
+        for name in policy["fields"]:
+            label = name.encode("ascii")
+            if offset + 3 > len(private) or private[offset] != len(label):
+                raise ValueError("invalid private column payload")
+            size = int.from_bytes(private[offset + 1 : offset + 3], "big")
+            offset += 3
+            data_start = offset + len(label)
+            end = data_start + size
+            if end > len(private) or private[offset:data_start] != label:
+                raise ValueError("invalid private column payload")
+            values[name] = private[data_start:end]
+            offset = end
+        if offset != len(private):
+            raise ValueError("invalid private column payload")
+        return row, values
 
     def batch(self, proof: str | bytes, writes: Sequence[WriteLike]) -> None:
         """Atomically insert, replace or delete distinct protected document keys."""

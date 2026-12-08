@@ -35,7 +35,7 @@ pub const Policy = struct {
     decrypt_role: []const u8,
     /// Older enrollments used ordinary logical table role proofs.
     proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
-    /// A document policy may protect several disjoint leaves with one grant.
+    /// A policy may protect several paths or binary columns with one grant.
     /// Preserve the single-field wire format for existing files.
     fields: []const []const u8 = &.{},
 
@@ -106,9 +106,9 @@ fn validateFields(field: []const u8, fields: []const []const u8, relational: boo
         try contract.validateName(field);
         return;
     }
-    if (relational or field.len != 0 or fields.len > max_protected_fields) return error.InvalidProtectedFieldPolicy;
+    if (field.len != 0 or fields.len > max_protected_fields) return error.InvalidProtectedFieldPolicy;
     for (fields, 0..) |path, index| {
-        if (!validPath(path, true)) return error.InvalidProtectedFieldPolicy;
+        if (!validPath(path, !relational)) return error.InvalidProtectedFieldPolicy;
         try contract.validateName(path);
         for (fields[0..index]) |previous| {
             if (std.mem.eql(u8, path, previous) or ancestorPath(path, previous) or ancestorPath(previous, path))
@@ -188,7 +188,7 @@ pub const Definition = struct {
             if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
             for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
         }
-        return try columns.parse(a, schema, self.policy.field);
+        return try columns.parseColumns(a, schema, self.policy.paths());
     }
 
     pub fn digest(self: Definition, a: A) ![32]u8 {

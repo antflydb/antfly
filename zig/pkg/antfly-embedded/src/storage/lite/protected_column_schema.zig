@@ -25,12 +25,12 @@ pub const max_columns = 64;
 pub const Schema = struct {
     columns: std.array_hash_map.String(Kind),
     indexes: []const Index,
+    private_count: usize,
 
-    pub fn checkPublic(self: Schema, row: std.json.Value, private: []const u8) !void {
+    pub fn checkPublic(self: Schema, row: std.json.Value) !void {
         const columns = self.columns;
-        if (row != .object or row.object.count() + 1 != columns.count()) return error.InvalidProtectedRow;
+        if (row != .object or row.object.count() != columns.count() - self.private_count) return error.InvalidProtectedRow;
         for (row.object.keys(), row.object.values()) |name, value| {
-            if (std.mem.eql(u8, name, private)) return error.InvalidProtectedRow;
             const column = columns.get(name) orelse return error.InvalidProtectedRow;
             const valid = switch (column) {
                 .keyword => value == .string,
@@ -62,7 +62,11 @@ fn text(obj: Object, name: []const u8) ![]const u8 {
 /// and numeric versions, so an enum ordinal cannot be interpreted differently
 /// by the public table-schema decoder and the column access policy.
 pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Schema {
-    if (bytes.len > 64 * 1024) return error.InvalidProtectedColumnPolicy;
+    return parseColumns(a, bytes, &.{private});
+}
+
+pub fn parseColumns(a: std.mem.Allocator, bytes: []const u8, private: []const []const u8) !Schema {
+    if (private.len == 0 or bytes.len > 64 * 1024) return error.InvalidProtectedColumnPolicy;
     const value = std.json.parseFromSliceLeaky(Value, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProtectedColumnPolicy,
@@ -83,16 +87,21 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Sche
     if (props != .object or props.object.count() == 0 or props.object.count() > max_columns or
         required != .array or required.array.items.len != props.object.count()) return error.InvalidProtectedColumnPolicy;
     var columns: std.array_hash_map.String(Kind) = .empty;
+    var private_count: usize = 0;
     for (required.array.items) |req| {
         if (req != .string) return error.InvalidProtectedColumnPolicy;
         const name = req.string;
         if (!identifier(name)) return error.InvalidProtectedColumnPolicy;
         const column = try object(try field(props.object, name), 1);
         const kind = std.meta.stringToEnum(Kind, try text(column, "type")) orelse return error.InvalidProtectedColumnPolicy;
-        if ((kind == .blob) != std.mem.eql(u8, name, private) or columns.contains(name)) return error.InvalidProtectedColumnPolicy;
+        const protected = for (private) |candidate| {
+            if (std.mem.eql(u8, name, candidate)) break true;
+        } else false;
+        if ((kind == .blob) != protected or columns.contains(name)) return error.InvalidProtectedColumnPolicy;
+        if (protected) private_count += 1;
         try columns.put(a, name, kind);
     }
-    if (!columns.contains(private)) return error.InvalidProtectedColumnPolicy;
+    if (private_count != private.len) return error.InvalidProtectedColumnPolicy;
     var indexes: std.ArrayList(Index) = .empty;
     if (declared) |list| {
         if (list != .array or list.array.items.len > 64) return error.InvalidProtectedColumnPolicy;
@@ -111,7 +120,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Sche
             try indexes.append(a, .{ .name = name, .column = column });
         }
     }
-    return .{ .columns = columns, .indexes = indexes.items };
+    return .{ .columns = columns, .indexes = indexes.items, .private_count = private_count };
 }
 
 fn identifier(name: []const u8) bool {
@@ -161,4 +170,26 @@ test "protected relational enrollment rejects nested expressions and ambiguous t
         const candidate = try std.mem.replaceOwned(u8, a, schema, mutation.before, mutation.after);
         try std.testing.expectError(error.InvalidProtectedColumnPolicy, parse(a, candidate, "secret"));
     }
+}
+
+test "relational protected column lists must match all blob columns" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"},"attachment":{"type":"blob"}},"required":["visits","notes","attachment"],"additionalProperties":false}}}}
+    ;
+    const names: []const []const u8 = &.{ "attachment", "notes" };
+    const schema = try parseColumns(a, bytes, names);
+    try std.testing.expectEqual(@as(usize, 2), schema.private_count);
+    const value = try std.json.parseFromSliceLeaky(Value, a, "{\"visits\":1}", .{});
+    try schema.checkPublic(value);
+    const leaked = try std.json.parseFromSliceLeaky(Value, a, "{\"notes\":\"disallowed\"}", .{});
+    try std.testing.expectError(error.InvalidProtectedRow, schema.checkPublic(leaked));
+    try std.testing.expectError(error.InvalidProtectedColumnPolicy, parse(a, bytes, "notes"));
+    try std.testing.expectError(error.InvalidProtectedColumnPolicy, parseColumns(a, bytes, &.{ "notes", "notes" }));
+    try std.testing.expectError(error.InvalidProtectedColumnPolicy, parseColumns(a, bytes, &.{ "notes", "attachment", "visits" }));
+    const index = "\"relational_indexes\":[{\"name\":\"by_attachment\",\"keys\":[{\"column\":\"attachment\"}]}]";
+    const indexed = try std.fmt.allocPrint(a, "{{{s},{s}", .{ index, bytes[1..] });
+    try std.testing.expectError(error.InvalidProtectedColumnPolicy, parseColumns(a, indexed, names));
 }

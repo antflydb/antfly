@@ -210,6 +210,96 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.put(renewed, "after-revision", {**public, "notes": value})
 
 
+def test_named_relational_columns_survive_archive_and_restore(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    source = tmp_path / "source"
+    archive = tmp_path / "report.afe"
+    archive_key = write_ring(tmp_path / "archive.keys")
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = ("1" * 32, "2" * 32, "3" * 32)
+    grants = json.dumps(
+        {
+            "fields": ["attachment", "notes"],
+            "read_role": reader,
+            "write_role": writer,
+            "decrypt_role": decryptor,
+        }
+    )
+    notes = b"private-note-\x00\xff" + secrets.token_bytes(32)
+    private = {"notes": notes, "attachment": b""}
+    public = {"visits": 4}
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL, attachment BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert policy["fields"] == ["attachment", "notes"]
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        read = _proof(secret, policy, [reader], "read", relational=True)
+        decrypt = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        table.put_columns(write, "row", public, private_columns=private)
+        with pytest.raises(ValueError, match="match the enrolled columns"):
+            table.put_columns(write, "row", {"visits": 5}, private_columns={"notes": b"replacement"})
+        with pytest.raises(af.errors.AntflyError):
+            table.put(write, "row", {"visits": 5}, private_bytes=notes)
+        with pytest.raises(af.errors.AntflyError):
+            table.get_columns(read, "row", decrypt=True)
+        assert table.get_columns(read, "row") == (public, None)
+        assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        selected = table.select(read, "SELECT * FROM reports")
+        columns = [column["name"] for column in selected["columns"]]
+        assert {"attachment", "notes"}.isdisjoint(columns)
+        assert [row[columns.index("visits")] for row in selected["rows"]] == ["4"]
+        db.backup_to_file(archive, keyring=archive_key)
+
+    encoded = archive.read_bytes()
+    assert notes not in encoded and base64.b64encode(notes) not in encoded
+    if legacy := os.environ.get("ANTFLY_PRE_COLUMN_LIST_LIBRARY"):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """import json, sys
+import antfly_embedded as af
+
+path, options, secret, proof = json.load(sys.stdin)
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        db.protected_table("reports").get(proof, "row", decrypt=True)
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("previous owner opened a multi-column protected row")
+""",
+            ],
+            input=json.dumps([str(source), options, secret.hex(), decrypt.decode()]),
+            text=True,
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
+            check=True,
+            timeout=60,
+        )
+    shutil.rmtree(source)
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(archive, keyring=archive_key)
+        table = db.protected_table("reports")
+        assert table.get_columns(read, "row") == (public, None)
+        assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+
+
 def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):
     from test_file_encryption import write_ring
 
@@ -496,18 +586,27 @@ def test_ordinary_schema_setter_rejects_managed_declarations(require_native, tmp
         assert reopened.get_schema() == ordinary
 
 
-@pytest.mark.parametrize("relational", [False, True], ids=["nested-document", "relational-bytea"])
-def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native, tmp_path, relational):
+@pytest.mark.parametrize(
+    ("relational", "multiple_columns"),
+    [
+        pytest.param(False, False, id="nested-document"),
+        pytest.param(True, False, id="relational-bytea"),
+        pytest.param(True, True, id="relational-multiple-bytea"),
+    ],
+)
+def test_field_rekey_resumes_across_reopen_and_restores_successor(
+    require_native, tmp_path, relational, multiple_columns
+):
     from test_file_encryption import write_ring
 
     secret = secrets.token_bytes(32)
     roles = ["1" * 32, "2" * 32, "3" * 32] if relational else ["reader", "writer", "doctor"]
-    grants = dict(
-        field="notes" if relational else "patient.notes",
-        read_role=roles[0],
-        write_role=roles[1],
-        decrypt_role=roles[2],
+    fields = (
+        {"fields": ["attachment", "notes"]}
+        if multiple_columns
+        else {"field": "notes" if relational else "patient.notes"}
     )
+    grants = {**fields, "read_role": roles[0], "write_role": roles[1], "decrypt_role": roles[2]}
     mode = "protected_relational" if relational else "protected_document"
     options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
     path = tmp_path / "main"
@@ -536,13 +635,22 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         columns = "visits BIGINT NOT NULL, notes BYTEA NOT NULL" if relational else ""
+        if multiple_columns:
+            columns += ", attachment BYTEA NOT NULL"
         db.sql(
             f"CREATE TABLE reports({columns}) WITH (antfly.storage_mode='{mode}', antfly.managed_encryption='{json.dumps(grants)}')"
         )
         table = db.protected_table("reports")
         policy = table.policy()["policy"]
         for i in (2, 1, 0):
-            if relational:
+            if multiple_columns:
+                table.put_columns(
+                    token("write", roles[1:2]),
+                    str(i),
+                    {"visits": i},
+                    private_columns={"notes": b"private\x00" + bytes([i]), "attachment": b"binary\xff" + bytes([i])},
+                )
+            elif relational:
                 table.put(
                     token("write", roles[1:2]),
                     str(i),
@@ -638,7 +746,12 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(require_native
         table = db.protected_table("reports")
         assert table.rekey_field(**request) == result
         assert table.policy()["policy"] == policy
-        if relational:
+        if multiple_columns:
+            assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
+                {"visits": 1},
+                {"notes": b"private\x00\x01", "attachment": b"binary\xff\x01"},
+            )
+        elif relational:
             assert table.get(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
                 {"visits": 1},
                 b"private\x00\x01",

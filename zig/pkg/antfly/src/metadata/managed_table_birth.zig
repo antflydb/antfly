@@ -65,7 +65,10 @@ pub const Request = struct {
         var input = (try definitions.Input.parse(a, self.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
         const decl = try input.declaration(a);
         const protocol = @import("topology_protocol.zig");
-        if (decl.grants.fields.len != 0) return protocol.managed_document_paths_version;
+        if (decl.grants.fields.len != 0) {
+            if (decl.relational_schema != null) return error.TableTopologyProtocolUpgradeRequired;
+            return protocol.managed_document_paths_version;
+        }
         return if (self.command_fence != null) protocol.managed_sql_reservation_version else protocol.managed_table_range_reservation_version;
     }
 
@@ -521,6 +524,7 @@ pub const Pending = struct {
                 return error.InvalidProtectedFieldPolicy;
         }
         const policy = self.definition.policy;
+        if (policy.fields.len != 0 and self.definition.relational_schema != null) return error.TableTopologyProtocolUpgradeRequired;
         const binding = policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
         if (self.group == 0 or !incarnation.isValid(self.cluster) or self.namespace_id == 0 or self.catalog_id < 3 or self.previous_revision == std.math.maxInt(u64) or
             policy.generation != 1 or policy.catalog_epoch != self.previous_revision + 1 or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;

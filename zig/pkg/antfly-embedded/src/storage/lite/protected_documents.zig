@@ -34,6 +34,7 @@ const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
 pub const column_schema = @import("protected_column_schema.zig");
 const ColumnSchema = column_schema;
+pub const column_values = @import("protected_column_values.zig");
 
 pub const definition = @import("protected_table_definition.zig");
 pub const Policy = definition.Policy;
@@ -459,16 +460,16 @@ const State = struct {
         return encoded;
     }
 
-    fn documentContext(self: *const State, path: []const u8) ?[]const u8 {
+    fn fieldContext(self: *const State, path: []const u8) ?[]const u8 {
         return if (self.config.policy.fields.len != 0) path else null;
     }
 
     fn associated(self: *State, row: []const u8, path: ?[]const u8) [32]u8 {
         var hash = Sha.init(.{});
-        hash.update(if (path != null)
+        hash.update(if (self.column_schema != null)
+            if (path != null) "antfly/protected-column/bytea-column/v2\x00" else "antfly/protected-column/bytea/v1\x00"
+        else if (path != null)
             "antfly/protected-document/string-path/v2\x00"
-        else if (self.column_schema != null)
-            "antfly/protected-column/bytea/v1\x00"
         else
             "antfly/protected-document/string/v1\x00");
         hash.update(&self.field_id);
@@ -957,17 +958,17 @@ pub const Table = opaque {
         for (source.config.policy.paths()) |path| {
             const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
             if (field.* != .string) return error.CorruptInput;
-            var private = try source.unseal(a, row, source.documentContext(path), field.string);
+            var private = try source.unseal(a, row, source.fieldContext(path), field.string);
             defer private.deinit(a);
             if (prior_doc) |*other| {
                 const copy = (locateField(&other.value, path) orelse return error.CorruptInput).value;
                 if (copy.* != .string) return error.CorruptInput;
-                var verified = try target.unseal(a, row, target.documentContext(path), copy.string);
+                var verified = try target.unseal(a, row, target.fieldContext(path), copy.string);
                 defer verified.deinit(a);
                 if (!std.mem.eql(u8, verified.bytes, private.bytes)) return error.InvalidProtectedFieldPolicy;
                 field.* = copy.*;
             } else {
-                const sealed = try target.seal(parsed.arena.allocator(), row, target.documentContext(path), private.bytes);
+                const sealed = try target.seal(parsed.arena.allocator(), row, target.fieldContext(path), private.bytes);
                 field.* = .{ .string = sealed };
             }
         }
@@ -1082,7 +1083,7 @@ pub const Table = opaque {
         var fields = try privateDocumentInputs(&parsed.value, s.config.policy.paths());
         defer fields.wipe();
         for (s.config.policy.paths(), fields.values[0..fields.count]) |path, value| {
-            const encoded = try s.seal(parsed.arena.allocator(), row, s.documentContext(path), value.string);
+            const encoded = try s.seal(parsed.arena.allocator(), row, s.fieldContext(path), value.string);
             value.* = .{ .string = encoded };
         }
         return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
@@ -1198,7 +1199,7 @@ pub const Table = opaque {
                 for (ops, parsed.array.items) |*operation, item| {
                     const value = item.object.get("value") orelse continue;
                     operation.value_json = if (documentPath(&s.config.policy, operation.path) == .private)
-                        try std.json.Stringify.valueAlloc(a, try s.seal(a, row, s.documentContext(operation.path), value.string), .{})
+                        try std.json.Stringify.valueAlloc(a, try s.seal(a, row, s.fieldContext(operation.path), value.string), .{})
                     else
                         try std.json.Stringify.valueAlloc(a, value, .{});
                 }
@@ -1261,7 +1262,7 @@ pub const Table = opaque {
             const value = located.value;
             if (value.* != .string) return error.CorruptInput;
             if (decrypt) {
-                revealed[count] = try s.unseal(a, row, s.documentContext(path), value.string);
+                revealed[count] = try s.unseal(a, row, s.fieldContext(path), value.string);
                 value.* = .{ .string = revealed[count].bytes };
                 count += 1;
             } else {
@@ -1379,16 +1380,24 @@ pub const ColumnTable = opaque {
         try checkRow(row);
         var parsed = try parseDocument(s.alloc, public_json, max_document, false);
         defer parsed.deinit();
-        const name = s.config.policy.field;
-        try s.column_schema.?.checkPublic(parsed.value, name);
-        const sealed = try s.seal(s.alloc, row, null, private);
-        defer s.alloc.free(sealed);
-        return try encodeSealedRow(s, &parsed, sealed);
+        try s.column_schema.?.checkPublic(parsed.value);
+        const names = s.config.policy.paths();
+        var private_cells: [max_protected_fields][]const u8 = undefined;
+        const values = private_cells[0..names.len];
+        try decodePrivate(s, private, values);
+        const a = parsed.arena.allocator();
+        for (names, values) |name, value| {
+            const sealed = try s.seal(a, row, s.fieldContext(name), value);
+            try parsed.value.object.put(a, name, .{ .string = sealed });
+        }
+        return std.json.Stringify.valueAlloc(s.alloc, parsed.value, .{});
     }
 
-    fn encodeSealedRow(s: *State, public: *std.json.Parsed(std.json.Value), sealed: []const u8) ![]u8 {
-        try public.value.object.put(public.arena.allocator(), s.config.policy.field, .{ .string = sealed });
-        return std.json.Stringify.valueAlloc(s.alloc, public.value, .{});
+    fn decodePrivate(s: *const State, bytes: []const u8, values: [][]const u8) !void {
+        if (s.config.policy.fields.len == 0) {
+            if (bytes.len > max_string) return error.ProtectedFieldTooLarge;
+            values[0] = bytes;
+        } else try column_values.decode(bytes, s.config.policy.paths(), values);
     }
 
     pub fn put(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, private: []const u8) !void {
@@ -1440,10 +1449,10 @@ pub const ColumnTable = opaque {
         try checkRow(row);
         var public = try parseDocument(s.alloc, public_json, max_document, false);
         defer public.deinit();
-        const name = s.config.policy.field;
-        try s.column_schema.?.checkPublic(public.value, name);
+        const names = s.config.policy.paths();
+        try s.column_schema.?.checkPublic(public.value);
         var previous = (try s.connection.db.lookup(s.alloc, row, .{
-            .fields = &.{name},
+            .fields = names,
             .include_primary_digest = true,
             .prefer_stored_relational_version = s.config.replica != null,
         })) orelse return error.VersionConflict;
@@ -1453,11 +1462,13 @@ pub const ColumnTable = opaque {
         const digest = previous.expected_content_digest orelse return error.CorruptInput;
         var stored = try parseDocument(s.alloc, previous.json, 2 * max_document, false);
         defer stored.deinit();
-        const sealed = stored.value.object.get(name) orelse return error.CorruptInput;
-        if (sealed != .string) return error.CorruptInput;
-        const sealed_size = std.base64.standard.Decoder.calcSizeForSlice(sealed.string) catch return error.CorruptInput;
-        if (sealed_size < field_overhead or sealed_size - field_overhead > max_string) return error.CorruptInput;
-        return .{ .value = try encodeSealedRow(s, &public, sealed.string), .digest = digest };
+        for (names) |name| {
+            const sealed = stored.value.object.get(name) orelse return error.CorruptInput;
+            if (sealed != .string) return error.CorruptInput;
+            _ = try s.plainSize(sealed.string);
+            try public.value.object.put(public.arena.allocator(), name, sealed);
+        }
+        return .{ .value = try std.json.Stringify.valueAlloc(s.alloc, public.value, .{}), .digest = digest };
     }
 
     pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
@@ -1882,13 +1893,12 @@ pub const ColumnTable = opaque {
         const s = self.table().state();
         try s.authorized(token, .read, decrypt);
         try checkRow(row);
-        const name = s.config.policy.field;
         const schema = s.column_schema.?;
         var public_names: [ColumnSchema.max_columns][]const u8 = undefined;
         var count: usize = 0;
         if (!decrypt) {
-            for (schema.columns.keys()) |column| {
-                if (std.mem.eql(u8, column, name)) continue;
+            for (schema.columns.keys(), schema.columns.values()) |column, kind| {
+                if (kind == .blob) continue;
                 public_names[count] = column;
                 count += 1;
             }
@@ -1904,19 +1914,32 @@ pub const ColumnTable = opaque {
 
         var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
         defer parsed.deinit();
-        const seal = if (decrypt) blk: {
-            const removed = parsed.value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
-            if (removed.value != .string) return error.CorruptInput;
-            break :blk removed.value.string;
-        } else null;
-        try schema.checkPublic(parsed.value, name);
-        var private = if (seal) |ciphertext| try s.unseal(a, row, null, ciphertext) else null;
+        var private = if (decrypt) try revealPrivate(s, a, row, &parsed.value) else null;
         errdefer if (private) |*value| value.deinit(a);
+        try schema.checkPublic(parsed.value);
         try s.authorized(token, .read, decrypt);
         const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
         if (!decrypt) saved.json = &.{};
         if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
+    }
+
+    fn revealPrivate(s: *State, a: A, row: []const u8, value: *std.json.Value) !record.SecretBytes {
+        const names = s.config.policy.paths();
+        var decoded: [max_protected_fields]record.SecretBytes = undefined;
+        var count: usize = 0;
+        defer for (decoded[0..count]) |*secret| secret.deinit(a);
+        var cells: [max_protected_fields][]const u8 = undefined;
+        for (names) |name| {
+            const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
+            if (removed.value != .string) return error.CorruptInput;
+            const secret = try s.unseal(a, row, s.fieldContext(name), removed.value.string);
+            if (s.config.policy.fields.len == 0) return secret;
+            decoded[count] = secret;
+            cells[count] = secret.bytes;
+            count += 1;
+        }
+        return .{ .bytes = try column_values.encode(a, names, cells[0..count]) };
     }
 
     /// Query the public relational projection with the ordinary Antfly SQL
@@ -2093,7 +2116,9 @@ fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype,
         var parsed = try parseDocument(s.alloc, payload.json, max_document, s.config.policy.nested());
         defer parsed.deinit();
         if (s.column_schema) |schema| {
-            try schema.checkPublic(parsed.value, s.config.policy.field);
+            try schema.checkPublic(parsed.value);
+            var cells: [max_protected_fields][]const u8 = undefined;
+            try ColumnTable.decodePrivate(s, payload.private_value orelse return error.InvalidProtectedRow, cells[0..schema.private_count]);
         } else {
             var fields = try privateDocumentInputs(&parsed.value, s.config.policy.paths());
             fields.wipe();
@@ -2607,6 +2632,63 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
     const doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
     const reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "bob", .roles = &.{alias ++ rdr}, .sql_roles = &.{rdr}, .auth_revision = 7 }, policy.principalScope(.read), now);
     const native = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "native", .roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
+    {
+        const multi_schema =
+            \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"},"attachment":{"type":"blob"}},"required":["visits","notes","attachment"],"additionalProperties":false}}}}
+        ;
+        const multi_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "multi.aflite" });
+        var multi = cfg;
+        multi.policy.field = "";
+        multi.policy.fields = &.{ "attachment", "notes" };
+        const payload = try column_values.encode(scratch, multi.policy.fields, &.{ "", "private-binary\x00\xff" });
+        const owner = try ColumnTable.create(a, io, multi_path, multi, multi_schema);
+        {
+            defer owner.close();
+            try owner.insert(author, "first", "{\"visits\":3}", payload);
+            try std.testing.expectError(error.InvalidProtectedRow, owner.put(author, "first", "{\"visits\":9}", payload[0 .. payload.len - 1]));
+            try std.testing.expectError(error.Forbidden, owner.get(a, reader, "first", true));
+            var full = (try owner.get(a, doctor, "first", true)).?;
+            defer full.deinit(a);
+            try std.testing.expectEqualStrings("{\"visits\":3}", full.public_json);
+            try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
+
+            const state = owner.table().state();
+            const underlying = &state.connection.db;
+            const raw = (try underlying.get(a, "first")).?;
+            defer a.free(raw);
+            var stored = try parseDocument(a, raw, max_document, false);
+            defer stored.deinit();
+            const notes = stored.value.object.getPtr("notes").?;
+            const attachment = stored.value.object.getPtr("attachment").?;
+            std.mem.swap(std.json.Value, notes, attachment);
+            const swapped = try std.json.Stringify.valueAlloc(a, stored.value, .{});
+            defer a.free(swapped);
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = swapped }}, .sync_level = .write });
+            try std.testing.expectError(error.AuthenticationFailed, owner.get(a, doctor, "first", true));
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
+        }
+        var public_keys = multi;
+        public_keys.field_keys = null;
+        {
+            const reopened = try ColumnTable.open(a, io, multi_path, public_keys, multi_schema, false);
+            defer reopened.close();
+            var version: u64 = 0;
+            var public = (try reopened.getVersioned(a, reader, "first", false, &version)).?;
+            defer public.deinit(a);
+            try std.testing.expect(public.private_value == null);
+            try std.testing.expectError(error.ProtectedFieldKeyRequired, reopened.get(a, doctor, "first", true));
+            try reopened.replacePublic(author, "first", "{\"visits\":4}", version);
+            var result = try reopened.queryPublic(a, reader, "SELECT * FROM vitals WHERE visits = 4", &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+        }
+        const reopened = try ColumnTable.open(a, io, multi_path, multi, multi_schema, true);
+        defer reopened.close();
+        var full = (try reopened.get(a, doctor, "first", true)).?;
+        defer full.deinit(a);
+        try std.testing.expectEqualStrings("{\"visits\":4}", full.public_json);
+        try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
+    }
     const marker = "private-binary-value\x00\xff\x01";
     const pubrow = "{\"visits\":3}";
     {

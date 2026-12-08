@@ -81,7 +81,7 @@ fn Adapter(comptime StatePtr: type) type {
                 (name.database != null and !std.mem.eql(u8, name.database.?, p.database)) or
                 (name.namespace != null and !std.mem.eql(u8, name.namespace.?, "public"))) return error.UndefinedTable;
             const columns = self.state.column_schema.?.columns;
-            const visible = try a.alloc(catalog.Column, columns.count() - 1);
+            const visible = try a.alloc(catalog.Column, columns.count() - self.state.column_schema.?.private_count);
             var i: usize = 0;
             for (columns.keys(), columns.values()) |field, kind| {
                 const logical: ast.ColumnType = switch (kind) {
