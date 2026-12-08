@@ -51158,6 +51158,9 @@ fn ownedPayloadRoute(ctx: *anyopaque, owned: *const @import("../../execution/ker
     if (owned.validation_scope == .invocation and owned.output_plane_metadata == .assigned_dense and
         (direct.belongsToProgram(owned, backend, directCudaRouteSupported) or direct.belongsToProgram(owned, backend, runtimeInputPointwiseSupported)))
     {
+        // RMSNorm earns credit only through its private family above, which
+        // attests its output mirror; the broad family cannot.
+        if (direct.programDescriptor(owned, backend)) |authored| if (authored.operation == .norm and authored.operation.norm.kind == .rms) return false;
         // Input validation still runs at dispatch. Only the exact direct
         // schedules with a declared dense output and no scratch earn credit.
         return required.primary_bytes != 0 and required.workspace.byte_size == 0 and
