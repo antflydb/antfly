@@ -3162,10 +3162,10 @@ test "document specialists nested readers and verifiers receive identical alpha 
         digest: ?[32]u8 = null,
         pub fn documentDefinition(self: *@This(), a: A, name: []const u8, _: c.Operation) !?[]const u8 {
             if (std.mem.eql(u8, name, "child") and self.nested) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
+                \\{"allow_remote":true,"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
             );
             if (!std.mem.eql(u8, name, "agent")) return null;
-            return try std.json.Stringify.valueAlloc(a, c.Definition{ .models = &.{
+            return try std.json.Stringify.valueAlloc(a, c.Definition{ .allow_remote = true, .models = &.{
                 .{ .name = "initial", .model = "initial", .operation = .read },
                 .{ .name = "accurate", .model = if (self.nested) "child" else "accurate", .operation = .read },
                 .{ .name = "verifier", .model = "verifier", .operation = .read },
