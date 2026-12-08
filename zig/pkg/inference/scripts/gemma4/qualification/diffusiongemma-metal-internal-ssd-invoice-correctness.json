@@ -1,0 +1,86 @@
+{
+  "host": "Local Apple M4 Max, 36 GiB unified memory",
+  "scope": "Raw PNG qualification from the internal SSD. The native timing includes a 256 MiB diagnostic logit dump. Fork timing is ineligible because no generation request was accepted.",
+  "files": [
+    {
+      "asset": "generators/diffusiongemma/model.gguf",
+      "size": 50540836096,
+      "sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066"
+    },
+    {
+      "asset": "generators/diffusiongemma/mmproj.gguf",
+      "size": 1194827616,
+      "sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+    },
+    {
+      "asset": "antfly",
+      "size": 68029848,
+      "sha256": "dab92a928b70afb57c69ad30231161733c19a57a3d61a896d5f404c2a75b78b4"
+    },
+    {
+      "asset": "antfly-fork-raw-media",
+      "size": 17169960,
+      "sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6"
+    },
+    {
+      "asset": "invoice.png",
+      "size": 29689,
+      "sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e"
+    },
+    {
+      "asset": "invoice-request.json",
+      "size": 2301,
+      "sha256": "fa4a7138155bb16a78908878ada8cff86e7a079b19e9a6439688a4d59d58e9eb"
+    }
+  ],
+  "native": {
+    "engine": "native",
+    "code": 0,
+    "fresh_s": 76.0008292499997,
+    "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+    "output_ids": [
+      100,
+      45518,
+      107,
+      101,
+      818,
+      43189,
+      1548,
+      563,
+      236743,
+      236770,
+      236778,
+      236800,
+      236812,
+      236810,
+      236761
+    ],
+    "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "correct_answer": true,
+    "timing": {
+      "peak_cuda_owned_device_buffer_bytes": null,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "peak_process_rss_bytes": 6840025088,
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 287,
+      "output_tokens": 15,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 20014822000,
+      "media_projection_ns": 5332135000,
+      "prompt_prefill_ns": 20424029000,
+      "refinement_ns": 34340526000,
+      "committed_block_encode_ns": 0,
+      "request_ns": 54765481000,
+      "total_ns": 74780303000,
+      "first_commit_ns": 74779410000,
+      "first_visible_ns": 74779987000
+    },
+    "exact": true
+  },
+  "fork_attempt": {
+    "placement": "0/31",
+    "protocol_status": "ERR badreq"
+  }
+}
