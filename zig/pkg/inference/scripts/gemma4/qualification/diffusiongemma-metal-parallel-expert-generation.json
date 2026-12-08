@@ -1,0 +1,93 @@
+{
+  "host": "Wolfspider",
+  "checkpoint": "DiffusionGemma BF16 GGUF on external T9",
+  "scope": "One same-package pair, serial first. Both arms used default memory settings and adaptive tied-embedding reads. File cache residency was uncontrolled.",
+  "advance_threshold_loaded_fraction": 0.15,
+  "observed_loaded_improvement_fraction": 0.10020153695753209,
+  "package": {
+    "sha256": "7823cdc91bd4c2da3b65886e6b0968ff37edd543ff93dddafc1467020ca06f5e",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "03819cdaf319ad2c1003e3dab06d4863aacdb1575b813b8d852a6cc44bbef0e7"
+    ]
+  },
+  "results": [
+    {
+      "mode": "serial",
+      "rotation": 0,
+      "wall_s": 149.00291879102588,
+      "returncode": 0,
+      "token_ids": [
+        100,
+        45518,
+        107,
+        101,
+        50429
+      ],
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "exact": true,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10213191920,
+        "peak_process_rss_bytes": 7474020352,
+        "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "length",
+        "load_and_prompt_ns": 21996095000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 38547358000,
+        "refinement_ns": 87380745000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 125928268000,
+        "total_ns": 147924363000,
+        "first_commit_ns": 147924268000,
+        "first_commit_monotonic_ns": 1752268987818000,
+        "first_visible_ns": 147924348000
+      }
+    },
+    {
+      "mode": "parallel",
+      "rotation": 0,
+      "wall_s": 131.92625470808707,
+      "returncode": 0,
+      "token_ids": [
+        100,
+        45518,
+        107,
+        101,
+        50429
+      ],
+      "first_pass_bytes": 268435456,
+      "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "exact": true,
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10213191920,
+        "peak_process_rss_bytes": 6788612096,
+        "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "length",
+        "load_and_prompt_ns": 18186490000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 34356129000,
+        "refinement_ns": 78953864000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 113310062000,
+        "total_ns": 131496552000,
+        "first_commit_ns": 131496501000,
+        "first_commit_monotonic_ns": 1752401075904000,
+        "first_visible_ns": 131496545000
+      }
+    }
+  ]
+}
