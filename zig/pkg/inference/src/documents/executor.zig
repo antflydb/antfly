@@ -453,10 +453,14 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
         var scratch = std.heap.ArenaAllocator.init(run.work_allocator orelse a);
         defer scratch.deinit();
         const candidate = try driver.read_fn(driver.ptr, scratch.allocator(), binding, page_index, if (current.*) |v| v.bbox else null, run);
-        try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
         // A second answer is not evidence of improvement. Keep the original if
-        // no validator can establish support for the replacement.
-        const validation = if (driver.validate_fn) |validate| try validate(driver.ptr, page.*, current.*, candidate, run) else .unsupported;
+        // no validator can establish support for the replacement. Incomplete
+        // candidates cannot replace it, so skip expensive corroboration.
+        const complete = meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete);
+        const validation: Validation = if (complete and driver.validate_fn != null) verify: {
+            try run.emit(.{ .phase = .verification, .source_id = page.source_id, .page_number = page.number, .model = binding.model, .region_id = if (current.*) |v| v.id else null });
+            break :verify try driver.validate_fn.?(driver.ptr, page.*, current.*, candidate, run);
+        } else .unsupported;
         if (validation == .unchanged) {
             // Keep the complete accepted representation, including descendant
             // origins, fields, tables and completion. Equal text establishes no
@@ -464,7 +468,7 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
             if (r.router == null and page.status != .complete and action != .fallback and r.fallback_reader != null) continue;
             break;
         }
-        if (validation == .source_supported and meaningful(candidate.text) and !candidate.truncated and (candidate.status == null or candidate.status.? == .complete)) {
+        if (validation == .source_supported) {
             changed.* = true;
             if (current.*) |*v| {
                 try addReaderFindings(a, page, candidate.findings);
@@ -485,8 +489,8 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
             page.status = .complete;
             break;
         }
-        page.status = .unresolved;
-        try run.emit(.{ .phase = .unresolved, .source_id = page.source_id, .page_number = page.number, .region_id = if (current.*) |v| v.id else null, .model = binding.model, .status = .unresolved, .finding = "replacement_not_supported_by_source" });
+        if (page.status != .truncated) page.status = .unresolved;
+        try run.emit(.{ .phase = .unresolved, .source_id = page.source_id, .page_number = page.number, .region_id = if (current.*) |v| v.id else null, .model = binding.model, .status = page.status, .finding = if (complete) "replacement_not_supported_by_source" else "replacement_incomplete" });
     }
 }
 
@@ -497,6 +501,7 @@ fn actionAllowed(allowed: []const Action, action: Action) bool {
 test "composed OCR tries accurate then fallback and keeps source evidence" {
     const Fake = struct {
         calls: usize = 0,
+        verifications: usize = 0,
 
         fn read(raw: *anyopaque, _: A, binding: c.Binding, _: usize, _: ?[4]f64, _: *c.Run) !Candidate {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -507,8 +512,10 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
             return .{ .text = "Total 12.50", .status = .complete };
         }
 
-        fn validate(_: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
-            if (candidate.truncated) return .unsupported;
+        fn validate(raw: *anyopaque, _: c.Page, _: ?c.Region, candidate: Candidate, _: *c.Run) !Validation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.verifications += 1;
+            try std.testing.expectEqualStrings("Total 12.50", candidate.text);
             return .source_supported;
         }
     };
@@ -535,6 +542,7 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
         .native_text = "Total 12.50",
     }, &run);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.verifications);
     try std.testing.expectEqual(c.Status.complete, page.status);
     try std.testing.expectEqualStrings("Total 12.50", page.text);
     var decisions: std.ArrayList(Action) = .empty;

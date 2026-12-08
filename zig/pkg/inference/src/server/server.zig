@@ -52669,6 +52669,7 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
             defer metadata.deinit();
             try std.testing.expectEqualStrings(pin, metadata.value.model);
             try std.testing.expectEqualStrings("Transcribe the invoice totals and preserve the currency.", metadata.value.prompt.?);
+            try std.testing.expectEqual(@as(?i64, 512), metadata.value.max_tokens);
             try std.testing.expectEqualStrings("attachment:0", metadata.value.images.?[0].url);
             try std.testing.expectEqualSlices(u8, @import("antfly_documents").fixtures.get("one-pixel.png"), envelope.attachments[0].data);
         }
@@ -52716,11 +52717,12 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
     defer a.free(endpoint);
     var node = try Node.init(a, .{ .models_dir = models, .image_readers = &.{.{
         .name = "document/leaf",
-        .config = .{ .provider = .antfly, .model = Fixture.pin, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt" },
+        .config = .{ .provider = .antfly, .model = Fixture.pin, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt", .max_tokens = 512 },
     }} });
     defer node.deinit();
     const encoded: readers_api.EncodedRequest = .{
         .prompt = "Transcribe the invoice totals and preserve the currency.",
+        .max_tokens = 8192,
         .images = &.{.{
             .bytes = @import("antfly_documents").fixtures.get("one-pixel.png"),
             .mime_type = "image/png",

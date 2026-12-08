@@ -3,17 +3,19 @@
   "models": [
     {"name": "fast", "model": "readers/document/ocr-fast", "operation": "read", "max_total_tokens": 16384},
     {"name": "accurate", "model": "readers/document/ocr-accurate", "operation": "read", "max_total_tokens": 16384},
-    {"name": "fallback", "model": "readers/document/ocr-fallback", "operation": "read", "max_total_tokens": 16384}
+    {"name": "fallback", "model": "readers/document/ocr-fallback", "operation": "read", "max_total_tokens": 16384},
+    {"name": "verifier", "model": "readers/document/ocr-verifier", "operation": "read", "max_total_tokens": 16384}
   ],
   "budget": {
     "max_sources": 4,
-    "max_model_calls": 16,
+    "max_model_calls": 20,
     "max_region_attempts": 2,
     "deadline_ms": 240000
   },
   "read": {
     "reader": "fast",
     "accurate_reader": "accurate",
-    "fallback_reader": "fallback"
+    "fallback_reader": "fallback",
+    "verification_reader": "verifier"
   }
 }
