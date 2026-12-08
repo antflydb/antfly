@@ -8238,6 +8238,40 @@ export interface components {
             session_id?: string;
             /** @description Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain. */
             connection_id?: string;
+            managed_write?: components["schemas"]["SQLManagedWriteRequest"];
+        };
+        /**
+         * @description Optional receipt protocol for a single exact-key autocommit write
+         *     to an enrolled protected relational table. Use the same statement
+         *     text, positional scalar values and namespace on every request.
+         *     Omit session_id, connection_id and read_requirements.
+         */
+        SQLManagedWriteRequest: {
+            /**
+             * @description Prepare returns a ticket without executing SQL. Execute submits the write or returns its recorded result. Observe resolves the ticket without submitting the write.
+             * @enum {string}
+             */
+            action: "prepare" | "execute" | "observe";
+            /** @description Ticket returned by prepare. Required for execute and observe. Omit for prepare. */
+            ticket?: string;
+        };
+        SQLManagedWriteResult: {
+            /**
+             * @description An unknown receipt leaves open whether a submission may still commit.
+             * @enum {string}
+             */
+            state: "prepared" | "unknown" | "expired" | "intent_conflict" | "committed";
+            /** @description Ticket to retain before submitting the write. Present on preparation. */
+            ticket?: string;
+            /** @description Original committed Raft term as a decimal string. */
+            term?: string;
+            /** @description Original committed Raft index as a decimal string. */
+            index?: string;
+            /**
+             * @description Original terminal result when the state is committed.
+             * @enum {string}
+             */
+            outcome?: "applied" | "no_match" | "version_conflict" | "duplicate_key";
         };
         SQLNotification: {
             channel: string;
@@ -8307,6 +8341,7 @@ export interface components {
             /** @description SQL command completion tag. */
             command_tag: string;
             mutation_outcome?: components["schemas"]["SQLMutationOutcome"];
+            managed_write?: components["schemas"]["SQLManagedWriteResult"];
             ddl_receipt?: components["schemas"]["SQLDDLReceipt"];
             catalog_receipt?: components["schemas"]["SQLCatalogOperationReceipt"];
             /** @description Native transaction receipt for visibility or repair reconciliation; never replay a committed statement. */
@@ -26086,6 +26121,10 @@ export interface components {
              * @enum {string}
              */
             origin?: "native" | "transcription" | "interpretation" | "derived" | "estimated";
+            /** @description Accepted reader for this region. Explicit child attribution overrides it. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Evidence that supported this region's accepted text. */
+            reader_evidence?: components["schemas"]["InferenceReaderEvidence"][];
             /**
              * Format: int64
              * @description Start UTF-8 byte offset in the containing page text; null when unmapped.
@@ -26160,6 +26199,26 @@ export interface components {
             /** @description Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom). */
             bbox_1000?: number[];
         };
+        /** @description Configured immutable identity of the reader that supplied the attributed text or evidence. */
+        InferenceReaderAttribution: {
+            /** @description Concrete model identifier including its artifact variant when configured. */
+            model: string;
+            /** @description Configured model revision. */
+            revision: string;
+            /**
+             * @description The coordinator resolved this revision from its immutable binding.
+             * @enum {string}
+             */
+            revision_source: "configured";
+        };
+        InferenceReaderEvidence: {
+            /** @enum {string} */
+            kind: "native_text" | "independent_reader";
+            /** @description Verifier binding, when corroborated by an independent reader. */
+            reader_alias?: string | null;
+            /** @description Concrete verifier identity, when available. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+        };
         InferenceReadResult: {
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
             /** @description Original document source ID. */
@@ -26177,6 +26236,14 @@ export interface components {
             notes?: string;
             /** @enum {string} */
             status?: "complete" | "unresolved" | "truncated";
+            /** @description Reader alias reported for the page. */
+            model?: string | null;
+            /** @description Whole-page reader attribution, when available. Independently revised regions require separate attribution. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Default reader for the retained text of a mixed page. Explicit region attribution overrides it. */
+            base_reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Evidence that supported the accepted page or the retained base text of a mixed page. */
+            reader_evidence?: components["schemas"]["InferenceReaderEvidence"][];
             /**
              * @description Default provenance for page text; mapped region origins override it.
              * @enum {string}
@@ -32800,6 +32867,25 @@ export interface components {
         };
         /** @description A trained extractor request or a constrained generator request. */
         ExtractionInputRequest: components["schemas"]["ExtractionRequest"] | components["schemas"]["GeneratedExtractionRequest"];
+        ExtractionModelAttribution: {
+            /** @description Model selector configured for the producing or verifying leaf. */
+            alias: string;
+            provider: string;
+            /** @description Concrete model and variant when verified or reported by the execution owner. */
+            model: string;
+            revision?: string;
+            /** @enum {string} */
+            revision_source?: "configured" | "verified_installation" | "user_declared";
+            /** @description Model configuration fingerprint captured for the execution. */
+            identity?: string;
+        };
+        ExtractionProvenance: {
+            /** @enum {integer} */
+            version: 1;
+            producer: components["schemas"]["ExtractionModelAttribution"];
+            /** @description Independent models that corroborated the accepted result. */
+            verifiers?: components["schemas"]["ExtractionModelAttribution"][];
+        };
         ExtractionAttributeLabel: {
             label: string;
             confidence: components["schemas"]["ExtractionProbability"];
@@ -32887,6 +32973,8 @@ export interface components {
         };
         ExtractionObject: {
             model?: string;
+            /** @description Model attribution for the accepted extraction row and its fields. */
+            extraction_provenance?: components["schemas"]["ExtractionProvenance"];
             /**
              * @description Generated extraction confidence comes from measured decoder evidence or explicit verdict-only assertions.
              * @enum {string}
@@ -32916,6 +33004,8 @@ export interface components {
             /** @enum {string} */
             object: "extraction";
             model: string;
+            /** @description Shared producing model for direct extraction rows without per-row provenance. */
+            model_attribution?: components["schemas"]["ExtractionModelAttribution"];
             schema_version?: components["schemas"]["ExtractionSchemaVersion"];
             data: components["schemas"]["ExtractionObject"][];
             usage?: {
