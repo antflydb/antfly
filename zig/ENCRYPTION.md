@@ -529,15 +529,24 @@ Embedded SQL can query public columns through `queryPublic(allocator, read_proof
 
 For multiple protected relational columns, declare `fields` with up to
 16 distinct `bytea` column names. Include every protected column in the
-schema as a required `blob`. The columns share the table's field key and
-decrypt grant, and each ciphertext authenticates the column name and
-row key. A write supplies all enrolled values and commits them with the
-public row. A public-only replacement preserves every private ciphertext.
+schema as a required `blob`. The columns use the table's field key. Give
+them a shared `decrypt_role` or assign a role to each column with
+`decrypt_roles`. Each ciphertext authenticates the column name and row
+key. A write supplies all enrolled values and commits them with the public
+row. A public-only replacement preserves every private ciphertext.
 
 Use `antfly.lite.protected_columns.values` for the binary frame passed to
 the Zig owner's `put` and returned by a decrypting `get`. The frame includes
 names and values in policy order. Its total size is limited to 64 KiB.
 Single-column declarations using `field` continue to exchange raw bytes.
+
+A local arm64 macOS benchmark used the same encrypted row in both debug
+builds. The row held one 32-byte protected value and fifteen 4,000-byte
+protected values. Python point reads with a grant for the short value
+took 1.38–1.42 ms before ordinal projection and 88–89 µs with it. Reads
+with grants for all 16 columns took 3.41–3.46 ms before and 3.40–3.41 ms
+after. The ranges are medians from two runs per build, with five batches
+of 320 warm reads per run.
 
 ### Named managed tables in an embedded directory
 
@@ -780,10 +789,11 @@ was upgraded.
 
 A document point read with `decrypt=true` returns public fields and the
 protected leaves covered by the caller's current roles. An embedded
-relational point read returns only authorized private entries in the
-named binary frame, in policy order. The Python SDK omits unauthorized
-keys from the returned private dictionary and retains authorized empty
-values. Both point reads require the table's read role and at least one
+relational point read projects public columns and the authorized private
+columns directly from the authenticated ordinal row. It decrypts those
+private columns and returns their entries in policy order. The Python SDK
+omits unauthorized keys from the private dictionary and retains authorized
+empty values. Both point reads require the table's read role and at least one
 matching decrypt role when decryption is requested. In pgwire, an
 exact-key query with explicit protected projections requires the
 corresponding role for every protected column it selects. The ordinary

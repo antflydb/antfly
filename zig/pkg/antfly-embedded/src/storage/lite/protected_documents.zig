@@ -1944,18 +1944,20 @@ pub const ColumnTable = opaque {
         const grant = try s.admit(token, .read, decrypt);
         try checkRow(row);
         const schema = s.column_schema.?;
-        var public_names: [ColumnSchema.max_columns][]const u8 = undefined;
+        var projected: [ColumnSchema.max_columns][]const u8 = undefined;
         var count: usize = 0;
-        if (!decrypt) {
-            for (schema.columns.keys(), schema.columns.values()) |column, kind| {
-                if (kind == .blob) continue;
-                public_names[count] = column;
-                count += 1;
-            }
+        for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+            if (kind == .blob) continue;
+            projected[count] = name;
+            count += 1;
         }
+        // The ordinal row projection serializes only the selected cells.
+        const names = s.config.policy.paths();
+        var selected = grant.decrypted_fields.iterator(.{});
+        while (selected.next()) |ordinal| : (count += 1) projected[count] = names[ordinal];
         var saved = (try s.connection.db.lookup(a, row, .{
-            .fields = public_names[0..count],
-            .include_all_fields = decrypt,
+            .fields = projected[0..count],
+            .include_all_fields = false,
             .prefer_stored_relational_version = version != null and s.config.replica != null,
         })) orelse return null;
         defer saved.deinit(a);
@@ -1981,13 +1983,11 @@ pub const ColumnTable = opaque {
         defer for (decoded[0..count]) |*secret| secret.deinit(a);
         var cells: [max_protected_fields][]const u8 = undefined;
         var revealed_names: [max_protected_fields][]const u8 = undefined;
-        for (names, 0..) |name, i| {
+        var ordinals = selected.iterator(.{});
+        while (ordinals.next()) |ordinal| {
+            const name = names[ordinal];
             const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
             if (removed.value != .string) return error.CorruptInput;
-            if (!selected.isSet(i)) {
-                _ = try s.plainSize(removed.value.string);
-                continue;
-            }
             const secret = try s.unseal(a, row, s.fieldContext(name), removed.value.string);
             if (s.config.policy.fields.len == 0) return secret;
             decoded[count] = secret;
@@ -2707,6 +2707,15 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         var multi = cfg;
         multi.policy.field = "";
         multi.policy.fields = &.{ "attachment", "notes" };
+        const notes_reader = "44444444444444444444444444444444";
+        multi.policy.decrypt_role = "";
+        multi.policy.decrypt_roles = &.{ priv, notes_reader };
+        const both = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "alice",
+            .roles = &.{ alias ++ rdr, alias ++ priv, alias ++ notes_reader },
+            .sql_roles = &.{ rdr, priv, notes_reader },
+            .auth_revision = 7,
+        }, multi.policy.principalScope(.read), now);
         const payload = try column_values.encode(scratch, multi.policy.fields, &.{ "", "private-binary\x00\xff" });
         const owner = try ColumnTable.create(a, io, multi_path, multi, multi_schema);
         {
@@ -2714,7 +2723,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             try owner.insert(author, "first", "{\"visits\":3}", payload);
             try std.testing.expectError(error.InvalidProtectedRow, owner.put(author, "first", "{\"visits\":9}", payload[0 .. payload.len - 1]));
             try std.testing.expectError(error.Forbidden, owner.get(a, reader, "first", true));
-            var full = (try owner.get(a, doctor, "first", true)).?;
+            var full = (try owner.get(a, both, "first", true)).?;
             defer full.deinit(a);
             try std.testing.expectEqualStrings("{\"visits\":3}", full.public_json);
             try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
@@ -2731,7 +2740,21 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const swapped = try std.json.Stringify.valueAlloc(a, stored.value, .{});
             defer a.free(swapped);
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = swapped }}, .sync_level = .write });
-            try std.testing.expectError(error.AuthenticationFailed, owner.get(a, doctor, "first", true));
+            try std.testing.expectError(error.AuthenticationFailed, owner.get(a, both, "first", true));
+
+            // A malformed, unrequested envelope is outside this projection.
+            // Use a valid typed blob shorter than the field AEAD envelope.
+            const truncated = try std.json.Stringify.valueAlloc(a, .{ .visits = 3, .attachment = notes.string, .notes = "" }, .{});
+            defer a.free(truncated);
+            try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = truncated }}, .sync_level = .write });
+            var projected_version: u64 = 0;
+            var projected = (try owner.getVersioned(a, doctor, "first", true, &projected_version)).?;
+            defer projected.deinit(a);
+            try std.testing.expect(projected_version != 0);
+            try std.testing.expectEqualStrings("{\"visits\":3}", projected.public_json);
+            const expected_projection = try column_values.encode(scratch, &.{"attachment"}, &.{""});
+            try std.testing.expectEqualSlices(u8, expected_projection, projected.private_value.?.bytes);
+            try std.testing.expectError(error.CorruptInput, owner.get(a, both, "first", true));
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
 
             var version: u64 = 0;
@@ -2740,7 +2763,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             const subset = try column_values.encode(scratch, &.{"notes"}, &.{"replacement\xff"});
             try std.testing.expectError(error.VersionConflict, owner.replacePrivateColumns(author, "first", "{\"visits\":9}", version - 1, subset));
             try owner.replacePrivateColumns(author, "first", "{\"visits\":3}", version, subset);
-            var changed = (try owner.get(a, doctor, "first", true)).?;
+            var changed = (try owner.get(a, both, "first", true)).?;
             defer changed.deinit(a);
             const expected = try column_values.encode(scratch, multi.policy.fields, &.{ "", "replacement\xff" });
             try std.testing.expectEqualSlices(u8, expected, changed.private_value.?.bytes);
@@ -2755,7 +2778,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             var public = (try reopened.getVersioned(a, reader, "first", false, &version)).?;
             defer public.deinit(a);
             try std.testing.expect(public.private_value == null);
-            try std.testing.expectError(error.ProtectedFieldKeyRequired, reopened.get(a, doctor, "first", true));
+            try std.testing.expectError(error.ProtectedFieldKeyRequired, reopened.get(a, both, "first", true));
             try reopened.replacePublic(author, "first", "{\"visits\":4}", version);
             var result = try reopened.queryPublic(a, reader, "SELECT * FROM vitals WHERE visits = 4", &.{});
             defer result.deinit();
@@ -2763,7 +2786,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         }
         const reopened = try ColumnTable.open(a, io, multi_path, multi, multi_schema, true);
         defer reopened.close();
-        var full = (try reopened.get(a, doctor, "first", true)).?;
+        var full = (try reopened.get(a, both, "first", true)).?;
         defer full.deinit(a);
         try std.testing.expectEqualStrings("{\"visits\":4}", full.public_json);
         try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
