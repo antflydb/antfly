@@ -430,24 +430,17 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
                 .remaining_calls = run.remainingCalls(),
             }, run);
         }
-        try run.emit(.{ .phase = .decision, .source_id = page.source_id, .page_number = page.number, .model = if (r.router) |name| (try def.binding(name, .decide)).model else null, .region_id = if (current.*) |v| v.id else null, .action = action });
-        var permitted = false;
-        for (allowed[0..count]) |v| if (v == action) {
-            permitted = true;
-        };
-        if (!permitted) {
+        if (!actionAllowed(allowed[0..count], action)) {
             if (r.router != null) return error.DocumentActionDenied;
-            // An unsuccessful specialist may leave the observation unchanged.
-            // Try the remaining accuracy and fallback stages once each.
-            for ([_]Action{ .accurate, .fallback }) |next| {
-                if (std.mem.indexOfScalar(Action, allowed[0..count], next) != null) {
-                    action = next;
-                    permitted = true;
-                    break;
-                }
-            }
-            if (!permitted) break;
+            // An unsuccessful specialist can leave the observation unchanged.
+            action = if (actionAllowed(allowed[0..count], .accurate))
+                .accurate
+            else if (actionAllowed(allowed[0..count], .fallback))
+                .fallback
+            else
+                break;
         }
+        try run.emit(.{ .phase = .decision, .source_id = page.source_id, .page_number = page.number, .model = if (r.router) |name| (try def.binding(name, .decide)).model else null, .region_id = if (current.*) |v| v.id else null, .action = action });
         if (action == .accept) break;
         if (action == .unresolved) {
             if (page.status != .truncated) page.status = .unresolved;
@@ -497,6 +490,10 @@ fn refineInto(a: A, def: c.Definition, driver: Driver, page_index: usize, page: 
     }
 }
 
+fn actionAllowed(allowed: []const Action, action: Action) bool {
+    return std.mem.indexOfScalar(Action, allowed, action) != null;
+}
+
 test "composed OCR tries accurate then fallback and keeps source evidence" {
     const Fake = struct {
         calls: usize = 0,
@@ -528,7 +525,7 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
     } };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var run = c.Run{ .limits = def.budget };
+    var run = c.Run{ .limits = def.budget, .event_allocator = arena.allocator() };
     defer run.deinit();
     var fake = Fake{};
     const page = try readPage(arena.allocator(), def, .{ .ptr = &fake, .read_fn = Fake.read, .validate_fn = Fake.validate }, 0, .{
@@ -540,6 +537,11 @@ test "composed OCR tries accurate then fallback and keeps source evidence" {
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expectEqual(c.Status.complete, page.status);
     try std.testing.expectEqualStrings("Total 12.50", page.text);
+    var decisions: std.ArrayList(Action) = .empty;
+    for (run.events.items) |event| {
+        if (event.phase == .decision) try decisions.append(arena.allocator(), event.action.?);
+    }
+    try std.testing.expectEqualSlices(Action, &.{ .accurate, .fallback }, decisions.items);
 }
 
 test "document independent regions overlap leaf calls and merge revisions events and usage in order" {

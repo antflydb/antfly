@@ -24481,7 +24481,8 @@ pub const Node = struct {
             var encoded_tokens: [8]u8 = undefined;
             std.mem.writeInt(i64, &encoded_tokens, cfg.max_tokens orelse 0, .little);
             policy.update(&encoded_tokens);
-            policy.update(cfg.prompt orelse "");
+            policy.update(&.{@intFromBool(cfg.prompt != null)});
+            if (cfg.prompt) |prompt| policy.update(prompt);
             const identity = policy.finalResult();
             if (binding.model_identity) |expected| {
                 if (!std.mem.eql(u8, expected, &std.fmt.bytesToHex(identity, .lower))) return error.DocumentModelRevisionMismatch;
@@ -24574,7 +24575,9 @@ pub const Node = struct {
     pub fn documentLimits(self: *Node, requested: document_contract.Limits) document_contract.Limits {
         var limits = requested;
         limits.max_source_bytes = @min(limits.max_source_bytes, requestMediaMaxBytes(self));
-        limits.max_pixels = @min(limits.max_pixels, requestMediaMaxDecodedPixels(self, 1));
+        if (self.config.request_limits.max_decoded_pixels_per_batch) |ceiling|
+            limits.max_total_pixels = @min(limits.max_total_pixels, ceiling);
+        limits.max_pixels = @min(limits.max_pixels, limits.max_total_pixels, requestMediaMaxDecodedPixels(self, 1));
         if (effectiveRequestContentSecurity(self).max_image_dimension) |dimension| limits.max_dimension = @min(limits.max_dimension, dimension);
         return limits;
     }
@@ -25094,6 +25097,7 @@ pub const Node = struct {
             .cancellation = httpx.CancellationToken.fromCallback(&control, Cancel.cancelled),
         }) catch |err| {
             try control.check();
+            if (err != error.Timeout and httpx.isRetryableTransportError(err)) return error.ReadTransientFailure;
             return err;
         };
         return batch;
@@ -51801,6 +51805,9 @@ test "audio read digital silence preserves quiet speech and rejects invalid samp
 fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType) return inferenceFailureResponse(ctx, err);
     if (err == error.QueueFull) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "server at capacity for expanded request workload, try again later", "inference_admission");
+    if (err == error.InferenceCapacityUnavailable) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "upstream inference is temporarily at capacity", "inference_admission");
+    if (err == error.InferenceUpstreamRateLimited) return ctx.status(429).json(.{ .@"error" = @errorName(err) });
+    if (err == error.ReadTransientFailure) return ctx.status(502).json(.{ .@"error" = @errorName(err) });
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "The selected audio reader requires the local speaker embedding model for diarization" });
     if (remoteContentRequestFailure(err)) |_| return remoteContentErrorResponse(ctx, err);
@@ -51808,6 +51815,28 @@ fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
     const name = @errorName(err);
     const status: u16 = if (err == error.DocumentArtifactNotFound or err == error.ModelNotFound) 404 else if (err == error.DocumentArtifactExpired) 410 else if (err == error.DocumentModelRevisionMismatch) 409 else if (err == error.DocumentUnresolved) 422 else if (err == error.DocumentBudgetExhausted or err == error.Timeout) 504 else if (err == error.RemoteDocumentModelDenied) 403 else if (err == error.CloudflareRateLimited) 429 else if (std.mem.indexOf(u8, name, "Limit") != null or err == error.DocumentOutputTooLarge or err == error.ReadBatchTooLarge) 413 else if (std.mem.startsWith(u8, name, "Cloudflare") or err == error.InvalidCloudflareResponse) 502 else 400;
     return ctx.status(status).json(.{ .@"error" = name, .message = "Document operation could not satisfy its input, capability, evidence, or execution contract" });
+}
+
+test "composed OCR preserves transient upstream status and request size failures" {
+    const a = std.testing.allocator;
+    for ([_]struct { cause: anyerror, status: u16 }{
+        .{ .cause = error.InferenceCapacityUnavailable, .status = 503 },
+        .{ .cause = error.InferenceUpstreamRateLimited, .status = 429 },
+        .{ .cause = error.ReadTransientFailure, .status = 502 },
+        .{ .cause = error.DocumentSourceLimitExceeded, .status = 413 },
+    }) |case| {
+        var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try documentFailureResponse(&ctx, case.cause);
+        defer response.deinit();
+        try std.testing.expectEqual(case.status, response.status.code);
+        if (case.cause == error.InferenceCapacityUnavailable) {
+            try std.testing.expect(response.headers.get("Retry-After") != null);
+            try std.testing.expect(readers_api.document_failure.capacityRefusal(a, response.status.code, response.body.?));
+        }
+    }
 }
 
 test "hosted extraction aggregate and rendered limits are independent" {
@@ -52532,6 +52561,14 @@ test "composed OCR framed images and catalog share the listener contract" {
     const framed_cap = limits.get("framed_attachments").?.object;
     try std.testing.expectEqual(@as(i64, 12 * 1024 * 1024), framed_cap.get("max_request_bytes").?.integer);
     try std.testing.expectEqual(@as(i64, 12 * 1024 * 1024), limits.get("json").?.object.get("max_request_bytes").?.integer);
+
+    node.config.request_limits.max_decoded_pixels_per_batch = 128;
+    const narrowed = node.documentLimits(.{});
+    try std.testing.expectEqual(@as(u64, 128), narrowed.max_pixels);
+    try std.testing.expectEqual(@as(u64, 128), narrowed.max_total_pixels);
+    const narrowed_info = try node.documentCatalogInfo(arena.allocator(), null, "read");
+    const narrowed_batch = narrowed_info.object.get("inference_capabilities").?.object.get("batch").?.object;
+    try std.testing.expectEqual(@as(i64, 128), narrowed_batch.get("max_decoded_pixels").?.integer);
 }
 
 test "composed OCR uses the generation image capability across model families" {
@@ -52613,6 +52650,10 @@ test "composed OCR remote reader requires a concrete immutable model and token c
     const revised = try node.documentResolveBinding(a, binding);
     try std.testing.expect(!std.mem.eql(u8, &snapshot.identity, &revised.identity));
     try std.testing.expectEqual(snapshot.independence_identity, revised.independence_identity);
+    alias[0].config.prompt = "";
+    const empty_prompt = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(!std.mem.eql(u8, &snapshot.identity, &empty_prompt.identity));
+    try std.testing.expectEqual(snapshot.independence_identity, empty_prompt.independence_identity);
 }
 
 test "composed OCR dispatches a pinned remote leaf with framed bytes" {
@@ -52633,18 +52674,30 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
         }
 
         fn serve(server: *httpx.TestServer) void {
+            server.handleOne() catch return;
             server.handleOne() catch {};
         }
     };
 
-    var upstream = try httpx.TestServer.start(a, std.testing.io, &.{.{
-        .method = .POST,
-        .path = "/ai/v1/read",
-        .assert_request = Fixture.inspect,
-        .respond = .{ .body =
-        \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}
+    var upstream = try httpx.TestServer.start(a, std.testing.io, &.{
+        .{
+            .method = .POST,
+            .path = "/ai/v1/read",
+            .assert_request = Fixture.inspect,
+            .max_uses = 1,
+            .respond = .{ .body =
+            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}
+            },
         },
-    }});
+        .{
+            .method = .POST,
+            .path = "/ai/v1/read",
+            .assert_request = Fixture.inspect,
+            .respond = .{ .body =
+            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text"}],"usage":{"prompt_tokens":16384,"completion_tokens":1,"total_tokens":16385}}
+            },
+        },
+    });
     defer upstream.deinit();
     var group = std.Io.Group.init;
     defer group.cancel(std.testing.io);
@@ -52666,7 +52719,7 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
         .config = .{ .provider = .antfly, .model = Fixture.pin, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt" },
     }} });
     defer node.deinit();
-    var batch = try node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", .{
+    const encoded: readers_api.EncodedRequest = .{
         .prompt = "Transcribe the invoice totals and preserve the currency.",
         .images = &.{.{
             .bytes = @import("antfly_documents").fixtures.get("one-pixel.png"),
@@ -52674,12 +52727,15 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
             .item_id = "document",
             .page_number = 19,
         }},
-    }, .{ .io = std.testing.io });
+    };
+    const control: InferenceExecutionControl = .{ .io = std.testing.io };
+    var batch = try node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control);
     defer batch.deinit(a);
-    try group.await(std.testing.io);
     try std.testing.expectEqualStrings("Searchable invoice text", batch.items[0].text);
     try std.testing.expectEqualStrings("document", batch.items[0].item_id);
     try std.testing.expectEqual(@as(?u32, 19), batch.items[0].page_number);
+    try std.testing.expectError(error.DocumentTokenLimitExceeded, node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control));
+    try group.await(std.testing.io);
 }
 
 test "document task namespaces stay distinct in dispatch limits and discovery" {

@@ -200,7 +200,13 @@ pub fn Service(comptime Node: type) type {
                 };
             }
             fn snapshot(self: *const Graph, binding: c.Binding) ?c.Snapshot {
-                for (self.snapshots.items) |item| if (item.binding.operation == binding.operation and item.binding.input == binding.input and std.mem.eql(u8, item.binding.model, binding.model)) return item;
+                for (self.snapshots.items) |item| {
+                    const pinned = item.binding;
+                    if (pinned.operation == binding.operation and pinned.input == binding.input and
+                        pinned.max_total_tokens == binding.max_total_tokens and
+                        std.mem.eql(u8, pinned.model, binding.model) and
+                        std.mem.eql(u8, pinned.model_identity orelse "", binding.model_identity orelse "")) return item;
+                }
                 return null;
             }
             fn readScope(self: *const Graph, key: Key) ?ReadScope {
@@ -406,7 +412,8 @@ pub fn Service(comptime Node: type) type {
                 // MIME is verified from the actual bytes after download.
                 try inputs.append(a, .{ .id = try std.fmt.allocPrint(a, "image-{d}", .{i}), .url = img.url, .media_type = "" });
             }
-            if (inputs.items.len == 0 or inputs.items.len > run.limits.max_sources -| run.source_count) return error.InvalidDocumentSource;
+            if (inputs.items.len == 0) return error.InvalidDocumentSource;
+            if (inputs.items.len > run.limits.max_sources -| run.source_count) return error.DocumentSourceLimitExceeded;
             const audio_reader = (try def.binding(def.read.?.reader, .read)).input == .audio;
             for (inputs.items) |input| {
                 const audio_source = if (input.media_type.len > 0) sources.isAudioMediaType(input.media_type) else request.audio != null;
@@ -1140,6 +1147,12 @@ pub fn Service(comptime Node: type) type {
                 const batch = remote orelse return error.DocumentCapabilityMismatch;
                 _ = try self.verifyBinding(a, binding);
                 if (batch.items.len != 1) return error.InvalidDocumentModelResult;
+                if (batch.usage) |usage| {
+                    const input: u64 = @intCast(usage.prompt_tokens);
+                    const output: u64 = @intCast(usage.completion_tokens);
+                    const total: u64 = @intCast(usage.total_tokens);
+                    if (@max(total, input + output) > pinned.max_total_tokens) return error.DocumentTokenLimitExceeded;
+                }
                 return @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
             }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
@@ -2510,6 +2523,23 @@ test "document equal text retains provenance unless an independent literal reade
             }
         }
     }
+}
+
+test "composed OCR keeps separate snapshots for distinct binding ceilings and pins" {
+    const S = Service(struct {});
+    const a = std.testing.allocator;
+    const binding: c.Binding = .{ .name = "fast", .model = "readers/document/leaf", .operation = .read, .max_total_tokens = 128 };
+    var graph = S.Graph{};
+    defer graph.snapshots.deinit(a);
+    try graph.snapshots.append(a, .{ .binding = binding, .path = binding.model, .identity = @splat(1), .max_total_tokens = 128 });
+    var alternate = binding;
+    alternate.max_total_tokens = 256;
+    try std.testing.expect(graph.snapshot(alternate) == null);
+    try graph.snapshots.append(a, .{ .binding = alternate, .path = binding.model, .identity = @splat(1), .max_total_tokens = 256 });
+    try std.testing.expectEqual(@as(u64, 128), graph.snapshot(binding).?.max_total_tokens);
+    try std.testing.expectEqual(@as(u64, 256), graph.snapshot(alternate).?.max_total_tokens);
+    alternate.model_identity = "different pin";
+    try std.testing.expect(graph.snapshot(alternate) == null);
 }
 
 test "document verifier preflight indexes pinned identities across aliases copied artifacts and composites" {
