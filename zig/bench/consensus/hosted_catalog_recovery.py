@@ -142,7 +142,25 @@ def assert_initial_placement(cluster, binary, node, admin_route):
                     key = key.encode()
                 assert len(key) == 32 and any(key), store
             if not table_created:
-                status, body = request(cluster, node, "POST", route, {})
+                schema = {
+                    "version": 0,
+                    "default_type": "doc",
+                    "document_schemas": {
+                        "doc": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"count": {"type": "integer"}},
+                                "required": ["count"],
+                            }
+                        }
+                    },
+                }
+                status, body = request(cluster, node, "POST", route, {"schema": schema})
+                if status == 503 and body.startswith(
+                    b"metadata mutation was superseded before application"
+                ):
+                    time.sleep(0.2)
+                    continue
                 assert status == 201, (status, body)
                 table_created = True
                 continue
@@ -183,7 +201,14 @@ def assert_initial_placement(cluster, binary, node, admin_route):
                         {"inserts": {"first": {"count": 1}}, "sync_level": "write"},
                         timeout=35,
                     )
-                    assert status == 200, (status, body)
+                    assert status == 201, (status, body)
+                    result = json.loads(body)
+                    assert (
+                        result["status"] == "committed" and result["inserted"] == 1
+                    ), (
+                        status,
+                        body,
+                    )
                     follower = next(i for i in ids if i != leader)
                     status, body = json_request(
                         stores[follower]["api_url"]

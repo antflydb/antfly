@@ -628,6 +628,9 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer placed.deinit();
     try std.testing.expectEqual(1, placed.value.ranges.len);
     try std.testing.expectEqual(3, placed.value.placement_intents.len);
+    var publication = try client.readSystemCatalog(peer_uri, .{ .policy_publication_status = placed.value.tables[0].table_id }, 5000, null);
+    defer publication.deinit(a);
+    try std.testing.expectEqualStrings("null", publication.body);
     for (placed.value.placement_intents) |intent| {
         try std.testing.expectEqual(placed.value.ranges[0].group_id, intent.record.group_id);
         try std.testing.expectEqual(1, intent.record.metadata_version);

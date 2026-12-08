@@ -33,6 +33,10 @@ pub fn authorize(context: operation.RequestContext, input: Call) !void {
             try context.ensureActive();
             try request.validate();
         },
+        .policy_publication_status => |table_id| {
+            try context.ensureActive();
+            if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
+        },
         .resolve_many => |request| {
             if (request.sql_principal != null and !context.setting_admin) return error.Forbidden;
             if (request.cursor_bindings.len != 0 and !context.row_policy_install_authority) return error.Forbidden;
@@ -61,6 +65,7 @@ pub fn project(
         }, .{}),
         .write_validation => |name| store.tableWriteValidation(a, group, name),
         .sql_trigger_snapshot => |request| store.sqlTriggerSnapshot(a, group, request, context),
+        .policy_publication_status => |table_id| store.sqlPolicyPublicationStatusJson(a, group, table_id),
         .query_definition => |name| blk: {
             const definition = try store.queryTableDefinition(a, group, name);
             defer if (definition) |value| value.deinit(a);

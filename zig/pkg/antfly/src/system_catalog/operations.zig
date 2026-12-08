@@ -1180,14 +1180,6 @@ pub fn policyInstallSnapshotJson(svc: anytype, alloc: std.mem.Allocator, context
     return store.sqlPolicyInstallSnapshotJson(alloc, svc.metadata_group_id, request);
 }
 
-pub fn policyPublicationStatusJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, table_id: u64) ![]u8 {
-    try context.ensureActive();
-    if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
-    try svc.ensureLinearizableReadWithContext(context);
-    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    return store.sqlPolicyPublicationStatusJson(alloc, svc.metadata_group_id, table_id);
-}
-
 pub fn policyPublicationWorkJson(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, after_table_id: u64) ![]u8 {
     try context.ensureActive();
     if (!context.row_policy_install_authority) return error.Forbidden;
@@ -2759,7 +2751,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .policy_snapshot => |request| policySnapshotJson(svc, alloc, context, request),
         .policy_install_snapshot => |request| policyInstallSnapshotJson(svc, alloc, context, request),
-        .policy_publication_status => |table_id| policyPublicationStatusJson(svc, alloc, context, table_id),
         .policy_publication_work => |after_table_id| policyPublicationWorkJson(svc, alloc, context, after_table_id),
         .policy_publication_begin => |request| beginPolicyPublication(svc, alloc, context, request),
         .policy_definition_mutate => |command| mutatePolicyDefinition(svc, alloc, context, command),
@@ -3023,7 +3014,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
