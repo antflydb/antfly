@@ -1,0 +1,664 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "8536ceee5dbc082477dda9d01cedc842520c0591f8ddff10a2f28cb6eb261871",
+    "revision": "41c876246925aad786d796734f3bada188710c64",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "runs": [
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 0.7031042501330376,
+      "diagnostics": [
+        "+2026-12-08T16:13:54Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 171,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 428,
+        "total": 599,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 208,
+        "decode_inner": 219,
+        "text_decode_inner": 0,
+        "total_inner": 599
+      },
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.1125948331318796,
+      "prefill_ms": 84.08,
+      "decode_ms": 149.89,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 128,
+      "exact": true,
+      "fresh_s": 2.2967862500809133,
+      "prefill_ms": 80.13,
+      "decode_ms": 1266.18,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 128,
+      "code": 0,
+      "fresh_s": 2.0157173750922084,
+      "diagnostics": [
+        "+2026-12-08T16:13:59Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 172,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 1734,
+        "total": 1907,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 200,
+        "decode_inner": 1534,
+        "text_decode_inner": 0,
+        "total_inner": 1907
+      },
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 6.601172666065395,
+      "diagnostics": [
+        "+2026-12-08T16:14:02Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 169,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 6286,
+        "total": 6456,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 195,
+        "decode_inner": 6091,
+        "text_decode_inner": 0,
+        "total_inner": 6456
+      },
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 512,
+      "exact": true,
+      "fresh_s": 6.286593166878447,
+      "prefill_ms": 72.5,
+      "decode_ms": 5105.4,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.7734903749078512,
+      "prefill_ms": 704.94,
+      "decode_ms": 157.41,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "case": "medium",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 1.6453005000948906,
+      "diagnostics": [
+        "+2026-12-08T16:14:18Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1228,
+        "total": 1403,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 989,
+        "decode_inner": 239,
+        "text_decode_inner": 0,
+        "total_inner": 1403
+      },
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "case": "medium",
+      "arm": "native",
+      "cap": 128,
+      "code": 0,
+      "fresh_s": 2.9734632500912994,
+      "diagnostics": [
+        "+2026-12-08T16:14:20Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 2624,
+        "total": 2799,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 989,
+        "decode_inner": 1635,
+        "text_decode_inner": 0,
+        "total_inner": 2799
+      },
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 128,
+      "exact": true,
+      "fresh_s": 3.1044102078303695,
+      "prefill_ms": 701.12,
+      "decode_ms": 1330.43,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 512,
+      "exact": true,
+      "fresh_s": 7.056707666022703,
+      "prefill_ms": 703.24,
+      "decode_ms": 5370.85,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "case": "medium",
+      "arm": "native",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 7.864336583996192,
+      "diagnostics": [
+        "+2026-12-08T16:14:35Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 172,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 7462,
+        "total": 7636,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 993,
+        "decode_inner": 6469,
+        "text_decode_inner": 0,
+        "total_inner": 7636
+      },
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "case": "original",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 4.527939833002165,
+      "diagnostics": [
+        "+2026-12-08T16:14:44Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "exact": true,
+      "timings": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 4260,
+        "total": 4435,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4030,
+        "decode_inner": 229,
+        "text_decode_inner": 0,
+        "total_inner": 4435
+      },
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+    },
+    {
+      "case": "original",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 4.195456875022501,
+      "prefill_ms": 3118.47,
+      "decode_ms": 164.18,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab"
+    },
+    {
+      "case": "original",
+      "arm": "pinned-fixed",
+      "cap": 128,
+      "exact": true,
+      "fresh_s": 5.382339250063524,
+      "prefill_ms": 3119.69,
+      "decode_ms": 1391.13,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569"
+    },
+    {
+      "case": "original",
+      "arm": "native",
+      "cap": 128,
+      "code": 0,
+      "fresh_s": 6.164981040870771,
+      "diagnostics": [
+        "+2026-12-08T16:14:59Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "exact": true,
+      "timings": {
+        "load_model": 172,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 4,
+        "decode_setup": 0,
+        "generate": 5708,
+        "total": 5885,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 4,
+        "prefill_inner": 4035,
+        "decode_inner": 1672,
+        "text_decode_inner": 0,
+        "total_inner": 5885
+      },
+      "output_sha256": "7b3e5ed48c60ff032790f3d55a8419fae60229782abf695dc0a3c2305e141569"
+    },
+    {
+      "case": "original",
+      "arm": "native",
+      "cap": 512,
+      "code": 0,
+      "fresh_s": 11.055236249929294,
+      "diagnostics": [
+        "+2026-12-08T16:15:06Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled",
+        "metal_a4b_long_prefill: enabled=1 admitted_chunk=2048 effective_chunk=896"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "exact": true,
+      "timings": {
+        "load_model": 171,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 3,
+        "decode_setup": 0,
+        "generate": 10707,
+        "total": 10883,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 3,
+        "prefill_inner": 4036,
+        "decode_inner": 6670,
+        "text_decode_inner": 0,
+        "total_inner": 10883
+      },
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+    },
+    {
+      "case": "original",
+      "arm": "pinned-fixed",
+      "cap": 512,
+      "exact": true,
+      "fresh_s": 9.708778667030856,
+      "prefill_ms": 3119.1,
+      "decode_ms": 5589.25,
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.2302666660398245,
+      "prefill_ms": 79.17,
+      "decode_ms": 150.45,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 0.6780590419657528,
+      "diagnostics": [
+        "+2026-12-08T16:15:30Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 420,
+        "total": 594,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 202,
+        "decode_inner": 217,
+        "text_decode_inner": 0,
+        "total_inner": 594
+      },
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 0.72985520795919,
+      "diagnostics": [
+        "+2026-12-08T16:15:31Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 174,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 417,
+        "total": 592,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 197,
+        "decode_inner": 220,
+        "text_decode_inner": 0,
+        "total_inner": 592
+      },
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.1989230839535594,
+      "prefill_ms": 73.42,
+      "decode_ms": 149.73,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 128,
+      "code": 0,
+      "fresh_s": 2.0619248340371996,
+      "diagnostics": [
+        "+2026-12-08T16:15:34Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 1749,
+        "total": 1923,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 207,
+        "decode_inner": 1541,
+        "text_decode_inner": 0,
+        "total_inner": 1923
+      },
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 128,
+      "exact": true,
+      "fresh_s": 2.3132547501008958,
+      "prefill_ms": 74.79,
+      "decode_ms": 1269.78,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 128,
+      "exact": true,
+      "fresh_s": 2.288586375070736,
+      "prefill_ms": 82.25,
+      "decode_ms": 1269.95,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "short",
+      "arm": "native",
+      "cap": 128,
+      "code": 0,
+      "fresh_s": 2.063160666031763,
+      "diagnostics": [
+        "+2026-12-08T16:15:42Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 1745,
+        "total": 1918,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 200,
+        "decode_inner": 1544,
+        "text_decode_inner": 0,
+        "total_inner": 1918
+      },
+      "output_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "case": "medium",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 1.5351105409208685,
+      "diagnostics": [
+        "+2026-12-08T16:15:45Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 173,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1229,
+        "total": 1404,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 989,
+        "decode_inner": 240,
+        "text_decode_inner": 0,
+        "total_inner": 1404
+      },
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.8691449160687625,
+      "prefill_ms": 700.15,
+      "decode_ms": 158.1,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "case": "medium",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 1.8262128750793636,
+      "prefill_ms": 701.42,
+      "decode_ms": 156.83,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    },
+    {
+      "case": "medium",
+      "arm": "native",
+      "cap": 16,
+      "code": 0,
+      "fresh_s": 1.5882827499881387,
+      "diagnostics": [
+        "+2026-12-08T16:15:52Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=16384 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+        "metal_a4b_resident_decode: enabled"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "exact": true,
+      "timings": {
+        "load_model": 175,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 0,
+        "generate": 1231,
+        "total": 1408,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 1,
+        "prefill_inner": 990,
+        "decode_inner": 240,
+        "text_decode_inner": 0,
+        "total_inner": 1408
+      },
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+    }
+  ],
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "Wolfspider with the current Nix Zig package. Both engines use the hashed Q4_0 checkpoint and F16 KV. Both receive matching prompt IDs and share a frozen history for each cell. The long cells use the named 896-row resident profile with a 13,440 MiB model envelope. Short and medium use ordinary settings. Every cell gets a first pair. Additional pairs run where the first verified comparison shows at least a 5% fresh-time win.",
+  "repeat_gate": {
+    "minimum_fresh_saving": 0.05,
+    "winners": [
+      [
+        "short",
+        16
+      ],
+      [
+        "short",
+        128
+      ],
+      [
+        "medium",
+        16
+      ]
+    ]
+  }
+}
