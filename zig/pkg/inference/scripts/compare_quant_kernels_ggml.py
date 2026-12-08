@@ -579,6 +579,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--termite-dir",
+        dest="antfly_dir",
         default="pkg/inference",
         help="Path to the termite package directory.",
     )
@@ -653,11 +654,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--max-termite-ggml-ratio",
+        dest="max_antfly_ggml_ratio",
         type=float,
         help="Fail if any matched Termite direct kernel is slower than this ratio versus ggml average time.",
     )
     parser.add_argument(
         "--max-termite-sgemm-ratio",
+        dest="max_antfly_sgemm_ratio",
         type=float,
         help="Fail if any matched Termite direct kernel is slower than this ratio versus cached dequant+SGEMM time.",
     )
