@@ -241,5 +241,35 @@
   "warm_file_before_each_launch": true,
   "qualification": "Natural greedy generation against a frozen native history. A candidate needed at least 15% lower decode time than the median of the two default runs to advance.",
   "host_activity": "The background Antfly memory service remained active.",
-  "decision": "No candidate advanced. The budget switches also changed the KV reservation and expert slot counts."
+  "decision": "No candidate advanced. The budget switches also changed the KV reservation and expert slot counts.",
+  "full_resident_admission": {
+    "host": "Spiderbeetle Apple M4",
+    "hardware_memory_bytes": 17179869184,
+    "package_sha256": "8063eb518199e37a474159052705f11c43b044d98fa90889135ce92cffb8396a",
+    "purpose": "Probe full-model resident Metal admission on the 16 GiB Apple M4, then check the short resident trajectory before timing the 870-row prompt.",
+    "runs": [
+      {
+        "case": "short",
+        "cap": 1,
+        "flags": [
+          "--mode",
+          "eager",
+          "--a4b-residency-mode",
+          "resident",
+          "--a4b-memory-budget-mb",
+          "13440",
+          "--a4b-kv-budget-mb",
+          "64"
+        ],
+        "code": 1,
+        "fresh_s": 0.322259875,
+        "memory_pressure_start": "The system has 17179869184 (1048576 pages with a page size of 16384).\nSystem-wide memory free percentage: 88%",
+        "diagnostics": [
+          "+2026-12-08T20:10:22Z warn  [default] inference run admission denied error=ResourceLimitExceeded retryable=false pressure=unknown denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=10737418240 shared_unified_limit_bytes=10737418240",
+          "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend metal: ResourceLimitExceeded"
+        ]
+      }
+    ],
+    "outcome": "The explicit full-model resident profile was rejected by the existing shared Metal admission limit. No tokens were emitted, so the scout did not advance to the 870-input timing."
+  }
 }
