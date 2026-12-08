@@ -24,6 +24,15 @@ const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
 pub const application_id = std.mem.readInt(u64, "AFMCATL1", .big);
 const activation_request = 0;
 
+pub const CommittedReceipt = struct {
+    group: u64,
+    incarnation: incarnation.MetadataClusterIncarnation,
+    index: u64,
+    request_id: u128,
+    value: u256,
+    prefix: [32]u8,
+};
+
 /// Called with the peer's mutex held, as is applyVerifiedBatch below.
 pub fn verifiedAppliedIndex(log: anytype, store: *storage.ApplyStore, group: u64) !u64 {
     if (group != log.config.group) return error.WrongApplicationCheckpoint;
@@ -86,19 +95,55 @@ pub fn Group(comptime Peer: type) type {
             return index;
         }
 
-        /// The catalog service retains command-specific admission and result
-        /// interpretation. A receipt here proves commitment or application of
-        /// the exact command, including catalog commands that become no-ops.
-        pub fn submit(self: *Self, comptime guarantee: replicated.Guarantee, request_id: u128, command: storage.TransitionCommand) !replicated.Receipt(guarantee) {
-            comptime std.debug.assert(guarantee == .committed or guarantee == .applied);
+        /// Commit the exact command after the catalog service's admission
+        /// checks. The receipt also covers commands that apply as no-ops.
+        pub fn propose(self: *Self, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
             if (request_id == activation_request or command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const cfg = self.peer.log.config;
             try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
             try storage.validateTransitionCommandDataGroupIds(command);
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
             defer self.peer.alloc.free(encoded);
-            var writer: Peer.Writer(Self) = .{ .peer = self.peer, .sink = self, .max_rounds = self.max_rounds, .max_entries = self.max_entries };
-            return writer.write(guarantee, .{ .request_id = request_id, .bytes = encoded });
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const index = try self.peer.submit(request_id, encoded, entropy.interface(), self.max_rounds);
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            return .{
+                .group = cfg.group,
+                .incarnation = cfg.incarnation.?,
+                .index = index,
+                .request_id = request_id,
+                .value = @TypeOf(self.peer.log.*).digest(request_id, encoded),
+                .prefix = try self.peer.log.prefixHash(index),
+            };
+        }
+
+        /// A peer with a lagging WAL can learn the committed receipt from a
+        /// quorum. An already retained receipt needs only local durable apply.
+        pub fn waitForApplied(self: *Self, receipt: CommittedReceipt) !replicated.AppliedCommand {
+            const cfg = self.peer.log.config;
+            if (receipt.group != cfg.group or receipt.index == 0 or receipt.request_id == activation_request or
+                !std.mem.eql(u8, &receipt.incarnation, &cfg.incarnation.?)) return error.WrongCatalogReceipt;
+            if (!try self.hasReceipt(receipt)) {
+                _ = try self.readBarrier();
+                if (!try self.hasReceipt(receipt)) return error.CatalogReceiptUnavailable;
+            }
+            try self.peer.applyThrough(receipt.index, self, self.max_entries);
+            try self.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+            return .{ .applied_index = receipt.index };
+        }
+
+        fn hasReceipt(self: *Self, receipt: CommittedReceipt) !bool {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            const log = self.peer.log;
+            if (receipt.index > log.committed) return false;
+            const index = log.receipt(receipt.request_id, receipt.value) catch |err| switch (err) {
+                error.RequestConflict => return error.WrongCatalogReceipt,
+                else => return err,
+            };
+            if (index != receipt.index or !std.mem.eql(u8, &receipt.prefix, &(try log.prefixHash(receipt.index)))) return error.WrongCatalogReceipt;
+            return true;
         }
 
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
