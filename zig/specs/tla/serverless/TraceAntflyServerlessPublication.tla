@@ -47,7 +47,11 @@
     floor_read      no-op checking floor; reader: RPreCheck / RCheckStep.
     manifest_get    reader: RReadManifest (found = Present, pinned chooses
                     "pin" vs "reading"); vac: no-op checking Present.
-    pin_write       RPinStep; pin_read: no-op checking membership in pins.
+    pin_write       reader: RPinStep; publisher: FactsPin (catalog
+                    enrichmentCompletionAlloc pins HEAD in the worker process).
+    pin_read        no-op checking membership in pins (vac: VacReadPins, or
+                    pin pruning after the manifest deletes).
+    pin_delete      vac pin pruning: PinExpire(version).
     artifact_delete no-op while the vacuum is in its sweep phase.
     artifact_get    no-op; the reader must be reading and the object found.
     manifest_delete VacDeleteManifest(version).
@@ -164,6 +168,7 @@ Step ==
           \/ RCheckStep /\ act' = "RCheckStep"
           \/ RClose /\ act' = "RClose"
     \/ who' = "env" /\ \E v \in Vers : PinExpire(v) /\ act' = "PinExpire"
+    \/ who' = "env" /\ \E v \in Vers : FactsPin(v) /\ act' = "FactsPin"
 
 Noop == UNCHANGED <<vars, tmap>> /\ act' = "(no-op)" /\ who' = Proc
 
@@ -244,7 +249,9 @@ ManifestGet ==
 
 PinRead ==
     /\ ev.found = (ev.version \in pins)
-    /\ CASE Proc = Vac -> vpc = "pins" /\ Noop
+    \* vac: VacReadPins phase, or pruneManifestReadDeadlines after the last
+    \* manifest delete (the model's vacuum is idle by then).
+    /\ CASE Proc = Vac -> vpc \in {"pins", "idle"} /\ Noop
          [] Proc = "reader" -> rpc \in {"pin", "check"} /\ rv = ev.version /\ Noop
          [] OTHER -> FALSE
 
@@ -258,7 +265,17 @@ Observed ==
       [] ev.name = "floor_read" -> FloorRead
       [] ev.name = "manifest_get" -> ManifestGet
       [] ev.name = "pin_write" ->
-            Proc = "reader" /\ rv = ev.version /\ By("reader", {"RPinStep"}) /\ UNCHANGED tmap
+            CASE Proc = "reader" ->
+                   rv = ev.version /\ By("reader", {"RPinStep"}) /\ UNCHANGED tmap
+              [] Proc \in Pubs ->
+                   /\ ev.version \in Vers
+                   /\ By("env", {"FactsPin"}) /\ pins' = pins \cup {ev.version}
+                   /\ UNCHANGED tmap
+              [] OTHER -> FALSE
+      [] ev.name = "pin_delete" ->
+            /\ Proc = Vac /\ ev.version \in pins
+            /\ By("env", {"PinExpire"}) /\ pins' = pins \ {ev.version}
+            /\ UNCHANGED tmap
       [] ev.name = "pin_read" -> PinRead
       [] ev.name = "artifact_delete" -> Proc = Vac /\ vpc = "sweep" /\ Noop
       [] ev.name = "artifact_get" ->

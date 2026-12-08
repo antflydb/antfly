@@ -37,6 +37,7 @@ CONSTANTS
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
     BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -76,6 +77,7 @@ CONSTANTS
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
     BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE

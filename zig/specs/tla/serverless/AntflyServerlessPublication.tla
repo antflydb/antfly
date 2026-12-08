@@ -54,6 +54,8 @@
                                protects() grace                  -> RPinStep/RCheckStep
     query/runtime.zig          openHeadSession / openVersionSession
                                                     -> RReadHead/RReadManifest
+    catalog/service.zig        enrichmentCompletionAlloc pins HEAD through
+                               read_lease.Cache.acquire          -> FactsPin
 
   WHAT IT CHECKS
     Q1 HeadManifestDurable, AdoptableManifestDurable: HEAD, and any manifest
@@ -104,6 +106,8 @@
     - IncludeAdminHeadPublish (FALSE in positive checks) adds the unfenced
       HttpHandler.handlePublishHead path (compareAndSwapHead without a fence,
       allowed whenever the HEAD record is released).
+    - OtherPinners (FALSE under FairSpec, where an unfair re-pin cycle would
+      starve collection) adds FactsPin: catalog pins from worker processes.
     - ReaderPinsSnapshot=FALSE lets each read skip the pin, as
       openVersionSession does for manifests without document_facts / paged
       graph roots (no pin, no floor check). acquireAt's early floor check
@@ -111,7 +115,7 @@
 
   BOUNDS: Pubs={p1,p2}; MaxAttempts publisher acquisitions (= artifacts = max
   manifest version); MaxBarriers vacuum runs; tokens <= MaxAttempts+MaxBarriers.
-  positive (2,1) 661k states; see the cfgs for the other sections.
+  positive (2,1) 1.25M states; see the cfgs for the other sections.
 
   CHECKS (from zig/: bash ../scripts/tla-check.sh run <id>)
     AntflyServerlessPublication            safety, positive
@@ -151,6 +155,7 @@ CONSTANTS
     VacuumOnDemand,
     IncludeAdminHeadPublish,
     BarrierMayExpire,
+    OtherPinners,
     \* Code mutants.
     BuggyManifestBeforeArtifacts,
     BuggySkipFenceCheck,
@@ -167,7 +172,8 @@ ASSUME MaxAttempts \in Nat \ {0} /\ MaxBarriers \in Nat
 ASSUME \A b \in {StoreAtomicConditionalPut, StoreReadAfterWrite,
                  HeadEtagCoversLeaseFields, ReaderStopsBeforePinExpiry,
                  ReaderPinsSnapshot, VacuumMayCrash, VacuumOnDemand,
-                 IncludeAdminHeadPublish, BarrierMayExpire} : b \in BOOLEAN
+                 IncludeAdminHeadPublish, BarrierMayExpire,
+                 OtherPinners} : b \in BOOLEAN
 
 Pubs == {"p1", "p2"}
 Vac == "vac"
@@ -511,6 +517,16 @@ PinExpire(v) ==
     /\ UNCHANGED <<leaseVars, pubVars, art, ascope, mv, floor, readerVars,
                    vacVars, ghostVars>>
 
+\* Another pinner (catalog enrichmentCompletionAlloc in a worker process, via
+\* read_lease.Cache.acquire): acquireAt's floor check, then the pin write.
+\* Its later reads are not modeled; it only adds a pin.
+FactsPin(v) ==
+    /\ OtherPinners
+    /\ ~(v < floor)
+    /\ pins' = pins \cup {v}
+    /\ UNCHANGED <<leaseVars, pubVars, art, ascope, mv, floor, readerVars,
+                   vacVars, ghostVars>>
+
 -----------------------------------------------------------------------------
 (* Vacuum (retention Pruner.pruneNamespaceAdmitted) *)
 
@@ -697,6 +713,7 @@ Next ==
     \/ VacCrash
     \/ ReaderStep
     \/ \E v \in Vers : PinExpire(v)
+    \/ \E v \in Vers : FactsPin(v)
 
 Spec == Init /\ [][Next]_vars
 
