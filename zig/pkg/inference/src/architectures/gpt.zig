@@ -3066,10 +3066,15 @@ fn sharedKvBoundary(donors: ?usize, dc: DecodeContext) ?usize {
 }
 
 pub fn metalE2bSharedKvPrefillBoundary(config: Config, dc: DecodeContext) ?usize {
-    // Shorter prompts exceeded the singleton suffix logit-error budget.
-    if (disableSharedKvDebug() or dc.attention_mode != .paged_prefill or dc.total_sequence_len < 512 or dc.attn_or_mask != null or
-        dc.packed_query_lengths != null or !sharedKvPrefillContextEligible(dc)) return null;
+    if (dc.total_sequence_len < 512 or !metalSharedKvTextPrefillContextEligible(dc)) return null;
     return config.metalE2bSharedKvPrefillDonorLayers();
+}
+
+pub fn metalSharedKvTextPrefillContextEligible(dc: DecodeContext) bool {
+    // Keep the ordinary prefill schedule for prompts shorter than nine tokens.
+    if (disableSharedKvDebug() or dc.attention_mode != .paged_prefill or dc.total_sequence_len < 9 or dc.attn_or_mask != null or
+        dc.packed_query_lengths != null or !sharedKvPrefillContextEligible(dc)) return false;
+    return true;
 }
 
 fn sharedKvPrefillContextEligible(dc: DecodeContext) bool {
@@ -3150,9 +3155,10 @@ test "Metal E2B shared KV prefill requires exact text geometry and a long prompt
     try std.testing.expectEqual(@as(?usize, 15), metalE2bSharedKvPrefillBoundary(config, dc));
     try std.testing.expectEqual(@as(?usize, null), sharedKvPrefillBoundary(config, dc));
     dc.query_sequence_len = 2;
-    for ([_]usize{ 511, 512, 513 }) |len| {
+    for ([_]usize{ 8, 9, 511, 512, 513 }) |len| {
         dc.total_sequence_len = len;
         dc.kv_sequence_len = len;
+        try std.testing.expectEqual(len >= 9, metalSharedKvTextPrefillContextEligible(dc));
         try std.testing.expectEqual(@as(?usize, if (len < 512) null else 15), metalE2bSharedKvPrefillBoundary(config, dc));
     }
     dc.total_sequence_len = 512;
@@ -3407,7 +3413,7 @@ pub fn trySharedKvPrefill(
     if (input_ids.len != dc.query_sequence_len or seq_len != dc.total_sequence_len) return null;
     if (cb.kind() == .metal and config.isGemma4E2bDenseLayout()) {
         const decoder = @import("../backends/decoder_gated_runtime.zig");
-        if (!decoder.metalE2bSharedKvPrefillEligible(cb, config, input_ids, seq_len, dc)) return null;
+        if (!decoder.metalSharedKvLastRowEligible(cb, config, input_ids, seq_len, dc)) return null;
         // The eager decoder hands off through paged storage. A gathered
         // runtime view cannot outlive this attempt or a chunk-size retry.
         try cb.decoderRuntimeResetState();
@@ -3415,7 +3421,7 @@ pub fn trySharedKvPrefill(
         const layers = config.num_hidden_layers;
         const prepared = try cb.decoderRuntimePrepareOrReuseFamily(allocator, config, dc.kv_sequence_len, layers);
         const result = if (prepared.prepared)
-            try decoder.tryMetalE2bSharedKvPrefill(cb, allocator, config, layers, input_ids, seq_len, dc, intent)
+            try decoder.tryMetalSharedKvPrefill(cb, allocator, config, layers, input_ids, seq_len, dc, intent)
         else
             null;
         errdefer if (result) |value| {

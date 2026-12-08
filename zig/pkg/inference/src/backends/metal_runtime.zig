@@ -3501,6 +3501,44 @@ pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?Met
     return finishDeviceOutput(&output, rc);
 }
 
+pub const QkvHeadResult = struct { q: MetalTensor, k: MetalTensor, v: MetalTensor };
+const HeadBufferView = extern struct { handle: ?*anyopaque, offset: usize, bytes: usize };
+extern fn antfly_metal_qkv_heads_available(runtime: ?*RawMetalDecodeRuntime) bool;
+extern fn antfly_metal_encode_qkv_heads(runtime: ?*RawMetalDecodeRuntime, io: [*]const HeadBufferView, q_slot: usize, k_slot: usize, heads: u32, kv_heads: u32, width: u32, rotary_width: u32, position: u32, theta: f32, freq_scale: f32, q_scale: f32, v_eps: f32) c_int;
+
+pub fn antflyQkvHeadsAvailable(self: anytype) bool {
+    return antfly_metal_qkv_heads_available(self.raw_decode_runtime);
+}
+
+pub fn decoderRuntimeApplyQkvHeads(self: anytype, r: anytype) !?QkvHeadResult {
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (!antfly_metal_qkv_heads_available(runtime) or r.position > std.math.maxInt(u32)) return null;
+    const qb = r.heads * r.width * @sizeOf(f32);
+    const kb = r.kv_heads * r.width * @sizeOf(f32);
+    for ([_]MetalTensor{ r.q, r.k, r.v }, [_]usize{ qb, kb, kb }) |t, bytes| {
+        if (!t.isDevice() or t.dtype != .f32 or t.elemCount() != bytes / @sizeOf(f32) or t.deviceByteLen() < bytes) return null;
+    }
+    var published = false;
+    var q = try r.q.retainedCopy();
+    defer if (!published) q.deinit();
+    var k = if (r.k_dest) |t| try t.retainedCopy() else try r.k.retainedCopy();
+    defer if (!published) k.deinit();
+    var v = if (r.v_dest) |t| try t.retainedCopy() else try r.v.retainedCopy();
+    defer if (!published) v.deinit();
+    for ([_]MetalTensor{ k, v }) |t| {
+        if (!t.isDevice() or t.dtype != .f32 or t.elemCount() != kb / @sizeOf(f32)) return null;
+    }
+    var views: [6]HeadBufferView = undefined;
+    for ([_]MetalTensor{ r.q, r.k, r.v, q, k, v }, &views) |t, *view| {
+        view.* = .{ .handle = t.deviceHandle(), .offset = t.deviceByteOffset(), .bytes = t.deviceByteLen() };
+    }
+    const rc = antfly_metal_encode_qkv_heads(runtime, &views, r.q_slot, r.k_slot, @intCast(r.heads), @intCast(r.kv_heads), @intCast(r.width), @intCast(r.rotary_width), @intCast(r.position), r.theta, r.freq_scale, r.q_scale, r.v_eps);
+    if (rc == 1) return null;
+    if (rc != 0) return error.MetalQkvHeadEncodeFailed;
+    published = true;
+    return .{ .q = q, .k = k, .v = v };
+}
+
 pub fn decoderRuntimeApplyHeadRmsNormRopeBatched(self: anytype, request: anytype, heads_per_row: usize, position_period: usize) !?MetalTensor {
     if (position_period == 0) return declinePreparedDecoderOutput(preparedDecoderOutput(request));
     return applyHeadRmsNormRopeRows(self, request, heads_per_row, position_period);
@@ -31041,7 +31079,8 @@ inline fn encodeQuantizedAttentionBlock(
     raw_planned_layer_contract: RawPlannedLayerContract,
     timing: *RawAttentionGatedBlockTiming,
 ) c_int {
-    const rows = request.query_sequence_len;
+    const skipped = if (paged and @hasField(@TypeOf(request), "prefill_output_skip_rows")) request.prefill_output_skip_rows else 0;
+    const rows = request.query_sequence_len - skipped;
     const attention_input_size = request.num_heads * request.head_dim;
     const none = std.math.maxInt(usize);
     return termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_device_kv_device(
@@ -31051,7 +31090,7 @@ inline fn encodeQuantizedAttentionBlock(
         @backingInt(direct_block_format.ffn_down),
         @backingInt(direct_block_format.ple),
         q_mt.deviceHandle(),
-        q_mt.deviceByteOffset(),
+        q_mt.deviceByteOffset() + skipped * attention_input_size * @sizeOf(f32),
         (if (paged) (if (k) |tensor| tensor.deviceHandle() else null) else k.deviceHandle()),
         (if (paged) (if (k) |tensor| tensor.deviceByteOffset() else 0) else k.deviceByteOffset()),
         (if (paged) (if (v) |tensor| tensor.deviceHandle() else null) else v.deviceHandle()),
@@ -31061,7 +31100,7 @@ inline fn encodeQuantizedAttentionBlock(
         request.num_heads,
         request.num_kv_heads,
         request.head_dim,
-        request.query_position_offset,
+        request.query_position_offset + skipped,
         request.kv_position_offset,
         request.sliding_window,
         request.total_sequence_len,
@@ -31069,7 +31108,7 @@ inline fn encodeQuantizedAttentionBlock(
         request.attention_pre_linear_rms_norm_slot orelse none,
         request.attention_post_linear_rms_norm_slot orelse none,
         residual_mt.deviceHandle(),
-        residual_mt.deviceByteOffset(),
+        residual_mt.deviceByteOffset() + skipped * request.hidden_size * @sizeOf(f32),
         attention_input_size,
         request.hidden_size,
         request.eps,
@@ -31084,7 +31123,7 @@ inline fn encodeQuantizedAttentionBlock(
         @backingInt(request.activation),
         request.layer_index,
         if (ple_mt_opt) |ple_mt| ple_mt.deviceHandle() else null,
-        if (ple_mt_opt) |ple_mt| ple_mt.deviceByteOffset() else 0,
+        if (ple_mt_opt) |ple_mt| ple_mt.deviceByteOffset() + skipped * request.ple_hidden_size * @sizeOf(f32) else 0,
         request.ple_gate_linear_slot orelse none,
         request.ple_proj_linear_slot orelse none,
         request.ple_post_norm_slot orelse none,
@@ -31248,7 +31287,9 @@ fn runAttentionPagedGatedDecoderBlockQuantizedDevice(
     block_token_offsets: []const u32,
     stats: anytype,
 ) !?MetalTensor {
-    const rows = request.query_sequence_len;
+    const skipped = if (@hasField(@TypeOf(request), "prefill_output_skip_rows")) request.prefill_output_skip_rows else 0;
+    if (skipped >= request.query_sequence_len) return null;
+    const rows = request.query_sequence_len - skipped;
     const out_shape = [_]i32{ @intCast(rows), @intCast(request.hidden_size) };
     var device_output = MetalTensor.deviceAllocate(
         @ptrCast(self.raw_decode_runtime orelse return null),
@@ -31319,9 +31360,11 @@ fn runAttentionPagedGatedDecoderBlockQuantizedDeviceInto(
     const direct_block_format = directQuantizedBlockFormatForRequest(self, request) orelse return false;
     if (q_mt.ndim() != 2 or residual_mt.ndim() != 2 or output_mt.ndim() != 2) return false;
     const rows = request.query_sequence_len;
+    const skipped = if (@hasField(@TypeOf(request), "prefill_output_skip_rows")) request.prefill_output_skip_rows else 0;
+    if (skipped >= rows or (skipped != 0 and (k_suffix_mt == null or v_suffix_mt == null))) return false;
     if (@as(usize, @intCast(q_mt.dim(0))) != rows or
         @as(usize, @intCast(residual_mt.dim(0))) != rows or
-        @as(usize, @intCast(output_mt.dim(0))) != rows or
+        @as(usize, @intCast(output_mt.dim(0))) != rows - skipped or
         @as(usize, @intCast(q_mt.dim(1))) != attention_input_size or
         @as(usize, @intCast(residual_mt.dim(1))) != request.hidden_size or
         @as(usize, @intCast(output_mt.dim(1))) != request.hidden_size)
@@ -44023,6 +44066,108 @@ test "metal native decoder runtime bf16 embedding lookup stages mmap rows" {
         9.0, 10.0, 11.0, 12.0,
         1.0, 2.0,  3.0,  4.0,
     }, out);
+}
+
+test "metal split QKV heads normalize in place with full and partial rotary widths" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 256, 512 }) |width| {
+        const rotary_width = if (width == 256) width else width / 4;
+        const kv_heads: usize = if (width == 256) 2 else 1;
+        const weight_data = try allocator.alloc(f32, width);
+        defer allocator.free(weight_data);
+        for (weight_data, 0..) |*x, i| x.* = 0.8 + @as(f32, @floatFromInt(i % 13)) * 0.02;
+        var weight = try MetalTensor.ownedCloneFrom(weight_data, &.{@intCast(width)});
+        defer weight.deinit();
+        try std.testing.expect(try decoderRuntimePrepareRmsNorm(&provider, .{ .weight = weight, .slot = 0, .hidden_size = width }));
+        const values = try allocator.alloc(f32, 8 * width);
+        defer allocator.free(values);
+        for (values, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 131)) - 65)) * 0.012;
+        for ([_]usize{ 17, 18, 8193 }) |pos| {
+            const kv = values[0 .. kv_heads * width];
+            var q = try testDeviceTensorFromSlice(runtime, values, &.{ 8, @intCast(width) });
+            defer q.deinit();
+            var k = try testDeviceTensorFromSlice(runtime, kv, &.{ @intCast(kv_heads), @intCast(width) });
+            defer k.deinit();
+            var v = try testDeviceTensorFromSlice(runtime, kv, k.shape());
+            defer v.deinit();
+            // Four heads per row and period one force the original threadgroup reduction
+            // with the same absolute position for all eight Q heads.
+            const q_scale = @sqrt(@as(f32, @floatFromInt(width)));
+            var reference_q = (try applyHeadRmsNormRopeRows(&provider, .{
+                .input = q,
+                .slot = 0,
+                .total_heads = 8,
+                .head_dim = width,
+                .rope_dim = rotary_width,
+                .position = pos,
+                .theta = @as(f32, 10000),
+                .freq_scale = @as(f32, 1.0),
+                .eps = @as(f32, 0.0),
+                .value_scale = q_scale,
+                .consecutive_pairs = false,
+            }, 4, 1)) orelse return error.UnexpectedNull;
+            defer reference_q.deinit();
+            try beginFrame(runtime);
+            errdefer cancelFrame(runtime) catch {};
+            if (!antflyQkvHeadsAvailable(&provider)) return error.SkipZigTest;
+            var out = (try decoderRuntimeApplyQkvHeads(&provider, .{
+                .q = q,
+                .k = k,
+                .v = v,
+                .k_dest = @as(?MetalTensor, null),
+                .v_dest = @as(?MetalTensor, null),
+                .q_slot = 0,
+                .k_slot = 0,
+                .heads = 8,
+                .kv_heads = kv_heads,
+                .width = width,
+                .rotary_width = rotary_width,
+                .position = pos,
+                .theta = 10000.0,
+                .freq_scale = 1.0,
+                .q_scale = q_scale,
+                .v_eps = 1e-6,
+            })) orelse return error.UnexpectedNull;
+            defer out.q.deinit();
+            defer out.k.deinit();
+            defer out.v.deinit();
+            try submitFrame(runtime);
+            try waitFrame(runtime);
+            for ([_]*MetalTensor{ &out.q, &out.k, &out.v }, 0..) |tensor, component| {
+                const actual = try tensorHostSlice(tensor);
+                if (component < 2) {
+                    const frozen = try tensorHostSlice(&reference_q);
+                    const scale: f32 = if (component == 0) 1 else q_scale;
+                    for (frozen[0..actual.len], actual) |before, after| try std.testing.expectApproxEqAbs(before / scale, after, 1e-5);
+                }
+                const heads = actual.len / width;
+                for (0..heads) |head| {
+                    const row = values[head * width ..][0..width];
+                    var sum: f64 = 0;
+                    for (row) |x| sum += @as(f64, x) * x;
+                    const inverse = 1.0 / @sqrt(sum / @as(f64, @floatFromInt(width)) + @as(f64, if (component == 2) 1e-6 else 0));
+                    for (0..width / 2) |j| {
+                        const h = width / 2 + j;
+                        const scale: f64 = if (component == 0) q_scale else 1;
+                        const x = row[j] * inverse * scale * (if (component == 2) @as(f32, 1) else weight_data[j]);
+                        const y = row[h] * inverse * scale * (if (component == 2) @as(f32, 1) else weight_data[h]);
+                        const powered: f32 = @floatCast(std.math.pow(f64, 10000, @as(f64, @floatFromInt(2 * j)) / @as(f64, @floatFromInt(rotary_width))));
+                        const freq: f32 = 1.0 / powered;
+                        const angle: f32 = if (component < 2 and j < rotary_width / 2) @as(f32, @floatFromInt(pos)) * freq else 0;
+                        // A relative f32 frequency error becomes an absolute phase error proportional
+                        // to the position. Check the frozen-device result independently above.
+                        const tolerance = 3e-5 + 8 * std.math.floatEps(f32) * @as(f64, @abs(angle)) * (@abs(x) + @abs(y));
+                        try std.testing.expectApproxEqAbs(x * @cos(angle) - y * @sin(angle), @as(f64, actual[head * width + j]), tolerance);
+                        try std.testing.expectApproxEqAbs(x * @sin(angle) + y * @cos(angle), @as(f64, actual[head * width + h]), tolerance);
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "metal native short HD128 head norm rope matches host across row boundaries" {

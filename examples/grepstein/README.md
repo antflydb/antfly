@@ -420,6 +420,13 @@ grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
 grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
 
+For a hosted table, supply the table's bearer credential through
+`GREPAF_TABLE_TOKEN` before running these commands. The older
+`ANTFLY_GREP_TABLE_TOKEN` variable belongs to the prerelease `antfly-grep` binary.
+With a hosted table binding, `IndexAuthorizationFailed` can occur on the
+index-readiness request before grep searches any text. Check the variable name
+and the credential's access to the configured table.
+
 ### Substring indexing for pages and transcripts
 
 On a database containing [Antfly #1942](https://github.com/antflydb/antfly/pull/1942)

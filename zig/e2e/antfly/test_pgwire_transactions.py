@@ -269,6 +269,59 @@ def _wait_for_pool(server, **expected):
 
 
 @pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_waiter_headroom_is_shared_by_authenticated_principal():
+    from bench_pgwire_density import principal_clients
+
+    psycopg = pytest.importorskip("psycopg")
+    server = harness.StandaloneAntflyServer(
+        harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        ),
+        "127.0.0.1",
+        0,
+        metrics=True,
+        pgwire_options={
+            "max_transactions": 1,
+            "max_transaction_waiters": 8,
+            "transaction_wait_timeout_ms": 40000,
+        },
+    )
+    try:
+        with ExitStack() as clients, ThreadPoolExecutor(max_workers=8) as workers:
+            alice = principal_clients(server, clients, "headroom_alice", 8)
+            bob = principal_clients(server, clients, "headroom_bob", 2)
+            owner, *requests_a, excess = alice
+            owner.execute("BEGIN")
+            try:
+                waiting_a = [
+                    workers.submit(client.execute, "SELECT 1") for client in requests_a
+                ]
+                _wait_for_pool(
+                    server, transaction_waiters=6, transaction_slots_in_use=1
+                )
+                with pytest.raises(psycopg.errors.TooManyConnections):
+                    excess.execute("SELECT 1")
+                waiting_b = [
+                    workers.submit(client.execute, "SELECT 1") for client in bob
+                ]
+                _wait_for_pool(
+                    server,
+                    transaction_waiters=8,
+                    transaction_slots_in_use=1,
+                    transaction_principal_queue_capacity=6,
+                    transaction_principal_rejections_total=1,
+                    transaction_rejections_total=1,
+                )
+            finally:
+                owner.execute("ROLLBACK")
+            for pending in waiting_a + waiting_b:
+                assert pending.result(timeout=10).fetchone() == (1,)
+            assert excess.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_engine", ["local", "lite"])
 def test_pgwire_transaction_pool(storage_engine):
     psycopg = pytest.importorskip("psycopg")
@@ -652,6 +705,8 @@ def test_pgwire_transaction_pool_defaults():
                 connected_clients=12,
                 transaction_capacity=8,
                 transaction_slots_in_use=0,
+                transaction_queue_capacity=32,
+                transaction_principal_queue_capacity=30,
             )
             for session in sessions[:8]:
                 session.execute("BEGIN")
