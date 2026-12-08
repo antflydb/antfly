@@ -272,10 +272,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
     var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data" }};
     var second_cfg = cfg;
     second_cfg.group = 78;
-    const second_path = try std.fmt.allocPrintSentinel(a, "{s}/wal-78", .{root}, 0);
-    defer a.free(second_path);
-    var second_dir = try dir.dir.createDirPathOpen(std.testing.io, "apply-78", .{});
-    defer second_dir.close(std.testing.io);
+    var second_layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, second_cfg.group, second_cfg.node);
+    defer second_layout.deinit(a);
+    try dir.dir.createDirPath(std.testing.io, "group-78");
     var ranges = [_]app.metadata.table_manager.RangeRecord{
         .{ .group_id = cfg.group, .table_id = 7, .start_key = "", .end_key = "t" },
         .{ .group_id = second_cfg.group, .table_id = 7, .start_key = "t", .end_key = null },
@@ -397,17 +396,6 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, dir.dir, &log, machine.stateMachine(), if (pass == 0) .create else .recover, results.observer());
         defer sink.deinit();
         var mount = mounted.Mount(Peer, sm.QuePaxaCheckpointedApply){ .binding = binding, .peer = &peer, .sink = &sink, .apply = &apply };
-        var second_wal = try Wal.open(second_path.ptr, .{ .backend = .lsm });
-        defer second_wal.close();
-        var second_log = if (pass == 0) try Log.create(a, &second_wal, second_cfg) else try Log.recover(a, &second_wal, second_cfg);
-        defer second_log.deinit();
-        var second_peer = Peer{ .alloc = a, .io = std.testing.io, .log = &second_log, .transport = peer.transport, .config = peer.config };
-        var second_results = runtime.RaftTableApplyStateMachine.QuePaxaResults{ .table = &apply };
-        defer second_results.deinit();
-        var second_sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, second_dir, &second_log, machine.stateMachine(), if (pass == 0) .create else .recover, second_results.observer());
-        defer second_sink.deinit();
-        var second_mount = mounted.Mount(Peer, sm.QuePaxaCheckpointedApply){ .binding = binding, .peer = &second_peer, .sink = &second_sink, .apply = &apply };
-
         var table_host = mounted.TableHost{ .alloc = a, .io = std.testing.io, .node = cfg.node, .metadata_group = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation };
         defer table_host.deinit();
         var peer_routes = Router{ .alloc = a, .io = std.testing.io };
@@ -428,8 +416,54 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const Registration = mounted.TableHost.ReplicaRegistration(Router);
         var first_registration: ?Registration = try table_host.mountReplica(&peer_routes, &mount);
         defer if (first_registration) |reg| reg.unmount() catch unreachable;
-        const second_registration = try table_host.mountReplica(&peer_routes, &second_mount);
-        defer second_registration.unmount() catch unreachable;
+        const Replica = @import("data/quepaxa_replica.zig").Replica(1);
+        var options: Replica.Options = .{
+            .root = second_layout.root_dir,
+            .mode = .recover,
+            .group = second_cfg.group,
+            .members = second_cfg.members,
+            .binding = binding,
+            .executor = peer.transport,
+            .peer = peer.config,
+            .apply = &apply,
+            .projection = &projection,
+        };
+        if (pass == 0) {
+            try std.testing.expectError(error.MissingReplicaLog, Replica.open(&table_host, &peer_routes, options));
+            options.mode = .provision;
+            var raft_layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, 79, cfg.node);
+            defer raft_layout.deinit(a);
+            var raft_options = options;
+            raft_options.root = raft_layout.root_dir;
+            raft_options.group = 79;
+            {
+                var raft_state = try app.raft.storage.WalReplicaState.init(a, raft_layout, .{});
+                defer raft_state.deinit();
+                try std.testing.expectError(error.ReplicaAlreadyOpen, Replica.open(&table_host, &peer_routes, raft_options));
+            }
+            try std.testing.expectError(error.ReplicaDirectoryOccupied, Replica.open(&table_host, &peer_routes, raft_options));
+        } else {
+            var wrong = options;
+            wrong.binding.table_id += 1;
+            try std.testing.expectError(error.ReplicaManifestMismatch, Replica.open(&table_host, &peer_routes, wrong));
+            try std.testing.expectError(error.QuePaxaReplicaRoot, app.raft.storage.WalReplicaState.init(a, second_layout, .{}));
+            try std.testing.expectError(error.QuePaxaReplicaRoot, app.raft.storage.PersistentReplicaState.init(a, second_layout));
+            {
+                const empty_root = try std.fs.path.join(a, &.{ root, "empty-projection" });
+                defer a.free(empty_root);
+                var empty = try host.DataApplyStore.init(a, .{ .root_dir = empty_root, .native_source_delegate = true, .context = bound.context.handle });
+                defer empty.deinit();
+                apply.topology_apply_store = &empty;
+                defer apply.topology_apply_store = &projection;
+                wrong = options;
+                wrong.projection = &empty;
+                try std.testing.expectError(error.ProjectionCheckpointMismatch, Replica.open(&table_host, &peer_routes, wrong));
+            }
+        }
+        const second_replica = try Replica.open(&table_host, &peer_routes, options);
+        defer second_replica.deinit();
+        try std.testing.expectError(error.ReplicaAlreadyOpen, Replica.open(&table_host, &peer_routes, options));
+        try std.testing.expectError(error.LsmRootWriterAlreadyOpen, app.raft.storage.WalReplicaState.init(a, second_layout, .{}));
         var recipient = app.public_api.ProvisionedTableWriteSource.initWithBackendRuntime(root, catalog, null);
         defer recipient.deinit();
         _ = recipient.withRaftBatcher(table_host.batcher());
@@ -531,7 +565,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var sibling = try client.fetchGroupBatchWithForwarding(address, second_cfg.group, "docs", body, 3000, hop, null, encoded_right);
             defer sibling.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
-            try std.testing.expectEqual(@as(u64, 2), try second_sink.appliedIndex(second_cfg.group));
+            try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
             try std.testing.expectEqual(@as(u64, 2), log.committed);
             // Hold a signed peer request inside this mount after its local
             // read completes. The group stays reserved throughout both drains.
@@ -617,7 +651,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(u16, 200), both.status);
             var lines = std.mem.tokenizeScalar(u8, both.body, '\n');
             const Row = struct { _id: []const u8, count: u64 };
-            for ([_]Row{ .{ ._id = "abc", .count = 9 }, .{ ._id = "pending", .count = 11 }, .{ ._id = "zulu", .count = 23 } }) |expected| {
+            for ([_]Row{ .{ ._id = "abc", .count = 9 }, .{ ._id = "pending", .count = 11 }, .{ ._id = "zulu", .count = 24 } }) |expected| {
                 var row = try std.json.parseFromSlice(Row, a, lines.next() orelse return error.MissingDocument, .{});
                 defer row.deinit();
                 try std.testing.expectEqualDeep(expected, row.value);
@@ -627,6 +661,24 @@ test "QuePaxa routed rows survive a linked owner restart" {
         var sibling_row = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/zulu?consistency=read_index" });
         defer sibling_row.deinit(a);
         try std.testing.expectEqual(@as(u16, 200), sibling_row.status);
-        try std.testing.expectEqualStrings("{\"count\":23}", sibling_row.body);
+        try std.testing.expectEqualStrings(if (pass == 0) "{\"count\":23}" else "{\"count\":24}", sibling_row.body);
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 2 else 3), try second_replica.appliedIndex());
+        if (pass == 0) {
+            // Stop between the raw projection and native application. The
+            // cold host must accept the one exact pending projection and
+            // finish the still-unapplied write through its shared checkpoint.
+            try table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{
+                .writes = &.{.{ .key = "zulu", .value = "{\"count\":24}" }},
+                .sync_level = .propose,
+                .source_producer = .ordinary,
+            }, .none);
+            const decided = (try second_replica.log.next(a, 2)) orelse return error.MissingDecision;
+            defer decided.content.deinit(a);
+            const entry = @import("raft/state_machine/quepaxa_apply.zig").committedEntry(decided);
+            const payload = try sm.encodeCommittedEntries(a, &.{entry});
+            defer a.free(payload);
+            try projection.applyBatch(second_cfg.group, entry.index, payload);
+            try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
+        } else try second_replica.startFollowing();
     }
 }

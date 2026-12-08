@@ -45,6 +45,7 @@ fn metadataOnlySnapshot(snapshot: raft_engine.core.types.Snapshot) raft_engine.c
 pub const PersistentReplicaState = struct {
     alloc: std.mem.Allocator,
     io_impl: std.Io.Threaded,
+    root_lock: std.Io.File,
     layout: storage_mod.ReplicaPathLayout,
     store: raft_engine.core.MemoryStorage,
     applied_index: raft_engine.core.types.Index = 0,
@@ -75,9 +76,11 @@ pub const PersistentReplicaState = struct {
         var snapshot_dir_owned = true;
         errdefer if (snapshot_dir_owned) alloc.free(snapshot_dir);
 
+        const root_lock = try @import("quepaxa_genesis.zig").lockRaftRoot(io_impl.io(), layout.root_dir);
         var self = PersistentReplicaState{
             .alloc = alloc,
             .io_impl = io_impl,
+            .root_lock = root_lock,
             .layout = .{
                 .root_dir = root_dir,
                 .log_dir = log_dir,
@@ -104,6 +107,7 @@ pub const PersistentReplicaState = struct {
         self.persist_buffer.deinit(self.alloc);
         self.store.deinit();
         self.layout.deinit(self.alloc);
+        self.root_lock.close(self.io_impl.io());
         self.io_impl.deinit();
         self.* = undefined;
     }

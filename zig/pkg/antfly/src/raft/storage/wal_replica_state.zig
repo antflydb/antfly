@@ -103,6 +103,7 @@ pub const WalReplicaState = struct {
     alloc: std.mem.Allocator,
     cfg: WalReplicaStateConfig,
     io_impl: std.Io.Threaded,
+    root_lock: std.Io.File,
     layout: storage_mod.ReplicaPathLayout,
     wal_dir: []u8,
     wal_dir_z: [:0]u8,
@@ -305,6 +306,14 @@ pub const WalReplicaState = struct {
         var io_impl = threaded_io_limits.initService(alloc);
         errdefer io_impl.deinit();
 
+        const root_lock = @import("quepaxa_genesis.zig").lockRaftRoot(io_impl.io(), layout.root_dir) catch |err| {
+            // Keep the persistent WAL contention contract used by the
+            // handoff controller and ordinary Raft recovery.
+            if (err == error.ReplicaAlreadyOpen and cfg.wal.resolvedBackend() == .lsm)
+                return error.LsmRootWriterAlreadyOpen;
+            return err;
+        };
+        errdefer root_lock.close(io_impl.io());
         try fs_paths.createDirPathPortable(io_impl.io(), layout.log_dir);
         try fs_paths.createDirPathPortable(io_impl.io(), layout.snapshot_dir);
         const wal_dir = try std.fmt.allocPrint(alloc, "{s}/state-wal", .{layout.log_dir});
@@ -326,6 +335,7 @@ pub const WalReplicaState = struct {
             .alloc = alloc,
             .cfg = cfg,
             .io_impl = io_impl,
+            .root_lock = root_lock,
             .layout = .{
                 .root_dir = root_dir,
                 .log_dir = log_dir,
@@ -383,6 +393,7 @@ pub const WalReplicaState = struct {
     pub fn deinit(self: *WalReplicaState) void {
         self.store.deinit();
         self.wal.close();
+        self.root_lock.close(self.io_impl.io());
         self.alloc.free(self.wal_dir_z);
         self.alloc.free(self.wal_dir);
         self.alloc.free(self.applied_watermark_path);
