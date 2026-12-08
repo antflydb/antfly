@@ -4057,6 +4057,18 @@ pub fn managedFileRead(owner: ?*anyopaque, request: *const kernel_owner_abi.Mana
     return managedFileReadImpl(owner, request, out_row, null);
 }
 
+pub fn managedFileReadOperation(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileOperationReadRequest, result: *kernel_owner_abi.ManagedFileOperationReadResult) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.token.ptr == null or request.token.len == 0 or request.applied_index == 0) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const operation = @import("antfly_local_sources").storage_managed_operation.Operation.decode(&request.operation) catch |err|
+        return storageOwnerStatusFromError(err);
+    const observation = handle.owner.readOperation(request.token.slice(), operation, request.applied_index) catch |err|
+        return storageOwnerStatusFromError(err);
+    observation.encode(&result.bytes);
+    return .ok;
+}
+
 pub fn managedFileReadVersioned(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult, out_version: *kernel_owner_abi.ManagedFileReadVersion) callconv(.c) kernel_owner_abi.Status {
     out_version.* = .{};
     return managedFileReadImpl(owner, request, out_row, out_version);

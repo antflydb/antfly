@@ -490,6 +490,11 @@ pub const ManagedFileOwner = struct {
             try self.selected.owner.relational.authorizeCommittedConditional(token, mutations);
     }
 
+    pub fn readOperation(self: *ManagedFileOwner, token: []const u8, operation: row_log.Operation, applied_index: u64) !local.storage_managed_operation.Observation {
+        if (self.selected.owner != .relational) return error.Forbidden;
+        return self.selected.owner.relational.readTrackedOperation(token, operation, applied_index);
+    }
+
     pub fn appliedReceipt(self: *ManagedFileOwner) !?AppliedReceipt {
         switch (self.selected.owner) {
             .document => |owner| {
@@ -693,6 +698,20 @@ pub const ManagedFileOwnerRef = struct {
             .command = .fromSlice(bytes),
             .token = .fromSlice(token),
         }));
+    }
+
+    pub fn readOperation(self: ManagedFileOwnerRef, token: []const u8, operation: row_log.Operation, applied_index: u64) !local.storage_managed_operation.Observation {
+        if (!linked) return self.native.readOperation(token, operation, applied_index);
+        const abi = @import("kernel_owner_abi");
+        var request: abi.ManagedFileOperationReadRequest = .{
+            .token = .fromSlice(token),
+            .applied_index = applied_index,
+            .operation = undefined,
+        };
+        operation.encode(&request.operation);
+        var result: abi.ManagedFileOperationReadResult = undefined;
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_read_operation(self.native, &request, &result));
+        return local.storage_managed_operation.Observation.decode(&result.bytes);
     }
 
     pub fn applyRows(self: ManagedFileOwnerRef, term: u64, index: u64, bytes: []const u8) !void {

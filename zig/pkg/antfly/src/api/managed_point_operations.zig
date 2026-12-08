@@ -35,9 +35,33 @@ pub const Request = struct {
     grant: []u8,
     minimum_index: u64 = 0,
     decrypt: bool = false,
+    operation: ?row_log.Operation = null,
+
+    pub fn jsonStringify(self: Request, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("lookup");
+        try writer.write(self.lookup);
+        try writer.objectField("expected");
+        try writer.write(self.expected);
+        try writer.objectField("grant");
+        try writer.write(self.grant);
+        try writer.objectField("minimum_index");
+        try writer.write(self.minimum_index);
+        try writer.objectField("decrypt");
+        try writer.write(self.decrypt);
+        if (self.operation) |operation| {
+            try writer.objectField("operation");
+            try writer.write(operation);
+        }
+        try writer.endObject();
+    }
 
     fn validate(self: Request) !void {
         try validateBinding(self.lookup, self.expected, self.grant);
+        if (self.operation) |operation| {
+            if (self.decrypt or !self.lookup.require_serving) return error.InvalidCatalogMutation;
+            operation.validate() catch return error.InvalidCatalogMutation;
+        }
     }
 };
 

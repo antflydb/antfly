@@ -5057,6 +5057,11 @@ pub const ManagedRaftRanges = struct {
     };
 
     pub const ReadResult = union(enum) { pending, complete: ?ReadRow };
+    const QualifiedRead = struct {
+        mount: *ManagedCohortMount,
+        file: @import("managed_replica.zig").ManagedFileOwnerRef,
+        applied_index: u64,
+    };
 
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -5400,30 +5405,34 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn pollRead(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool) !ReadResult {
+        const retained = (try self.acquireQualifiedRead(request, key)) orelse return .pending;
+        defer self.releaseQualifiedRead(retained);
+        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
+    }
+
+    fn acquireQualifiedRead(self: *ManagedRaftRanges, request: *ReadRequest, key: []const u8) !?QualifiedRead {
         if (request.completed) return error.ReadUnavailable;
         const group = request.token.group_id;
-        const retained = acquire: {
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
-            const mount = self.mounts.get(group) orelse return error.NotLeader;
-            const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
-            if (request.quorum == null) request.quorum = self.reads.takeObservedIndex(request.token);
-            const completed = mount.host.replica.wal.completedAppliedIndex();
-            const proof = try request.prefix.qualify(self.reads.incarnation, mount.registration.serial, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
-            try mount.host.replica.requireRowKey(key);
-            if (proof == null) return .pending;
-            const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
-            mount.readers += 1;
-            request.completed = true;
-            break :acquire .{ .mount = mount, .file = file };
-        };
-        defer {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            retained.mount.readers -= 1;
-            if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
-        }
-        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(group) orelse return error.NotLeader;
+        const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
+        if (request.quorum == null) request.quorum = self.reads.takeObservedIndex(request.token);
+        const completed = mount.host.replica.wal.completedAppliedIndex();
+        const proof = try request.prefix.qualify(self.reads.incarnation, mount.registration.serial, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
+        try mount.host.replica.requireRowKey(key);
+        const cut = proof orelse return null;
+        const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        mount.readers += 1;
+        request.completed = true;
+        return .{ .mount = mount, .file = file, .applied_index = cut.applied_index };
+    }
+
+    fn releaseQualifiedRead(self: *ManagedRaftRanges, retained: QualifiedRead) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        retained.mount.readers -= 1;
+        if (retained.mount.readers == 0) self.readers_drained.broadcast(self.io);
     }
 
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
@@ -5437,16 +5446,27 @@ pub const ManagedRaftRanges = struct {
     }
 
     fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+        const retained = try self.waitQualifiedRead(pending, key, controls);
+        defer self.releaseQualifiedRead(retained);
+        return retained.file.readRow(a, grant, key, decrypt, pending.versioned);
+    }
+
+    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, controls: antfly.raft.ReadSafetyBarrier.Controls) !@import("antfly_local_sources").storage_managed_operation.Observation {
+        const pending = try self.beginPointRead(route, @max(minimum_index, operation.observed_index), key);
+        const retained = try self.waitQualifiedRead(pending, key, controls);
+        defer self.releaseQualifiedRead(retained);
+        return retained.file.readOperation(grant, operation, retained.applied_index);
+    }
+
+    fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, controls: antfly.raft.ReadSafetyBarrier.Controls) !QualifiedRead {
         const timeout = controls.timeout_ms orelse 1000;
         const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
         var request = pending;
         defer self.cancelRead(request);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             if (controls.cancellation.isCancelled()) return error.Cancelled;
-            switch (try self.pollRead(a, &request, grant, key, decrypt)) {
-                .pending => try self.io.sleep(.fromMilliseconds(2), .awake),
-                .complete => |row| return row,
-            }
+            if (try self.acquireQualifiedRead(&request, key)) |retained| return retained;
+            try self.io.sleep(.fromMilliseconds(2), .awake);
         }
         return error.ReadUnavailable;
     }
@@ -9859,10 +9879,18 @@ pub const DataServer = struct {
         const key = try request.lookup.key(&key_buf);
         try context.ensureActive();
         const remaining = try context.remainingTimeoutMs();
-        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, .{
+        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{
             .timeout_ms = @min(remaining orelse 1000, 1000),
             .cancellation = context.cancellation,
-        })) orelse return null;
+        };
+        if (request.operation) |operation| {
+            const Observation = @import("antfly_local_sources").storage_managed_operation.Observation;
+            const observation = try ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, controls);
+            const bytes = try a.alloc(u8, Observation.wire_len);
+            observation.encode(bytes[0..Observation.wire_len]);
+            return bytes;
+        }
+        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, controls)) orelse return null;
         defer row.deinit(a);
         const reply: @import("../api/managed_point_operations.zig").Row = .{
             .json = row.json.bytes,

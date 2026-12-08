@@ -946,8 +946,11 @@ the result for up to 65,536 ordered positions and reclaims expired records
 in bounded batches. The managed data route binds the principal instance to
 the signed write grant. It enables the new encrypted Raft command only
 after receiving a capability proof from every voter and persisting the
-new WAL format fence. Public SQL admission and quorum outcome lookup
-still need to carry this identity.
+new WAL format fence. Outcome lookup uses the same quorum barrier as a
+managed point read, waits for the caller's observed position, and validates
+the principal's current write grant. An observation returns the original
+term, index and outcome, or a status for an unknown, expired or conflicting
+identifier. Public SQL admission still needs to carry this identity.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

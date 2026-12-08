@@ -40,6 +40,7 @@ pub const Client = struct {
     issuer: []const u8,
 
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !?OwnedRow {
+        if (request.operation != null) return error.InvalidCatalogMutation;
         var response = try self.exchange(a, route, request, context, false);
         defer response.deinit(a);
         errdefer std.crypto.secureZero(u8, response.body);
@@ -50,6 +51,14 @@ pub const Client = struct {
         const result: OwnedRow = .{ .alloc = response.owner_allocator orelse a, .buffer = response.body, .row = row };
         response.body = &.{};
         return result;
+    }
+
+    pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.Observation {
+        if (request.operation == null) return error.InvalidCatalogMutation;
+        var response = try self.exchange(a, route, request, context, false);
+        defer response.deinit(a);
+        if (response.status != 200) return responseFailure(response.status);
+        return @import("antfly_local_sources").storage_managed_operation.Observation.decode(response.body);
     }
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {

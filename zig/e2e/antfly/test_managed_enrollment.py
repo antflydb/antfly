@@ -28,6 +28,7 @@ import os
 import secrets
 import struct
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -160,7 +161,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
     def seed_relational_row(
         self, table: str, key: str, visits: int, notes: bytes
-    ) -> int:
+    ) -> tuple[int, Callable[[], None]]:
         """Use the fixture's separate grant key to seed a row through Raft."""
         lookup = {
             "target": {"table": table},
@@ -191,7 +192,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "sha256",
         )
 
-        def write(*, delete_stale=False, expected_conflict=None, operation=None):
+        tracked_lookup = {**lookup, "key_hex": (key + "-tracked").encode().hex()}
+
+        def grant_for(operation):
             payload = {
                 "principal": "enrollment_fixture",
                 "roles": [f"$antfly.sql.role:{role}"],
@@ -223,10 +226,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 + encoded,
                 "sha256",
             ).hex()
+            return f"m1:{encoded.decode()}:{mac}"
+
+        def write(*, delete_stale=False, expected_conflict=None, operation=None):
             request = {
                 "lookup": lookup,
                 "expected": route["range"],
-                "grant": f"m1:{encoded.decode()}:{mac}",
+                "grant": grant_for(operation),
                 "condition": {"version": 1} if delete_stale else {"absent": {}},
                 "row": None
                 if delete_stale
@@ -236,10 +242,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 },
             }
             if operation is not None:
-                request["lookup"] = {
-                    **lookup,
-                    "key_hex": (key + "-tracked").encode().hex(),
-                }
+                request["lookup"] = tracked_lookup
                 request["operation"] = operation
             for url in route["data_urls"]:
                 if url is None:
@@ -263,6 +266,34 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 return url, response.json()
             return None
 
+        def observe(operation):
+            for url in route["data_urls"]:
+                if url is None:
+                    continue
+                try:
+                    response = requests.post(
+                        url + "/internal/v1/managed/point-read-v1",
+                        headers=internal_service_headers(),
+                        json={
+                            "lookup": tracked_lookup,
+                            "expected": route["range"],
+                            "grant": grant_for(operation),
+                            "operation": operation,
+                        },
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    continue
+                if response.status_code in (503, 504):
+                    continue
+                response.raise_for_status()
+                magic, state, term, index, outcome = struct.unpack(
+                    ">8sBQQB", response.content
+                )
+                assert magic == b"AFMOPR01"
+                return state, term, index, outcome
+            return None
+
         committed = wait_until(write, timeout_s=20, interval_s=0.25)
         assert committed is not None, self.debug_logs()
         url, receipt = committed
@@ -282,6 +313,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 hashlib.sha256(b"enrollment tracked insert").digest()
             ),
         }
+        assert wait_until(lambda: observe(operation), timeout_s=20) == (1, 0, 0, 0)
         tracked = wait_until(lambda: write(operation=operation), timeout_s=20)
         assert tracked is not None, self.debug_logs()
         # The retry uses the original absence predicate after that row exists.
@@ -298,7 +330,18 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ),
             timeout_s=20,
         ), self.debug_logs()
-        return self.data_api_urls.index(url + "/db/v1")
+        assert wait_until(lambda: observe(different), timeout_s=20) == (3, 0, 0, 0)
+
+        def verify_receipt():
+            assert wait_until(lambda: observe(operation), timeout_s=20) == (
+                4,
+                tracked[1]["term"],
+                tracked[1]["index"],
+                1,
+            ), self.debug_logs()
+
+        verify_receipt()
+        return self.data_api_urls.index(url + "/db/v1"), verify_receipt
 
     def exercise_document_access(self, roles: tuple[str, ...], notes: str) -> None:
         api = self.data_api_urls[0]
@@ -587,7 +630,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 timeout=10,
             ).raise_for_status()
         notes = b"protected-note\x00\xff" + secrets.token_bytes(8)
-        data_writer = cluster.seed_relational_row(
+        data_writer, verify_tracked_receipt = cluster.seed_relational_row(
             "enrolled_records", "visit-1", 7, notes
         )
         public_query = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
@@ -720,6 +763,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             committed_writer = cluster.data_procs[data_writer]
             committed_writer.kill()
             committed_writer.wait(timeout=10)
+            verify_tracked_receipt()
             # The same prepared statement must serve the committed value from
             # another enrolled voter while the admitting process is offline.
             assert select(
@@ -737,6 +781,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
             cluster.restart_crashed_node(metadata=False, index=data_writer)
+            verify_tracked_receipt()
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[2]} FROM {reader}"

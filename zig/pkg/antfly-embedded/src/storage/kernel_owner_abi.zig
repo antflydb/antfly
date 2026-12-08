@@ -500,6 +500,17 @@ pub const ManagedFileReadVersion = extern struct {
     value: u64 = 0,
 };
 
+pub const ManagedFileOperationReadRequest = extern struct {
+    version: u32 = abi_version,
+    token: BorrowedBytes,
+    applied_index: u64,
+    operation: [@import("managed_operation.zig").Operation.wire_len]u8,
+};
+
+pub const ManagedFileOperationReadResult = extern struct {
+    bytes: [@import("managed_operation.zig").Observation.wire_len]u8,
+};
+
 pub const ManagedFileApplyRowsRequest = extern struct {
     version: u32 = abi_version,
     term: u64,
@@ -2484,6 +2495,12 @@ pub extern fn antfly_managed_file_read_versioned(
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read_result_destroy(out_row: *ManagedFileReadResult) callconv(.c) void;
+
+pub extern fn antfly_managed_file_read_operation(
+    owner: ?*anyopaque,
+    request: *const ManagedFileOperationReadRequest,
+    result: *ManagedFileOperationReadResult,
+) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_close(owner: ?*anyopaque) callconv(.c) void;
 

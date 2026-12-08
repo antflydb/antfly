@@ -337,6 +337,11 @@ const State = struct {
         expires: i64,
         principal_instance: ?[16]u8 = null,
 
+        fn requirePrincipal(self: Grant, expected: [16]u8) !void {
+            const actual = self.principal_instance orelse return error.Forbidden;
+            if (!std.crypto.timing_safe.eql([16]u8, actual, expected)) return error.Forbidden;
+        }
+
         pub fn check(self: Grant, state: *State) !void {
             const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
             if (self.revision != state.config.auth_revision.load(.acquire) or self.expires < now or self.expires > now +| roles.ttl_seconds)
@@ -1421,13 +1426,7 @@ pub const ColumnTable = opaque {
         }
     };
 
-    pub const CommittedOutcome = enum(u8) {
-        applied = 1,
-        version_conflict = 2,
-        duplicate_key = 3,
-        operation_id_conflict = 4,
-        operation_id_expired = 5,
-    };
+    pub const CommittedOutcome = @import("../managed_operation.zig").Outcome;
     pub const OutcomeProof = struct {
         digest: [32]u8,
         outcome: CommittedOutcome,
@@ -1453,21 +1452,16 @@ pub const ColumnTable = opaque {
         return result;
     }
 
-    pub const OperationResult = union(enum) {
-        unknown,
-        expired,
-        intent_conflict,
-        committed: struct { term: u64, index: u64, outcome: CommittedOutcome },
+    pub const OperationResult = @import("../managed_operation.zig").Observation;
 
-        fn outcome(self: OperationResult) ?CommittedOutcome {
-            return switch (self) {
-                .unknown => null,
-                .expired => .operation_id_expired,
-                .intent_conflict => .operation_id_conflict,
-                .committed => |receipt| receipt.outcome,
-            };
-        }
-    };
+    pub fn readTrackedOperation(self: *ColumnTable, token: []const u8, operation: Operation, quorum_applied: u64) !OperationResult {
+        const s = self.table().state();
+        const grant = try s.admit(token, .write, false);
+        try grant.requirePrincipal(operation.principal);
+        const result = try self.operationResult(operation, quorum_applied);
+        try grant.check(s);
+        return result;
+    }
 
     /// The caller supplies an authenticated quorum cut. A read begun after
     /// that barrier may observe a newer committed primary position.
@@ -2000,10 +1994,7 @@ fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype,
     if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
     if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
     const grant = try s.admit(token, .write, false);
-    if (principal) |expected| {
-        const actual = grant.principal_instance orelse return error.Forbidden;
-        if (!std.crypto.timing_safe.eql([16]u8, actual, expected)) return error.Forbidden;
-    }
+    if (principal) |expected| try grant.requirePrincipal(expected);
     _ = try validateMutationLimits(s, mutations);
     for (mutations) |mutation| {
         const payload = mutation.payload() orelse continue;
@@ -2653,13 +2644,15 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         };
         const ordinary_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
         try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(ordinary_grant, mutation, tracked));
+        try std.testing.expectError(error.Forbidden, reopened.readTrackedOperation(ordinary_grant, tracked, 13));
         tracked_roles.managed_principal_instance = tracked.principal;
         const tracked_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
         try reopened.authorizeTrackedConditional(tracked_grant, mutation, tracked);
         var different_principal = tracked;
         different_principal.principal[0] ^= 1;
         try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(tracked_grant, mutation, different_principal));
-        try std.testing.expect((try reopened.operationResult(tracked, 13)) == .unknown);
+        try std.testing.expectError(error.Forbidden, reopened.readTrackedOperation(tracked_grant, different_principal, 13));
+        try std.testing.expect((try reopened.readTrackedOperation(tracked_grant, tracked, 13)) == .unknown);
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyTrackedConditional(inserted, @splat(14), mutation, 3, tracked));
         reopened.close();
         reopened_live = false;

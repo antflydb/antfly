@@ -10246,7 +10246,7 @@ pub const ApiHttpServer = struct {
     }
 
     fn readManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, minimum_index: u64, decrypt: bool, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, context: api_operation.RequestContext) !?managed_client.OwnedRow {
-        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, .select, mutation, decrypt, context);
+        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, .select, mutation, decrypt, false, context);
         defer admitted.deinit();
         const route = admitted.route.value.?;
         const client = try self.managedPointClient();
@@ -10274,12 +10274,29 @@ pub const ApiHttpServer = struct {
         condition: @import("../data/managed_row_log.zig").Condition,
         context: api_operation.RequestContext,
     ) !managed_points.WriteReceipt {
+        return self.writeManagedRelationalPointWithOperation(alloc, identity, lookup, table_id, physical_table, expected_policy, row, condition, null, context);
+    }
+
+    pub fn writeManagedRelationalPointWithOperation(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        table_id: u64,
+        physical_table: []const u8,
+        expected_policy: system_catalog.ManagedRelationalVersion,
+        row: @FieldType(managed_points.WriteRequest, "row"),
+        condition: @import("../data/managed_row_log.zig").Condition,
+        operation: ?@import("../data/managed_row_log.zig").Operation,
+        context: api_operation.RequestContext,
+    ) !managed_points.WriteReceipt {
         const privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege = switch (condition) {
             .absent => .insert,
             .version => if (row == null) .delete else .update,
             .preserve_private => .update,
         };
-        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, privilege, null, false, context);
+        if (operation) |tracked| try requireManagedOperationPrincipal(identity, tracked);
+        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, privilege, null, false, operation != null, context);
         defer admitted.deinit();
         const route = admitted.route.value.?;
         return (try self.managedPointClient()).write(alloc, route, .{
@@ -10288,10 +10305,47 @@ pub const ApiHttpServer = struct {
             .grant = admitted.grant,
             .row = row,
             .condition = condition,
+            .operation = operation,
         }, context);
     }
 
-    fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
+    /// The SQL caller derives both the privilege and intent from the original
+    /// bound request so an unrelated privilege cannot authorize its receipt.
+    pub fn readManagedRelationalOperation(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        identity: *const AuthenticatedIdentity,
+        lookup: managed_birth.PointRouteRequest,
+        table_id: u64,
+        physical_table: []const u8,
+        expected_policy: system_catalog.ManagedRelationalVersion,
+        privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege,
+        operation: @import("../data/managed_row_log.zig").Operation,
+        context: api_operation.RequestContext,
+    ) !@import("antfly_local_sources").storage_managed_operation.Observation {
+        switch (privilege) {
+            .insert, .update, .delete => {},
+            else => return error.InvalidCatalogMutation,
+        }
+        try requireManagedOperationPrincipal(identity, operation);
+        var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, privilege, null, false, true, context);
+        defer admitted.deinit();
+        const route = admitted.route.value.?;
+        return (try self.managedPointClient()).readOperation(alloc, route, .{
+            .lookup = admitted.lookup,
+            .expected = route.range,
+            .grant = admitted.grant,
+            .operation = operation,
+        }, context);
+    }
+
+    fn requireManagedOperationPrincipal(identity: *const AuthenticatedIdentity, operation: @import("../data/managed_row_log.zig").Operation) !void {
+        try operation.validate();
+        const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
+        if (!std.crypto.timing_safe.eql([16]u8, operation.principal, instance)) return error.Forbidden;
+    }
+
+    fn admitManagedSqlPoint(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, lookup: managed_birth.PointRouteRequest, table_id: u64, physical_table: []const u8, expected_policy: ?system_catalog.ManagedRelationalVersion, privilege: @import("antfly_local_sources").system_catalog_privileges.Privilege, mutation: ?@import("antfly_local_sources").system_catalog_privileges.Privilege, decrypt: bool, tracked: bool, context: api_operation.RequestContext) !ManagedSqlPoint {
         const sql = @import("antfly_local_sources").system_catalog_privileges;
         const access: usermgr.row_policy_authority.Access = if (privilege == .select) .read else .write;
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
@@ -10346,6 +10400,7 @@ pub const ApiHttpServer = struct {
                 .revision = route.publication.grant_revision,
                 .required_role = if (access == .read) authority.read_role else authority.write_role,
                 .decrypt_role = if (decrypt) authority.decrypt_role else null,
+                .include_principal_instance = tracked,
             },
         );
         return .{ .alloc = alloc, .route = parsed, .lookup = serving, .grant = grant };
