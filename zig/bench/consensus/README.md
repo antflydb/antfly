@@ -388,3 +388,17 @@ A four-pair repeat verified another 10,368 documents. Both followers again used 
 The experimental build at `3da2a37e9a` wrote the preferred proposer's payload, binding, and local vote together. All protocol, shard HTTP, WAL, and process recovery tests passed. The benchmark confirmed one grouped proposer append per timed write and verified 15,552 documents on cold majorities across 36 trials.
 
 The six-pair serial run had a median matched change of +2.6% for one-row inserts, −3.7% for one-row updates, −1.7% for eight-row inserts, and −4.4% for eight-row updates. In a separate four-pair run, three independent shards each used one serial client and 96 batches per operation. Aggregate throughput changed by −1.4% for inserts and +2.7% for updates. The experiment was reverted after these measurements. [Serial results and executable digests](results/native-rows-eager-proposer-experiment-macos-arm64.jsonl) [Parallel-shard results](results/native-rows-eager-proposer-parallel-macos-arm64.jsonl)
+
+#### First-round payload reuse experiment
+
+The experimental build at `554d5612db` reused admitted payload bytes for a matching first-round binding. A recovered binding with a different digest still loaded its payload from the WAL. The shard HTTP tests exercised both cases. Process recovery passed with homogeneous and mixed executable versions.
+
+Two interleaved, three-replica runs compared the candidate, the grouped follower WAL baseline, and Raft using 96 serial batches per operation. The six-pair run verified 15,552 documents and the four-pair repeat verified 47,232 documents after cold-majority restart. The candidate used grouped proposer appends for all timed writes. The follower counters recorded 384 grouped appends per trial except for one repeat trial that recorded 381. [Six-pair results and executable digests](results/native-rows-borrowed-vote-payload-macos-arm64.jsonl) [Four-pair repeat results](results/native-rows-borrowed-vote-payload-repeat-macos-arm64.jsonl)
+
+| Rows per batch | Six-pair insert change | Six-pair update change | Repeat insert change | Repeat update change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | +1.3% | −3.4% | +1.8% | −0.5% |
+| 8 | −0.9% | −2.7% | −2.3% | −1.9% |
+| 32 | | | +1.0% | −0.7% |
+
+Changes are medians of matched throughput ratios against the grouped follower WAL baseline. In the repeat, baseline and Raft median throughput was 282 and 412 rows per second for single-row inserts, and 282 and 406 rows per second for single-row updates. The experiment was reverted after these measurements.
