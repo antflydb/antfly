@@ -756,6 +756,32 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
             a4b_flags.resident_decode_request = previous_resident_request;
         }
     };
+    const resident_video_decode = if (comptime build_options.enable_metal)
+        platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_RESIDENT_DECODE") and
+            backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
+            opts.a4b_residency_mode == .resident and opts.pipeline_stage == null and
+            opts.video_path != null and opts.image_count == 0 and opts.audio_count == 0 and
+            draft_model == null and !config.speculation_requested and !graph_mode and
+            isPureGreedyConfig(config) and opts.max_tokens > 0 and opts.max_tokens <= 512 and
+            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            a4b_flags.residentDecodeEnvironmentUnspecified()
+    else
+        false;
+    const previous_video_request = a4b_flags.resident_video_decode_request;
+    const previous_video_high_memory = a4b_flags.resident_high_memory_request;
+    const previous_metal_video_request = if (comptime build_options.enable_metal) blk: {
+        if (!resident_video_decode) break :blk false;
+        a4b_flags.resident_video_decode_request = true;
+        a4b_flags.resident_high_memory_request = true;
+        break :blk metal_runtime.antfly_metal_set_resident_high_memory_request(true);
+    } else false;
+    defer if (comptime build_options.enable_metal) {
+        if (resident_video_decode) {
+            _ = metal_runtime.antfly_metal_set_resident_high_memory_request(previous_metal_video_request);
+            a4b_flags.resident_high_memory_request = previous_video_high_memory;
+            a4b_flags.resident_video_decode_request = previous_video_request;
+        }
+    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }
@@ -910,6 +936,7 @@ fn generateWithResidentPolicy(allocator: std.mem.Allocator, io: std.Io, args: []
     defer generation_resources.release();
 
     if (resident_decode and opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
+    if (resident_video_decode and opts.print_timing) print("metal_a4b_resident_video_decode: enabled\n", .{});
     if (opts.print_chat_template_status) {
         print("chat_template={}\n", .{apply_chat_template});
     }

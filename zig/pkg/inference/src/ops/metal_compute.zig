@@ -25686,6 +25686,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        // The unfused path preserves the validated video decode trajectory.
+        if (a4b_feature_flags.resident_video_decode_request) return null;
         if (!a4bHighMemoryFeatureEnabled(
             "TERMITE_METAL_ENABLE_A4B_RMS_NORM_ADD_FUSION",
             "TERMITE_METAL_DISABLE_A4B_RMS_NORM_ADD_FUSION",
@@ -27501,6 +27503,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         scale: f32,
     ) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (a4b_feature_flags.resident_video_decode_request) return null;
         if (!a4bHighMemoryFeatureEnabled(
             "TERMITE_METAL_ENABLE_A4B_HEAD_NORM_ROPE_FUSION",
             "TERMITE_METAL_DISABLE_A4B_HEAD_NORM_ROPE_FUSION",

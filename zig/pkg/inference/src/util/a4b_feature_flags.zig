@@ -46,6 +46,7 @@ pub fn highMemoryFeatureEnabledForValues(
 // Synchronous Metal entry points scope this to one admitted resident request.
 pub threadlocal var resident_decode_request: bool = false;
 pub threadlocal var resident_high_memory_request: bool = false;
+pub threadlocal var resident_video_decode_request: bool = false;
 
 pub fn metalLastRowPrefillEnabled() bool {
     return cachedEnvBool("ANTFLY_INFERENCE_METAL_A4B_LAST_ROW_PREFILL");
