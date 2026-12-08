@@ -1,0 +1,202 @@
+{
+  "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+  "host": "Wolfspider",
+  "prompt_tokens": 3750,
+  "output_tokens": 32,
+  "cache_dtype": "f16",
+  "runs": [
+    {
+      "budget_mb": null,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 21.030279625207186,
+      "flags": [],
+      "diagnostics": [
+        "+2026-12-08T10:06:51Z warn  [default] inference live-memory admission denied requested_bytes=17179869184 pending_bytes=0 available_bytes=24739011624 reserve_bytes=9663676416 capacity_bytes=15075335208 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=259997696 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:06:51Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:06:51Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=17179869184 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "+2026-12-08T10:06:51Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "prefill_ms": 16269,
+      "decode_ms": 4162,
+      "resident": false,
+      "resident_frozen_exact": false,
+      "cohort": "initial"
+    },
+    {
+      "budget_mb": 14336,
+      "output_tokens": 32,
+      "code": 1,
+      "fresh_s": 0.1526892080437392,
+      "flags": [
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "14336",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:07:12Z warn  [default] inference live-memory admission denied requested_bytes=15032385536 pending_bytes=0 available_bytes=24352464568 reserve_bytes=9663676416 capacity_bytes=14688788152 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=254443520 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:07:12Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:07:12Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=15032385536 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend auto: ResourceTemporarilyUnavailable",
+        "+2026-12-08T10:07:12Z err   [default] ResourceTemporarilyUnavailable"
+      ],
+      "cohort": "initial"
+    },
+    {
+      "budget_mb": 14080,
+      "output_tokens": 32,
+      "code": 1,
+      "fresh_s": 0.24046454206109047,
+      "flags": [
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "14080",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:07:13Z warn  [default] inference live-memory admission denied requested_bytes=14763950080 pending_bytes=0 available_bytes=24352464568 reserve_bytes=9663676416 capacity_bytes=14688788152 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=254492672 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:07:13Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:07:13Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=14763950080 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend auto: ResourceTemporarilyUnavailable",
+        "+2026-12-08T10:07:13Z err   [default] ResourceTemporarilyUnavailable"
+      ],
+      "cohort": "initial"
+    },
+    {
+      "budget_mb": null,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 20.537430291995406,
+      "flags": [],
+      "diagnostics": [
+        "+2026-12-08T10:07:28Z warn  [default] inference live-memory admission denied requested_bytes=17179869184 pending_bytes=0 available_bytes=24739011624 reserve_bytes=9663676416 capacity_bytes=15075335208 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=259817472 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:07:28Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:07:28Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=17179869184 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "+2026-12-08T10:07:28Z info  [default] gemma4_a4b_runtime: mode=streamed budget_mb=2048 kv_mb=512 safety_mb=64 expert_slots=8 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "prefill_ms": 15762,
+      "decode_ms": 4201,
+      "resident": false,
+      "resident_frozen_exact": false,
+      "cohort": "tight"
+    },
+    {
+      "budget_mb": 13952,
+      "output_tokens": 32,
+      "code": 0,
+      "fresh_s": 33.067254750058055,
+      "flags": [
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13952",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:07:49Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13952 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "prefill_ms": 27947,
+      "decode_ms": 4678,
+      "resident": true,
+      "resident_frozen_exact": false,
+      "cohort": "tight"
+    },
+    {
+      "budget_mb": 13760,
+      "output_tokens": 32,
+      "code": 1,
+      "fresh_s": 0.24302454106509686,
+      "flags": [
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13760",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:08:24Z warn  [default] inference live-memory admission denied requested_bytes=14428405760 pending_bytes=0 available_bytes=23192823398 reserve_bytes=9663676416 capacity_bytes=13529146982 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=254525440 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:08:24Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:08:24Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=14428405760 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend auto: ResourceTemporarilyUnavailable",
+        "+2026-12-08T10:08:24Z err   [default] ResourceTemporarilyUnavailable"
+      ],
+      "cohort": "tight"
+    },
+    {
+      "budget_mb": 13952,
+      "output_tokens": 32,
+      "code": 1,
+      "fresh_s": 0.15101641602814198,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13952",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:08:30Z warn  [default] inference live-memory admission denied requested_bytes=14629732352 pending_bytes=0 available_bytes=23192823398 reserve_bytes=9663676416 capacity_bytes=13529146982 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=254492672 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:08:30Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:08:30Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=14629732352 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend metal: ResourceTemporarilyUnavailable",
+        "+2026-12-08T10:08:30Z err   [default] ResourceTemporarilyUnavailable"
+      ],
+      "cohort": "qualified"
+    },
+    {
+      "budget_mb": 13760,
+      "output_tokens": 32,
+      "code": 1,
+      "fresh_s": 0.19969070912338793,
+      "flags": [
+        "--backend",
+        "metal",
+        "--a4b-metal-long-prefill",
+        "--mode",
+        "eager",
+        "--a4b-residency-mode",
+        "resident",
+        "--a4b-memory-budget-mb",
+        "13760",
+        "--a4b-kv-budget-mb",
+        "64"
+      ],
+      "diagnostics": [
+        "+2026-12-08T10:08:30Z warn  [default] inference live-memory admission denied requested_bytes=14428405760 pending_bytes=0 available_bytes=23192823398 reserve_bytes=9663676416 capacity_bytes=13529146982 basis=macos_memory_pressure policy=dynamic_pressure process_rss_bytes=254476288 process_anonymous_bytes=0 process_private_dirty_bytes=0",
+        "+2026-12-08T10:08:30Z warn  [default] inference run admission denied error=ResourceTemporarilyUnavailable retryable=true pressure=live_host denied_count=1 request_count=1 admitted_host_bytes=176690198 admitted_backend_bytes=0 admitted_kv_bytes=0 admitted_scratch_bytes=0 shared_host_limit_bytes=28991029248 shared_unified_limit_bytes=28991029248",
+        "+2026-12-08T10:08:30Z warn  [default] loadModel(/Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf) backend metal admission failed: ResourceTemporarilyUnavailable; peak_host=0 peak_backend=14428405760 host_limit=28991029248 backend_limit=28991029248 combined_limit=28991029248",
+        "error: failed to load model /Users/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf with backend metal: ResourceTemporarilyUnavailable",
+        "+2026-12-08T10:08:30Z err   [default] ResourceTemporarilyUnavailable"
+      ],
+      "cohort": "qualified"
+    }
+  ],
+  "decision": "One tighter envelope loaded the resident model in eager mode. That launch used the streamed control\u2019s continuation and took longer than streaming. Live-memory admission declined both tighter requests with the named long-prefill profile. The default large envelope and live guard were retained."
+}
