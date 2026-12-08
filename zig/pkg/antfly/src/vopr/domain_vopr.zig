@@ -990,6 +990,9 @@ pub fn replayDistributedTransactionToTrace(allocator: Allocator, artifact: *cons
     var context = DistributedTransactionScenario.TraceContext{ .writer = writer };
     return vopr.replay.exactWithContext(DistributedTransactionScenario, allocator, artifact, &context);
 }
+pub fn replayServerlessPublicationToTrace(allocator: Allocator, artifact: *const vopr.trace.Trace, writer: *std.Io.Writer) !vopr.trace.Trace {
+    return @import("serverless_publication.zig").replayToTrace(allocator, artifact, writer);
+}
 pub fn recordDataPlane(allocator: Allocator, seed: u64) !vopr.trace.Trace {
     return record(DataPlaneScenario, allocator, seed, 16);
 }
@@ -1020,6 +1023,8 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(BackupRestoreScenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ClockLeaseTtlScenario.name))
         return vopr.replay.exact(ClockLeaseTtlScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("serverless_publication.zig").Scenario.name))
+        return vopr.replay.exact(@import("serverless_publication.zig").Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1032,6 +1037,7 @@ pub const Kind = enum {
     derived_workflow,
     backup_restore,
     clock_fault,
+    serverless_publication,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1043,6 +1049,7 @@ pub const Kind = enum {
             .index_maintenance => "index-maintenance",
             .index_ownership => "index-ownership",
             .secrets => "secrets",
+            .serverless_publication => "serverless-publication",
         };
     }
 
@@ -1056,6 +1063,7 @@ pub const Kind = enum {
             .index_maintenance => @import("index_maintenance.zig").Scenario,
             .index_ownership => @import("index_maintenance.zig").OwnerScenario,
             .secrets => @import("secrets.zig").Scenario,
+            .serverless_publication => @import("serverless_publication.zig").Scenario,
         };
     }
 
@@ -1079,6 +1087,7 @@ pub const Kind = enum {
             .index_maintenance => 256,
             .index_ownership => 8,
             .secrets => 32,
+            .serverless_publication => 1024,
         };
     }
 };
@@ -1107,6 +1116,7 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .index_maintenance => record(@import("index_maintenance.zig").Scenario, allocator, seed, 256),
         .index_ownership => record(@import("index_maintenance.zig").OwnerScenario, allocator, seed, 8),
         .secrets => record(@import("secrets.zig").Scenario, allocator, seed, 32),
+        .serverless_publication => record(@import("serverless_publication.zig").Scenario, allocator, seed, 1024),
     };
 }
 
@@ -1157,6 +1167,7 @@ pub fn runKnownWithChoicesAndRecorder(
         .index_maintenance => runWithChoices(@import("index_maintenance.zig").Scenario, allocator, artifact, source, recorder),
         .index_ownership => runWithChoices(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, source, recorder),
         .secrets => runWithChoices(@import("secrets.zig").Scenario, allocator, artifact, source, recorder),
+        .serverless_publication => runWithChoices(@import("serverless_publication.zig").Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1170,6 +1181,7 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .index_maintenance => vopr.reducer.reduce(@import("index_maintenance.zig").Scenario, allocator, artifact, target, config),
         .index_ownership => vopr.reducer.reduce(@import("index_maintenance.zig").OwnerScenario, allocator, artifact, target, config),
         .secrets => vopr.reducer.reduce(@import("secrets.zig").Scenario, allocator, artifact, target, config),
+        .serverless_publication => vopr.reducer.reduce(@import("serverless_publication.zig").Scenario, allocator, artifact, target, config),
     };
 }
 

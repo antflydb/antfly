@@ -70,6 +70,7 @@ const replayable_sources = [_]Source{
     .{ .path = "vopr/request_lifecycle.zig", .bytes = @embedFile("request_lifecycle.zig") },
     .{ .path = "vopr/resource_pressure.zig", .bytes = @embedFile("resource_pressure.zig") },
     .{ .path = "vopr/serverless_workflow.zig", .bytes = @embedFile("serverless_workflow.zig") },
+    .{ .path = "vopr/serverless_publication.zig", .bytes = @embedFile("serverless_publication.zig") },
     .{ .path = "vopr/supervision.zig", .bytes = @embedFile("supervision.zig") },
     .{ .path = "vopr/upgrade_compatibility.zig", .bytes = @embedFile("upgrade_compatibility.zig") },
     .{ .path = "raft/vopr.zig", .bytes = @embedFile("../raft/vopr.zig") },

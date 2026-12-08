@@ -1023,7 +1023,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
-    if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
+    if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction") and !std.mem.eql(u8, domain, "serverless")) return error.UnsupportedTlaDomain;
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
     const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
@@ -1035,6 +1035,8 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     defer ndjson.deinit();
     var replayed = if (std.mem.eql(u8, domain, "raft"))
         try antfly.metadata_vopr_harness.replayMetadataVoprCampaignToRaftTrace(alloc, &recorded, &ndjson.writer)
+    else if (std.mem.eql(u8, domain, "serverless"))
+        try antfly.domain_vopr.replayServerlessPublicationToTrace(alloc, &recorded, &ndjson.writer)
     else if (std.mem.eql(u8, recorded.header.scenario, antfly.domain_vopr.DistributedTransactionScenario.name))
         try antfly.domain_vopr.replayDistributedTransactionToTrace(alloc, &recorded, &ndjson.writer)
     else
