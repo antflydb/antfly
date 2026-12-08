@@ -10020,6 +10020,7 @@ const PlatformEnrichmentRuntime = struct {
     owns_store: bool,
     artifact_store: ?*docstore_mod.DocStore = null,
     artifact_publication_dispatcher: ?ordered_publication.Dispatcher = null,
+    next_reader_provenance_proposal_ms: std.atomic.Value(u64) = .init(0),
     artifact_unit_turn_commit: ?ArtifactUnitTurnCommit = null,
     change_journal: *change_journal_mod.Journal,
     replay_source: replay_source_mod.Source,
@@ -30053,6 +30054,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     /// Borrowed PDF units are already backed by the bounded inspection
     /// allocator whose complete ceiling is atomically reserved.
     pdf_inspection_reserved: bool = false,
+    reader_provenance_ready: ?bool = null,
     pending_generated_units: std.ArrayListUnmanaged(document_extraction_mod.Unit) = .empty,
     /// True for slots that require model-generated text. Non-generated slots
     /// may remain between candidates so a mixed born-digital/scanned window
@@ -30163,6 +30165,23 @@ const RuntimeDocumentExtractionCollectContext = struct {
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
         var resolved = unit.*;
+        if (resolved.reader_provenance_json != null and self.runtime.artifact_publication_dispatcher != null) {
+            if (self.reader_provenance_ready == null) {
+                self.reader_provenance_ready = ready: {
+                    var read = try self.runtime.store.beginProbe();
+                    defer read.abort();
+                    const authority = (try ordered_publication.authority(&read)) orelse break :ready false;
+                    break :ready try @import("../artifact_catalog_activation.zig").readerProvenanceFenced(&read, authority);
+                };
+                if (!self.reader_provenance_ready.?) try proposeReaderProvenanceFloor(self.runtime);
+            }
+            // This is a borrowed copy. Keep available legacy whole-page
+            // attribution and publish on the installed floor during rollout.
+            if (!self.reader_provenance_ready.?) {
+                if (self.retain_published_units) return error.ArtifactPublicationPending;
+                resolved.reader_provenance_json = null;
+            }
+        }
         if (self.fresh_pdf_sha256) |*digest| {
             if (std.mem.eql(u8, resolved.extraction_status orelse "", "failed_ocr")) resolved.source_sha256 = digest;
         }
@@ -34786,6 +34805,26 @@ fn ensureMediaWindowOutputsAt(runtime: *EnrichmentRuntime, a: Allocator, input: 
 /// Only real window work raises the catalog floor. Publish the normal
 /// catalog proposal so the server enforces the all-member Raft barrier.
 fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bool) !void {
+    if (try requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").scalar_window_retirement_protocol)) {
+        if (receipt_pending) |pending| pending.* = true;
+    }
+}
+
+fn proposeReaderProvenanceFloor(runtime: *EnrichmentRuntime) !void {
+    // Older replicas may hold the floor throughout a rolling upgrade. Keep
+    // proposals bounded across documents and avoid retrying their OCR.
+    const now = runtime.deadline_clock.nowRealtimeMs();
+    const next = runtime.next_reader_provenance_proposal_ms.load(.monotonic);
+    if (now < next or runtime.next_reader_provenance_proposal_ms.cmpxchgStrong(next, now +| 1000, .monotonic, .monotonic) != null) return;
+    _ = requestArtifactEffectProtocol(runtime, @import("../artifact_inventory.zig").document_reader_provenance_protocol) catch |err| switch (err) {
+        error.ArtifactPublicationPending => return,
+        else => return err,
+    };
+}
+
+/// Propose a floor through the normal catalog path so that opaque effect
+/// payloads are admitted only after the entire shard can interpret them.
+fn requestArtifactEffectProtocol(runtime: *EnrichmentRuntime, floor: u16) !bool {
     const inventory = @import("../artifact_inventory.zig");
     const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     const a = runtime.alloc;
@@ -34794,19 +34833,26 @@ fn requestMediaWindowProtocol(runtime: *EnrichmentRuntime, receipt_pending: ?*bo
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
-        const authority = (try ordered_publication.authority(&read)) orelse return;
-        namespace = authority.namespace;
+        const authority = try ordered_publication.authority(&read);
+        namespace = if (authority) |active| active.namespace else legacy: {
+            // Protocol 15 may have an ordered catalog without producer
+            // authority. Its namespace still owns the upgrade proposal.
+            const installed = (try inventory.load(a, &read)) orelse return false;
+            defer installed.deinit();
+            break :legacy installed.value.command.namespace;
+        };
         const observed = try inventory.status(a, &read, namespace);
-        const binding = observed.ordered orelse return;
-        if (!observed.ready or binding.epoch != authority.epoch or binding.effect_protocol >= inventory.scalar_window_retirement_protocol) return;
+        const binding = observed.ordered orelse return false;
+        if (!observed.ready or binding.effect_protocol >= floor) return false;
+        if (authority) |active| if (active.epoch != binding.epoch) return false;
         var catalogs = try inventory.copyCatalogs(a, &read);
         defer catalogs.deinit(a);
-        const command = try inventory.desiredCommand(a, &read, namespace, catalogs, observed, inventory.scalar_window_retirement_protocol);
+        const command = try inventory.desiredCommand(a, &read, namespace, catalogs, observed, floor);
         encoded = try @import("../artifact_catalog_proposal.zig").encode(a, command);
     }
     defer a.free(encoded);
     try dispatcher.submit(namespace, encoded);
-    if (receipt_pending) |pending| pending.* = true;
+    return true;
 }
 
 fn scalarWindowRetirementPending(input: *const @import("../artifact_chunk_vector_publication.zig").Input) bool {

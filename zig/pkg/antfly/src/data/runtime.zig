@@ -17963,6 +17963,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_document_reader_provenance_protocol_version);
         if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
@@ -71544,6 +71546,19 @@ test "scalar window retirement ordered catalog requires the all-member protocol"
     try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
     try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+}
+
+test "document reader provenance catalog requires the v10 decoder on every replica" {
+    const protocol = @import("../common/data_raft_protocol.zig");
+    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.artifact_seed_protocol },
+    } };
+    try std.testing.expectEqual(protocol.batch_seed_preparation_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.document_reader_provenance_protocol;
+    try std.testing.expectEqual(protocol.batch_document_reader_provenance_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
 test "grouped source protocol dominates coexisting graph envelope features" {

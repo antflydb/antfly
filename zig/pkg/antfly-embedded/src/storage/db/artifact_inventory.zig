@@ -55,7 +55,8 @@ pub const dense_artifact_flags_protocol: u16 = 19;
 /// One revision-bound scalar replacement may also retire its prior windows.
 pub const scalar_window_retirement_protocol: u16 = 20;
 pub const artifact_seed_protocol: u16 = 21;
-pub const max_effect_protocol: u16 = artifact_seed_protocol;
+pub const document_reader_provenance_protocol: u16 = 22;
+pub const max_effect_protocol: u16 = document_reader_provenance_protocol;
 
 pub const Binding = struct {
     epoch: u64,

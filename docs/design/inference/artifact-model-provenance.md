@@ -22,8 +22,12 @@ to inner regions. An override with unknown reader identity masks the default.
 Each override can carry its own evidence, including the configured identity of
 an independent verifier. The unit fingerprint authenticates this metadata
 along with the text. Legacy responses and unsupported attribution shapes can
-still publish text. Deploy readers that support the new unit fingerprint
-before writing mixed provenance on a shared store.
+still publish text. For a replicated shard, the first structured provenance
+publication requests artifact effect protocol 22. Text continues to publish in the installed
+unit format while the catalog waits for the all-replica decoder barrier.
+Later writes can include the structured provenance once the new floor is
+active. A shard that has activated the new floor requires a binary that
+can read v10 units.
 
 ## Structured extraction
 
