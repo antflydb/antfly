@@ -6721,6 +6721,12 @@ pub const Fixture = struct {
         if (self.standby_scaling_enabled) std.debug.print("standby cutoff wait={s} owner={} elapsed_ns={}\n", .{
             self.standby_scaling_wait, self.standby_scaling_wait_owner, self.sim.monotonic_ns - self.standby_scaling_wait_started_ns,
         });
+        if (self.metadata) |metadata| if (metadata.cluster_live) {
+            const net = metadata.cluster.virtual_network;
+            std.debug.print("metadata network at cutoff delivered={d} dropped={d} skipped_drains={d} queued={d} tick={d} foreign_drain_waits={d}\n", .{
+                net.delivered_count, net.dropped_count, net.skipped_drain_count, net.queued_requests.items.len, net.virtual_tick, metadata.cluster.foreign_drain_waits,
+            });
+        };
         if (self.standby_scaling_enabled and !self.complete) {
             var task_index: usize = 0;
             while (self.sim.taskSnapshotAt(task_index)) |task| : (task_index += 1) {

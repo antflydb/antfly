@@ -4370,6 +4370,13 @@ pub const MetadataHttpNodeVopr = struct {
                     }
                 }
             } else {
+                {
+                    const net = self.cluster.virtual_network;
+                    std.debug.print(
+                        "metadata proposal exhausted network delivered={d} dropped={d} unavailable={d} saturated={d} skipped_drains={d} queued={d} tick={d} foreign_drain_waits={d} gate_contentions={d}\n",
+                        .{ net.delivered_count, net.dropped_count, net.unavailable_count, net.saturated_count, net.skipped_drain_count, net.queued_requests.items.len, net.virtual_tick, self.cluster.foreign_drain_waits, self.cluster.scheduler_gate.contentions.load(.monotonic) },
+                    );
+                }
                 for (self.cluster.cluster.nodes, 0..) |*node, index| {
                     if (node.raftStatus(self.cluster.metadata_group_id)) |raft_status| {
                         std.debug.print(
@@ -4576,6 +4583,9 @@ pub const MetadataHttpClusterVopr = struct {
     reconcile_lease_update_in_flight: bool = false,
     metadata_proposal_in_flight: usize = 0,
     metadata_leader_recovery_in_flight: std.atomic.Value(bool) = .init(false),
+    /// Scheduler yields stepAll spent waiting for another task's serialized
+    /// network drain (see awaitForeignDrain).
+    foreign_drain_waits: u64 = 0,
     metadata_proposal_post_apply_failure: ?anyerror = null,
     next_reallocation_request_id: u128 = 1,
     data_plane_ownership: DataPlaneOwnership = .co_located,
@@ -4871,7 +4881,28 @@ pub const MetadataHttpClusterVopr = struct {
         return self.backend_runtimes[index].ptr();
     }
 
+    /// A round is deliver -> step -> tick. When another scheduler task owns
+    /// the serialized drain (its wire delivery is suspended), stepping now
+    /// would tick every replica's election clock while no message can be
+    /// delivered; many tasks driving rounds concurrently then expire every
+    /// election timeout before votes or heartbeats land. Yield to the owner
+    /// first. Bounded so a nested drain owned by this same task cannot wait
+    /// on itself.
+    fn awaitForeignDrain(self: *MetadataHttpClusterVopr) !void {
+        if (!self.virtual_network.serializedDrainBusy()) return;
+        const io = self.backendRuntime(0).io() orelse return;
+        var yields: usize = 0;
+        while (self.virtual_network.serializedDrainBusy() and yields < 4096) : (yields += 1) {
+            self.foreign_drain_waits +|= 1;
+            // The owner's wire delivery needs simulated time to pass
+            // (VoprIo socket latency); a nanosecond yield only burns
+            // scheduler transitions.
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
+        try self.awaitForeignDrain();
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
@@ -4907,6 +4938,7 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn stepAllExcept(self: *MetadataHttpClusterVopr, stalled_index: usize) anyerror!void {
+        try self.awaitForeignDrain();
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         std.debug.assert(stalled_index < self.cluster.nodes.len);
