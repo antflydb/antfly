@@ -13,9 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `vopr tla --domain split|merge`: replay a recorded history with the
-//! production topology_trace sink installed and keep the events of one
-//! domain (split.* or merge.*, plus scenario fault.* events).
+//! `vopr tla --domain split|merge|topology`: replay a recorded history with
+//! the production topology_trace sink installed and keep the events of one
+//! domain (split.* or merge.*, plus scenario fault.* events; topology keeps
+//! all of them, so one replay serves both Trace modules).
 //! Validated by zig/specs/tla/metadata/TraceAntflyShardSplit.tla.
 
 const std = @import("std");
@@ -25,7 +26,8 @@ const vopr = @import("vopr");
 pub const ReplayFn = *const fn (std.mem.Allocator, *const vopr.trace.Trace) anyerror!vopr.trace.Trace;
 
 pub fn isDomain(domain: []const u8) bool {
-    return std.mem.eql(u8, domain, "split") or std.mem.eql(u8, domain, "merge");
+    return std.mem.eql(u8, domain, "split") or std.mem.eql(u8, domain, "merge") or
+        std.mem.eql(u8, domain, "topology");
 }
 
 /// Replays `recorded` (exactly, through the scenario's own replay) and writes
@@ -51,7 +53,8 @@ pub fn export_(
     var lines = std.mem.splitScalar(u8, raw.written(), '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        if (std.mem.indexOf(u8, line, prefix) == null and
+        if (!std.mem.eql(u8, domain, "topology") and
+            std.mem.indexOf(u8, line, prefix) == null and
             std.mem.indexOf(u8, line, "\"name\":\"fault.") == null) continue;
         try out.writeAll(line);
         try out.writeByte('\n');
