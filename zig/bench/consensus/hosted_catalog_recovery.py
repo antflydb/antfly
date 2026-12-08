@@ -325,6 +325,21 @@ def assert_initial_placement(
         assert len(tables) == 1 and tables[0]["name"] == "placed", tables
         return json.loads(tables[0]["indexes_json"])
 
+    def assert_sql_read(api, count):
+        deadline = time.monotonic() + 15
+        while True:
+            status, body = json_request(
+                api + "/db/v1/sql",
+                "POST",
+                {"statement": 'SELECT "count" FROM placed'},
+                timeout=5,
+            )
+            if status != 503 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        assert status == 200, (status, body)
+        assert json.loads(body)["rows"] == [[str(count)]], body
+
     def assert_public_index_lifecycle(writer, reader, count):
         index_name = "qualified_text"
         table_url = writer + "/db/v1/tables/placed"
@@ -593,6 +608,7 @@ def assert_initial_placement(
                         )
                         assert_scan_and_query(left, right, 2)
                         assert_public_schema_update(left)
+                        assert_sql_read(right, 2)
                         assert_public_index_lifecycle(left, right, 2)
                         status, body = json_request(
                             left + batch_path,
@@ -610,6 +626,15 @@ def assert_initial_placement(
                         processes[102].wait(timeout=15)
                         status, body = json_request(left + read_path, "GET")
                         assert status == 503, (status, body)
+                        status, body = json_request(
+                            left + "/db/v1/sql",
+                            "POST",
+                            {"statement": 'SELECT "count" FROM placed'},
+                        )
+                        assert status == 503 and json.loads(body)["retryable"], (
+                            status,
+                            body,
+                        )
                         status, body = json_request(left + scan_path, "POST", scan)
                         assert status == 503, (status, body)
                         status, body = json_request(left + query_path, "POST", query)
@@ -668,6 +693,7 @@ def assert_initial_placement(
                         stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )
                     assert_public_schema_update(stores[leader]["api_url"])
+                    assert_sql_read(stores[follower]["api_url"], 1)
                     assert_public_index_lifecycle(
                         stores[leader]["api_url"], stores[follower]["api_url"], 1
                     )
@@ -941,9 +967,9 @@ if __name__ == "__main__":
     )
     if args.quepaxa_data:
         print(
-            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index search and recreation, point reads, scans, queries, and rejection of strong reads after quorum loss."
+            "Production QuePaxa data voters verified cold quorum recovery, row and schema mutations, full-text index search and recreation, point reads, scans, queries, SQL reads, and rejection of strong reads after quorum loss."
         )
     elif args.data_binary:
         print(
-            "Production Raft data voters verified row and schema mutations, follower point reads, scans, queries, and full-text index search and recreation on a shard placed by QuePaxa metadata."
+            "Production Raft data voters verified row and schema mutations, follower point reads, scans, queries, SQL reads, and full-text index search and recreation on a shard placed by QuePaxa metadata."
         )

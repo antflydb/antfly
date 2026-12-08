@@ -96,6 +96,14 @@ pub const ReadSafetyBarrier = struct {
         term: u64 = 0,
         applied_index: u64 = 0,
         native: ?NativeCut = null,
+        quepaxa: ?QuePaxaCut = null,
+
+        pub const QuePaxaCut = struct {
+            incarnation: [32]u8,
+            configuration: u64,
+            prefix: [32]u8,
+            mount_generation: u64 = 0,
+        };
 
         pub const NativeCut = struct {
             descriptor_fingerprint: [32]u8,
@@ -103,10 +111,12 @@ pub const ReadSafetyBarrier = struct {
             primary_sequence: u64,
         };
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return (comptime std.mem.eql(u8, field, "native")) and self.native == null;
+            return ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
+                ((comptime std.mem.eql(u8, field, "quepaxa")) and self.quepaxa == null);
         }
         pub fn jsonStringify(self: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
             if (self.native) |native| return stream.write(.{ .incarnation = self.incarnation, .term = self.term, .applied_index = self.applied_index, .native = native });
+            if (self.quepaxa) |quepaxa| return stream.write(.{ .incarnation = self.incarnation, .term = self.term, .applied_index = self.applied_index, .quepaxa = quepaxa });
             return stream.write(.{ .incarnation = self.incarnation, .term = self.term, .applied_index = self.applied_index });
         }
         pub fn fromNative(descriptor: @import("../common/topology_records.zig").RelationPersistence.Descriptor, native_instance: [16]u8, sequence: u64) !FrozenProof {
@@ -115,7 +125,7 @@ pub const ReadSafetyBarrier = struct {
         }
         pub fn requireNative(self: FrozenProof, descriptor: @import("../common/topology_records.zig").RelationPersistence.Descriptor, native_instance: [16]u8) !void {
             const native = self.native orelse return error.SqlStatementSnapshotRequired;
-            if (self.incarnation != 0 or self.term != 0 or self.applied_index != 0 or
+            if (self.quepaxa != null or self.incarnation != 0 or self.term != 0 or self.applied_index != 0 or
                 std.mem.allEqual(u8, &native_instance, 0) or !std.mem.eql(u8, &native.native_instance, &native_instance) or
                 !std.mem.eql(u8, &native.descriptor_fingerprint, &try descriptor.fingerprint())) return error.SqlRelationOwnerChanged;
         }
@@ -125,6 +135,7 @@ pub const ReadSafetyBarrier = struct {
         /// owner/term, which may include subsequent writes. Never use this to
         /// validate a live capture fence or fabricate completion from Raft tips.
         pub fn validateRetained(self: @This(), completed: FrozenProof) !void {
+            if (self.quepaxa != null or completed.quepaxa != null) return error.InvalidControlReceiptPosition;
             if (self.native) |captured| {
                 const current = completed.native orelse return error.SqlRelationOwnerChanged;
                 if (self.incarnation != 0 or self.term != 0 or self.applied_index != 0 or
@@ -142,6 +153,7 @@ pub const ReadSafetyBarrier = struct {
 
         pub fn validate(self: @This(), incarnation: u128, term: u64, is_leader: bool, quorum_index: u64) !void {
             if (self.native != null) return error.SqlRelationOwnerChanged;
+            if (self.quepaxa != null) return error.ReadUnavailable;
             if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;
             if (quorum_index > self.applied_index) return error.ReadUnavailable;
         }

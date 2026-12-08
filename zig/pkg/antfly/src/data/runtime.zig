@@ -13643,6 +13643,14 @@ pub const DataServer = struct {
 
     fn captureFrozenReadProof(ptr: *anyopaque, group_id: u64) !antfly.raft.ReadSafetyBarrier.FrozenProof {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                const barrier = mounted.readSafetyBarrier();
+                return barrier.vtable.capture_frozen.?(barrier.ptr, group_id);
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
         // Never wait for a Raft owner which may itself be waiting for the
         // caller's frozen apply lock. Failure releases the capture immediately.
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
@@ -13665,6 +13673,15 @@ pub const DataServer = struct {
 
     fn validateFrozenReadProof(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, requested_deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
+            .mounted => |mounted| {
+                const barrier = mounted.readSafetyBarrier();
+                return barrier.vtable.validate_frozen.?(barrier.ptr, group_id, proof, requested_deadline, cancellation);
+            },
+            .unavailable => return error.ReadUnavailable,
+            .raft => {},
+        };
+        if (proof.quepaxa != null) return error.ReadUnavailable;
         const raft = self.data_raft orelse return error.NotLeader;
         const apply_sm = self.data_raft_apply orelse return error.NotLeader;
         const io = self.dataRaftIo() orelse return error.BackendRuntimeUnavailable;

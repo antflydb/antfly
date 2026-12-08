@@ -1090,6 +1090,13 @@ const QuePaxaWorkHandoff = struct {
         try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
         try voters[2].expectRow(io, "{\"count\":2}");
 
+        const read = successor.readSafetyBarrier();
+        const captured = try read.vtable.capture_frozen.?(read.ptr, group);
+        try std.testing.expectEqual(try voters[1].replica.appliedIndex(), captured.applied_index);
+        try read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none);
+        network.isolated.store(members[1].node_id, .release);
+        try std.testing.expectError(error.ReadUnavailable, read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none));
+
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
         try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
@@ -1109,6 +1116,7 @@ const QuePaxaWorkHandoff = struct {
         try successor_dispatch.server.artifactPublicationPort().enqueue(group, namespace, proposal);
         try successor_dispatch.run();
         try std.testing.expectEqual(before_artifact + 2, try voters[1].replica.appliedIndex());
+        try std.testing.expectError(error.ReadUnavailable, read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none));
         var activate: local.storage_db_artifact_publication.Command = .{
             .mode = .activate,
             .namespace = namespace,

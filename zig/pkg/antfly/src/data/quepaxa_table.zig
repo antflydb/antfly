@@ -103,6 +103,7 @@ pub const TableHost = struct {
     // quorum proof if a numeric group ID is recycled during this host's life.
     const Slot = struct { table_id: u64, application: u64, generation: u64 = 0, entry: ?*Entry = null };
     const Entry = struct {
+        generation: u64,
         reads: ReadSafetyBarrier,
         writes: writes.RaftBatcher,
         work: Work,
@@ -216,7 +217,7 @@ pub const TableHost = struct {
         if (slot.value_ptr.application != application or slot.value_ptr.table_id != binding.table_id) return error.WrongTableApplication;
         if (slot.value_ptr.entry != null) return error.TableAlreadyMounted;
         const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
-        entry.* = .{ .reads = table.readSafetyBarrier(), .writes = table.batcher(), .work = table.workDispatch() };
+        entry.* = .{ .generation = generation, .reads = table.readSafetyBarrier(), .writes = table.batcher(), .work = table.workDispatch() };
         slot.value_ptr.generation = generation;
         slot.value_ptr.entry = entry;
         return .{ .host = self, .group = cfg.group, .generation = generation };
@@ -282,7 +283,35 @@ pub const TableHost = struct {
     }
 
     pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
-        return .{ .ptr = self, .vtable = &.{ .wait_read_safe = wait, .wait_read_safe_controlled = waitControlled } };
+        return .{ .ptr = self, .vtable = &.{
+            .wait_read_safe = wait,
+            .wait_read_safe_controlled = waitControlled,
+            .capture_frozen = captureFrozen,
+            .validate_frozen = validateFrozen,
+        } };
+    }
+
+    fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        const capture = entry.reads.vtable.capture_frozen orelse return error.ReadUnavailable;
+        var proof = try capture(entry.reads.ptr, group);
+        if (proof.quepaxa) |*cut| {
+            cut.mount_generation = entry.generation;
+            return proof;
+        }
+        return error.ReadUnavailable;
+    }
+
+    fn validateFrozen(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const cut = proof.quepaxa orelse return error.ReadUnavailable;
+        const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
+        defer self.release(entry);
+        if (cut.mount_generation != entry.generation) return error.ReadUnavailable;
+        const validate = entry.reads.vtable.validate_frozen orelse return error.ReadUnavailable;
+        try validate(entry.reads.ptr, group, proof, deadline, cancellation);
     }
 
     fn wait(ptr: *anyopaque, group: u64, context: []const u8) anyerror!void {
@@ -398,7 +427,46 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         /// Attach to the provisioned read source and its storage owner for
         /// this group. A strong lookup needs a new quorum proof on each call.
         pub fn readSafetyBarrier(self: *@This()) ReadSafetyBarrier {
-            return .{ .ptr = self, .vtable = &.{ .wait_read_safe = waitReadSafe, .wait_read_safe_controlled = waitReadSafeControlled } };
+            return .{ .ptr = self, .vtable = &.{
+                .wait_read_safe = waitReadSafe,
+                .wait_read_safe_controlled = waitReadSafeControlled,
+                .capture_frozen = captureFrozen,
+                .validate_frozen = validateFrozen,
+            } };
+        }
+
+        fn captureFrozen(ptr: *anyopaque, group: u64) !ReadSafetyBarrier.FrozenProof {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const config = self.peer.log.config;
+            if (group != config.group) return error.UnknownGroup;
+            const replica_incarnation = config.incarnation orelse return error.ReadUnavailable;
+            const prefix = try self.peer.captureFrozenPrefix(self.sink);
+            return .{ .applied_index = prefix.index, .quepaxa = .{
+                .incarnation = replica_incarnation,
+                .configuration = config.epoch,
+                .prefix = prefix.hash,
+            } };
+        }
+
+        fn validateFrozen(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const config = self.peer.log.config;
+            const cut = proof.quepaxa orelse return error.ReadUnavailable;
+            if (group != config.group or proof.native != null or proof.incarnation != 0 or proof.term != 0 or
+                cut.configuration != config.epoch or
+                !std.meta.eql(config.incarnation, @as(?[32]u8, cut.incarnation))) return error.ReadUnavailable;
+            try cancellation.check();
+            const io = self.peer.io;
+            const remaining = if (deadline) |end| end -| @import("antfly_platform").time.monotonicNs() else std.math.maxInt(u64);
+            if (remaining == 0) return error.DeadlineExceeded;
+            var clock = catalog.RoutingBudget.initIo(null, io);
+            clock.deadline_ns = clock.nowNs() +| @min(remaining, 250 * std.time.ns_per_ms);
+            const wait: ConsensusWait = .{ .io = io, .clock = clock, .cancellation = cancellation };
+            const prefix: Peer.FrozenPrefix = .{ .index = proof.applied_index, .hash = cut.prefix };
+            _ = wait.run(.admission, Peer.validateFrozenPrefix, .{ self.peer, self.sink, prefix }) catch |err| switch (err) {
+                error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable => return error.ReadUnavailable,
+                else => return err,
+            };
         }
 
         fn waitReadSafe(ptr: *anyopaque, group: u64, ctx: []const u8) anyerror!void {

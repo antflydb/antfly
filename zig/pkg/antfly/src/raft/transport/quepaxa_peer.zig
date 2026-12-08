@@ -620,6 +620,10 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn readQuorum(self: *Self) !u64 {
+            return self.readQuorumWithLocal(null);
+        }
+
+        fn readQuorumWithLocal(self: *Self, local_bound: ?u64) !u64 {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const Event = union(enum) { bound: anyerror!u64 };
@@ -629,7 +633,7 @@ pub fn Peer(comptime Log: type) type {
             for (0..n) |voter| {
                 if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce });
             }
-            var upper = try self.probe(self.log.local, nonce);
+            var upper = local_bound orelse try self.probe(self.log.local, nonce);
             var replies: usize = 1;
             for (1..n) |_| {
                 if (replies > n / 2) break;
@@ -641,6 +645,35 @@ pub fn Peer(comptime Log: type) type {
                 replies += 1;
             }
             if (replies <= n / 2) return error.QuorumUnavailable;
+            return upper;
+        }
+
+        pub const FrozenPrefix = struct {
+            index: u64,
+            hash: [32]u8,
+        };
+
+        /// Called while storage publication is frozen. Never wait for an apply
+        /// task that can in turn be waiting for that storage fence.
+        pub fn captureFrozenPrefix(self: *Self, sink: anytype) !FrozenPrefix {
+            if (!self.mutex.tryLock()) return error.ReadUnavailable;
+            defer self.mutex.unlock(self.io);
+            const upper = try self.log.readUpperBound();
+            const applied = try sink.appliedIndex(self.log.config.group);
+            if (self.log.sealed != null or applied != self.log.committed or upper != applied)
+                return error.ReadUnavailable;
+            return .{ .index = applied, .hash = try self.log.prefixHash(applied) };
+        }
+
+        /// A frozen statement cannot repair or apply anything while it holds
+        /// its storage fences. Sample the local bound without waiting, then
+        /// obtain fresh authenticated bounds from a majority's other voters.
+        pub fn validateFrozenPrefix(self: *Self, sink: anytype, expected: FrozenPrefix) !u64 {
+            const before = try self.captureFrozenPrefix(sink);
+            if (!std.meta.eql(before, expected)) return error.ReadUnavailable;
+            const upper = try self.readQuorumWithLocal(before.index);
+            if (upper > expected.index) return error.ReadUnavailable;
+            if (!std.meta.eql(try self.captureFrozenPrefix(sink), expected)) return error.ReadUnavailable;
             return upper;
         }
 

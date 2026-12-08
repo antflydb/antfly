@@ -69,6 +69,20 @@ response proving the mutation never applied. The report includes HTTP 503
 responses encountered while the worker was suspended. Pass
 `--root` with an empty directory to retain the replica files and process logs.
 
+### Production SQL reads
+
+From `zig/`, run the catalog recovery harness with `antfly-metadata` and
+`antfly-data` built in `zig-out/bin`.
+
+```sh
+python3 bench/consensus/hosted_catalog_recovery.py zig-out/bin/antfly-metadata \
+  --data-binary zig-out/bin/antfly-data --quepaxa-data
+```
+
+The SQL row check reads an acknowledged value from a cold majority and
+requires a retryable failure when only one QuePaxa voter remains. Omit
+`--quepaxa-data` to check the same SQL projection through Raft data voters.
+
 ## Measured results
 
 | Protocol | Fault | p99 latency (ms) | Longest gap (ms) | Peer messages/write |
