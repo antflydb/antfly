@@ -70,6 +70,55 @@ kernel void replay_paged_f16_adjacent_rows(
 #else
     const uint score_begin = aligned;
 #endif
+#if defined(A4B_REPLAY_INTERLEAVED_KEY_DOTS)
+    // Keep independent key dots in flight while retaining the original
+    // dimension order and SIMD reduction for each of the four query streams.
+    constexpr uint key_batch = A4B_REPLAY_INTERLEAVED_KEY_DOTS;
+    for (uint base = score_begin; base < end.y; base += groups * key_batch) {
+        uint tokens[key_batch];
+        bool2 visibility[key_batch];
+        float4 sums[key_batch];
+        #pragma unroll
+        for (uint i = 0; i < key_batch; ++i) {
+            const uint key = base + subgroup + i * groups;
+            visibility[i] = (key >= begin) & (key < end);
+            tokens[i] = any(visibility[i]) ? antfly_paged_attention_1x_page_token(page_table, p, key) : 0xffffffffu;
+            sums[i] = 0.0f;
+        }
+        #pragma unroll
+        for (uint part = 0; part < 8u; ++part) {
+            #pragma unroll
+            for (uint i = 0; i < key_batch; ++i) {
+                if (tokens[i] != 0xffffffffu) {
+                    const device half *k = reinterpret_cast<const device half *>(
+                        encoded_key + tokens[i] * p.key_row_bytes) + kv_head;
+                    sums[i] += q[part] * float(k[uint(lane) + part * lanes]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint i = 0; i < key_batch; ++i) {
+            const uint key = base + subgroup + i * groups;
+            const float4 sum = sums[i];
+            const float4 scores = float4(simd_sum(sum.x), simd_sum(sum.y), simd_sum(sum.z), simd_sum(sum.w)) * scale;
+            if (lane != 0u || key >= end.y) continue;
+            const bool4 valid = visibility[i].xxyy & isfinite(scores) & (tokens[i] != 0xffffffffu);
+            const float4 finite_scores = select(float4(invalid), scores, valid);
+            weights[key - aligned] = finite_scores;
+#if defined(A4B_REPLAY_FUSED_MAX)
+            largest = max(largest, finite_scores);
+#endif
+#if !defined(A4B_REPLAY_PAGE_VALUES)
+            const uint mapped = tokens[i] == 0xffffffffu ? 0u : tokens[i];
+#if defined(A4B_REPLAY_VALUE_OFFSETS)
+            physical[key - aligned] = mapped * p.v_row_stride;
+#else
+            physical[key - aligned] = mapped;
+#endif
+#endif
+        }
+    }
+#else
     for (uint base = score_begin; base < end.y; base += groups) {
         const uint key = base + subgroup;
         const bool2 visible = (key >= begin) & (key < end);
@@ -101,6 +150,7 @@ kernel void replay_paged_f16_adjacent_rows(
 #endif
         }
     }
+#endif
 #if !defined(A4B_REPLAY_FUSED_MAX)
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

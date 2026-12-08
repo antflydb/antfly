@@ -99,7 +99,8 @@ static NSString *vector_value_variant(NSString *name, NSUInteger dimensions) {
 
 int main(int argc, const char **argv) {
   @autoreleasepool {
-    if (argc < 2 || argc > 3) return 1;
+    const BOOL adjacent_only = argc == 4 && strcmp(argv[3], "--adjacent-only") == 0;
+    if (argc < 2 || (argc > 3 && !adjacent_only)) return 1;
     if (strcmp(argv[1], "--dump-ordered-source") == 0) {
       fputs(ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE, stdout);
       return 0;
@@ -119,24 +120,26 @@ int main(int argc, const char **argv) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     NSString *source = [[NSString alloc] initWithData:read_input(directory, @"precise.metal")
                                             encoding:NSUTF8StringEncoding];
-    const NSRange range = k64_kernel_range(source);
-    if (range.location == NSNotFound) return 1;
-    NSString *kernel = [source substringWithRange:range];
-    source = [source stringByAppendingFormat:@"\n%@\n%@\n%@",
-        residual_variant(kernel, @"replay_k64_query_residual", YES, NO),
-        residual_variant(kernel, @"replay_k64_probability_residual", NO, YES),
-        residual_variant(kernel, @"replay_k64_query_probability_residual", YES, YES)];
-    if (![source containsString:@"kernel void paged_attention_f16_gqa2_fp32_ordered("])
-      source = [source stringByAppendingFormat:@"\n%s", ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE];
-    source = [source stringByAppendingFormat:@"\n%s\n%s\n%s",
-        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE1),
-        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_value4", ANTFLY_MSL_PAGED_GQA2_TREE, ANTFLY_MSL_PAGED_GQA2_VALUE4),
-        ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle_value4", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)];
     NSString *value2 = @"replay_gqa2_value_dim2";
     NSString *value4 = @"replay_gqa2_value_dim4";
-    source = [source stringByAppendingFormat:@"\n%@\n%@",
-        vector_value_variant(value2, 2), vector_value_variant(value4, 4)];
-    if (argc == 3) {
+    if (!adjacent_only) {
+      const NSRange range = k64_kernel_range(source);
+      if (range.location == NSNotFound) return 1;
+      NSString *kernel = [source substringWithRange:range];
+      source = [source stringByAppendingFormat:@"\n%@\n%@\n%@",
+          residual_variant(kernel, @"replay_k64_query_residual", YES, NO),
+          residual_variant(kernel, @"replay_k64_probability_residual", NO, YES),
+          residual_variant(kernel, @"replay_k64_query_probability_residual", YES, YES)];
+      if (![source containsString:@"kernel void paged_attention_f16_gqa2_fp32_ordered("])
+        source = [source stringByAppendingFormat:@"\n%s", ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE];
+      source = [source stringByAppendingFormat:@"\n%s\n%s\n%s",
+          ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE1),
+          ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_value4", ANTFLY_MSL_PAGED_GQA2_TREE, ANTFLY_MSL_PAGED_GQA2_VALUE4),
+          ANTFLY_MSL_PAGED_GQA2_ORDERED("replay_gqa2_shuffle_value4", ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)];
+      source = [source stringByAppendingFormat:@"\n%@\n%@",
+          vector_value_variant(value2, 2), vector_value_variant(value4, 4)];
+    }
+    if (argc >= 3) {
       NSString *experiment = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
       if (!experiment.length) return 1;
       source = [source stringByAppendingFormat:@"\n%@", experiment];
@@ -157,7 +160,7 @@ int main(int argc, const char **argv) {
                               @"heads":grouped_control ? @2 : @1, @"scratch":capture[@"scratch"]};
     const NSUInteger compact_keys = MIN(p->kv_tokens, 1024 + 255);
     const NSUInteger ordered_scratch = ((compact_keys * 3 + 512) * sizeof(float) + 15) & ~15UL;
-    NSArray *arms = @[control,
+    NSArray *arms = adjacent_only ? @[control] : @[control,
         @{@"name":@"termite_paged_attention_kv_1x", @"tile":@1,
           @"scratch":@((((NSUInteger)p->kv_tokens * 2 + 256) * sizeof(float) + 15) & ~15UL)},
         @{@"name":@"paged_attention_f16_compact_window", @"tile":@1,
@@ -173,7 +176,7 @@ int main(int argc, const char **argv) {
         @{@"name":@"replay_gqa2_shuffle_value4", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":value2, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":value4, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)}, control];
-    if (argc == 3) {
+    if (argc >= 3) {
       const NSUInteger span = MIN(p->kv_tokens, (NSUInteger)p->sliding_window + 256);
       const NSUInteger scratch = (span * 5 * sizeof(float) + 256 * 4 * sizeof(float) + 15) & ~15UL;
       NSDictionary *arm = @{@"name":@"replay_paged_f16_adjacent_rows", @"tile":@2,
