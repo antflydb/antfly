@@ -14142,6 +14142,14 @@ test "quant kernel compiler serial schedules emit one owner and retain every exp
 
 const readSemanticGeneratedSourceForTest = @import("../ops/testing/native_source_files.zig").read;
 
+fn sha256FileForTest(allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 * 1024 * 1024));
+    defer allocator.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 test "CUDA source refactor evidence binds qualified SM89 programs and semantic source" {
     const allocator = std.testing.allocator;
     const Proof = struct {
@@ -14157,6 +14165,13 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         } = null,
         image_byte_identical: bool,
         all_seven_targets_native_instructions_and_resources_identical: bool,
+        seven_target_binding: ?struct {
+            image_path: []const u8,
+            image_sha256: []const u8,
+            baseline_image_sha256: []const u8,
+            receipt_path: []const u8,
+            receipt_sha256: []const u8,
+        } = null,
     };
     const Envelope = struct { kernel_id: []const u8, source_refactor_equivalence: ?Proof = null };
     var validated: usize = 0;
@@ -14169,7 +14184,47 @@ test "CUDA source refactor evidence binds qualified SM89 programs and semantic s
         try std.testing.expect(proof.all_seven_targets_native_instructions_and_resources_identical);
         // A rename elsewhere in the module changes its bytes without changing
         // this program. That proof must bind the current image to a receipt.
-        if (!proof.image_byte_identical) try std.testing.expect(proof.current_image_binding != null);
+        if (!proof.image_byte_identical) {
+            try std.testing.expect(proof.current_image_binding != null);
+            // The seven-target claim must be enforced, not trusted: bind the
+            // multi-architecture image and its receipt, then require one equal
+            // record for this program on every native architecture.
+            const binding = proof.seven_target_binding orelse return error.TestUnexpectedResult;
+            const image_digest = try sha256FileForTest(allocator, binding.image_path);
+            try std.testing.expectEqualStrings(binding.image_sha256, &image_digest);
+            const receipt_digest = try sha256FileForTest(allocator, binding.receipt_path);
+            try std.testing.expectEqualStrings(binding.receipt_sha256, &receipt_digest);
+            const receipt_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, binding.receipt_path, allocator, .limited(1024 * 1024));
+            defer allocator.free(receipt_bytes);
+            const SevenTargetReceipt = struct {
+                original_image_sha256: []const u8,
+                candidate_image_sha256: []const u8,
+                programs: []const struct {
+                    arch: []const u8,
+                    function: []const u8,
+                    original_instructions_sha256: []const u8,
+                    candidate_instructions_sha256: []const u8,
+                    original_resources_sha256: []const u8,
+                    candidate_resources_sha256: []const u8,
+                },
+            };
+            const receipt = try std.json.parseFromSlice(SevenTargetReceipt, allocator, receipt_bytes, .{ .ignore_unknown_fields = true });
+            defer receipt.deinit();
+            try std.testing.expectEqualStrings(binding.baseline_image_sha256, receipt.value.original_image_sha256);
+            try std.testing.expectEqualStrings(binding.image_sha256, receipt.value.candidate_image_sha256);
+            for ([_][]const u8{ "sm_75", "sm_80", "sm_89", "sm_90", "sm_100", "sm_110", "sm_120" }) |arch| {
+                var records: usize = 0;
+                for (receipt.value.programs) |program| {
+                    if (!std.mem.eql(u8, program.function, parsed.value.kernel_id) or !std.mem.eql(u8, program.arch, arch)) continue;
+                    try std.testing.expectEqual(@as(usize, 64), program.original_instructions_sha256.len);
+                    try std.testing.expectEqual(@as(usize, 64), program.original_resources_sha256.len);
+                    try std.testing.expectEqualStrings(program.original_instructions_sha256, program.candidate_instructions_sha256);
+                    try std.testing.expectEqualStrings(program.original_resources_sha256, program.candidate_resources_sha256);
+                    records += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), records);
+            }
+        }
         const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, proof.candidate_image_path, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(bytes);
         var digest: [32]u8 = undefined;
