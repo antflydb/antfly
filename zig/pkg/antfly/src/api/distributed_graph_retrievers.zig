@@ -469,78 +469,82 @@ pub fn executeCoordinatorFusion(
     return base;
 }
 
-test "requiresCoordinatorFusion gates on group count, retrievers and list count" {
-    const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
-        .name = "near",
-        .start_set = "$full_text_results",
-        .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
-    }};
-    const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
-    try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
-    try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
-    try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
-    // Hybrid text + vector fuses globally on several groups only.
-    const hybrid = db_mod.types.SearchRequest{
-        .full_text = .{ .match_all = {} },
-        .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
-    };
-    try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
-    try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
-    var highlighted = hybrid;
-    highlighted.highlight = .{};
-    try std.testing.expect(!requiresCoordinatorFusion(3, highlighted));
-}
+// The table-read consumer owns these tests. The implementation inventory
+// imports this module as well when the linked suites run together.
+pub const ConsumerTests = struct {
+    test "requiresCoordinatorFusion gates on group count, retrievers and list count" {
+        const retrievers = [_]db_mod.types.NamedGraphRetriever{.{
+            .name = "near",
+            .start_set = "$full_text_results",
+            .query = .{ .query_type = .traverse, .index_name = "g", .start_nodes = .{ .keys = &.{} } },
+        }};
+        const with_retrievers = db_mod.types.SearchRequest{ .graph_retrievers = &retrievers };
+        try std.testing.expect(!requiresCoordinatorFusion(1, with_retrievers));
+        try std.testing.expect(requiresCoordinatorFusion(2, with_retrievers));
+        try std.testing.expect(!requiresCoordinatorFusion(2, db_mod.types.SearchRequest{}));
+        // Hybrid text + vector fuses globally on several groups only.
+        const hybrid = db_mod.types.SearchRequest{
+            .full_text = .{ .match_all = {} },
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 10 },
+        };
+        try std.testing.expect(requiresCoordinatorFusion(3, hybrid));
+        try std.testing.expect(!requiresCoordinatorFusion(1, hybrid));
+        var highlighted = hybrid;
+        highlighted.highlight = .{};
+        try std.testing.expect(!requiresCoordinatorFusion(3, highlighted));
+    }
 
-test "global lists rebuild each list's ranking from shard unions" {
-    const IndexScore = @typeInfo(@FieldType(db_mod.types.SearchHit, "index_scores")).pointer.child;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const req = db_mod.types.SearchRequest{
-        .full_text = .{ .match_all = {} },
-        .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
-        .limit = 2,
-    };
-    var a_scores = [_]IndexScore{ .{ .index_name = "full_text", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
-    var b_scores = [_]IndexScore{.{ .index_name = "full_text", .score = 5 }};
-    var c_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.4 }};
-    var d_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.95 }};
-    const hits = [_]db_mod.types.SearchHit{
-        .{ .id = @constCast("a"), .score = 1, .index_scores = &a_scores },
-        .{ .id = @constCast("b"), .score = 1, .index_scores = &b_scores },
-        .{ .id = @constCast("c"), .score = 1, .index_scores = &c_scores },
-        .{ .id = @constCast("d"), .score = 1, .index_scores = &d_scores },
-    };
-    const empty = try globalListsAlloc(arena, req, &.{});
-    try std.testing.expectEqual(@as(usize, 2), empty.len);
-    try std.testing.expect(graph_exec.findNamedSetByRef(empty, "$full_text_results") != null);
-    const sets = try globalListsAlloc(arena, req, &hits);
-    try std.testing.expectEqual(@as(usize, 2), sets.len);
-    for (sets) |set| {
-        if (std.mem.eql(u8, set.name, "full_text")) {
-            try std.testing.expectEqualStrings("b", set.hits[0].id);
-            try std.testing.expectEqualStrings("a", set.hits[1].id);
-        } else {
-            // The vector list keeps its own window of two: d, a (not c).
-            try std.testing.expectEqual(@as(usize, 2), set.hits.len);
-            try std.testing.expectEqualStrings("d", set.hits[0].id);
-            try std.testing.expectEqualStrings("a", set.hits[1].id);
-            try std.testing.expectEqual(@as(u32, 3), set.total_hits);
+    test "global lists rebuild each list's ranking from shard unions" {
+        const IndexScore = @typeInfo(@FieldType(db_mod.types.SearchHit, "index_scores")).pointer.child;
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const req = db_mod.types.SearchRequest{
+            .full_text = .{ .match_all = {} },
+            .dense = .{ .vector = &.{ 1, 0 }, .k = 2 },
+            .limit = 2,
+        };
+        var a_scores = [_]IndexScore{ .{ .index_name = "full_text", .score = 3 }, .{ .index_name = "$embeddings_results", .score = 0.9 } };
+        var b_scores = [_]IndexScore{.{ .index_name = "full_text", .score = 5 }};
+        var c_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.4 }};
+        var d_scores = [_]IndexScore{.{ .index_name = "$embeddings_results", .score = 0.95 }};
+        const hits = [_]db_mod.types.SearchHit{
+            .{ .id = @constCast("a"), .score = 1, .index_scores = &a_scores },
+            .{ .id = @constCast("b"), .score = 1, .index_scores = &b_scores },
+            .{ .id = @constCast("c"), .score = 1, .index_scores = &c_scores },
+            .{ .id = @constCast("d"), .score = 1, .index_scores = &d_scores },
+        };
+        const empty = try globalListsAlloc(arena, req, &.{});
+        try std.testing.expectEqual(@as(usize, 2), empty.len);
+        try std.testing.expect(graph_exec.findNamedSetByRef(empty, "$full_text_results") != null);
+        const sets = try globalListsAlloc(arena, req, &hits);
+        try std.testing.expectEqual(@as(usize, 2), sets.len);
+        for (sets) |set| {
+            if (std.mem.eql(u8, set.name, "full_text")) {
+                try std.testing.expectEqualStrings("b", set.hits[0].id);
+                try std.testing.expectEqualStrings("a", set.hits[1].id);
+            } else {
+                // The vector list keeps its own window of two: d, a (not c).
+                try std.testing.expectEqual(@as(usize, 2), set.hits.len);
+                try std.testing.expectEqualStrings("d", set.hits[0].id);
+                try std.testing.expectEqualStrings("a", set.hits[1].id);
+                try std.testing.expectEqual(@as(u32, 3), set.total_hits);
+            }
         }
     }
-}
 
-test "graphRetrieverFusionRequest widens the window only for a reranker or pruner" {
-    const plain = graphRetrieverFusionRequest(.{ .offset = 5, .limit = 10 });
-    try std.testing.expectEqual(@as(u32, 5), plain.offset);
-    try std.testing.expectEqual(@as(u32, 10), plain.limit);
-    try std.testing.expect(!plain.include_stored);
+    test "graphRetrieverFusionRequest widens the window only for a reranker or pruner" {
+        const plain = graphRetrieverFusionRequest(.{ .offset = 5, .limit = 10 });
+        try std.testing.expectEqual(@as(u32, 5), plain.offset);
+        try std.testing.expectEqual(@as(u32, 10), plain.limit);
+        try std.testing.expect(!plain.include_stored);
 
-    // Coordinator transforms keep the window the shard fusion would keep.
-    const pruned: db_mod.types.SearchRequest = .{ .offset = 5, .limit = 10, .pruner = .{ .min_score_ratio = 0.5 } };
-    const widened = graphRetrieverFusionRequest(pruned);
-    const paging = control_contract.componentPaging(pruned);
-    try std.testing.expectEqual(paging.offset, widened.offset);
-    try std.testing.expectEqual(paging.limit, widened.limit);
-    try std.testing.expect(widened.pruner == null);
-}
+        // Coordinator transforms keep the window the shard fusion would keep.
+        const pruned: db_mod.types.SearchRequest = .{ .offset = 5, .limit = 10, .pruner = .{ .min_score_ratio = 0.5 } };
+        const widened = graphRetrieverFusionRequest(pruned);
+        const paging = control_contract.componentPaging(pruned);
+        try std.testing.expectEqual(paging.offset, widened.offset);
+        try std.testing.expectEqual(paging.limit, widened.limit);
+        try std.testing.expect(widened.pruner == null);
+    }
+};

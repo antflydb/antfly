@@ -252,22 +252,26 @@ fn docIdLeaf(arena: std.mem.Allocator, ids: []const []const u8) !Value {
     return .{ .object = object };
 }
 
-test "distributed reachable collects nested leaves and rewrites them to doc_id" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var root = try std.json.parseFromSliceLeaky(Value, arena,
-        \\{"bool":{"filter":[{"term":{"path":"k","term":"v"}},{"reachable":{"index":"g","start":{"keys":["a"]}}}],"must_not":[{"conjuncts":[{"reachable":{"index":"g","start":{"keys":["b"]}}}]}]}}
-    , .{});
-    var leaves = std.ArrayListUnmanaged(*Value).empty;
-    try collectLeaves(arena, &root, &leaves, 0);
-    try std.testing.expectEqual(@as(usize, 2), leaves.items.len);
-    leaves.items[0].* = try docIdLeaf(arena, &.{ "x", "y" });
-    leaves.items[1].* = try docIdLeaf(arena, &.{});
-    const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
-    defer alloc.free(encoded);
-    try std.testing.expectEqualStrings(
-        \\{"bool":{"filter":[{"term":{"path":"k","term":"v"}},{"doc_id":["x","y"]}],"must_not":[{"conjuncts":[{"match_none":{}}]}]}}
-    , encoded);
-}
+// The table-read consumer owns these tests. The implementation inventory
+// imports this module as well when the linked suites run together.
+pub const ConsumerTests = struct {
+    test "distributed reachable collects nested leaves and rewrites them to doc_id" {
+        const alloc = std.testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var root = try std.json.parseFromSliceLeaky(Value, arena,
+            \\{"bool":{"filter":[{"term":{"path":"k","term":"v"}},{"reachable":{"index":"g","start":{"keys":["a"]}}}],"must_not":[{"conjuncts":[{"reachable":{"index":"g","start":{"keys":["b"]}}}]}]}}
+        , .{});
+        var leaves = std.ArrayListUnmanaged(*Value).empty;
+        try collectLeaves(arena, &root, &leaves, 0);
+        try std.testing.expectEqual(@as(usize, 2), leaves.items.len);
+        leaves.items[0].* = try docIdLeaf(arena, &.{ "x", "y" });
+        leaves.items[1].* = try docIdLeaf(arena, &.{});
+        const encoded = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        defer alloc.free(encoded);
+        try std.testing.expectEqualStrings(
+            \\{"bool":{"filter":[{"term":{"path":"k","term":"v"}},{"doc_id":["x","y"]}],"must_not":[{"conjuncts":[{"match_none":{}}]}]}}
+        , encoded);
+    }
+};

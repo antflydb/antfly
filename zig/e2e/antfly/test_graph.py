@@ -1781,38 +1781,34 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert seeded["inserted"] == 3
 
-    # Transaction intents cannot yet carry projected graph deltas. The
-    # distributed unit must preserve this exact storage-domain error across the
-    # stable runtime ABI so the public handler rejects the request as 400.
-    response = backup_api._request(
-        "POST",
-        "/batch",
-        {
-            "tables": {
-                table_name: {
-                    "transforms": [
-                        {
-                            "key": "doc-a",
-                            "operations": [
-                                {
-                                    "op": "$set",
-                                    "path": "title",
-                                    "value": "must-not-commit",
-                                },
-                                {
-                                    "op": "$push",
-                                    "path": "$._edges.graph_idx.knows",
-                                    "value": {"target": "doc-c", "weight": 2.0},
-                                },
-                            ],
-                        }
-                    ],
-                    "sync_level": "full_index",
-                }
-            },
-            "sync_level": "full_index",
+    # A malformed edge must reject the entire batch, including the valid
+    # title update that precedes it. A valid push on this route can commit.
+    batch = {
+        "tables": {
+            table_name: {
+                "transforms": [
+                    {
+                        "key": "doc-a",
+                        "operations": [
+                            {
+                                "op": "$set",
+                                "path": "title",
+                                "value": "must-not-commit",
+                            },
+                            {
+                                "op": "$push",
+                                "path": "$._edges.graph_idx.knows",
+                                "value": {"weight": 2.0},
+                            },
+                        ],
+                    }
+                ],
+                "sync_level": "full_index",
+            }
         },
-    )
+        "sync_level": "full_index",
+    }
+    response = backup_api._request("POST", "/batch", batch)
     assert response.status_code == 400, response.text
     assert backup_api.lookup_key(table_name, "doc-a")["title"] == "alpha"
 
@@ -1838,6 +1834,22 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert neighbor_result is not None
     assert [node["key"] for node in neighbor_result["nodes"]] == ["doc-b"]
+
+    operations = batch["tables"][table_name]["transforms"][0]["operations"]
+    operations[0]["value"] = "updated"
+    operations[1]["value"]["target"] = "doc-c"
+    committed = backup_api._request("POST", "/batch", batch)
+    assert committed.status_code == 201, committed.text
+    assert backup_api.lookup_key(table_name, "doc-a")["title"] == "updated"
+    updated = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        neighbors_payload,
+        "neighbors",
+        lambda result: len(result.get("nodes", [])) == 2,
+    )
+    assert updated is not None
+    assert {node["key"] for node in updated["nodes"]} == {"doc-b", "doc-c"}
 
 
 def test_stateful_graph_field_edges_extract_and_update(backup_api):
