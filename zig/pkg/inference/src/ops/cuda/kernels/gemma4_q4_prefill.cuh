@@ -126,4 +126,57 @@ extern "C" __global__ void antfly_linear_prepared_bf16_wmma_k16_f32(float* outpu
         }
     }
 }
+
+// A 32x64 tile shares its prepared input and weights across eight warps.
+// Two chronological K=16 updates retain the direct-load schedule's FP32 order.
+extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_f32(
+    float* output, const __nv_bfloat16* input, const __nv_bfloat16* weights,
+    unsigned rows, unsigned width, unsigned columns
+) {
+    using namespace nvcuda::wmma;
+    constexpr unsigned tile_rows = 32, tile_columns = 64, tile_k = 32, threads = 256;
+    const unsigned tid = threadIdx.x, warp = tid / 32;
+    const unsigned row_base = blockIdx.y * tile_rows;
+    const unsigned col_base = blockIdx.x * tile_columns;
+    const unsigned row = row_base + (warp % 2) * 16;
+    const unsigned col = col_base + (warp / 2) * 16;
+    const unsigned padded_rows = (rows + 15) / 16 * 16;
+    __shared__ __align__(32) __nv_bfloat16 input_tile[tile_rows * tile_k];
+    __shared__ __align__(32) __nv_bfloat16 weight_tile[tile_k * tile_columns];
+    fragment<accumulator, 16, 16, 16, float> accum;
+    fill_fragment(accum, 0.0f);
+    for (unsigned k = 0; k < width; k += tile_k) {
+        for (unsigned i = tid; i < tile_rows * tile_k; i += threads) {
+            const unsigned source_row = row_base + i / tile_k;
+            input_tile[i] = source_row < padded_rows ? input[source_row * width + k + i % tile_k]
+                                                      : __float2bfloat16_rn(0.0f);
+        }
+        for (unsigned i = tid; i < tile_k * tile_columns; i += threads) {
+            const unsigned source_col = col_base + i % tile_columns;
+            weight_tile[i] = source_col < columns ? weights[(k + i / tile_columns) * columns + source_col]
+                                                  : __float2bfloat16_rn(0.0f);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned slice = 0; slice < tile_k; slice += 16) {
+            fragment<matrix_a, 16, 16, 16, __nv_bfloat16, row_major> a;
+            fragment<matrix_b, 16, 16, 16, __nv_bfloat16, row_major> b;
+            load_matrix_sync(a, input_tile + (row - row_base) * tile_k + slice, tile_k);
+            load_matrix_sync(b, weight_tile + slice * tile_columns + col - col_base, tile_columns);
+            mma_sync(accum, a, b, accum);
+        }
+        __syncthreads();
+    }
+    if (row >= rows || col >= columns) return;
+    if (row + 16 <= rows) {
+        store_matrix_sync(output + row * columns + col, accum, columns, mem_row_major);
+    } else {
+        __shared__ __align__(32) float tail[8][16 * 16];
+        store_matrix_sync(tail[warp], accum, 16, mem_row_major);
+        __syncwarp();
+        for (unsigned i = tid % 32; i < (rows - row) * 16; i += 32) {
+            output[(row + i / 16) * columns + col + i % 16] = tail[warp][i];
+        }
+    }
+}
 #endif

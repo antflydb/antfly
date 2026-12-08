@@ -28338,17 +28338,19 @@ fn tryPreparedQ4Wmma(
     width: usize,
     columns: usize,
 ) !bool {
-    if (self.a4b_runtime == null or (rows != 678 and rows != 1024) or self.execution_scope != null or
+    const tiled = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_TILED");
+    const schedule: kernels_mod.KernelModule.PreparedQ4WmmaSchedule = if (tiled) .tiled else .direct;
+    if (self.a4b_runtime == null or (rows != 678 and rows != 1024 and !(tiled and rows == 870)) or self.execution_scope != null or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        self.kernels.attention_match_repeat or !self.kernels.hasPreparedQ4Wmma() or
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA") or dst.ptr % 32 != 0) return false;
+        self.kernels.attention_match_repeat or !self.kernels.hasPreparedQ4Wmma(schedule) or
+        (!tiled and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA")) or dst.ptr % 32 != 0) return false;
     const layout = kernels_mod.KernelModule.PreparedQ4Wmma.plan(rows, width, columns) orelse return false;
     var scratch = allocDeviceBufferWithRole(self, layout.input_bytes + layout.weight_bytes, .optional, .operation_scratch) catch |err| switch (err) {
         error.ResourceLimitExceeded, error.CudaMemoryLimitExceeded => return false,
         else => return err,
     };
     defer releaseDeviceBuffer(self, &scratch);
-    try self.kernels.launchPreparedQ4Wmma(&self.ctx, dst, input, packed_weight, scratch, rows, width, columns);
+    try self.kernels.launchPreparedQ4Wmma(&self.ctx, dst, input, packed_weight, scratch, rows, width, columns, schedule);
     return true;
 }
 
