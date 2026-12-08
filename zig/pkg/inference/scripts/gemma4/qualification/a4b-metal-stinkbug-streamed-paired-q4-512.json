@@ -175,6 +175,28 @@
         "model_memory_mib": 2048,
         "first_difference_from_default": 4,
         "first_difference_from_combined": 16
+      },
+      {
+        "arm": "16-pair-two-dimensional",
+        "prefill_ms": 15266,
+        "decode_ms": 2029,
+        "fresh_s": 17.570275291916914,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "748e6360514083ffbdb273ec6cd2658f4b1aa899762077067d4c65c5e047cb77",
+        "model_memory_mib": 2048,
+        "first_difference_from_default": 16,
+        "first_difference_from_combined": 4
+      },
+      {
+        "arm": "16-pair-four-rows",
+        "prefill_ms": 14674,
+        "decode_ms": 2031,
+        "fresh_s": 16.979049707995728,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "model_memory_mib": 2048,
+        "first_difference_from_default": 4,
+        "first_difference_from_combined": 16
       }
     ]
   }
