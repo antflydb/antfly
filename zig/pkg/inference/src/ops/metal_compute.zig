@@ -21,12 +21,14 @@ pub const VideoGatherInput = union(enum) {
 
 // Model-family paths live in their own files; see each file's module doc.
 const metal_compute_deberta = @import("metal_compute_deberta.zig");
+const metal_compute_gated_delta = @import("metal_compute_gated_delta.zig");
 const metal_compute_gemma4 = @import("metal_compute_gemma4.zig");
 const metal_compute_gliner = @import("metal_compute_gliner.zig");
 const metal_compute_lighton = @import("metal_compute_lighton.zig");
 const metal_compute_qwen = @import("metal_compute_qwen.zig");
 test {
     _ = metal_compute_deberta;
+    _ = metal_compute_gated_delta;
     _ = metal_compute_gemma4;
     _ = metal_compute_gliner;
     _ = metal_compute_lighton;
@@ -3074,7 +3076,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var weight_count: usize = 0;
         defer for (weights[0..weight_count]) |*tensor| tensor.deinit();
         for ([_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight }) |input| {
-            weights[weight_count] = try self.qwen35SideWeight(cb, input);
+            weights[weight_count] = try self.gatedDeltaSideWeight(cb, input);
             weight_count += 1;
         }
         var mixed = try self.ownedDeviceMetalTensorFromCt(request.mixed);
@@ -40875,8 +40877,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub const setLightOnActivationPoolConfigured = metal_compute_lighton.setLightOnActivationPoolConfigured;
     pub const lightOnPreparedLinearBlock = metal_compute_lighton.lightOnPreparedLinearBlock;
     pub const lightOnPackedCore = metal_compute_lighton.lightOnPackedCore;
-    pub const qwen35SideWeight = metal_compute_qwen.qwen35SideWeight;
-    pub const qwen35LinearCore = metal_compute_qwen.qwen35LinearCore;
+    pub const gatedDeltaSideWeight = metal_compute_gated_delta.gatedDeltaSideWeight;
+    pub const gatedDeltaLinearCore = metal_compute_gated_delta.gatedDeltaLinearCore;
     pub const QwenWorkspaceMetadata = metal_compute_qwen.QwenWorkspaceMetadata;
     const executeQwen3DensePrefillFrame = metal_compute_qwen.executeQwen3DensePrefillFrame;
 } else struct {

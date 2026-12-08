@@ -16088,7 +16088,7 @@ test "actual CUDA staged quota boundaries let same model reenter while owned sna
                 var guard = try stage.control.enterUninterruptible(session.interruption());
                 defer guard.deinit();
                 compute.temp_slot_config = .{};
-                try compute.configureEmbeddingGemma2Admission(.{ .controller = &domain.controller, .limits = session.run_admission.?.limits, .check_live_memory = false });
+                try compute.configureCacheAdmission(.{ .controller = &domain.controller, .limits = session.run_admission.?.limits, .check_live_memory = false });
                 _ = try compute.embedding_gemma2.resize.plan(a, &compute.ctx, .{ .width = 2, .height = 2, .target_width = 2, .target_height = 2, .resident = false });
                 const prepared_rows = (try compute.embedding_gemma2.execution.allocatePacked(a, &compute.ctx, "stage-packed", 256)) orelse return error.MissingActualPackedCache;
                 const bytes: [32]u8 = @splat(7);
@@ -17122,7 +17122,7 @@ pub const PreparedComputeAdmission = if (build_options.enable_cuda) struct {
         const backend = cb orelse return;
         try self.beginRequest(epoch);
         errdefer self.unbindExpected();
-        try self.compute.configureEmbeddingGemma2AdmissionWithCleanup(self.desired, .{ .boundary = epoch });
+        try self.compute.configureCacheAdmissionWithCleanup(self.desired, .{ .boundary = epoch });
         try self.bind(backend, epoch);
     }
     pub fn validateForCohort(self: *@This(), session: Session, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter) !void {

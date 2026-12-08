@@ -193,7 +193,7 @@ pub fn beginRequestWithCleanup(session: @import("session.zig").Session, backend:
         if (backend.kind() == .cuda) {
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.checkRequestCacheRetirement(backend);
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(backend.ptr));
-            try compute.configureEmbeddingGemma2AdmissionWithCleanup(if (session.run_admission) |admission| .{
+            try compute.configureCacheAdmissionWithCleanup(if (session.run_admission) |admission| .{
                 .controller = admission.controller,
                 .limits = admission.limits,
                 .check_live_memory = admission.check_live_memory,

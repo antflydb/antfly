@@ -2187,7 +2187,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
     const cb = compute.computeBackend();
     const values = [_]f32{ 0.25, -0.5, 1, 2 };
     inline for ([_]tensor_mod.DType{ .f32, .f16, .bf16 }) |dtype| {
-        try compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 64 }, .check_live_memory = false });
+        try compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 64 }, .check_live_memory = false });
         var bits: [4]u16 = undefined;
         for (&bits, values) |*bit, value| bit.* = if (dtype == .f16) @bitCast(@as(f16, @floatCast(value))) else f32ToBf16BitsRoundNearestEven(value);
         const source = tensor_mod.Tensor{ .data = if (dtype == .f32) @constCast(std.mem.sliceAsBytes(&values)) else std.mem.sliceAsBytes(&bits), .dtype = dtype, .shape = &.{4}, .name = "projector-fixture", .allocator = a, .owns_data = false, .owns_shape = false };
@@ -2225,7 +2225,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
         try std.testing.expect(try compute.borrowGemma4ProjectorWeight("different-owner") == null);
         // Replacing admission removes cache ownership but leaves live aliases
         // and their old-controller reservation valid until their last release.
-        try compute.configureEmbeddingGemma2Admission(.{ .controller = &replacement, .limits = .{ .backend_limit_bytes = 64 }, .check_live_memory = false });
+        try compute.configureCacheAdmission(.{ .controller = &replacement, .limits = .{ .backend_limit_bytes = 64 }, .check_live_memory = false });
         try std.testing.expect(try compute.borrowGemma4ProjectorWeight("fixture") == null);
         try std.testing.expectEqual(bytes, controller.snapshot().backend_weight_bytes);
         const actual = try cb.toFloat32(borrowed, a);
@@ -2247,7 +2247,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
     try std.testing.expect(try compute.borrowGemma4ProjectorWeight("managed") == null);
     try std.testing.expectEqual(@as(usize, 0), replacement.snapshot().backend_weight_bytes);
     compute.managed_derived_weight_publication = false;
-    try compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 1 }, .check_live_memory = false });
+    try compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 1 }, .check_live_memory = false });
     const denied = try cb.fromFloat32Shape(&values, &.{4});
     defer cb.free(denied);
     compute.retainGemma4ProjectorWeight("denied", denied);

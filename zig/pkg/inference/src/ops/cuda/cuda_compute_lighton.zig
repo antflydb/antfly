@@ -2082,7 +2082,7 @@ fn checkLightOnStateRecycling(deferred_only: bool) !void {
         var weights: [4]CT = undefined;
         for (names, &weights) |name, *weight| weight.* = try cb.getWeight(name);
         const baseline = compute.ctx.device_allocations.snapshot().live;
-        try compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline + 64 * 1024 * 1024, .scratch_limit_bytes = 256 * 1024 * 1024 }, .check_live_memory = false });
+        try compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline + 64 * 1024 * 1024, .scratch_limit_bytes = 256 * 1024 * 1024 }, .check_live_memory = false });
         const retained = controller.snapshot().backend_scratch_bytes;
         try std.testing.expect(retained != 0);
         // A one-byte-short physical limit cannot publish any packed view or
@@ -2184,12 +2184,12 @@ fn checkLightOnStateRecycling(deferred_only: bool) !void {
             filled += 1;
         }
         const request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = @as(usize, seq), .key_heads = @as(usize, 16), .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false };
-        const expected = (try CudaCompute.qwen35LinearCore(&cb, &reference, request)).?;
+        const expected = (try CudaCompute.gatedDeltaLinearCore(&cb, &reference, request)).?;
         var expected_live = true;
         defer if (expected_live) cb.free(expected);
         compute.lighton.state_pool_enabled = true;
         compute.lighton.shared_recurrent_weights_enabled = true;
-        const result = (try CudaCompute.qwen35LinearCore(&cb, &actual, request)).?;
+        const result = (try CudaCompute.gatedDeltaLinearCore(&cb, &actual, request)).?;
         var result_live = true;
         defer if (result_live) cb.free(result);
         const gold = try cb.toFloat32(expected, a);

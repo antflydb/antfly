@@ -9386,7 +9386,7 @@ fn qwen35LinearAttentionWithResidual(
                     const dc = decode_context orelse break :core null;
                     const cache = dc.qwen35_linear_cache orelse break :core null;
                     const state = cache.layerState(layer) orelse break :core null;
-                    break :core try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, &state.device, request);
+                    break :core try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, request);
                 }
                 if (batch > 16 or !metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) break :core null;
                 var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
@@ -9431,7 +9431,7 @@ fn qwen35LinearAttentionWithResidual(
                     count += 1;
                 }
             };
-            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCorePrefillBatch(cb, states[0..count], .{
+            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCorePrefillBatch(cb, states[0..count], .{
                 .mixed = mixed,
                 .z = z,
                 .beta = beta_proj,
@@ -9470,7 +9470,7 @@ fn qwen35LinearAttentionWithResidual(
                     count += 1;
                 }
             };
-            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCoreBatch(cb, states[0..count], .{
+            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCoreBatch(cb, states[0..count], .{
                 .mixed = mixed,
                 .z = z,
                 .beta = beta_proj,
@@ -9645,7 +9645,7 @@ fn qwen35PackedProjectedCore(
                 if (!state.device_only) break :ragged;
                 states[index] = &state.cuda_device;
             }
-            if (try CudaCompute.qwen35LinearCoreRaggedBatch(cb, states[0..lengths.len], lengths, .{
+            if (try CudaCompute.gatedDeltaLinearCoreRaggedBatch(cb, states[0..lengths.len], lengths, .{
                 .device_state_admitted = true,
                 .verified_transaction = verified,
                 .mixed = mixed,
@@ -9732,7 +9732,7 @@ fn qwen35PackedProjectedCore(
                 defer cb.free(bb);
                 const aa = try cb.sliceRows2D(allocator, a_proj, offset, count, value_heads);
                 defer cb.free(aa);
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCoreBatch(cb, states[0..count], .{
+                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCoreBatch(cb, states[0..count], .{
                     .mixed = mq,
                     .z = zz,
                     .beta = bb,
@@ -9837,7 +9837,7 @@ fn qwen35ProjectedCore(
                 } else temporary_state.deinit(allocator);
             };
             if (state.initialized and !state.cuda_device.initialized) return error.CudaRecurrentStateMigrationUnavailable;
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCore(cb, &state.cuda_device, .{
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCore(cb, &state.cuda_device, .{
                 .temporary_state = maybe_state == null,
                 .device_state_admitted = maybe_state != null and state.device_only,
                 .destination = destination,
@@ -9862,7 +9862,7 @@ fn qwen35ProjectedCore(
     if (comptime build_options.enable_metal) {
         if (cb.kind() == .metal and !getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) {
             if (maybe_state) |state| {
-                if (try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, &state.device, .{
+                if (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, .{
                     .destination = destination,
                     .mixed = mixed,
                     .z = z,
@@ -10227,20 +10227,20 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
                     .eps = @as(f32, 1e-6),
                 };
                 if (offset == 0) {
-                    try std.testing.expect((try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)) == null);
+                    try std.testing.expect((try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, resident_request)) == null);
                     try std.testing.expect(!state.initialized);
                 }
                 const first = (if (count == 1)
-                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)
+                    try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, resident_request)
                 else
-                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
+                    try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
                 errdefer cb.free(first);
                 if (check_storage) {
                     for (state.conv) |tensor| try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, tensor.?.deviceHandle()) == null);
                     try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, state.recurrent.?.deviceHandle()) == null);
                     for (state.weights) |tensor| try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, tensor.?.deviceHandle()) == null);
                 }
-                const peer = (try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &peer_state, request)) orelse return error.UnexpectedNull;
+                const peer = (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &peer_state, request)) orelse return error.UnexpectedNull;
                 errdefer cb.free(peer);
                 if (queued) {
                     try metal_compute_mod.MetalCompute.endQwen35LinearBatch(&cb);
@@ -15831,11 +15831,11 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
                 compute.ctx.video_cache_budget.admission.?.limits.backend_limit_bytes = 16;
                 var denied: @import("../ops/cuda/gated_delta.zig").State = .{};
                 defer denied.deinit();
-                try std.testing.expectError(error.ResourceLimitExceeded, cuda.CudaCompute.qwen35LinearCore(&cb, &denied, request));
+                try std.testing.expectError(error.ResourceLimitExceeded, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &denied, request));
                 try std.testing.expect(denied.ctx == null and !denied.initialized);
                 try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
             }
-            const output = (try cuda.CudaCompute.qwen35LinearCore(&cb, &state, request)).?;
+            const output = (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, request)).?;
             defer cb.free(output);
             try std.testing.expect(controller.snapshot().backend_scratch_bytes > 0);
             if (round == 0 and !initialized) {
@@ -15845,7 +15845,7 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
                 compute.ctx.video_cache_budget.admission.?.limits.backend_limit_bytes = held;
                 var denied: @import("../ops/cuda/gated_delta.zig").State = .{};
                 defer denied.deinit();
-                try std.testing.expectError(error.ResourceTemporarilyUnavailable, cuda.CudaCompute.qwen35LinearCore(&cb, &denied, request));
+                try std.testing.expectError(error.ResourceTemporarilyUnavailable, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &denied, request));
                 try std.testing.expect(denied.ctx == null and !denied.initialized);
                 try std.testing.expectEqual(held, controller.snapshot().backend_scratch_bytes);
             }
@@ -15861,11 +15861,11 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
             const alias = try cb.sliceRows2D(a, dx, 0, seq, width);
             defer cb.free(alias);
             invalid.destination = alias;
-            try std.testing.expectError(error.InvalidTensorShape, cuda.CudaCompute.qwen35LinearCore(&cb, &state, invalid));
+            try std.testing.expectError(error.InvalidTensorShape, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, invalid));
             try std.testing.expect(!state.failed);
             compute.debug_cuda_graph_capture_active = true;
             defer compute.debug_cuda_graph_capture_active = false;
-            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, cuda.CudaCompute.qwen35LinearCore(&cb, &state, request));
+            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, request));
             compute.debug_cuda_graph_capture_active = false;
             try std.testing.expect(!state.failed);
             initialized = true;
@@ -15978,7 +15978,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
             seeded += 1;
         }
         for (&caches) |*cache| {
-            const output = (try cuda.CudaCompute.qwen35LinearCore(&cb, &cache.layers[0].cuda_device, .{
+            const output = (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &cache.layers[0].cuda_device, .{
                 .device_state_admitted = false,
                 .destination = @as(?CT, null),
                 .mixed = seed[0],
@@ -16047,7 +16047,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
                     row_inputs[which] = try cb.sliceRows2D(a, input, offset, len, dim);
                     sliced += 1;
                 }
-                const reference = if (ragged) (try cuda.CudaCompute.qwen35LinearCore(&cb, &caches[id + 3].layers[0].cuda_device, .{
+                const reference = if (ragged) (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &caches[id + 3].layers[0].cuda_device, .{
                     .device_state_admitted = false,
                     .destination = @as(?CT, null),
                     .mixed = row_inputs[0],

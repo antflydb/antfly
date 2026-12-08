@@ -19,7 +19,6 @@
 //! model-independent backend stays in `cuda_compute.zig`, which aliases the
 //! entry points that the vtable and other files reach.
 
-const CacheCleanup = @import("../../execution/cleanup_context.zig").Context;
 const InferenceExecutionControl = @import("../../execution_control.zig").InferenceExecutionControl;
 const buffer_mod = @import("buffer.zig");
 const cuda_artifact = @import("artifact.zig");
@@ -74,7 +73,6 @@ const tryReducedVisionCudnn = cuda_compute.tryReducedVisionCudnn;
 const AllocationStats = CudaCompute.AllocationStats;
 const CacheFunding = CudaCompute.CacheFunding;
 const encoderSourceMaskKind = CudaCompute.encoderSourceMaskKind;
-const sameCacheAdmission = CudaCompute.sameCacheAdmission;
 
 /// EmbeddingGemma 2 state carried by `CudaCompute.embedding_gemma2`.
 pub const State = struct {
@@ -168,66 +166,6 @@ pub const EmbeddingGemma2Input = union(enum) {
     /// Borrowed F32 rows produced by this session; caller retains ownership.
     resident_embeddings: CT,
 };
-
-pub fn configureEmbeddingGemma2AdmissionWithCleanup(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission, current: CacheCleanup) !void {
-    // Validate all cold publication requirements BEFORE policy mutation,
-    // stream waits, cache destruction, or supplier-visible ownership moves.
-    if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null and !current.outside_execution and
-        (!sameCacheAdmission(self.constant_policy, admission) or !self.ocr_retained_cache_quota.hasLease()))
-    {
-        const funding = self.ctx.prepared_cache_funding orelse return error.UnpreparedCacheAdmission;
-        if (funding.state != .bound or (funding.heap_owned and !sameCacheAdmission(funding.admission, admission))) return error.PreparedCachePlanChanged;
-        if (!funding.deny_cold_misses and funding.heap_owned) {
-            var found = false;
-            for (funding.entries) |entry| if (entry.request == .ocr_retention) {
-                if (!std.meta.eql(entry.request, try self.lightOnRetentionRequest(admission.?, entry.request.ocr_retention.pressure_step))) return error.PreparedCachePlanChanged;
-                const bytes = try std.math.add(usize, entry.request.ocr_retention.cache_bytes, entry.request.ocr_retention.deferred_bytes);
-                if (bytes != 0 and entry.state != .ready) return error.PreparedCachePlanChanged;
-                found = true;
-            };
-            if (!found) return error.UnpreparedCacheAdmission;
-        }
-    }
-    if (!current.outside_execution and current.boundary != null) {
-        self.managed_derived_weight_publication = true;
-        self.managed_external_prefill_publication = true;
-    }
-    if (!std.meta.eql(self.ctx.video_cache_budget.admission, admission)) {
-        try self.validateCacheCleanup(current); // before ANY policy/SDK mutation
-        var auxiliary_quotas = try self.detachAuxiliaryCacheData(current);
-        for (&auxiliary_quotas) |*quota| try quota.releaseAfterSdkDeath(current);
-        try self.clearCapturedGraphWithCleanup(current);
-        self.bounded_decode_graph.epoch_id = 0;
-        if (self.lighton.recurrent.bf16_prefill) |*prefill| try prefill.clearWorkspaceWithCleanup(&self.ctx, current);
-        try self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current);
-        try self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current);
-        try self.clearEmbeddingGemma2ConstantsWithCleanup(false, current);
-        try self.embedding_gemma2.global_scratch.clear(&self.ctx);
-        if (self.capability_profile == .gemma4) try self.clearGemma4ProjectorWeightsWithCleanup(false, current);
-        if (self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) {
-            try self.retireOcrRetainedBuffers(current);
-        }
-    }
-    if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null) {
-        // Cache retention and direct recurrent-state allocations share the
-        // same physical owner ceiling as active tensors and loaded weights.
-        // Keep an explicitly tighter constructor limit in force.
-        const limits = admission.?.limits;
-        var ceiling = self.ctx.device_allocations.snapshot().limit;
-        if (limits.backend_limit_bytes != 0) ceiling = @min(ceiling, limits.backend_limit_bytes);
-        if (limits.combined_limit_bytes != 0) ceiling = @min(ceiling, limits.combined_limit_bytes);
-        try self.ctx.device_allocations.setLimit(ceiling);
-    }
-    if (!std.meta.eql(self.ctx.video_cache_budget.admission, admission)) {
-        try @import("video.zig").closeCachedDecoderWithCleanup(&self.ctx, current);
-        self.ctx.video_cache_budget.admission = admission;
-    }
-    self.lockConstantMetadata();
-    self.constant_policy = admission;
-    self.unlockConstantMetadata();
-    if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null)
-        try self.configureOcrRetainedCache(admission.?, current);
-}
 
 pub fn evictEmbeddingGemma2Caches(self: *CudaCompute) !void {
     if (self.audio_execution_active) return error.ResourceTemporarilyUnavailable;

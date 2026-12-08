@@ -13,15 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Qwen paths of `CudaCompute` (Qwen3.5 linear attention, Qwen3-VL vision).
+//! Gated DeltaNet linear-attention core of `CudaCompute`, shared by Qwen3.5, LightOnOCR's text decoder and GLiDE.
 //!
-//! Only Qwen-specific dispatch, caches and their tests live here. The
-//! model-independent backend stays in `cuda_compute.zig`, which aliases the
-//! entry points that the vtable and other files reach.
+//! The recurrence is model-independent; callers pass typed layer state and
+//! request metadata. The rest of the backend stays in `cuda_compute.zig`.
 
 const buffer_mod = @import("buffer.zig");
 const cuda_enabled = @import("build_options").enable_cuda;
-const cudnn_sdpa_mod = @import("cudnn_sdpa.zig");
 const driver_mod = @import("driver.zig");
 const kv_pool_mod = @import("../../runtime/kv/pool.zig");
 const kv_storage_runtime = @import("../../runtime/kv/storage_runtime.zig");
@@ -33,34 +31,24 @@ const cuda_compute = @import("cuda_compute.zig");
 const CudaCompute = cuda_compute.CudaCompute;
 const CT = cuda_compute.CT;
 const allocDecoderOperationScratch = cuda_compute.allocDecoderOperationScratch;
-const allocDeviceBuffer = cuda_compute.allocDeviceBuffer;
 const allocOperationScratch = cuda_compute.allocOperationScratch;
 const allocUninitF32ShapeOp = cuda_compute.allocUninitF32ShapeOp;
 const beginOperationProfile = cuda_compute.beginOperationProfile;
 const borrowModelConstant = cuda_compute.borrowModelConstant;
-const checkedMul = cuda_compute.checkedMul;
 const copyToHostTrackedAndSync = cuda_compute.copyToHostTrackedAndSync;
-const createTensor = cuda_compute.createTensor;
-const denseSeq2seqF16Attention = cuda_compute.denseSeq2seqF16Attention;
-const discardUnpublishedDeviceBuffer = cuda_compute.discardUnpublishedDeviceBuffer;
-const dupeShape = cuda_compute.dupeShape;
-const ensureCount = cuda_compute.ensureCount;
 const ensureF32 = cuda_compute.ensureF32;
 const isImmutableResidentWeight = cuda_compute.isImmutableResidentWeight;
 const lightOnDevice = cuda_compute.lightOnDevice;
 const lightOnOwnedDecodeCapture = cuda_compute.lightOnOwnedDecodeCapture;
 const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
-const sdpaLaunch = cuda_compute.sdpaLaunch;
-const sdpaUnmaskedF32 = cuda_compute.sdpaUnmaskedF32;
 const tensorFromCt = cuda_compute.tensorFromCt;
-const tryReducedVisionCudnn = cuda_compute.tryReducedVisionCudnn;
 const VerifiedPair = CudaCompute.VerifiedPair;
 const recurrentLayerOutput = CudaCompute.recurrentLayerOutput;
 const stageBufferOverlap = CudaCompute.stageBufferOverlap;
 const supportsRaggedCoreRows = CudaCompute.supportsRaggedCoreRows;
 const validateTemporaryRecurrentBackend = CudaCompute.validateTemporaryRecurrentBackend;
 
-pub fn qwen35LinearCoreBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
+pub fn gatedDeltaLinearCoreBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -169,7 +157,7 @@ pub fn qwen35LinearCoreBatch(cb: *const ops.ComputeBackend, states: []const *@im
     return output;
 }
 
-pub fn qwen35LinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, lengths: []const usize, request: anytype) !?CT {
+pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, lengths: []const usize, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
     const verified: ?*VerifiedPair = if (@hasField(@TypeOf(request), "verified_transaction")) request.verified_transaction else null;
     if (!supportsRaggedCoreRows(cb, states.len) or (states.len == 1 and verified == null)) return null;
@@ -357,7 +345,7 @@ pub fn qwen35LinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []cons
     return output;
 }
 
-pub fn qwen35LinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
+pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: []const *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -441,7 +429,7 @@ pub fn qwen35LinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: []con
     return output;
 }
 
-pub fn qwen35LinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State, request: anytype) !?CT {
+pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State, request: anytype) !?CT {
     if (comptime !cuda_enabled) return null;
     if (cb.kind() != .cuda) return null;
     if (state.failed) return error.CudaRecurrentStateInvalid;
@@ -465,7 +453,7 @@ pub fn qwen35LinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_de
     if (n == 1 and state.initialized and pre_admitted and temporary_budget == null and state.temporary_budget == null and
         request.destination == null and self.lighton.fused_gdn_decode_enabled and self.lighton.cached_recurrent_gates)
     {
-        if (try qwen35LinearCoreBatch(cb, &.{state}, request)) |core| return core;
+        if (try gatedDeltaLinearCoreBatch(cb, &.{state}, request)) |core| return core;
     }
     if (scalar_graph) return error.InvalidExecutionPlan;
     const channels = (2 * kh + vh) * 128;
@@ -588,72 +576,6 @@ pub fn qwen35LinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_de
     return output;
 }
 
-pub fn sdpaQwen3VlVision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    // This public entry is an unmasked BSHD adapter shared across models.
-    // Dense F32 seq2seq retains the existing full-precision encoder family,
-    // including its optimized 64/128-wide route, rather than BF16 conversion.
-    if (self.capability_profile == .transformer_seq2seq) {
-        if (self.runtime_policy.seq2seq.encoder_attention == .f16)
-            return denseSeq2seqF16Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
-        return sdpaUnmaskedF32(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
-    }
-    self.stats.launch_qwen3vl_vision_attention += 1;
-    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QWEN3VL_VISION_ATTENTION_TC_BF16", true)) {
-        return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
-    }
-
-    const q_tensor = tensorFromCt(q_ct);
-    const k_tensor = tensorFromCt(k_ct);
-    const v_tensor = tensorFromCt(v_ct);
-    try ensureF32(q_tensor);
-    try ensureF32(k_tensor);
-    try ensureF32(v_tensor);
-    const hidden = try checkedMul(num_heads, head_dim);
-    const count = try checkedMul(try checkedMul(batch, seq_len), hidden);
-    try ensureCount(q_tensor, count);
-    try ensureCount(k_tensor, count);
-    try ensureCount(v_tensor, count);
-
-    // Qwen3.5 OCR vision uses the same noncausal BSHD/64-head-dimension
-    // contract as the existing cuDNN BF16 vision route. Keep it opt-in until
-    // full-checkpoint quality and throughput have both been qualified.
-    if (self.capability_profile == .lightonocr3 and head_dim == 64 and
-        (num_heads == 12 or num_heads == 16) and batch >= 1 and batch <= (if (self.lighton.wide_microbatches) @as(usize, 16) else 8) and seq_len <= cudnn_sdpa_mod.max_ocr_vision_sequence and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_VISION_CUDNN") and
-        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-    {
-        if (try tryReducedVisionCudnn(self, q_tensor, k_tensor, v_tensor, batch, seq_len, num_heads, head_dim)) |result| return result;
-    }
-
-    const shape = try dupeShape(self.allocator, q_tensor.shape);
-    var shape_owned = true;
-    errdefer if (shape_owned) self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
-    var device_owned = true;
-    errdefer if (device_owned) discardUnpublishedDeviceBuffer(self, &device);
-    const launched = try self.kernels.launchQwen3VlVisionAttentionTcBf16M32N16(
-        &self.ctx,
-        device,
-        q_tensor.buffer,
-        k_tensor.buffer,
-        v_tensor.buffer,
-        batch,
-        seq_len,
-        num_heads,
-        head_dim,
-    );
-    if (!launched) {
-        device_owned = false;
-        shape_owned = false;
-        discardUnpublishedDeviceBuffer(self, &device);
-        self.allocator.free(shape);
-        return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
-    }
-    self.stats.launch_attention += 1;
-    return createTensor(self, device, shape, count);
-}
-
 test "LightOnOCR3 CUDA prefills independent recurrent pages together without mixing state or widening limits" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -728,18 +650,18 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
         var request = Request{ .mixed = mixed, .z = z, .beta = gates, .a = gates, .conv_weight = conv_weight, .a_log = alog, .dt_bias = dt, .norm_weight = norm, .seq_len = @as(usize, seq), .key_heads = kh, .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null) };
         var pointers = [_]*recurrent.State{ &states[0], &states[1], &states[2] };
         const duplicates = [_]*recurrent.State{ &states[0], &states[0], &states[2] };
-        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.qwen35LinearCorePrefillBatch(&cb, &duplicates, request));
+        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &duplicates, request));
         {
             compute.debug_cuda_graph_capture_active = true;
             defer compute.debug_cuda_graph_capture_active = false;
-            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request));
+            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request));
         }
         request.seq_len = 8193;
-        try std.testing.expect((try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)) == null);
+        try std.testing.expect((try CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request)) == null);
         request.seq_len = seq;
         for (states) |state| try std.testing.expect(state.ctx == null);
         compute.lighton.prefix_shared_qk_enabled = false;
-        const output = (try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)).?;
+        const output = (try CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request)).?;
         defer cb.free(output);
         for (0..count) |page| {
             const xx = try cb.sliceRows2D(a, mixed, page * seq, seq, channels);
@@ -761,11 +683,11 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
                 const baseline = if (segment == 0)
                     try cb.sliceRows2D(a, output, page * seq, seq, width)
                 else
-                    (try CudaCompute.qwen35LinearCore(&cb, &states[page], single)).?;
+                    (try CudaCompute.gatedDeltaLinearCore(&cb, &states[page], single)).?;
                 defer cb.free(baseline);
                 compute.lighton.prefix_shared_qk_enabled = page == 0;
                 const calls = compute.lighton.recurrent.prefix_shared_qk_calls;
-                const candidate = (try CudaCompute.qwen35LinearCore(&cb, &references[page], single)).?;
+                const candidate = (try CudaCompute.gatedDeltaLinearCore(&cb, &references[page], single)).?;
                 defer cb.free(candidate);
                 try std.testing.expectEqual(calls + @intFromBool(page == 0), compute.lighton.recurrent.prefix_shared_qk_calls);
                 const actual = try cb.toFloat32(candidate, a);
@@ -789,12 +711,12 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
             }
         }
         const calls = compute.lighton.recurrent.prefix_batch_calls;
-        try std.testing.expect((try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)) == null);
+        try std.testing.expect((try CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request)) == null);
         try std.testing.expectEqual(calls, compute.lighton.recurrent.prefix_batch_calls);
         states[0].reset();
-        try std.testing.expect((try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)) == null);
+        try std.testing.expect((try CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request)) == null);
         states[1].failed = true;
-        try std.testing.expectError(error.CudaRecurrentStateInvalid, CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request));
+        try std.testing.expectError(error.CudaRecurrentStateInvalid, CudaCompute.gatedDeltaLinearCorePrefillBatch(&cb, &pointers, request));
         states[1].failed = false;
     }
     try std.testing.expectEqual(@as(usize, 2), compute.lighton.recurrent.prefix_batch_calls);
@@ -882,14 +804,14 @@ test "LightOnOCR3 CUDA 128 page recurrent partitioning preserves both original 6
             if (turn == 0) {
                 const launches = compute.ctx.stats.kernel_launches;
                 compute.lighton.physical128_enabled = false;
-                try std.testing.expect((try CudaCompute.qwen35LinearCoreRaggedBatch(&cb, &pointers, &lengths, request)) == null);
+                try std.testing.expect((try CudaCompute.gatedDeltaLinearCoreRaggedBatch(&cb, &pointers, &lengths, request)) == null);
                 compute.lighton.physical128_enabled = true;
                 var aliases = pointers;
                 aliases[64] = aliases[0];
-                try std.testing.expectError(error.InvalidTensorShape, CudaCompute.qwen35LinearCoreRaggedBatch(&cb, &aliases, &lengths, request));
+                try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCoreRaggedBatch(&cb, &aliases, &lengths, request));
                 var malformed = lengths;
                 malformed[127] = 0;
-                try std.testing.expectError(error.InvalidTensorShape, CudaCompute.qwen35LinearCoreRaggedBatch(&cb, &pointers, &malformed, request));
+                try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCoreRaggedBatch(&cb, &pointers, &malformed, request));
                 try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
                 for (&states) |*state| try std.testing.expect(state.ctx == null);
                 // Poison the same independent storage before fresh execution,
@@ -907,7 +829,7 @@ test "LightOnOCR3 CUDA 128 page recurrent partitioning preserves both original 6
             }
             const before_groups = compute.lighton.recurrent.ragged_batch_calls;
             compute.lighton.state_pool_enabled = true;
-            const actual = (try CudaCompute.qwen35LinearCoreRaggedBatch(&cb, &pointers, &lengths, request)) orelse return error.UnsupportedOperation;
+            const actual = (try CudaCompute.gatedDeltaLinearCoreRaggedBatch(&cb, &pointers, &lengths, request)) orelse return error.UnsupportedOperation;
             defer cb.free(actual);
             for (states) |state| {
                 try std.testing.expect(state.packed_storage.ptr != 0);
@@ -936,7 +858,7 @@ test "LightOnOCR3 CUDA 128 page recurrent partitioning preserves both original 6
                 narrow.z = views[1];
                 narrow.beta = views[2];
                 narrow.a = views[3];
-                const expected = (try CudaCompute.qwen35LinearCoreRaggedBatch(&cb, reference_pointers[group * 64 ..][0..64], lengths[group * 64 ..][0..64], narrow)) orelse return error.UnsupportedOperation;
+                const expected = (try CudaCompute.gatedDeltaLinearCoreRaggedBatch(&cb, reference_pointers[group * 64 ..][0..64], lengths[group * 64 ..][0..64], narrow)) orelse return error.UnsupportedOperation;
                 defer cb.free(expected);
                 const want = try cb.toFloat32(expected, a);
                 defer a.free(want);
@@ -1012,7 +934,7 @@ test "CUDA persistent host-capable cache with actual raw recurrent producer keep
     const dt = try cb.fromFloat32(&scalar);
     defer cb.free(dt);
     const recurrent = &state.qwen35_linear_cache.?.layers[0].cuda_device;
-    const result = (try CudaCompute.qwen35LinearCore(&cb, recurrent, .{ .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = norm_w, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualRecurrentProducer;
+    const result = (try CudaCompute.gatedDeltaLinearCore(&cb, recurrent, .{ .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = norm_w, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualRecurrentProducer;
     defer cb.free(result);
     try compute.ctx.synchronize();
     try std.testing.expect(recurrent.initialized and recurrent.admission != null);
@@ -1108,7 +1030,7 @@ test "CUDA actual temporary recurrent producer reuses one cold peak only after c
     for (0..3) |iteration| {
         var state: @import("gated_delta.zig").State = .{};
         defer state.deinitWithCleanup(call.cleanup) catch platform.inference_process_supervisor.restartWorker();
-        const output = (try CudaCompute.qwen35LinearCore(&backend, &state, .{ .temporary_state = true, .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = nw, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualTemporaryRecurrentProducer;
+        const output = (try CudaCompute.gatedDeltaLinearCore(&backend, &state, .{ .temporary_state = true, .destination = @as(?CT, null), .device_state_admitted = false, .mixed = mixed, .z = z, .beta = beta, .a = ap, .conv_weight = conv, .a_log = alog, .dt_bias = dt, .norm_weight = nw, .seq_len = @as(usize, 1), .key_heads = @as(usize, 1), .value_heads = @as(usize, 1), .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6) })) orelse return error.MissingActualTemporaryRecurrentProducer;
         var output_live = true;
         defer if (output_live) backend.free(output);
         const values = try backend.toFloat32(output, a);
@@ -1207,11 +1129,11 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
         var exact_state: State = .{};
         defer exact_state.deinit();
         compute.strict_f32_weights = true;
-        const exact = (try CudaCompute.qwen35LinearCore(&cb, &exact_state, request)).?;
+        const exact = (try CudaCompute.gatedDeltaLinearCore(&cb, &exact_state, request)).?;
         defer cb.free(exact);
         compute.strict_f32_weights = false;
         chunk_state.reset();
-        const output = (try CudaCompute.qwen35LinearCore(&cb, &chunk_state, request)).?;
+        const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
         defer cb.free(output);
         try std.testing.expect(compute.glide.delta.module != null);
         const want = try cb.toFloat32(exact, a);
@@ -1229,9 +1151,9 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
         var invalid = request;
         invalid.z = aliased_z;
         const launches = compute.ctx.stats.kernel_launches;
-        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.qwen35LinearCore(&cb, &chunk_state, invalid));
+        try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, invalid));
         try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
-        const consumed = (try CudaCompute.qwen35LinearCore(&cb, &chunk_state, request)).?;
+        const consumed = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
         defer cb.free(consumed);
         const reused_values = try cb.toFloat32(consumed, a);
         defer a.free(reused_values);

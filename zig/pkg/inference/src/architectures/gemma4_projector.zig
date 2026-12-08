@@ -9446,7 +9446,7 @@ fn qualifyReleasedProjectorAudio(comptime checkpoint: []const u8, width: usize) 
     var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.initWithKernelJitForProfile(a, .{}, .gemma4);
     var owned = true;
     defer if (owned) compute.deinit();
-    try compute.configureEmbeddingGemma2Admission(.{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false });
+    try compute.configureCacheAdmission(.{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false });
     try compute.configureGemma4Dense(true, width == 2560);
     // The same opt-in used for a residual arithmetic qualification run.
     if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_RESIDUAL") and !compute.gemma4.e4b_sm89_qualified)

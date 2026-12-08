@@ -17,20 +17,20 @@
 const cuda_compute_deberta = @import("cuda_compute_deberta.zig");
 const cuda_compute_embedding_gemma2 = @import("cuda_compute_embedding_gemma2.zig");
 const cuda_compute_florence = @import("cuda_compute_florence.zig");
+const cuda_compute_gated_delta = @import("cuda_compute_gated_delta.zig");
 const cuda_compute_gemma4 = @import("cuda_compute_gemma4.zig");
 const cuda_compute_glide = @import("cuda_compute_glide.zig");
 const cuda_compute_gliner = @import("cuda_compute_gliner.zig");
 const cuda_compute_lighton = @import("cuda_compute_lighton.zig");
-const cuda_compute_qwen = @import("cuda_compute_qwen.zig");
 test {
     _ = cuda_compute_deberta;
     _ = cuda_compute_embedding_gemma2;
     _ = cuda_compute_florence;
+    _ = cuda_compute_gated_delta;
     _ = cuda_compute_gemma4;
     _ = cuda_compute_glide;
     _ = cuda_compute_gliner;
     _ = cuda_compute_lighton;
-    _ = cuda_compute_qwen;
 }
 // Family entry points reached from the model-independent code below.
 const debertaDisentangledAttentionCompact = cuda_compute_deberta.debertaDisentangledAttentionCompact;
@@ -67,7 +67,6 @@ const gliner25Bf16Projections = cuda_compute_gliner.gliner25Bf16Projections;
 const lightOnCompactBf16FfnBlock = cuda_compute_lighton.lightOnCompactBf16FfnBlock;
 const lightOnGatedFfnNoBias = cuda_compute_lighton.lightOnGatedFfnNoBias;
 const tryLightOnBatchedAttention = cuda_compute_lighton.tryLightOnBatchedAttention;
-const sdpaQwen3VlVision = cuda_compute_qwen.sdpaQwen3VlVision;
 
 const std = @import("std");
 const structured_encoder_binding = @import("../../backends/structured_encoder_cuda.zig");
@@ -5671,8 +5670,68 @@ pub const CudaCompute = struct {
     }
 
     /// Explicit unmanaged outside-execution compatibility entrypoint.
-    pub fn configureEmbeddingGemma2Admission(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission) !void {
-        return self.configureEmbeddingGemma2AdmissionWithCleanup(admission, .{ .outside_execution = true });
+    pub fn configureCacheAdmission(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission) !void {
+        return self.configureCacheAdmissionWithCleanup(admission, .{ .outside_execution = true });
+    }
+
+    pub fn configureCacheAdmissionWithCleanup(self: *CudaCompute, admission: ?@import("video_cache_budget.zig").Admission, current: CacheCleanup) !void {
+        // Validate all cold publication requirements BEFORE policy mutation,
+        // stream waits, cache destruction, or supplier-visible ownership moves.
+        if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null and !current.outside_execution and
+            (!sameCacheAdmission(self.constant_policy, admission) or !self.ocr_retained_cache_quota.hasLease()))
+        {
+            const funding = self.ctx.prepared_cache_funding orelse return error.UnpreparedCacheAdmission;
+            if (funding.state != .bound or (funding.heap_owned and !sameCacheAdmission(funding.admission, admission))) return error.PreparedCachePlanChanged;
+            if (!funding.deny_cold_misses and funding.heap_owned) {
+                var found = false;
+                for (funding.entries) |entry| if (entry.request == .ocr_retention) {
+                    if (!std.meta.eql(entry.request, try self.lightOnRetentionRequest(admission.?, entry.request.ocr_retention.pressure_step))) return error.PreparedCachePlanChanged;
+                    const bytes = try std.math.add(usize, entry.request.ocr_retention.cache_bytes, entry.request.ocr_retention.deferred_bytes);
+                    if (bytes != 0 and entry.state != .ready) return error.PreparedCachePlanChanged;
+                    found = true;
+                };
+                if (!found) return error.UnpreparedCacheAdmission;
+            }
+        }
+        if (!current.outside_execution and current.boundary != null) {
+            self.managed_derived_weight_publication = true;
+            self.managed_external_prefill_publication = true;
+        }
+        if (!std.meta.eql(self.ctx.video_cache_budget.admission, admission)) {
+            try self.validateCacheCleanup(current); // before ANY policy/SDK mutation
+            var auxiliary_quotas = try self.detachAuxiliaryCacheData(current);
+            for (&auxiliary_quotas) |*quota| try quota.releaseAfterSdkDeath(current);
+            try self.clearCapturedGraphWithCleanup(current);
+            self.bounded_decode_graph.epoch_id = 0;
+            if (self.lighton.recurrent.bf16_prefill) |*prefill| try prefill.clearWorkspaceWithCleanup(&self.ctx, current);
+            try self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current);
+            try self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current);
+            try self.clearEmbeddingGemma2ConstantsWithCleanup(false, current);
+            try self.embedding_gemma2.global_scratch.clear(&self.ctx);
+            if (self.capability_profile == .gemma4) try self.clearGemma4ProjectorWeightsWithCleanup(false, current);
+            if (self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) {
+                try self.retireOcrRetainedBuffers(current);
+            }
+        }
+        if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null) {
+            // Cache retention and direct recurrent-state allocations share the
+            // same physical owner ceiling as active tensors and loaded weights.
+            // Keep an explicitly tighter constructor limit in force.
+            const limits = admission.?.limits;
+            var ceiling = self.ctx.device_allocations.snapshot().limit;
+            if (limits.backend_limit_bytes != 0) ceiling = @min(ceiling, limits.backend_limit_bytes);
+            if (limits.combined_limit_bytes != 0) ceiling = @min(ceiling, limits.combined_limit_bytes);
+            try self.ctx.device_allocations.setLimit(ceiling);
+        }
+        if (!std.meta.eql(self.ctx.video_cache_budget.admission, admission)) {
+            try @import("video.zig").closeCachedDecoderWithCleanup(&self.ctx, current);
+            self.ctx.video_cache_budget.admission = admission;
+        }
+        self.lockConstantMetadata();
+        self.constant_policy = admission;
+        self.unlockConstantMetadata();
+        if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null)
+            try self.configureOcrRetainedCache(admission.?, current);
     }
 
     pub fn clearEmbeddingGemma2Constants(self: *CudaCompute, context_destroyed: bool) !void {
@@ -9307,7 +9366,6 @@ pub const CudaCompute = struct {
     // Family methods still called through method syntax.
     pub const validateEmbeddingGemma2WeightShape = cuda_compute_embedding_gemma2.validateEmbeddingGemma2WeightShape;
     pub const validateEmbeddingGemma2Weights = cuda_compute_embedding_gemma2.validateEmbeddingGemma2Weights;
-    pub const configureEmbeddingGemma2AdmissionWithCleanup = cuda_compute_embedding_gemma2.configureEmbeddingGemma2AdmissionWithCleanup;
     pub const evictEmbeddingGemma2Caches = cuda_compute_embedding_gemma2.evictEmbeddingGemma2Caches;
     pub const runEmbeddingGemma2 = cuda_compute_embedding_gemma2.runEmbeddingGemma2;
     pub const florenceBartFfn = cuda_compute_florence.florenceBartFfn;
@@ -9342,10 +9400,10 @@ pub const CudaCompute = struct {
     pub const canBorrowLightOnRecurrentWeight = cuda_compute_lighton.canBorrowLightOnRecurrentWeight;
     pub const preparePackedLightOnRecurrentState = cuda_compute_lighton.preparePackedLightOnRecurrentState;
     pub const prepareLightOnRecurrentStateWithBudget = cuda_compute_lighton.prepareLightOnRecurrentStateWithBudget;
-    pub const qwen35LinearCoreBatch = cuda_compute_qwen.qwen35LinearCoreBatch;
-    pub const qwen35LinearCoreRaggedBatch = cuda_compute_qwen.qwen35LinearCoreRaggedBatch;
-    pub const qwen35LinearCorePrefillBatch = cuda_compute_qwen.qwen35LinearCorePrefillBatch;
-    pub const qwen35LinearCore = cuda_compute_qwen.qwen35LinearCore;
+    pub const gatedDeltaLinearCoreBatch = cuda_compute_gated_delta.gatedDeltaLinearCoreBatch;
+    pub const gatedDeltaLinearCoreRaggedBatch = cuda_compute_gated_delta.gatedDeltaLinearCoreRaggedBatch;
+    pub const gatedDeltaLinearCorePrefillBatch = cuda_compute_gated_delta.gatedDeltaLinearCorePrefillBatch;
+    pub const gatedDeltaLinearCore = cuda_compute_gated_delta.gatedDeltaLinearCore;
 };
 
 pub fn deinitResidentWeights(self: *CudaCompute) void {
@@ -30040,6 +30098,72 @@ fn sdpaUnmaskedVideoBatch(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, se
     return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true, true);
 }
 
+fn sdpaUnmaskedVisionTensorCore(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // This public entry is an unmasked BSHD adapter shared across models.
+    // Dense F32 seq2seq retains the existing full-precision encoder family,
+    // including its optimized 64/128-wide route, rather than BF16 conversion.
+    if (self.capability_profile == .transformer_seq2seq) {
+        if (self.runtime_policy.seq2seq.encoder_attention == .f16)
+            return denseSeq2seqF16Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
+        return sdpaUnmaskedF32(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim);
+    }
+    self.stats.launch_qwen3vl_vision_attention += 1;
+    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QWEN3VL_VISION_ATTENTION_TC_BF16", true)) {
+        return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
+    }
+
+    const q_tensor = tensorFromCt(q_ct);
+    const k_tensor = tensorFromCt(k_ct);
+    const v_tensor = tensorFromCt(v_ct);
+    try ensureF32(q_tensor);
+    try ensureF32(k_tensor);
+    try ensureF32(v_tensor);
+    const hidden = try checkedMul(num_heads, head_dim);
+    const count = try checkedMul(try checkedMul(batch, seq_len), hidden);
+    try ensureCount(q_tensor, count);
+    try ensureCount(k_tensor, count);
+    try ensureCount(v_tensor, count);
+
+    // Qwen3.5 OCR vision uses the same noncausal BSHD/64-head-dimension
+    // contract as the existing cuDNN BF16 vision route. Keep it opt-in until
+    // full-checkpoint quality and throughput have both been qualified.
+    if (self.capability_profile == .lightonocr3 and head_dim == 64 and
+        (num_heads == 12 or num_heads == 16) and batch >= 1 and batch <= (if (self.lighton.wide_microbatches) @as(usize, 16) else 8) and seq_len <= cudnn_sdpa_mod.max_ocr_vision_sequence and
+        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_VISION_CUDNN") and
+        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
+    {
+        if (try tryReducedVisionCudnn(self, q_tensor, k_tensor, v_tensor, batch, seq_len, num_heads, head_dim)) |result| return result;
+    }
+
+    const shape = try dupeShape(self.allocator, q_tensor.shape);
+    var shape_owned = true;
+    errdefer if (shape_owned) self.allocator.free(shape);
+    var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
+    var device_owned = true;
+    errdefer if (device_owned) discardUnpublishedDeviceBuffer(self, &device);
+    const launched = try self.kernels.launchQwen3VlVisionAttentionTcBf16M32N16(
+        &self.ctx,
+        device,
+        q_tensor.buffer,
+        k_tensor.buffer,
+        v_tensor.buffer,
+        batch,
+        seq_len,
+        num_heads,
+        head_dim,
+    );
+    if (!launched) {
+        device_owned = false;
+        shape_owned = false;
+        discardUnpublishedDeviceBuffer(self, &device);
+        self.allocator.free(shape);
+        return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
+    }
+    self.stats.launch_attention += 1;
+    return createTensor(self, device, shape, count);
+}
+
 pub fn sdpaUnmaskedF32(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
     return sdpaUnmaskedAttention(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, false);
 }
@@ -35362,7 +35486,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .verifyCommit = &gemma4MtpVerifyCommit,
         },
         .vision = .{
-            .unmaskedTensorCore = &sdpaQwen3VlVision,
+            .unmaskedTensorCore = &sdpaUnmaskedVisionTensorCore,
             .unmaskedF32 = &sdpaUnmaskedF32,
             .unmaskedReduced = &sdpaUnmaskedReduced,
             .unmaskedVideoBatch = &sdpaUnmaskedVideoBatch,
@@ -42128,7 +42252,7 @@ test "LightOnOCR3 CUDA pinned OCR metadata owns queued host bytes across arena a
         try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, copyFromHostTracked(&compute, small, &.{ 1, 2, 3, 4 }));
         compute.ctx.debug_graph_capture_active = false;
         funding.close(&compute);
-        try compute.configureEmbeddingGemma2Admission(null);
+        try compute.configureCacheAdmission(null);
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
     }
 }
@@ -42470,7 +42594,7 @@ test "LightOnOCR3 CUDA admission bounds cached and direct physical allocations w
     defer if (owned) compute.deinit();
     compute.capability_profile = .lightonocr3;
     const baseline_bytes = compute.ctx.device_allocations.snapshot().live;
-    try compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline_bytes + 256 * 1024, .combined_limit_bytes = baseline_bytes + 512 * 1024 }, .check_live_memory = false });
+    try compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline_bytes + 256 * 1024, .combined_limit_bytes = baseline_bytes + 512 * 1024 }, .check_live_memory = false });
     try std.testing.expectEqual(@as(usize, baseline_bytes + 256 * 1024), compute.ctx.device_allocations.snapshot().limit);
     try std.testing.expect(compute.ocr_retained_cache_bytes > 0);
     try std.testing.expect(compute.ocr_retained_cache_bytes <= (baseline_bytes + 256 * 1024) / 2);
@@ -42482,17 +42606,17 @@ test "LightOnOCR3 CUDA admission bounds cached and direct physical allocations w
     releaseDeviceBuffer(&compute, &idle);
     try std.testing.expect(compute.temp_buffers.buffers.items.len > 0 or compute.deferred_device_frees.items.len > 0);
     const replacement = @import("video_cache_budget.zig").Admission{ .controller = &replacement_controller, .limits = .{ .backend_limit_bytes = baseline_bytes + 512 * 1024, .combined_limit_bytes = baseline_bytes + 1024 * 1024 }, .check_live_memory = false };
-    try compute.configureEmbeddingGemma2Admission(replacement);
+    try compute.configureCacheAdmission(replacement);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
     try std.testing.expectEqual(compute.ocr_retained_cache_bytes, replacement_controller.snapshot().backend_scratch_bytes);
     try std.testing.expect(compute.ocr_retained_cache_bytes > 0);
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.buffers.items.len);
     try std.testing.expectEqual(@as(usize, 0), compute.deferred_device_frees.items.len);
     const reservation = compute.ocr_retained_cache_bytes;
-    try compute.configureEmbeddingGemma2Admission(replacement);
+    try compute.configureCacheAdmission(replacement);
     try std.testing.expectEqual(reservation, replacement_controller.snapshot().backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, baseline_bytes + 256 * 1024), compute.ctx.device_allocations.snapshot().limit);
-    try std.testing.expectError(error.CudaMemoryLimitExceeded, compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline_bytes + 64 * 1024 }, .check_live_memory = false }));
+    try std.testing.expectError(error.CudaMemoryLimitExceeded, compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = baseline_bytes + 64 * 1024 }, .check_live_memory = false }));
     try std.testing.expectEqual(@as(usize, 0), replacement_controller.snapshot().backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 0), cudaTempCacheBudgetBytes(&compute));
     try std.testing.expectEqual(@as(usize, 0), cudaDeferredFreeBudgetBytes(&compute));
@@ -42515,7 +42639,7 @@ test "LightOnOCR3 CUDA deferred buffer reuse preserves queued bytes physical quo
     compute.runtime_policy.temp_cache_mb = 1;
     compute.runtime_policy.max_temp_buffers = 1;
     compute.runtime_policy.stable_temp_reuse = false;
-    try compute.configureEmbeddingGemma2Admission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 32 * 1024 * 1024, .scratch_limit_bytes = 32 * 1024 * 1024 }, .check_live_memory = false });
+    try compute.configureCacheAdmission(.{ .controller = &controller, .limits = .{ .backend_limit_bytes = 32 * 1024 * 1024, .scratch_limit_bytes = 32 * 1024 * 1024 }, .check_live_memory = false });
     const retained = controller.snapshot().backend_scratch_bytes;
     try std.testing.expect(retained != 0);
     // Fill the single ordinary-cache slot. Reusing the deferred allocation
@@ -43203,12 +43327,12 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
                 // Keep the independent four-launch scalar oracle even when
                 // this test enables fusion for its one- and three-page arms.
                 compute.lighton.fused_gdn_decode_enabled = false;
-                expected[page] = (try CudaCompute.qwen35LinearCore(&cb, &serial_states[page], request)).?;
+                expected[page] = (try CudaCompute.gatedDeltaLinearCore(&cb, &serial_states[page], request)).?;
                 compute.lighton.fused_gdn_decode_enabled = fused_decode;
                 filled += 1;
                 if (page == 0) {
                     const before = compute.ctx.stats.kernel_launches;
-                    const single = (try CudaCompute.qwen35LinearCore(&cb, &singleton_state, request)).?;
+                    const single = (try CudaCompute.gatedDeltaLinearCore(&cb, &singleton_state, request)).?;
                     defer cb.free(single);
                     if (step != 0) {
                         try std.testing.expectEqual(before + @as(usize, if (fused_decode) 1 else 4), compute.ctx.stats.kernel_launches);
@@ -43231,7 +43355,7 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
                 }
                 if (step == 0) {
                     compute.lighton.parallel_prefix = true;
-                    const r = (try CudaCompute.qwen35LinearCore(&cb, &batch_states[page], request)).?;
+                    const r = (try CudaCompute.gatedDeltaLinearCore(&cb, &batch_states[page], request)).?;
                     defer cb.free(r);
                     const serial = try cb.toFloat32(expected[page], a);
                     defer a.free(serial);
@@ -43245,13 +43369,13 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
             const states = [_]*recurrent.State{ &batch_states[0], &batch_states[1], &batch_states[2] };
             const history = batch_states[0].history[0].ptr;
             const launches = compute.ctx.stats.kernel_launches;
-            try std.testing.expectError(error.InvalidTensorShape, CudaCompute.qwen35LinearCoreBatch(&cb, &.{ states[0], states[0], states[2] }, request));
+            try std.testing.expectError(error.InvalidTensorShape, CudaCompute.gatedDeltaLinearCoreBatch(&cb, &.{ states[0], states[0], states[2] }, request));
             try std.testing.expectEqual(history, batch_states[0].history[0].ptr);
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
             compute.debug_cuda_graph_capture_active = true;
-            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, CudaCompute.qwen35LinearCoreBatch(&cb, &states, request));
+            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, CudaCompute.gatedDeltaLinearCoreBatch(&cb, &states, request));
             compute.debug_cuda_graph_capture_active = false;
-            const output = (try CudaCompute.qwen35LinearCoreBatch(&cb, &states, request)).?;
+            const output = (try CudaCompute.gatedDeltaLinearCoreBatch(&cb, &states, request)).?;
             defer cb.free(output);
             try std.testing.expectEqual(launches + @as(usize, if (fused_decode) 1 else if (compute.lighton.fused_batch_recurrent) 2 else 4), compute.ctx.stats.kernel_launches);
             const got = try cb.toFloat32(output, a);
@@ -43265,7 +43389,7 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
             }
             if (step == 2) {
                 batch_states[1].reset();
-                try std.testing.expect((try CudaCompute.qwen35LinearCoreBatch(&cb, &states, request)) == null);
+                try std.testing.expect((try CudaCompute.gatedDeltaLinearCoreBatch(&cb, &states, request)) == null);
                 try std.testing.expectEqual(false, batch_states[0].failed);
             }
         }
@@ -54022,7 +54146,7 @@ test "CUDA auxiliary cache uses prepared backing and retires only after current 
         defer probe.gate.unlock();
         try CudaCompute.beginLightOnNormFunding(&compute, work, cold, &first_epoch, desired);
         defer CudaCompute.unbindCacheFunding(&cb, &compute, cold);
-        try compute.configureEmbeddingGemma2AdmissionWithCleanup(desired, .{ .boundary = &first_epoch });
+        try compute.configureCacheAdmissionWithCleanup(desired, .{ .boundary = &first_epoch });
         positions_buffer = (try cachedLightOnMropePositions(&compute, &positions)).?;
         _ = (try compute.acquireAuxiliaryStorage(.rounded_bf16_output)).?;
     }
@@ -54063,7 +54187,7 @@ test "CUDA auxiliary cache uses prepared backing and retires only after current 
     const callbacks = probe.callbacks;
     try CudaCompute.beginLightOnNormFunding(&compute, work, &managed, &epoch, desired);
     managed_bound = true;
-    try compute.configureEmbeddingGemma2AdmissionWithCleanup(desired, .{ .boundary = &epoch });
+    try compute.configureCacheAdmissionWithCleanup(desired, .{ .boundary = &epoch });
     for ([_]CacheFunding.Auxiliary.Kind{ .rotary_positions_u32, .rounded_bf16_output }) |kind| try std.testing.expect(compute.auxiliaryQuota(kind).* == .prepared);
     for (0..2) |_| {
         const cached = (try cachedLightOnMropePositions(&compute, &positions)).?;
@@ -54879,7 +55003,7 @@ test "CUDA pinned metadata cold funding warm uploads and checked host event reti
     try CudaCompute.beginLightOnNormFunding(&compute, work, cold, &epoch, desired);
     var bound = true;
     defer if (bound) CudaCompute.unbindCacheFunding(&cb, &compute, cold);
-    try compute.configureEmbeddingGemma2AdmissionWithCleanup(desired, .{ .boundary = &epoch });
+    try compute.configureCacheAdmissionWithCleanup(desired, .{ .boundary = &epoch });
     const callbacks = probe.callbacks;
     var taken = (try compute.acquireAuxiliaryCache(requests[0])).?;
     try std.testing.expectError(error.MissingCurrentCleanupEpoch, compute.ocr_pinned_metadata_arena.prepareAdmitted(&compute.ctx, &taken, .{}));
@@ -55039,7 +55163,7 @@ test "CUDA large pinned input exact cold byte hint warms real upload without sup
     try CudaCompute.beginLightOnNormFunding(&compute, work, cold, &epoch, desired);
     var bound = true;
     defer if (bound) CudaCompute.unbindCacheFunding(&cb, &compute, cold);
-    try compute.configureEmbeddingGemma2AdmissionWithCleanup(desired, .{ .boundary = &epoch });
+    try compute.configureCacheAdmissionWithCleanup(desired, .{ .boundary = &epoch });
     const callbacks = probe.callbacks;
     var taken = (try compute.acquireAuxiliaryCache(requests[0])).?;
     try std.testing.expectError(error.MissingCurrentCleanupEpoch, compute.ocr_pinned_input.prepareAdmittedForKind(&compute.ctx, &taken, .{}, .pinned_input_host));
@@ -55214,7 +55338,7 @@ test "CUDA burst readback cold quota warm event reuse optional denial and checke
     try CudaCompute.beginLightOnNormFunding(&compute, work, cold, &epoch, desired);
     var bound = true;
     defer if (bound) CudaCompute.unbindCacheFunding(&cb, &compute, cold);
-    try compute.configureEmbeddingGemma2AdmissionWithCleanup(desired, .{ .boundary = &epoch });
+    try compute.configureCacheAdmissionWithCleanup(desired, .{ .boundary = &epoch });
     const callbacks = probe.callbacks;
     var taken = (try compute.acquireAuxiliaryCache(requests[0])).?;
     try std.testing.expectError(error.MissingCurrentCleanupEpoch, slot.prepareAdmitted(&compute.ctx, &taken, .{}));
@@ -55234,7 +55358,7 @@ test "CUDA burst readback cold quota warm event reuse optional denial and checke
         var pending = (try slot.beginPrepared(&compute.ctx, source, 16)).?;
         defer pending.deinit();
         try std.testing.expect((try compute.acquireBurstReadbackSlot()) == null);
-        try std.testing.expectError(error.ResourceTemporarilyUnavailable, compute.configureEmbeddingGemma2AdmissionWithCleanup(null, .{ .boundary = &epoch }));
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, compute.configureCacheAdmissionWithCleanup(null, .{ .boundary = &epoch }));
         try pending.wait();
         var got: [4]u32 = undefined;
         try pending.copy(std.mem.sliceAsBytes(&got));
@@ -55542,7 +55666,7 @@ test "CUDA optional recurrent prefill actual DSO cold geometry funds real retain
             try CudaCompute.beginLightOnNormFunding(&compute, .{ .requests = &requests }, value, &a, header_desired);
             var bound = true;
             defer if (bound) CudaCompute.unbindCacheFunding(&cb, &compute, value);
-            if (replace_policy) try compute.configureEmbeddingGemma2AdmissionWithCleanup(header_desired, .{ .boundary = &a });
+            if (replace_policy) try compute.configureCacheAdmissionWithCleanup(header_desired, .{ .boundary = &a });
             try compute.prepareExternalAttentionFromBoundFunding();
             try std.testing.expect(owner.attention.?.quota == .prepared);
             CudaCompute.unbindCacheFunding(&cb, &compute, value);
