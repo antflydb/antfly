@@ -50,8 +50,12 @@
     pin_write       reader: RPinStep; publisher: FactsPin (catalog
                     enrichmentCompletionAlloc pins HEAD in the worker process).
     pin_read        no-op checking membership in pins (vac: VacReadPins, or
-                    pin pruning after the manifest deletes).
-    pin_delete      vac pin pruning: PinExpire(version).
+                    pin pruning after the manifest deletes); found means the
+                    pin exists and protects under the pruner's lease clock.
+    pins_expired    the final driver step moving the pruner's lease clock past
+                    every pin: PinExpire of each listed version (silent steps
+                    just before the event), then none of them is in pins.
+    pin_delete      vac pin pruning of an expired pin: no-op, not in pins.
     artifact_delete no-op while the vacuum is in its sweep phase.
     artifact_get    no-op; the reader must be reading and the object found.
     manifest_delete VacDeleteManifest(version).
@@ -119,6 +123,7 @@ traceVars == <<vars, l, act, who, tmap>>
 
 ev == TraceLog[l].event
 Proc == IF "proc" \in DOMAIN ev THEN ev.proc ELSE ""
+PinsExpiring == {ev.versions[i] : i \in DOMAIN ev.versions}
 
 Own(o) == IF o = "" THEN NoOwner ELSE o
 \* 1000: an unmapped token, never a model token.
@@ -272,10 +277,13 @@ Observed ==
                    /\ By("env", {"FactsPin"}) /\ pins' = pins \cup {ev.version}
                    /\ UNCHANGED tmap
               [] OTHER -> FALSE
+      \* pin pruning deletes only pins that no longer protect (already expired)
       [] ev.name = "pin_delete" ->
-            /\ Proc = Vac /\ ev.version \in pins
-            /\ By("env", {"PinExpire"}) /\ pins' = pins \ {ev.version}
-            /\ UNCHANGED tmap
+            Proc = Vac /\ ev.version \notin pins /\ Noop
+      \* the listed pins stop protecting; their PinExpire steps run silently
+      \* just before this event (SilentPinExpire)
+      [] ev.name = "pins_expired" ->
+            PinsExpiring \cap pins = {} /\ Noop
       [] ev.name = "pin_read" -> PinRead
       [] ev.name = "artifact_delete" -> Proc = Vac /\ vpc = "sweep" /\ Noop
       [] ev.name = "artifact_get" ->
@@ -307,6 +315,14 @@ Observed ==
       [] ev.name \in {"round_start", "ingest"} -> Noop
       [] OTHER -> FALSE
 
+\* PinExpire of a version listed by the next pins_expired event.
+SilentPinExpire ==
+    /\ l <= Len(TraceLog)
+    /\ ev.name = "pins_expired"
+    /\ Step /\ act' = "PinExpire"
+    /\ \E v \in PinsExpiring \cap pins : pins' = pins \ {v}
+    /\ UNCHANGED tmap
+
 SilentActs ==
     {"AcqRead", "AcqPut", "Upload", "PutManifest", "Prepare", "CasRead", "CasPut",
      "Release", "Abandon", "VacBarrierPut", "VacBarrierRelease", "VacList",
@@ -327,6 +343,7 @@ TraceInit ==
 TraceNext ==
     \/ l <= Len(TraceLog) /\ Observed /\ l' = l + 1
     \/ Silent /\ UNCHANGED l
+    \/ SilentPinExpire /\ UNCHANGED l
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 
