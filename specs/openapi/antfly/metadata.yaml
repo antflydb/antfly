@@ -1796,7 +1796,7 @@ components:
           description: Original committed Raft index as a decimal string.
         outcome:
           type: string
-          enum: [applied, no_match, version_conflict, duplicate_key]
+          enum: [applied, no_match, version_conflict, duplicate_key, value_too_large]
           description: Original terminal result when the state is committed.
     SQLNotification:
       type: object

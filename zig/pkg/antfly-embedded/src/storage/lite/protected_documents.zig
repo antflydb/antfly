@@ -1431,10 +1431,20 @@ pub const ColumnTable = opaque {
     /// column's ciphertext is copied from the same snapshot as the version
     /// and digest used to admit the write.
     pub fn replacePublic(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64) !void {
+        return self.replace(token, row, public_json, expected_version, null);
+    }
+
+    /// Update a subset of the protected columns from one versioned preimage.
+    /// The caller supplies AFPC1 entries for the selected columns in policy order.
+    pub fn replacePrivateColumns(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64, subset: []const u8) !void {
+        return self.replace(token, row, public_json, expected_version, subset);
+    }
+
+    fn replace(self: *ColumnTable, token: []const u8, row: []const u8, public_json: []const u8, expected_version: u64, subset: ?[]const u8) !void {
         const s = self.table().state();
         const grant = try s.admit(token, .write, false);
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
-        const replacement = try preparePublicReplacement(s, row, public_json, expected_version);
+        const replacement = try prepareReplacement(s, row, public_json, expected_version, subset);
         defer s.alloc.free(replacement.value);
         try s.commitGranted(grant, .{
             .writes = &.{.{ .key = row, .value = replacement.value }},
@@ -1445,7 +1455,7 @@ pub const ColumnTable = opaque {
 
     const PublicReplacement = struct { value: []u8, digest: [32]u8 };
 
-    fn preparePublicReplacement(s: *State, row: []const u8, public_json: []const u8, expected_version: u64) !PublicReplacement {
+    fn prepareReplacement(s: *State, row: []const u8, public_json: []const u8, expected_version: u64, subset: ?[]const u8) !PublicReplacement {
         try checkRow(row);
         var public = try parseDocument(s.alloc, public_json, max_document, false);
         defer public.deinit();
@@ -1462,13 +1472,28 @@ pub const ColumnTable = opaque {
         const digest = previous.expected_content_digest orelse return error.CorruptInput;
         var stored = try parseDocument(s.alloc, previous.json, 2 * max_document, false);
         defer stored.deinit();
-        for (names) |name| {
+        var replacements: [max_protected_fields]?[]const u8 = @splat(null);
+        if (subset) |payload| try decodeReplacement(s, payload, replacements[0..names.len]);
+        var lengths: [max_protected_fields]usize = undefined;
+        for (names, replacements[0..names.len], lengths[0..names.len]) |name, replacement, *len| {
             const sealed = stored.value.object.get(name) orelse return error.CorruptInput;
             if (sealed != .string) return error.CorruptInput;
-            _ = try s.plainSize(sealed.string);
-            try public.value.object.put(public.arena.allocator(), name, sealed);
+            len.* = if (replacement) |bytes| bytes.len else try s.plainSize(sealed.string);
+        }
+        if (subset != null) try column_values.requireSize(names, lengths[0..names.len]);
+        for (names, replacements[0..names.len]) |name, replacement| {
+            const sealed = if (replacement) |bytes|
+                try s.seal(public.arena.allocator(), row, s.fieldContext(name), bytes)
+            else
+                stored.value.object.get(name).?.string;
+            try public.value.object.put(public.arena.allocator(), name, .{ .string = sealed });
         }
         return .{ .value = try std.json.Stringify.valueAlloc(s.alloc, public.value, .{}), .digest = digest };
+    }
+
+    fn decodeReplacement(s: *const State, bytes: []const u8, values: []?[]const u8) !void {
+        if (s.config.policy.fields.len == 0) return error.InvalidProtectedRow;
+        try column_values.decodeSubset(bytes, s.config.policy.fields, values);
     }
 
     pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
@@ -1487,12 +1512,17 @@ pub const ColumnTable = opaque {
         key: []const u8,
         public_json: ?[]const u8,
         private_value: []const u8 = "",
-        condition: union(enum) { absent, version: u64, preserve_private: u64, missing },
+        condition: union(enum) { absent, version: u64, preserve_private: u64, replace_private_columns: u64, missing },
 
         fn payload(self: ConditionalMutation) ?MutationPayload {
             return .{
                 .json = self.public_json orelse return null,
                 .private_value = self.private_value,
+                .replacement = switch (self.condition) {
+                    .preserve_private => .preserve,
+                    .replace_private_columns => .subset,
+                    else => .full,
+                },
             };
         }
 
@@ -1508,6 +1538,10 @@ pub const ColumnTable = opaque {
                 else
                     error.InvalidBatchRequest,
                 .preserve_private => |version| if (version != 0 and present and self.private_value.len == 0)
+                    .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .replace_private_columns => |version| if (version != 0 and present and self.private_value.len != 0)
                     .{ .key = self.key, .expected_version = version }
                 else
                     error.InvalidBatchRequest,
@@ -1692,9 +1726,10 @@ pub const ColumnTable = opaque {
             const write = &writes[insert_at];
             insert_at += 1;
             write.key = mutation.key;
-            if (mutation.condition == .preserve_private) {
-                const replacement = preparePublicReplacement(s, mutation.key, public_json, predicate.expected_version) catch |err| switch (err) {
-                    error.VersionConflict => {
+            if (mutation.condition == .preserve_private or mutation.condition == .replace_private_columns) {
+                const subset = if (mutation.condition == .replace_private_columns) mutation.private_value else null;
+                const replacement = prepareReplacement(s, mutation.key, public_json, predicate.expected_version, subset) catch |err| switch (err) {
+                    error.VersionConflict, error.ProtectedFieldTooLarge => {
                         preparation_error = err;
                         break;
                     },
@@ -1709,7 +1744,7 @@ pub const ColumnTable = opaque {
             for (pending) |mutation| if (mutation.public_json) |public_json| {
                 const write = &writes[insert_at];
                 insert_at += 1;
-                if (mutation.condition == .preserve_private) continue;
+                if (mutation.condition == .preserve_private or mutation.condition == .replace_private_columns) continue;
                 write.value = encodeRow(s, mutation.key, public_json, mutation.private_value) catch |err| {
                     preparation_error = err;
                     break;
@@ -1825,6 +1860,7 @@ pub const ColumnTable = opaque {
             else => return err,
         };
         if (cause == error.VersionConflict) return error.InvalidManagedApplyIdentity;
+        if (cause == error.ProtectedFieldTooLarge) return .value_too_large;
         return cause;
     }
 
@@ -2039,6 +2075,7 @@ pub const CommittedPosition = struct {
 const MutationPayload = struct {
     json: []const u8,
     private_value: ?[]const u8 = null,
+    replacement: enum { full, preserve, subset } = .full,
 };
 
 const PreparedMutations = struct {
@@ -2117,8 +2154,18 @@ fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype,
         defer parsed.deinit();
         if (s.column_schema) |schema| {
             try schema.checkPublic(parsed.value);
-            var cells: [max_protected_fields][]const u8 = undefined;
-            try ColumnTable.decodePrivate(s, payload.private_value orelse return error.InvalidProtectedRow, cells[0..schema.private_count]);
+            const bytes = payload.private_value orelse return error.InvalidProtectedRow;
+            switch (payload.replacement) {
+                .full => {
+                    var cells: [max_protected_fields][]const u8 = undefined;
+                    try ColumnTable.decodePrivate(s, bytes, cells[0..schema.private_count]);
+                },
+                .preserve => if (bytes.len != 0) return error.InvalidProtectedRow,
+                .subset => {
+                    var cells: [max_protected_fields]?[]const u8 = undefined;
+                    try ColumnTable.decodeReplacement(s, bytes, cells[0..schema.private_count]);
+                },
+            }
         } else {
             var fields = try privateDocumentInputs(&parsed.value, s.config.policy.paths());
             fields.wipe();
@@ -2666,6 +2713,18 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = swapped }}, .sync_level = .write });
             try std.testing.expectError(error.AuthenticationFailed, owner.get(a, doctor, "first", true));
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
+
+            var version: u64 = 0;
+            var current = (try owner.getVersioned(a, reader, "first", false, &version)).?;
+            defer current.deinit(a);
+            const subset = try column_values.encode(scratch, &.{"notes"}, &.{"replacement\xff"});
+            try std.testing.expectError(error.VersionConflict, owner.replacePrivateColumns(author, "first", "{\"visits\":9}", version - 1, subset));
+            try owner.replacePrivateColumns(author, "first", "{\"visits\":3}", version, subset);
+            var changed = (try owner.get(a, doctor, "first", true)).?;
+            defer changed.deinit(a);
+            const expected = try column_values.encode(scratch, multi.policy.fields, &.{ "", "replacement\xff" });
+            try std.testing.expectEqualSlices(u8, expected, changed.private_value.?.bytes);
+            try owner.put(author, "first", "{\"visits\":3}", payload);
         }
         var public_keys = multi;
         public_keys.field_keys = null;

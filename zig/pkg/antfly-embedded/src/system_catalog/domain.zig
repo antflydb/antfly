@@ -240,15 +240,53 @@ pub const ManagedRelationalDefinition = struct {
     protected_column: []const u8,
     reader: [16]u8,
     decryptor: ?[16]u8 = null,
+    protected_columns: ?[]const []const u8 = null,
 
-    fn clone(self: @This(), a: std.mem.Allocator) !@This() {
-        const schema = try a.dupe(u8, self.schema_json);
-        errdefer a.free(schema);
-        return .{ .version = self.version, .schema_json = schema, .protected_column = try a.dupe(u8, self.protected_column), .reader = self.reader, .decryptor = self.decryptor };
+    pub fn clone(self: @This(), a: std.mem.Allocator) !@This() {
+        var owned = self;
+        owned.schema_json = try a.dupe(u8, self.schema_json);
+        errdefer a.free(owned.schema_json);
+        owned.protected_column = try a.dupe(u8, self.protected_column);
+        errdefer a.free(owned.protected_column);
+        if (self.protected_columns) |columns| {
+            const copies = try a.alloc([]const u8, columns.len);
+            errdefer a.free(copies);
+            var copied: usize = 0;
+            errdefer for (copies[0..copied]) |name| a.free(name);
+            for (copies, columns) |*copy, name| {
+                copy.* = try a.dupe(u8, name);
+                copied += 1;
+            }
+            owned.protected_columns = copies;
+        }
+        return owned;
     }
+
     fn deinit(self: @This(), a: std.mem.Allocator) void {
         a.free(self.schema_json);
         a.free(self.protected_column);
+        if (self.protected_columns) |columns| {
+            for (columns) |name| a.free(name);
+            a.free(columns);
+        }
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        if (self.protected_columns != null) {
+            try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+            return writer.endObject();
+        }
+        try writer.write(.{
+            .version = self.version,
+            .schema_json = self.schema_json,
+            .protected_column = self.protected_column,
+            .reader = self.reader,
+            .decryptor = self.decryptor,
+        });
     }
 };
 

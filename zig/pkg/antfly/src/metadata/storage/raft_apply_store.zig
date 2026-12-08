@@ -32422,19 +32422,15 @@ pub const RaftApplyStore = struct {
         _ = std.fmt.hexToBytes(&decryptor, policy.decrypt_role) catch return error.InvalidCatalogRecord;
         const physical = try a.dupe(u8, binding.physical_name);
         errdefer a.free(physical);
-        const owned_schema = try a.dupe(u8, schema);
-        errdefer a.free(owned_schema);
-        return .{
-            .table_id = active.table_id,
-            .name = physical,
-            .managed_relational = .{
-                .schema_json = owned_schema,
-                .protected_column = try a.dupe(u8, policy.field),
-                .reader = reader,
-                .decryptor = decryptor,
-                .version = .{ .policy_id = policy.id, .generation = policy.generation, .catalog_epoch = policy.catalog_epoch },
-            },
+        const definition: system_catalog.ManagedRelationalDefinition = .{
+            .schema_json = schema,
+            .protected_column = policy.field,
+            .protected_columns = if (policy.fields.len != 0) policy.fields else null,
+            .reader = reader,
+            .decryptor = decryptor,
+            .version = .{ .policy_id = policy.id, .generation = policy.generation, .catalog_epoch = policy.catalog_epoch },
         };
+        return .{ .table_id = active.table_id, .name = physical, .managed_relational = try definition.clone(a) };
     }
 
     fn resolveSqlSourceTxn(self: *RaftApplyStore, alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, meta: system_catalog_storage.Meta, lookup: system_catalog.SqlSourceLookup, include_definition: bool) !?system_catalog.SqlSource {

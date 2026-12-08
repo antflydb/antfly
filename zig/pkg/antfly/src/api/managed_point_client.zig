@@ -69,6 +69,9 @@ pub const Client = struct {
         defer response.deinit(a);
         const status = response.header(outcome.raft_mutation_outcome_header) orelse return error.ManagedWriteOutcomeUnknown;
         if (response.status != 200) {
+            if (request.condition != null and response.status == 413 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed) and
+                std.mem.eql(u8, response.body, @errorName(error.ManagedPrivateValueTooLarge)))
+                return error.ManagedPrivateValueTooLarge;
             if (request.condition != null and response.status == 409 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) {
                 if (std.mem.eql(u8, response.body, @errorName(error.VersionConflict))) return error.VersionConflict;
                 if (std.mem.eql(u8, response.body, @errorName(error.UniqueConstraintViolation))) return error.UniqueConstraintViolation;

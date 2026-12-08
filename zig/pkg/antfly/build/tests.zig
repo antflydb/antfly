@@ -3860,6 +3860,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed cohort activation requires a valid response from every voter",
             "managed relational activation survives cold reopen and rejects mismatched stores",
             "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
+            "managed multi-column row command",
             "httpx antfly lookup route preserves projection and headers",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },

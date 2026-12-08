@@ -244,6 +244,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         .absent => if (row.json == null) return error.InvalidCatalogMutation,
         .version => |version| if (version == 0) return error.InvalidCatalogMutation,
         .preserve_private => |version| if (version == 0 or row.json == null or row.private.len != 0) return error.InvalidCatalogMutation,
+        .replace_private_columns => |version| if (version == 0 or row.json == null or row.private.len == 0) return error.InvalidCatalogMutation,
         .no_match_update, .no_match_delete => if (input.operation == null or row.json != null) return error.InvalidCatalogMutation,
     };
     try context.ensureActive();

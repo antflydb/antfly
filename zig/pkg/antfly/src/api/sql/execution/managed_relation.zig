@@ -22,6 +22,8 @@ const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
 const PointRouteRequest = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
 const ManagedOperation = local.storage_managed_operation;
+const protected = local.storage_lite_protected_documents;
+const row_log = @import("../../../data/managed_row_log.zig");
 
 /// Only direct columns in one top-level exact-key SELECT can request
 /// plaintext. Other statements keep the protected column outside their
@@ -169,6 +171,7 @@ pub const TrackedWrite = struct {
             .no_match => 0,
             .duplicate_key => error.UniqueConstraintViolation,
             .version_conflict => error.VersionConflict,
+            .value_too_large => error.SqlProgramLimitExceeded,
             .operation_id_conflict, .operation_id_expired => error.InvalidManagedReadResult,
         };
     }
@@ -338,9 +341,13 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (!try manager.sqlCredentialPermits(identity.username, user, identity.credential_principal, logical, required))
         return error.Forbidden;
 
+    const legacy_column = [1][]const u8{definition.protected_column};
+    const protected_names = definition.protected_columns orelse &legacy_column;
+    if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
+        return error.InvalidSqlBackendResponse;
     const decrypt = for (root.managed_plaintext_projections) |projection| {
         const field = if (std.mem.lastIndexOfScalar(u8, projection.field, 0)) |at| projection.field[at + 1 ..] else projection.field;
-        if (std.mem.eql(u8, field, definition.protected_column)) break true;
+        if (columnOrdinal(protected_names, field) != null) break true;
     } else false;
     if (decrypt) {
         const decryptor = definition.decryptor orelse return error.Forbidden;
@@ -351,9 +358,9 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
 
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    const schema = try local.storage_lite_protected_documents.column_schema.parse(scratch.allocator(), definition.schema_json, definition.protected_column);
+    const schema = try protected.column_schema.parseColumns(scratch.allocator(), definition.schema_json, protected_names);
     const include_private = decrypt or operation == .insert or operation == .update;
-    const columns = try a.alloc(catalog.Column, schema.columns.count() - @as(usize, @intFromBool(!include_private)));
+    const columns = try a.alloc(catalog.Column, schema.columns.count() - if (include_private) @as(usize, 0) else schema.private_count);
     var i: usize = 0;
     for (schema.columns.keys(), schema.columns.values()) |name, kind| {
         const column_type: local.sql_ast.ColumnType = switch (kind) {
@@ -366,9 +373,12 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
         columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
         i += 1;
     }
+    const named_columns: [][]const u8 = if (definition.protected_columns != null) try a.alloc([]const u8, protected_names.len) else &.{};
+    for (named_columns, protected_names[0..named_columns.len]) |*slot, name| slot.* = try a.dupe(u8, name);
     const binding: catalog.Table = .{
         .managed_relational = definition.version,
-        .managed_private_projection = if (decrypt) try a.dupe(u8, definition.protected_column) else null,
+        .managed_private_projection = if (decrypt) try a.dupe(u8, protected_names[0]) else null,
+        .managed_private_columns = named_columns,
         .id = table.table_id,
         .physical_name = table.name,
         .schema_version = 1,
@@ -379,6 +389,13 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     };
     try root.recordPreparedBinding(a, binding);
     return binding;
+}
+
+fn columnOrdinal(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |candidate, ordinal| {
+        if (std.mem.eql(u8, name, candidate)) return ordinal;
+    }
+    return null;
 }
 
 pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
@@ -402,26 +419,43 @@ pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const ca
     defer scratch.deinit();
     const temp = scratch.allocator();
     var public: std.json.ObjectMap = .empty;
-    var private_base64: ?[]const u8 = null;
+    var legacy_base64: ?[]const u8 = null;
+    const private_names = table.managed_private_columns;
+    var private_values: [protected.definition.max_protected_fields]?[]const u8 = @splat(null);
+    var private_count: usize = 0;
     if (mutation.row) |body| {
         if (body != .object) return error.InvalidManagedRowCommand;
         for (table.columns) |column| {
             if (column.type == .bytea) {
                 const value = body.object.get(column.path) orelse continue;
-                if (value != .string or private_base64 != null) return error.InvalidManagedRowCommand;
-                private_base64 = value.string;
+                if (value != .string) return error.InvalidManagedRowCommand;
+                if (private_names.len != 0) {
+                    const ordinal = columnOrdinal(private_names, column.path) orelse return error.InvalidManagedRowCommand;
+                    private_values[ordinal] = value.string;
+                } else legacy_base64 = value.string;
+                private_count += 1;
             } else try public.put(temp, column.path, body.object.get(column.path) orelse return error.InvalidManagedRowCommand);
         }
-        if (body.object.count() != public.count() + @as(usize, @intFromBool(private_base64 != null))) return error.InvalidManagedRowCommand;
+        if (body.object.count() != public.count() + private_count) return error.InvalidManagedRowCommand;
     }
-    if (operation == .insert and private_base64 == null) return error.InvalidManagedRowCommand;
-    const private = private_base64 orelse "";
+    if (operation == .insert and private_count != @max(@as(usize, 1), private_names.len)) return error.InvalidManagedRowCommand;
+    const framed_base64 = if (private_names.len != 0 and private_count != 0)
+        try encodePrivateColumns(temp, private_names, private_values[0..private_names.len])
+    else
+        null;
+    defer if (framed_base64) |bytes| std.crypto.secureZero(u8, bytes);
+    const private = if (framed_base64) |bytes| bytes else legacy_base64 orelse "";
     const private_size = std.base64.standard.Decoder.calcSizeForSlice(private) catch return error.InvalidManagedRowCommand;
-    if (private_size > @import("../../../data/managed_row_log.zig").max_private_value) return error.SqlProgramLimitExceeded;
-    const condition: @import("../../../data/managed_row_log.zig").Condition = switch (operation) {
+    if (private_size > row_log.max_private_value) return error.SqlProgramLimitExceeded;
+    const condition: row_log.Condition = switch (operation) {
         .insert => .absent,
         .delete => .{ .version = mutation.expected_version },
-        .update => if (private_base64 == null) .{ .preserve_private = mutation.expected_version } else .{ .version = mutation.expected_version },
+        .update => if (private_count == 0)
+            .{ .preserve_private = mutation.expected_version }
+        else if (private_names.len != 0)
+            .{ .replace_private_columns = mutation.expected_version }
+        else
+            .{ .version = mutation.expected_version },
     };
     return commitPoint(root, temp, table, mutation.key, if (mutation.row != null) .{
         .json = try std.json.Stringify.valueAlloc(temp, std.json.Value{ .object = public }, .{}),
@@ -429,7 +463,40 @@ pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const ca
     } else null, condition);
 }
 
-fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row: @FieldType(@import("../../managed_point_operations.zig").WriteRequest, "row"), condition: @import("../../../data/managed_row_log.zig").Condition) !catalog.MutationOutcome {
+fn encodePrivateColumns(a: A, names: []const []const u8, values: []const ?[]const u8) ![]u8 {
+    var selected: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var decoded: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var count: usize = 0;
+    var bytes_left: usize = row_log.max_private_value;
+    defer for (decoded[0..count]) |value| {
+        std.crypto.secureZero(u8, @constCast(value));
+        a.free(value);
+    };
+    const decoder = std.base64.standard.Decoder;
+    for (names, values) |name, maybe_value| {
+        const value = maybe_value orelse continue;
+        const size = decoder.calcSizeForSlice(value) catch return error.InvalidManagedRowCommand;
+        if (size > bytes_left) return error.SqlProgramLimitExceeded;
+        bytes_left -= size;
+        const buffer = try a.alloc(u8, size);
+        selected[count] = name;
+        decoded[count] = buffer;
+        count += 1;
+        decoder.decode(buffer, value) catch return error.InvalidManagedRowCommand;
+    }
+    const frame = protected.column_values.encode(a, selected[0..count], decoded[0..count]) catch |err|
+        return if (err == error.ProtectedFieldTooLarge) error.SqlProgramLimitExceeded else err;
+    defer {
+        std.crypto.secureZero(u8, frame);
+        a.free(frame);
+    }
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(frame.len));
+    _ = encoder.encode(encoded, frame);
+    return encoded;
+}
+
+fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row: @FieldType(@import("../../managed_point_operations.zig").WriteRequest, "row"), condition: row_log.Condition) !catalog.MutationOutcome {
     const identity = if (root.identity.*) |*value| value else return error.Forbidden;
     const scope = table.scope orelse return error.InvalidSqlBackendResponse;
     const version = table.managed_relational orelse return error.InvalidSqlBackendResponse;
@@ -440,7 +507,7 @@ fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row:
         .key_hex = key_hex,
     }, table.id, table.physical_name, version, row, condition, if (root.managed_operation) |tracked| tracked.ticket else null, root.context) catch |err| switch (err) {
         error.ManagedWriteOutcomeUnknown => return error.SqlMutationOutcomeUnknown,
-        error.ManagedWriteTooLarge => return error.SqlProgramLimitExceeded,
+        error.ManagedWriteTooLarge, error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
         else => return err,
     };
     root.managed_operation_affected = receipt.rows_affected;
@@ -452,6 +519,7 @@ const Point = struct {
     result: ?@import("../../managed_point_client.zig").OwnedRow,
     key: []const u8,
     columns: []const catalog.Column,
+    private_names: []const []const u8,
     public_preimage: bool,
     cursor: catalog.Cursor,
 
@@ -473,7 +541,8 @@ const Point = struct {
         const a = owned.allocator();
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, row.json, .{ .allocate = .alloc_always });
         const private = row.private_value;
-        const public_count = self.columns.len - @intFromBool(private != null or self.public_preimage);
+        const private_count = if (private != null or self.public_preimage) @max(self.private_names.len, 1) else 0;
+        const public_count = self.columns.len - private_count;
         if (value != .object or value.object.count() != public_count) return error.InvalidManagedReadResult;
         for (self.columns) |column| {
             if (column.type == .bytea) {
@@ -492,6 +561,9 @@ const Point = struct {
         const rows = try a.alloc(catalog.Row, 1);
         rows[0] = .{ .id = try a.dupe(u8, self.key), .version = row.version orelse return error.InvalidManagedReadResult, .value = value };
         if (private) |bytes| {
+            var private_cells: [protected.definition.max_protected_fields][]const u8 = undefined;
+            if (self.private_names.len != 0)
+                protected.column_values.decode(bytes, self.private_names, private_cells[0..self.private_names.len]) catch return error.InvalidManagedReadResult;
             const scalar = local.sql_scalar;
             const values = try a.alloc(catalog.Row.Cell, self.columns.len);
             const names = try a.alloc([]const u8, self.columns.len);
@@ -499,7 +571,11 @@ const Point = struct {
                 name.* = try a.dupe(u8, column.path);
                 if (column.type == .bytea) {
                     const binary = try a.create(scalar.ByteaValue);
-                    binary.* = .{ .bytes = try a.dupe(u8, bytes) };
+                    const cell_bytes = if (self.private_names.len != 0)
+                        private_cells[columnOrdinal(self.private_names, column.path) orelse return error.InvalidManagedReadResult]
+                    else
+                        bytes;
+                    binary.* = .{ .bytes = try a.dupe(u8, cell_bytes) };
                     cell.* = scalar.Datum.typedBytes(binary);
                 } else cell.* = scalar.Datum.fromJson(value.object.get(column.path).?);
             }
@@ -554,6 +630,7 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         .result = row,
         .key = owned_key,
         .columns = entry.table.columns,
+        .private_names = entry.table.managed_private_columns,
         .public_preimage = mutation_preimage and root.managed_point_write == .update,
         .cursor = .{ .ptr = point, .next = Point.next, .close = Point.closeCursor, .order_satisfied = true },
     };

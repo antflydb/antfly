@@ -124,6 +124,7 @@ pub const Outcome = enum(u8) {
     operation_id_conflict = 4,
     operation_id_expired = 5,
     no_match = 6,
+    value_too_large = 7,
 };
 
 pub const Observation = union(Tag) {

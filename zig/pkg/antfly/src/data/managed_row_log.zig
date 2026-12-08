@@ -191,13 +191,23 @@ pub const Projection = struct {
     }
 };
 
-pub const Kind = enum(u8) { document = 1, relational = 2 };
+pub const Kind = enum(u8) {
+    document = 1,
+    relational = 2,
+    relational_columns = 3,
+
+    pub fn fromDefinition(definition: @import("antfly_local_sources").storage_lite_protected_documents.definition.Definition) Kind {
+        if (definition.relational_schema == null) return .document;
+        return if (definition.policy.fields.len != 0) .relational_columns else .relational;
+    }
+};
 pub const Condition = union(enum(u8)) {
     absent = 1,
     version: u64 = 2,
     preserve_private: u64 = 3,
     no_match_update = 4,
     no_match_delete = 5,
+    replace_private_columns: u64 = 6,
 
     pub fn isNoMatch(self: Condition) bool {
         return self == .no_match_update or self == .no_match_delete;
@@ -261,6 +271,10 @@ pub const Iterator = struct {
                     .{ .preserve_private = version }
                 else
                     return error.InvalidManagedRowCommand,
+                .replace_private_columns => if (version != 0 and json_len != deleted and private_len != 0)
+                    .{ .replace_private_columns = version }
+                else
+                    return error.InvalidManagedRowCommand,
                 .no_match_update, .no_match_delete => if (version == 0 and json_len == deleted)
                     if (tag == .no_match_update) .no_match_update else .no_match_delete
                 else
@@ -306,7 +320,7 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     const time = std.mem.readInt(i64, bytes[magic.len + 32 ..][0..8], .big);
     const kind = std.enums.fromInt(Kind, bytes[header_len - 3]) orelse return error.InvalidManagedRowCommand;
     const conditional = hasConditions(bytes);
-    if (conditional and kind != .relational) return error.InvalidManagedRowCommand;
+    if ((kind == .document and conditional) or (kind == .relational_columns and !conditional)) return error.InvalidManagedRowCommand;
     const count = std.mem.readInt(u16, bytes[header_len - 2 ..][0..2], .big);
     if (time <= 0 or count == 0 or count > max_rows or std.mem.allEqual(u8, &binding, 0)) return error.InvalidManagedRowCommand;
     const no_match = hasNoMatch(bytes);
@@ -326,7 +340,10 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
         if (row.condition) |condition| {
-            if (condition.isNoMatch() != no_match) return error.InvalidManagedRowCommand;
+            if (condition.isNoMatch() != no_match or
+                (condition == .replace_private_columns and kind != .relational_columns) or
+                (kind == .relational_columns and condition == .version and row.json != null))
+                return error.InvalidManagedRowCommand;
         }
         if (bounds) |range| if (!range.contains(row.key)) return error.ManagedRowOutsideRange;
     }
@@ -375,7 +392,7 @@ pub fn encodeWithOperation(a: std.mem.Allocator, digest: [32]u8, time: i64, kind
             next[mutation_header_len] = @backingInt(std.meta.activeTag(condition));
             const version = switch (condition) {
                 .absent, .no_match_update, .no_match_delete => 0,
-                .version, .preserve_private => |value| value,
+                .version, .preserve_private, .replace_private_columns => |value| value,
             };
             std.mem.writeInt(u64, next[mutation_header_len + 1 ..][0..8], version, .big);
         }
@@ -563,4 +580,28 @@ test "managed conditional decoder activation requires every enrolled voter in th
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. encoded.len - 1]));
     encoded[Activation.header_bytes - 2] ^= 1;
     try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(encoded)).verify(challenge.cohort_digest, challenge.term, &voters));
+}
+
+test "managed multi-column row command fences its decoder and preserves the expected version" {
+    const a = std.testing.allocator;
+    const digest = @as([32]u8, @splat(6));
+    const replacement: Row = .{
+        .key = "row",
+        .json = "{}",
+        .private = "AFPC1",
+        .condition = .{ .replace_private_columns = 9 },
+    };
+    const frame = try encode(a, digest, 35, .relational_columns, &.{replacement});
+    defer a.free(frame);
+    const command = try decode(frame);
+    try command.requireOwner(digest, .relational_columns);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, command.requireOwner(digest, .relational));
+    var rows = command.iterator();
+    try std.testing.expectEqualDeep(replacement, (try rows.next()).?);
+    try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 35, .relational, &.{replacement}));
+    var invalid = replacement;
+    invalid.private = "";
+    try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 35, .relational_columns, &.{invalid}));
+    invalid.condition = null;
+    try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 35, .relational_columns, &.{invalid}));
 }

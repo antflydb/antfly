@@ -414,6 +414,7 @@ pub const ManagedFileOwner = struct {
     selected: *OpenedManagedFile,
     plan: managed_file.Plan,
     reporter: u64,
+    row_kind: row_log.Kind,
 
     pub const Options = struct {
         create_if_missing: bool = true,
@@ -433,6 +434,7 @@ pub const ManagedFileOwner = struct {
         mounted.sql_catalog_epoch = .init(ticket.authority.pending.definition.policy.catalog_epoch);
         mounted.plan = ticket.entry.plan;
         mounted.reporter = ticket.reporter;
+        mounted.row_kind = row_log.Kind.fromDefinition(ticket.authority.pending.definition);
         mounted.selected = try node.openManagedFile(a, io, ticket, .{
             .operator_secret = operator_secret,
             .grant_secret = options.grant_secret,
@@ -546,7 +548,7 @@ pub const ManagedFileOwner = struct {
 
     fn conditionalRows(self: *ManagedFileOwner, command: row_log.Command) ![]local.storage_lite_protected_documents.ColumnTable.ConditionalMutation {
         if (!command.conditional or self.selected.owner != .relational) return error.InvalidManagedRowCommand;
-        try command.requireOwner(self.plan.cohort_digest orelse return error.InvalidManagedApplyIdentity, .relational);
+        try command.requireOwner(self.plan.cohort_digest orelse return error.InvalidManagedApplyIdentity, self.row_kind);
         const a = self.fields.alloc;
         const mutations = try a.alloc(local.storage_lite_protected_documents.ColumnTable.ConditionalMutation, command.count);
         errdefer a.free(mutations);
@@ -561,6 +563,7 @@ pub const ManagedFileOwner = struct {
                     .absent => .absent,
                     .version => |version| .{ .version = version },
                     .preserve_private => |version| .{ .preserve_private = version },
+                    .replace_private_columns => |version| .{ .replace_private_columns = version },
                     .no_match_update, .no_match_delete => .missing,
                 },
             };
@@ -591,7 +594,7 @@ pub const ManagedFileOwner = struct {
                 }
             },
             .relational => |owner| {
-                try command.requireOwner(expected, .relational);
+                try command.requireOwner(expected, self.row_kind);
                 const mutations = try a.alloc(protected.ColumnTable.Mutation, command.count);
                 defer a.free(mutations);
                 for (mutations) |*mutation| {
@@ -925,7 +928,7 @@ pub const Replica = struct {
         replica.row_scope = .{
             .cohort_digest = plan.cohort_digest.?,
             .bounds = bounds,
-            .kind = if (ticket.file.authority.pending.definition.relational_schema != null) .relational else .document,
+            .kind = row_log.Kind.fromDefinition(ticket.file.authority.pending.definition),
         };
         return replica;
     }
@@ -1089,7 +1092,7 @@ pub const Replica = struct {
     fn verifyActivation(self: *const Replica, activation: row_log.Activation, term: u64) !void {
         const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
-        if (scope.kind != .relational or scope.bounds == null or cohort.members.len > row_log.Activation.max_voters)
+        if (scope.kind == .document or scope.bounds == null or cohort.members.len > row_log.Activation.max_voters)
             return error.InvalidManagedApplyIdentity;
         var keys: [row_log.Activation.max_voters][32]u8 = undefined;
         for (cohort.members, keys[0..cohort.members.len]) |member, *key| key.* = member.identity.public_key;
@@ -1130,7 +1133,7 @@ pub const Replica = struct {
                     return error.InvalidManagedApplyIdentity;
             }
         }
-        if (scope.kind != .relational) return;
+        if (scope.kind == .document) return;
         const applied_entries = retained_entries[0..@intCast(projected_index)];
         const reaffirmation = try self.projectedActivation(a, group, reaffirmation_key, applied_entries);
         const operation_activation = try self.projectedActivation(a, group, operation_activation_key, applied_entries);

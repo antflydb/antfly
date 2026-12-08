@@ -549,6 +549,7 @@ pub const Table = struct {
     /// Runtime-only identity for an unpublished relation in a SQL transaction.
     managed_relational: ?@import("../system_catalog/domain.zig").ManagedRelationalVersion = null,
     managed_private_projection: ?[]const u8 = null,
+    managed_private_columns: []const []const u8 = &.{},
     private_generation: ?struct { transaction: [16]u8, nonce: [16]u8 } = null,
     required_indexes: []const @import("../common/sql_view_index_requirement.zig").Requirement = &.{},
     logical_relation_id: ?u64 = null,

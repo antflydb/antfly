@@ -15,7 +15,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
-| Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The test scans each enrolled data replica for the raw and base64-encoded private value. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) | Extend clustered SQL and Raft to multiple protected columns, and add independent per-field grants, pgwire scans and explicit grants for derivatives such as search matches, snippets and embeddings. |
+| Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. The embedded owner supports up to 16 document string leaves or 16 binary relational columns under one policy. The Python SDK was verified against the native library with multiple nested paths and a public patch after reopening without the field key. Six-process tests verified multi-path document enrollment after a rolling metadata upgrade and leader failover. Signed grants authorize reads, writes and decryption. A six-process cluster test commits a binary value through the managed Raft owner, then reads the public projection and protected `bytea` through pgwire. Granting and revoking the decrypt role changes access in the same session. The cluster also supports multiple protected relational columns under one shared policy. Tests verified selective writes and receipt recovery across data-leader failover after upgrading an older metadata voter and data replica. The tests scan each enrolled data replica for the raw and base64-encoded private values. [Managed relational enrollment](e2e/antfly/test_managed_enrollment.py) Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) | Extend managed SQL beyond exact-key operations. Add independent per-field grants and explicit grants for derivatives such as search matches, snippets and embeddings. |
 | Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
@@ -556,9 +556,7 @@ public_row, private_columns = reports.get_columns(
 )
 ```
 
-The C ABI uses the same binary frame as the Zig owner. The relational
-catalog declaration with multiple columns is available in the embedded
-owner. Cluster enrollment requires additional SQL and Raft support.
+The C ABI uses the same binary frame as the Zig owner.
 A native storage test swapped ciphertext between columns and verified
 that the owner rejected it. The packaged SDK recovered both values from
 an encrypted archive after an interrupted rekey and retirement of the
@@ -742,6 +740,29 @@ cohort can therefore advance the catalog floor during another guarded
 operation before creating a multi-path table. In testing, restarting one
 such follower on the previous build failed with `InvalidCatalogRecord`.
 Plan the rollback around the group's durable catalog floor.
+
+Protocol 280 admits clustered relational column lists. The metadata
+reservation and each replica's signed enrollment scope bind this
+capability and the policy digest. A distinct Raft row kind keeps earlier
+decoders from interpreting the multi-column binary frame as a scalar.
+The table uses its existing encrypted conditional WAL and primary
+receipts.
+
+Use direct column projections in an exact-key SQL read to decrypt under
+the table grant. SQL inserts supply all required private values.
+An exact-key UPDATE can replace a subset of the private columns without
+decrypting the omitted values. The data owner checks the row version
+and copies unchanged ciphertext from that same preimage. Public columns,
+selected private columns and the outcome commit together. The total
+private frame remains limited to 64 KiB after the replacement. If the
+result exceeds that limit, the data owner records `value_too_large`
+and preserves the old row. An operation ticket can recover that same
+terminal decision after failover. A six-process test verified that an
+older metadata voter blocked reservation and an older data replica
+blocked file provisioning. After upgrading both, the test updated one
+column, recovered an oversized-update receipt from a successor leader,
+and replaced the other column with an empty binary value. The sibling
+values survived the updates and restart.
 
 An administrative coordinator can reserve the missing files after cohort
 admission. Each assigned data node confirms its exact voter slot with

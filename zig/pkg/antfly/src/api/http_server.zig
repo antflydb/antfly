@@ -10293,7 +10293,7 @@ pub const ApiHttpServer = struct {
         const action: ManagedOperationTicket.Action = switch (condition) {
             .absent => .insert,
             .version => if (row == null) .delete else .update,
-            .preserve_private, .no_match_update => .update,
+            .preserve_private, .replace_private_columns, .no_match_update => .update,
             .no_match_delete => .delete,
         };
         var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, managedOperationPrivilege(action), null, false, tracked != null, context);
@@ -42938,6 +42938,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                         try std.testing.expect(parsed.value.row == null);
                         self.managed_row_exists = false;
                     },
+                    .replace_private_columns => return error.TestUnexpectedResult,
                     .no_match_update, .no_match_delete => try std.testing.expect(parsed.value.row == null),
                 }
             } else try std.testing.expect(parsed.value.row == null);

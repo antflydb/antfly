@@ -64,9 +64,18 @@ def _write_keyring(path: Path) -> None:
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     auth_enabled = True
     previous_metadata_index = 2
+    previous_data_index = 2
 
-    def __init__(self, binary, *, root_parent, previous_metadata_package=None):
+    def __init__(
+        self,
+        binary,
+        *,
+        root_parent,
+        previous_metadata_package=None,
+        previous_data_package=None,
+    ):
         self.previous_metadata_package = previous_metadata_package
+        self.previous_data_package = previous_data_package
         super().__init__(binary, root_parent=root_parent)
 
     def _write_config(self):
@@ -126,7 +135,43 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         return command
 
     def _data_command(self, index):
-        return [*super()._data_command(index), "--auth", "true"]
+        command = [*super()._data_command(index), "--auth", "true"]
+        if self.previous_data_package and index == self.previous_data_index:
+            command[0] = self.previous_data_package
+        return command
+
+    def upgrade_data_peer(self):
+        index = self.previous_data_index
+        self.data_procs[index].kill()
+        self.data_procs[index].wait(timeout=10)
+        self.previous_data_package = None
+        self.restart_crashed_node(metadata=False, index=index)
+
+    def current_metadata_leader(self):
+        origin = self.metadata_stable_leader_id(timeout_s=30)
+        assert origin is not None, self.debug_logs()
+        if (
+            self.previous_metadata_package
+            and origin == self.previous_metadata_index + 1
+        ):
+            process = self.metadata_procs[self.previous_metadata_index]
+            process.kill()
+            process.wait(timeout=10)
+            origin = self.metadata_stable_leader_id(timeout_s=30)
+            assert origin is not None and origin != self.previous_metadata_index + 1, (
+                self.debug_logs()
+            )
+            self.restart_crashed_node(metadata=True, index=self.previous_metadata_index)
+            assert self.metadata_stable_leader_id(timeout_s=30) == origin
+        return origin
+
+    def upgrade_metadata_follower(self, origin):
+        index = self.previous_metadata_index
+        self.metadata_procs[index].kill()
+        self.metadata_procs[index].wait(timeout=10)
+        self.previous_metadata_package = None
+        self.restart_crashed_node(metadata=True, index=index)
+        assert self.metadata_stable_leader_id(timeout_s=30) == origin
 
     def catalog_read(self, call: dict) -> dict | None:
         leader = self.metadata_leader_id_once(request_timeout_s=2)
@@ -169,6 +214,73 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         response.raise_for_status()
         return response.json()
 
+    def managed_relational_grant(self, route, access, operation=None):
+        scope = route["scope"]
+        enrollment = scope["managed_table"]
+        authority = route["grant_authority"]
+        assert authority["kind"] == "relational"
+        role = authority[f"{access}_role"]
+        signing_key = hmac.digest(
+            self.managed_grant_secret.read_bytes(),
+            b"antfly/row-policy-principal/key/v1",
+            "sha256",
+        )
+
+        payload = {
+            "principal": "enrollment_fixture",
+            "roles": [f"$antfly.sql.role:{role}"],
+            "sql_roles": [role],
+            "auth_revision": route["publication"].get("grant_revision", 1),
+            "table_id": scope["table_id"],
+            "table": scope["table"],
+            "database": scope["database"],
+            "policy_generation": scope["policy_generation"],
+            "catalog_epoch": scope["catalog_epoch"],
+            "access": access,
+            "expires": int(time.time()) + 30,
+        }
+        if operation is not None:
+            payload["managed_principal_instance"] = operation["principal"]
+        encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=")
+        mac = hmac.digest(
+            signing_key,
+            b"antfly/managed-policy-principal/v1\0"
+            + bytes.fromhex(_binary_hex(enrollment["policy_id"]))
+            + enrollment["namespace"].encode()
+            + b"\0"
+            + enrollment["physical_name"].encode()
+            + b"\0"
+            + authority["issuer"].encode()
+            + b"\0"
+            + encoded,
+            "sha256",
+        ).hex()
+        return f"m1:{encoded.decode()}:{mac}"
+
+    def managed_row_leader(self, route, lookup):
+        request = {
+            "lookup": lookup,
+            "expected": route["range"],
+            "grant": self.managed_relational_grant(route, "read"),
+        }
+        for url in route["data_urls"]:
+            if url is None:
+                continue
+            try:
+                response = requests.post(
+                    url + "/internal/v1/managed/point-read-v1",
+                    headers=internal_service_headers(),
+                    json=request,
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code in (503, 504):
+                continue
+            response.raise_for_status()
+            return self.data_api_urls.index(url + "/db/v1")
+        return None
+
     def seed_relational_row(
         self, table: str, key: str, visits: int, notes: bytes
     ) -> tuple[int, Callable[[], None]]:
@@ -191,52 +303,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             timeout_s=30,
         )
         assert route, self.debug_logs()
-        scope = route["scope"]
-        enrollment = scope["managed_table"]
-        authority = route["grant_authority"]
-        assert authority["kind"] == "relational"
-        role = authority["write_role"]
-        signing_key = hmac.digest(
-            self.managed_grant_secret.read_bytes(),
-            b"antfly/row-policy-principal/key/v1",
-            "sha256",
-        )
-
         tracked_lookup = {**lookup, "key_hex": (key + "-tracked").encode().hex()}
-
-        def grant_for(operation):
-            payload = {
-                "principal": "enrollment_fixture",
-                "roles": [f"$antfly.sql.role:{role}"],
-                "sql_roles": [role],
-                "auth_revision": route["publication"].get("grant_revision", 1),
-                "table_id": scope["table_id"],
-                "table": scope["table"],
-                "database": scope["database"],
-                "policy_generation": scope["policy_generation"],
-                "catalog_epoch": scope["catalog_epoch"],
-                "access": "write",
-                "expires": int(time.time()) + 30,
-            }
-            if operation is not None:
-                payload["managed_principal_instance"] = operation["principal"]
-            encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(
-                b"="
-            )
-            mac = hmac.digest(
-                signing_key,
-                b"antfly/managed-policy-principal/v1\0"
-                + bytes.fromhex(_binary_hex(enrollment["policy_id"]))
-                + enrollment["namespace"].encode()
-                + b"\0"
-                + enrollment["physical_name"].encode()
-                + b"\0"
-                + authority["issuer"].encode()
-                + b"\0"
-                + encoded,
-                "sha256",
-            ).hex()
-            return f"m1:{encoded.decode()}:{mac}"
 
         def write(
             *,
@@ -250,7 +317,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             request = {
                 "lookup": lookup,
                 "expected": route["range"],
-                "grant": grant_for(operation),
+                "grant": self.managed_relational_grant(route, "write", operation),
                 "condition": {"version": 1} if delete_stale else {"absent": {}},
                 "row": None
                 if delete_stale
@@ -303,7 +370,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         json={
                             "lookup": operation_lookup,
                             "expected": route["range"],
-                            "grant": grant_for(operation),
+                            "grant": self.managed_relational_grant(
+                                route, "write", operation
+                            ),
                             "operation": operation,
                         },
                         timeout=5,
@@ -530,17 +599,26 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     if binary.name != "antfly" or not binary.exists():
         pytest.skip(f"managed enrollment e2e requires the antfly binary: {binary}")
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    callspec = getattr(request.node, "callspec", None)
     previous_package = (
         os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN")
-        if request.node.callspec.params["multiple_fields"]
+        if callspec is not None and callspec.params.get("multiple_fields")
         else None
     )
+    mixed_relational = (
+        request.node.name == "test_clustered_relational_column_replacement"
+    )
+    if mixed_relational:
+        previous_package = os.environ.get("ANTFLY_PRE_RELATIONAL_COLUMNS_BIN")
     if previous_package:
         previous = Path(previous_package).resolve(strict=True)
         assert previous.is_file() and not previous.samefile(binary)
         previous_package = str(previous)
     cluster = ManagedEnrollmentCluster(
-        str(binary), root_parent=tmp_path, previous_metadata_package=previous_package
+        str(binary),
+        root_parent=tmp_path,
+        previous_metadata_package=previous_package,
+        previous_data_package=previous_package if mixed_relational else None,
     )
     try:
         yield cluster
@@ -580,17 +658,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             connect_timeout=10,
         )
 
-    origin = cluster.metadata_stable_leader_id(timeout_s=30)
-    assert origin is not None, cluster.debug_logs()
-    prior_follower = cluster.previous_metadata_index
-    if cluster.previous_metadata_package and origin == prior_follower + 1:
-        process = cluster.metadata_procs[prior_follower]
-        process.kill()
-        process.wait(timeout=10)
-        origin = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert origin is not None and origin != prior_follower + 1, cluster.debug_logs()
-        cluster.restart_crashed_node(metadata=True, index=prior_follower)
-        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
+    origin = cluster.current_metadata_leader()
 
     # Crossing the four-range work page exercises the successor's sweep.
     ranges = 5 if failover else 1
@@ -667,11 +735,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert "coordinated catalog publication" in str(blocked.value)
         assert cluster.catalog_read(enrollment_read) is None
 
-        cluster.metadata_procs[prior_follower].kill()
-        cluster.metadata_procs[prior_follower].wait(timeout=10)
-        cluster.previous_metadata_package = None
-        cluster.restart_crashed_node(metadata=True, index=prior_follower)
-        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
+        cluster.upgrade_metadata_follower(origin)
 
     with connect(origin) as conn, pytest.raises(psycopg.Error) as pending:
         conn.execute(sql)
@@ -1216,3 +1280,269 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
         assert_no_cleartext(replica_root, tuple(secrets_to_scan))
+
+
+def test_clustered_relational_column_replacement(managed_enrollment_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    cluster = managed_enrollment_cluster
+    origin = cluster.current_metadata_leader()
+    admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+    writer = ("column_writer", secrets.token_hex(16))
+    reader = ("column_reader", secrets.token_hex(16))
+    target = {"database": "default", "namespace": "public", "table": "column_records"}
+    role_names = ("column_read", "column_write", "column_decrypt")
+    policy_id = secrets.token_hex(16)
+    keyring_id = secrets.token_hex(16)
+
+    def connect(auth):
+        return psycopg.connect(
+            host=cluster.host,
+            port=cluster.pgwire_ports[origin - 1],
+            user=auth[0],
+            password=auth[1],
+            dbname="default",
+            autocommit=True,
+            connect_timeout=10,
+        )
+
+    with connect(admin) as conn:
+        for name in role_names:
+            conn.execute(f"CREATE ROLE {name}")
+    authority = wait_until(
+        lambda: cluster.catalog_read(
+            {"sql_authorization_read": {"role_names": role_names}}
+        ),
+        timeout_s=30,
+    )
+    assert authority is not None, cluster.debug_logs()
+    assert [role["name"] for role in authority["roles"]] == list(role_names)
+    roles = [_binary_hex(role["instance"]) for role in authority["roles"]]
+    grants = json.dumps(
+        dict(
+            fields=["attachment", "notes"],
+            read_role=roles[0],
+            write_role=roles[1],
+            decrypt_role=roles[2],
+        )
+    )
+    statement = (
+        "CREATE TABLE column_records (visits BIGINT NOT NULL, notes BYTEA NOT NULL, attachment BYTEA NOT NULL) "
+        f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}', "
+        f"antfly.primary_key_policy='{keyring_id}', antfly.enrollment_id='{policy_id}')"
+    )
+    enrollment = {
+        "managed_table_enrollment_status": {
+            "target": target,
+            "policy_id": list(bytes.fromhex(policy_id)),
+        }
+    }
+    if cluster.previous_metadata_package:
+        with connect(admin) as conn, pytest.raises(psycopg.Error) as blocked:
+            conn.execute(statement)
+        assert blocked.value.sqlstate == "53300", str(blocked.value)
+        assert "coordinated catalog publication" in str(blocked.value)
+        assert cluster.catalog_read(enrollment) is None
+        cluster.upgrade_metadata_follower(origin)
+    with connect(admin) as conn, pytest.raises(psycopg.Error) as pending:
+        conn.execute(statement)
+    assert pending.value.sqlstate == "55000", str(pending.value)
+    _write_keyring(cluster.primary_keyrings / f"{keyring_id}.json")
+    if cluster.previous_data_package:
+        progress = wait_until(
+            lambda: cluster.catalog_read(
+                {
+                    "advance_managed_table": {
+                        "enrollment": enrollment["managed_table_enrollment_status"]
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert progress is not None and progress["enrollment"]["state"] == "reserved", (
+            cluster.debug_logs()
+        )
+        for node in range(4, 7):
+            assert not list(
+                (cluster.root / f"data-{node}-replicas").glob(
+                    "managed-tables/group-*/primary.aflite"
+                )
+            )
+        cluster.upgrade_data_peer()
+    status = wait_until(
+        lambda: cluster.catalog_read(enrollment),
+        ready_when=lambda value: value is not None and value["state"] == "published",
+        timeout_s=120,
+    )
+    assert status is not None, cluster.debug_logs()
+
+    for credentials, access in ((writer, "write"), (reader, "read")):
+        requests.post(
+            cluster.metadata_admin_urls[origin - 1]
+            + f"/auth/v1/users/{credentials[0]}",
+            auth=admin,
+            json={
+                "password": credentials[1],
+                "initial_policies": [
+                    {"resource_type": "table", "table_target": target, "type": access}
+                ],
+            },
+            timeout=10,
+        ).raise_for_status()
+    with connect(admin) as conn:
+        for role, user in (
+            (role_names[0], writer),
+            (role_names[1], writer),
+            (role_names[0], reader),
+            (role_names[2], reader),
+        ):
+            conn.execute(f"GRANT {role} TO {user[0]}")
+
+    row_key = "multi-fields"
+    attachment_marker = b"column-attachment-" + secrets.token_bytes(20)
+    notes_marker = b"column-notes-" + secrets.token_bytes(20)
+    attachment = attachment_marker + bytes(34_000)
+    lookup = {
+        "target": target,
+        "key_hex": row_key.encode().hex(),
+        "require_serving": True,
+    }
+    route = wait_until(
+        lambda: cluster.catalog_read(
+            {
+                "managed_table_point_route": {
+                    **lookup,
+                    "include_data_urls": True,
+                    "include_grant_authority": True,
+                }
+            }
+        ),
+        timeout_s=30,
+    )
+    assert route is not None, cluster.debug_logs()
+    readback = "SELECT notes, attachment, visits FROM column_records WHERE _id = %s"
+    url = cluster.metadata_public_urls[origin - 1] + "/sql"
+    update = "UPDATE column_records SET notes = $1::bytea WHERE _id = $2"
+    params = ["\\x" + (notes_marker + bytes(34_000)).hex(), row_key]
+
+    def sql(action, ticket=None):
+        request = {"action": action}
+        if ticket is not None:
+            request["ticket"] = ticket
+        return requests.post(
+            url,
+            auth=writer,
+            json={"statement": update, "parameters": params, "managed_write": request},
+            timeout=15,
+        )
+
+    with connect(writer) as writes, connect(reader) as reads:
+        assert (
+            writes.execute(
+                "INSERT INTO column_records (_id, visits, notes, attachment) VALUES (%s, %s, %s, %s)",
+                (row_key, 1, b"", attachment),
+                prepare=True,
+            ).statusmessage
+            == "INSERT 0 1"
+        )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            writes.execute(readback, (row_key,), prepare=True)
+        assert (
+            writes.execute(
+                "UPDATE column_records SET notes = %s, visits = 2 WHERE _id = %s",
+                (notes_marker, row_key),
+                prepare=True,
+            ).statusmessage
+            == "UPDATE 1"
+        )
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (notes_marker, attachment, 2)
+        ]
+        secondary = reads.execute(
+            "SELECT attachment FROM column_records WHERE _id = %s",
+            (row_key,),
+            prepare=True,
+        )
+        assert secondary.fetchall() == [(attachment,)]
+
+        prepared = sql("prepare")
+        assert prepared.status_code == 200, prepared.text
+        ticket = prepared.json()["managed_write"]["ticket"]
+
+        def execute_until_acknowledged():
+            response = sql("execute", ticket)
+            if response.status_code in (503, 504) or (
+                response.status_code == 409 and response.json().get("code") == "40003"
+            ):
+                return None
+            return response
+
+        for _ in range(2):
+            rejected = wait_until(
+                execute_until_acknowledged,
+                timeout_s=20,
+                interval_s=0.25,
+                ready_when=lambda response: response is not None,
+            )
+            assert rejected is not None, cluster.debug_logs()
+            assert rejected.status_code == 400 and rejected.json()["code"] == "54000", (
+                rejected.text
+            )
+        decision = sql("observe", ticket)
+        assert decision.status_code == 200, decision.text
+        assert decision.json()["managed_write"]["outcome"] == "value_too_large"
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (notes_marker, attachment, 2)
+        ]
+
+        index = wait_until(
+            lambda: cluster.managed_row_leader(route, lookup),
+            timeout_s=20,
+            ready_when=lambda value: value is not None,
+        )
+        assert index is not None, cluster.debug_logs()
+        leader = cluster.data_procs[index]
+        leader.kill()
+        leader.wait(timeout=10)
+
+        def read_from_successor():
+            try:
+                return reads.execute(readback, (row_key,), prepare=True).fetchall()
+            except (
+                psycopg.errors.TooManyConnections,
+                psycopg.errors.StatementCompletionUnknown,
+            ):
+                return None
+
+        recovered = wait_until(read_from_successor, timeout_s=20, interval_s=0.25)
+        assert recovered == [(notes_marker, attachment, 2)], cluster.debug_logs()
+        assert (
+            sql("observe", ticket).json()["managed_write"]
+            == decision.json()["managed_write"]
+        )
+        assert (
+            writes.execute(
+                "UPDATE column_records SET attachment = %s WHERE _id = %s",
+                (b"", row_key),
+                prepare=True,
+            ).statusmessage
+            == "UPDATE 1"
+        )
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (notes_marker, b"", 2)
+        ]
+        cluster.restart_crashed_node(metadata=False, index=index)
+        assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
+            (notes_marker, b"", 2)
+        ]
+
+    for node in range(4, 7):
+        path = cluster.root / f"data-{node}-replicas"
+        assert_no_cleartext(
+            path,
+            (
+                notes_marker,
+                attachment_marker,
+                base64.b64encode(notes_marker),
+                base64.b64encode(attachment_marker),
+            ),
+        )

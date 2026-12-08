@@ -5333,6 +5333,7 @@ pub const ManagedRaftRanges = struct {
                 .duplicate_key => error.UniqueConstraintViolation,
                 .operation_id_conflict => error.ManagedOperationIdConflict,
                 .operation_id_expired => error.ManagedOperationIdExpired,
+                .value_too_large => error.ManagedPrivateValueTooLarge,
             };
             self.io.sleep(.fromMilliseconds(2), .awake) catch return error.ManagedWriteOutcomeUnknown;
         }
