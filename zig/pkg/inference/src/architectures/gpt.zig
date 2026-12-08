@@ -3642,8 +3642,12 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         const context = decode_context.?;
         if (context.total_sequence_len != query_seq_len or context.kv_position_offset != 0) break :blk null;
         const cache = context.kv_cache orelse break :blk null;
-        const manager = context.kv_manager orelse break :blk null;
-        const pool = manager.getPool(cache.pool_id) orelse break :blk null;
+        const pool = if (context.kv_storage orelse cache.kv_storage) |storage|
+            storage.getPool(cache.pool_id) orelse break :blk null
+        else if (context.kv_manager) |manager|
+            manager.getPool(cache.pool_id) orelse break :blk null
+        else
+            break :blk null;
         if (pool.config.dtype != .f16) break :blk null;
         break :blk metal_compute_mod.MetalCompute.beginShortResidentPrefill(cb, query_seq_len);
     } else null;
