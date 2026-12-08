@@ -458,3 +458,16 @@ Four interleaved ReleaseSafe pairs per workload compared the queued QuePaxa buil
 | 8 | 16 | 7,294.8 | 8,259.3 | 7,552.8 | 7,640.8 | 2,135.1 | 2,198.6 |
 
 Each cell is the median of four trials. The absolute median matched throughput difference between the Raft modes was at most 6.7% for every workload. At one client and eight rows, QuePaxa trailed routed Raft by 15.0% for inserts and 11.1% for updates. At sixteen clients and one row, the corresponding matched gaps were 76.3% and 80.5%. The routed measurements include a fixed, in-process catalog.
+
+#### Batch size at sixteen clients
+
+Four interleaved trials per batch size used the same queued QuePaxa executable with sixteen clients and one shard. A client submitted each preformed batch as one request and waited for durable application. All 16 trials recovered the exact values of 5,760 documents on cold majorities. The p99 values describe the whole batch. [Per-trial results and executable digest](results/native-rows-batch-size-sweep-macos-arm64.jsonl)
+
+| Rows per batch | Inserts/s | Updates/s | Insert p99 | Update p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 315.9 | 307.3 | 59.1 ms | 59.3 ms |
+| 2 | 600.3 | 575.4 | 58.7 ms | 63.1 ms |
+| 4 | 1,159.5 | 1,128.1 | 61.4 ms | 66.0 ms |
+| 8 | 2,255.8 | 2,171.6 | 66.1 ms | 68.4 ms |
+
+Relative to one-row requests, the median matched throughput multipliers were 1.90× for inserts and 1.87× for updates at two rows, 3.69× and 3.79× at four rows, and 7.14× and 7.18× at eight rows. These measurements use client-side batching. A server-side batching benchmark must submit independent requests and verify each acknowledgement and durable outcome.
