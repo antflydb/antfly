@@ -1,0 +1,63 @@
+{
+  "hosts": [
+    "Spiderbeetle",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "placement": [
+    1,
+    14,
+    15
+  ],
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "worker_sha256": "b175bfb0cdf25a92a4178d08c5634515c4fae7e8869efb5c29e6b9b6d75ef414",
+  "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "runs": [
+    {
+      "pair": 0,
+      "arm": "star",
+      "prefill_seconds": 20.97696325,
+      "decode_seconds": 5.3107482909999995,
+      "fresh_seconds": 33.939843583,
+      "verified_seconds": 6.967637041,
+      "startup_seconds": 0.5115847090000001,
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "output_tokens": 32
+    },
+    {
+      "pair": 0,
+      "arm": "peer",
+      "prefill_seconds": 19.558087082999997,
+      "decode_seconds": 5.028786707999998,
+      "fresh_seconds": 32.992688292,
+      "verified_seconds": 6.973429875000001,
+      "startup_seconds": 1.041771084000004,
+      "output_sha256": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784",
+      "output_tokens": 32
+    }
+  ],
+  "prompt_tokens": 3750,
+  "cache_dtype": "f16",
+  "prefill_chunk_rows": 2048,
+  "stage_model_budgets_mib": [
+    6144,
+    14500,
+    13440
+  ],
+  "stage_model_kv_budgets_mib": [
+    1024,
+    1024,
+    64
+  ],
+  "request_kv_budget_mib": 5120,
+  "device_kv_stages": [
+    1,
+    2
+  ],
+  "scope": "One fresh worker pair using the same checkpoint, runner, resident upload switches and model placement. The prompt hash is the tokenizer\u2019s little-endian i32 digest. The direct peer arm routed activations over adjacent SSH links. Both runs included checkpoint and worker digest verification before startup.",
+  "preliminary_startup_failures": [
+    "Default KV limits on the existing worker package rejected this workload.",
+    "With the qualified 5120 MiB KV limit, Wolfspider rejected a 14500 MiB resident model envelope under live pressure in both transports."
+  ],
+  "decision": "Decode improved by 5.31% in the initial pair, below the preset 10% threshold for sustained qualification."
+}
