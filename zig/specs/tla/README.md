@@ -152,10 +152,13 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator histories (one model so far).** `make tla-conformance` records
-   VOPR histories of the `distributed-transaction-lifecycle` scenario, exports
-   each one, and replays it through
-   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`; see
+4. **Simulator histories (three models so far).** `make tla-conformance` records
+   VOPR histories, exports each one, and replays it through a Trace module:
+   `distributed-transaction-lifecycle` through
+   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`,
+   `transaction-occ-recovery` through `storage/db/TraceAntflyTransaction.tla`,
+   and the metadata scenario's Raft group through
+   `TraceetcdraftConformance.tla`; see
    [Trace conformance](#trace-conformance). Other `Trace*` modules (for
    example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
    vocabulary but have no producer yet. No hand-written fixtures are checked
@@ -258,9 +261,16 @@ and the gate's JSON results, as a workflow artifact.
 `HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
 exports each with `vopr tla --domain transaction`, and runs TLC on the
 `witness` section of the scenario's Trace module, once per distinct export.
-Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
-checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
-today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+Wired today:
+
+| Scenario | Make variables | Trace module |
+|---|---|---|
+| `distributed-transaction-lifecycle` | (default) | `storage/db/TraceAntflyDistributedTransactionRecovery.tla` |
+| `transaction-occ-recovery` (production `TxnManager`: OCC predicates, intent conflicts, client crash, `recoverTransactions`) | `SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction` | `storage/db/TraceAntflyTransaction.tla` |
+| `metadata-vopr` Raft group (`vopr tla --domain raft`) | `SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance VOPR_RUN_ARGS="--transitions 64"` | `TraceetcdraftConformance.tla` (labels and network duplicates over `Traceetcdraft.tla`) |
+
+Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
+The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
 <file.ndjson>...` checks existing exports without the simulator.
@@ -274,10 +284,11 @@ make tla-conformance HISTORIES=200
   change no record filled in silently. TLC's shortest such behavior is kept as
   `witness.json`; each step carries `act`, the model action that produced it.
   A pass says the code's record transitions were a legal model behavior in
-  that history. It does not say the model's silent steps happened: the
-  scenario calls `TxnManager` directly and logs no driver steps, so an abort
-  decision is typically explained as `LocalAutoAbort` (stale recovery) rather
-  than a driver abort.
+  that history. It does not say the model's silent steps happened. The
+  distributed scenario calls `TxnManager` directly; it logs driver aborts,
+  phase-two deliveries, and recovery pushes, which pin those record changes
+  to `CAbortC`, `CPhase2`/`CAbortF`, and `RecoverPush`, but the driver and
+  recovery code paths themselves are not executed.
 - **Rejected**: no behavior matches. `first_unmatched` in `results.jsonl` (and
   `<<"TraceUnmatched", i, name, shard>>` in the TLC log) names the first event,
   1-based in the export, that no behavior could consume; everything before it
