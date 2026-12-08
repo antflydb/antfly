@@ -953,6 +953,7 @@ fn defaultCampaignTransitions(scenario: []const u8) !usize {
     if (std.mem.eql(u8, scenario, "standby")) return 33;
     if (std.mem.eql(u8, scenario, "standby-scaling")) return 600_000;
     if (antfly.domain_vopr.kindFromCliName(scenario)) |kind| return kind.transitionBudget();
+    if (antfly.derived_trace_vopr.isCliName(scenario)) return antfly.derived_trace_vopr.transition_budget;
     return error.UnsupportedScenario;
 }
 

@@ -129,6 +129,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=max(1, min(8, (os.cpu_count() or 2) // 2)))
     ap.add_argument("--out", default=".tla-conformance/latest")
     ap.add_argument("--validate", nargs="+", metavar="NDJSON", help="check existing exports only")
+    ap.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                    help="kill a record or export step after this long and report the history as an error")
     args = ap.parse_args()
     args.scenario = {"distributed-transaction-lifecycle": "distributed-transaction"}.get(args.scenario, args.scenario)
 
@@ -159,7 +161,11 @@ def main():
             start = time.monotonic()
             for stage, cmd in (("record", [vopr, "run", "--scenario", args.scenario, "--seed", str(seed), "--trace-out", str(raw)]),
                                ("export", [vopr, "tla", "--trace", str(raw), "--domain", args.domain, "--out", str(nd)])):
-                p = run(cmd)
+                try:
+                    p = run(cmd, timeout=args.timeout)
+                except subprocess.TimeoutExpired:
+                    item["error"] = f"{stage}: timeout after {args.timeout:g}s"
+                    break
                 if p.returncode != 0:
                     item["error"] = f"{stage}: exit {p.returncode}: {(p.stderr or p.stdout).strip()[-400:]}"
                     break
