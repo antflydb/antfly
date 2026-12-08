@@ -3774,30 +3774,52 @@ fn finishPortableIdentityImport(alloc: Allocator, store: *DocStore, opts: Import
         try fenceMissingRestoredContextAudiences(alloc, store, opts.context_producers, opts.cancellation);
 }
 
+/// The source catalog describes archived outputs even when the destination
+/// plan drops or changes the producer. The returned names belong to the caller.
+pub fn storedContextProducerNamesAlloc(alloc: Allocator, read: anytype) ![][]const u8 {
+    const bytes = read.get(@import("db/artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+        error.NotFound => return alloc.alloc([]const u8, 0),
+        else => return err,
+    };
+    const configs = try enrichment_catalog.deserializeCatalog(alloc, bytes);
+    defer {
+        for (configs) |*cfg| cfg.deinit(alloc);
+        alloc.free(configs);
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    for (configs) |cfg| {
+        if (cfg.context_sources_json.len == 0) continue;
+        const name = try alloc.dupe(u8, cfg.name);
+        errdefer alloc.free(name);
+        try names.append(alloc, name);
+    }
+    return names.toOwnedSlice(alloc);
+}
+
 /// Protect cached outputs in a disposable restored generation before any
 /// regenerated publication can add new memberships. The durable archive
 /// catalog and authenticated repository declarations are both evidence of
 /// which context producers may already have contributed to its indexes.
 pub fn fenceMissingRestoredContextAudiences(alloc: Allocator, store: *DocStore, declared: []const []const u8, cancellation: @import("antfly_cancellation").CancellationToken) !void {
-    const raw = store.get(alloc, @import("db/artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
-        error.NotFound => null,
-        else => return err,
+    const stored = stored: {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        break :stored try storedContextProducerNamesAlloc(alloc, &read);
     };
-    defer if (raw) |bytes| alloc.free(bytes);
-    if (raw == null and declared.len == 0) return;
+    defer {
+        for (stored) |name| alloc.free(name);
+        alloc.free(stored);
+    }
+    if (stored.len == 0 and declared.len == 0) return;
 
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     defer names.deinit(alloc);
-    const configs: []enrichment_catalog.EnrichmentConfig = if (raw) |bytes| try enrichment_catalog.deserializeCatalog(alloc, bytes) else &.{};
-    defer if (raw != null) {
-        for (configs) |*cfg| cfg.deinit(alloc);
-        alloc.free(configs);
-    };
-    for (configs) |cfg| {
-        if (cfg.context_sources_json.len != 0) try names.put(alloc, cfg.name, {});
-    }
+    for (stored) |name| try names.put(alloc, name, {});
     for (declared) |name| try names.put(alloc, name, {});
-    if (names.count() == 0) return;
     {
         var read = try store.beginReadTxn();
         defer read.abort();

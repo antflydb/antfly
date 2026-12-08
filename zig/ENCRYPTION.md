@@ -596,15 +596,17 @@ portable decoder, the current manifest scope. An authenticated cluster
 backup also binds sources included in the same verified cut to their
 reserved destination tables. Older archive scopes and sources outside
 the restored data set, including skipped tables, remain unresolved and
-continue to block use of that artifact. Staged restore checks each
-configured context producer against the archived records and retains
-an unresolved entry when its historical access records are absent.
+continue to block use of that artifact. Staged restore checks context
+producers named by the archived and destination catalogs. It retains an
+unresolved entry when historical access records are absent, including
+when the destination omits a producer still named in the archive.
 The unresolved entry survives later publications. Coordinate metadata
 protocol 282, data Raft protocol 86 and standby mutation format 35
 before starting these restores. Restart unfinished staged restores
 that began on older writers. Rebuilding and qualifying derived data
-from older archives remains open for removed producers and for partial
-histories that span the introduction of audience recording.
+from older archives remains open for producers absent from both
+catalogs and for partial histories that span the introduction of
+audience recording.
 
 Direct portable restore and embedded database archive import also check
 the stored producer catalog before replaying generated values. Repository

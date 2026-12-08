@@ -51267,8 +51267,20 @@ pub const DB = struct {
             const projections = next.rows_complete;
             var write_plan = if (!projections) try self.core.index_manager.acquireWritePlanSnapshot() else null;
             defer if (write_plan) |*view| view.release();
+            const continuation = if (projections) &next.projection_cursor else &next.artifact_cursor;
+            const audience = @import("enrichment/context_dependency_store.zig");
+            const audience_prefix = &audience.publication_audience_prefix;
+            // This synthetic band sorts after both physical artifact bands.
+            // Inspect only declared producer names, never the corpus again.
+            const audit_prefix = "\xffrestore-context:";
+            const first_artifact_page = !projections and continuation.*.len == 0;
+            const audit_pass = !projections and std.mem.startsWith(u8, continuation.*, audit_prefix);
+            const source_names = if (first_artifact_page or audit_pass)
+                try portable_backup.storedContextProducerNamesAlloc(owned, &read)
+            else
+                &.{};
             var generated_embeddings: std.StringHashMapUnmanaged(void) = .empty;
-            var has_context_producers = false;
+            var has_context_producers = source_names.len != 0;
             if (write_plan) |view| for (view.plan().generated_templates) |request| {
                 if (request.kind == .dense_embedding or request.kind == .sparse_embedding)
                     try generated_embeddings.put(owned, requestEmbeddingName(request), {});
@@ -51278,14 +51290,9 @@ pub const DB = struct {
                 const first_user = try artifacts_cursor.seekAtOrAfter(&.{internal_keys.user_namespace});
                 has_context_producers = if (first_user) |row| row.key.len != 0 and row.key[0] == internal_keys.user_namespace else false;
             }
-            const continuation = if (projections) &next.projection_cursor else &next.artifact_cursor;
-            const audience = @import("enrichment/context_dependency_store.zig");
-            const audience_prefix = &audience.publication_audience_prefix;
-            // This synthetic band sorts after both physical artifact bands.
-            // Inspect only declared producer names, never the corpus again.
-            const audit_prefix = "\xffrestore-context:";
-            if (!projections and std.mem.startsWith(u8, continuation.*, audit_prefix)) {
+            if (audit_pass) {
                 var names: std.ArrayList([]const u8) = .empty;
+                try names.appendSlice(owned, source_names);
                 for (write_plan.?.plan().generated_templates) |request| {
                     if (request.context_sources_json.len != 0) try names.append(owned, requestArtifactName(request));
                 }
@@ -51332,7 +51339,6 @@ pub const DB = struct {
                 } } } };
             }
             const audience_pass = !projections and std.mem.startsWith(u8, continuation.*, audience_prefix);
-            const first_artifact_page = !projections and continuation.*.len == 0;
             const archive_scope = if (audience_pass) try @import("../portable_backup.zig").restoredAudienceArchiveScope(owned, source.core.store, scope.digest()) else null;
             // Skipped records retain only one continuation and one record's
             // scratch data, never one allocation per scan step in the page.
@@ -51457,6 +51463,15 @@ pub const DB = struct {
                 break :has first != null and std.mem.startsWith(u8, first.?.key, audience_prefix);
             } else false;
             if (artifact_entry == null) {
+                if (!projections and !first_artifact_page and !has_context_producers) {
+                    // Revisit the archived catalog at the phase boundary
+                    // when only the source had a declaration.
+                    const archived_names = try portable_backup.storedContextProducerNamesAlloc(owned, &read);
+                    if (archived_names.len != 0) {
+                        const first_user = try artifacts_cursor.seekAtOrAfter(&.{internal_keys.user_namespace});
+                        has_context_producers = if (first_user) |row| row.key.len != 0 and row.key[0] == internal_keys.user_namespace else false;
+                    }
+                }
                 // Only the active phase retains a physical continuation. This
                 // keeps the existing bounded record size even for maximum-size
                 // binary document keys, and commits phase + cursor atomically.
@@ -173527,10 +173542,13 @@ test "db restore staged pages preserve publication audiences across bounded page
     const restored_source = audience.publication_audience_prefix ++ "related\x00\x00srv:30";
     const historical_owner = try audience.rebindPublicationAudienceToArchive(a, audience.publication_audience_prefix ++ "historical\x00\x00srv:10", @splat(4));
     defer a.free(historical_owner);
+    const declaration = try contextSourcesTestDeclarationAlloc(a, "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}");
+    defer a.free(declaration);
     {
         var source = try DB.open(a, source_dir.path(), source_options);
         defer source.close();
         try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{}" }} });
+        try source.addEnrichment(.{ .name = "archived_only", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
         try source.core.store.put(raw, "");
         try source.core.store.put(older, "");
         try source.core.store.put(raw_owner, "");
@@ -173544,8 +173562,6 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer source.close();
     var target = try DB.open(a, target_dir.path(), target_options);
     defer target.close();
-    const declaration = try contextSourcesTestDeclarationAlloc(a, "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}");
-    defer a.free(declaration);
     for ([_][]const u8{ "legacy", "legacy_second", "own" }) |name| {
         try target.addEnrichment(.{ .name = name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
     }
@@ -173621,6 +173637,7 @@ test "db restore staged pages preserve publication audiences across bounded page
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"historical"}, &.{"srv:20"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"legacy"}, &.{"srv:20"}));
     try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"legacy_second"}, &.{"srv:20"}));
+    try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(a, source_reader.reader(), &.{"archived_only"}, &.{"srv:20"}));
 }
 
 test "time series staged restore preserves timestamp presence sources and deleted revision floor" {
