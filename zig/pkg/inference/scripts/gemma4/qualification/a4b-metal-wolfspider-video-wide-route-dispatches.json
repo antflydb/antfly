@@ -1,0 +1,177 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "791be2dcaf9ada1b769b1045608a18fa3ec2a9ff8e6377798bbaee53c8e31794",
+    "revision": "60d6837c4fcdf5451c0f84d6ab80a3343604ee7e",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "sha256": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "791be2dcaf9ada1b769b1045608a18fa3ec2a9ff8e6377798bbaee53c8e31794"
+  },
+  "prompt": "Describe what happens in this video.",
+  "scope": "One marked Wolfspider trace per arm with the same 1,747 expanded prompt positions and first frozen output. Command counts describe reachability. Mixed encoder intervals cannot assign GPU time to individual operators.",
+  "runs": [
+    {
+      "arm": "default",
+      "cap": 1,
+      "fresh_s": 9.46924054203555,
+      "returncode": 0,
+      "diagnostic": true,
+      "token_ids": [
+        2094
+      ],
+      "offload": [
+        "+2026-12-08T22:24:14Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 8964,
+      "timing_ms": {
+        "load_model": 192,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 8965,
+        "total": 9157,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3790,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5174,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 8964
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "scoped_video_decode": true,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4
+    },
+    {
+      "arm": "wide",
+      "cap": 1,
+      "fresh_s": 9.2981628337875,
+      "returncode": 0,
+      "diagnostic": true,
+      "token_ids": [
+        2094
+      ],
+      "offload": [
+        "+2026-12-08T22:24:24Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 8932,
+      "timing_ms": {
+        "load_model": 170,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 8933,
+        "total": 9103,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 3782,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5150,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 8932
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "scoped_video_decode": true,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4
+    }
+  ],
+  "trace": {
+    "default": {
+      "trace_sha256": "ca44fe7650a710d601364b20d9d56843a147904d4c7da441b10fcc266537deb2",
+      "scope": "One traced language-prefill window from the first paged language attention dispatch to the terminal Q6_K projection. The window excludes earlier vision and initial language setup.",
+      "first": "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg+termite_q4_0_pair_linear",
+      "last": "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+      "encoder_ms": {
+        "termite_apply_activation_1x+termite_apply_add_1x+termite_apply_multiply_1x+termite_apply_rms_norm_rows+termite_apply_scale_1x+termite_gather_axis0_f32_2d+termite_moe_scatter_add+termite_q4_0_linear_id+termite_q4_0_pair_linear_id": 2516.030706,
+        "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg_aligned_tail+termite_q4_0_pair_linear": 1344.0552079999998,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg_aligned_tail": 202.695292,
+        "termite_apply_rms_norm_rows": 124.99387399999998,
+        "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg+termite_q4_0_pair_linear": 57.77925,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 56.473586,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 25.016668000000003,
+        "termite_moe_route_select": 18.781374,
+        "termite_apply_activation_multiply_1x": 3.891997999999999,
+        "termite_q4_0_linear_mm_sg": 2.2044159999999997,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 1.6709159999999998
+      },
+      "dispatches": {
+        "termite_apply_rms_norm_rows": 331,
+        "termite_q4_0_linear_mm_sg": 5,
+        "termite_q4_0_pair_linear": 25,
+        "termite_apply_scale_1x": 60,
+        "termite_apply_rope": 60,
+        "termite_paged_f16_kv_seed": 30,
+        "paged_attention_f16_gqa2_fp32_ordered_value4": 25,
+        "termite_apply_add_1x": 90,
+        "termite_apply_activation_multiply_1x": 30,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 30,
+        "termite_moe_route_select": 30,
+        "termite_gather_axis0_f32_2d": 30,
+        "termite_q4_0_pair_linear_id": 3195,
+        "termite_apply_activation_1x": 30,
+        "termite_apply_multiply_1x": 30,
+        "termite_q4_0_linear_id": 3195,
+        "termite_moe_scatter_add": 30,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 150,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 5,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 1
+      }
+    },
+    "wide": {
+      "trace_sha256": "034bebe06f066203079ac9e4fe9671689ff321fc8ea9cc9fc5e756f3be8b7645",
+      "scope": "One traced language-prefill window from the first paged language attention dispatch to the terminal Q6_K projection. The window excludes earlier vision and initial language setup.",
+      "first": "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg+termite_q4_0_pair_linear",
+      "last": "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+      "encoder_ms": {
+        "termite_apply_activation_1x+termite_apply_add_1x+termite_apply_multiply_1x+termite_apply_rms_norm_rows+termite_apply_scale_1x+termite_gather_axis0_f32_2d+termite_moe_scatter_add+termite_q4_0_linear_id+termite_q4_0_pair_linear_id": 2518.1178739999996,
+        "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg_aligned_tail+termite_q4_0_pair_linear": 1342.240997,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg_aligned_tail": 202.490209,
+        "termite_apply_rms_norm_rows": 125.31620600000004,
+        "paged_attention_f16_gqa2_fp32_ordered_value4+termite_apply_add_1x+termite_apply_rms_norm_rows+termite_apply_rope+termite_apply_scale_1x+termite_paged_f16_kv_seed+termite_q4_0_linear_mm_sg+termite_q4_0_pair_linear": 57.412042,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 56.503125999999995,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 25.006331,
+        "termite_moe_route_select": 18.772082,
+        "termite_apply_activation_multiply_1x": 3.686625999999999,
+        "termite_q4_0_linear_mm_sg": 2.201375,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 2.125416
+      },
+      "dispatches": {
+        "termite_apply_rms_norm_rows": 331,
+        "termite_q4_0_linear_mm_sg": 5,
+        "termite_q4_0_pair_linear": 25,
+        "termite_apply_scale_1x": 60,
+        "termite_apply_rope": 60,
+        "termite_paged_f16_kv_seed": 30,
+        "paged_attention_f16_gqa2_fp32_ordered_value4": 25,
+        "termite_apply_add_1x": 90,
+        "termite_apply_activation_multiply_1x": 30,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 30,
+        "termite_moe_route_select": 30,
+        "termite_gather_axis0_f32_2d": 30,
+        "termite_q4_0_pair_linear_id": 3195,
+        "termite_apply_activation_1x": 30,
+        "termite_apply_multiply_1x": 30,
+        "termite_q4_0_linear_id": 3195,
+        "termite_moe_scatter_add": 30,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 150,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 5,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 1
+      }
+    }
+  }
+}

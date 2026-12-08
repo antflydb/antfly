@@ -1,0 +1,186 @@
+{
+  "host": "Wolfspider",
+  "scope": "Deterministic FP32 activations and BF16 weights, precise Metal compilation. Each recorded shape has eight warm-ups per arm and eight reversed GPU timing pairs. The six-application estimate uses the dispatch multiplicity from the 24-frame projector trace, with a fresh packed buffer per weight matrix. Packed time includes one GPU conversion per weight, excluding allocation and I/O. Expanded FP32 had a slower initial control before warming both pipelines, so the estimate uses the warmed repeat.",
+  "arms": {
+    "expanded-f32": {
+      "source_sha256": "db1822256f73dc2843a4a627d735a1519a041293ea581d513ecae6d1d2359fd5",
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "words": 2612736,
+          "control_ms": 0.7753749999999999,
+          "candidate_ms": 0.852375,
+          "pack_ms": 0.112479,
+          "packed_bytes": 5308416
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "words": 9761472,
+          "control_ms": 2.7001875,
+          "candidate_ms": 3.042396,
+          "pack_ms": 0.2539165,
+          "packed_bytes": 19906560
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "words": 2612736,
+          "control_ms": 3.16,
+          "candidate_ms": 3.6174375000000003,
+          "pack_ms": 0.267458,
+          "packed_bytes": 19906560
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "words": 709632,
+          "control_ms": 0.3059375,
+          "candidate_ms": 0.304271,
+          "pack_ms": 0.1638955,
+          "packed_bytes": 12976128
+        }
+      ],
+      "weight_pack_estimate_bytes": 2198716416,
+      "estimated_control_ms": 1891.059375,
+      "estimated_candidate_ms": 2159.1702895000003
+    },
+    "compact-bf16": {
+      "source_sha256": "1a14b870ddb03acbf063d207278dfbbbce96c16f281882dcd4672d44cb4cdd6b",
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "words": 2612736,
+          "control_ms": 0.762,
+          "candidate_ms": 0.768312,
+          "pack_ms": 0.11075,
+          "packed_bytes": 2654208
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "words": 9761472,
+          "control_ms": 2.71325,
+          "candidate_ms": 2.744104,
+          "pack_ms": 0.24825,
+          "packed_bytes": 9953280
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "words": 2612736,
+          "control_ms": 3.168875,
+          "candidate_ms": 3.3186875000000002,
+          "pack_ms": 0.2698335,
+          "packed_bytes": 9953280
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "words": 709632,
+          "control_ms": 0.3040625,
+          "candidate_ms": 0.261667,
+          "pack_ms": 0.159375,
+          "packed_bytes": 6488064
+        }
+      ],
+      "weight_pack_estimate_bytes": 1099358208,
+      "estimated_control_ms": 1888.0511249999997,
+      "estimated_candidate_ms": 1958.9646285000003
+    },
+    "direct-no-bias-store": {
+      "source_sha256": "2bfa14d42f9f2b2932dc3afc3e991c99cee19313eea4513c60ef59982774ebae",
+      "cases": [
+        {
+          "shape": [
+            2268,
+            1152,
+            1152
+          ],
+          "dispatches": 648,
+          "words": 2612736,
+          "control_ms": 0.7729165,
+          "candidate_ms": 0.8026875,
+          "pack_ms": 0.0,
+          "packed_bytes": 0
+        },
+        {
+          "shape": [
+            2268,
+            1152,
+            4304
+          ],
+          "dispatches": 324,
+          "words": 9761472,
+          "control_ms": 2.9493125,
+          "candidate_ms": 2.8743335,
+          "pack_ms": 0.0,
+          "packed_bytes": 0
+        },
+        {
+          "shape": [
+            2268,
+            4304,
+            1152
+          ],
+          "dispatches": 162,
+          "words": 2612736,
+          "control_ms": 3.159125,
+          "candidate_ms": 3.363687,
+          "pack_ms": 0.0,
+          "packed_bytes": 0
+        },
+        {
+          "shape": [
+            252,
+            1152,
+            2816
+          ],
+          "dispatches": 6,
+          "words": 709632,
+          "control_ms": 0.30533299999999997,
+          "candidate_ms": 0.3206875,
+          "pack_ms": 0.0,
+          "packed_bytes": 0
+        }
+      ],
+      "weight_pack_estimate_bytes": 0,
+      "estimated_control_ms": 1970.0373900000002,
+      "estimated_candidate_ms": 1998.2669729999998
+    }
+  }
+}

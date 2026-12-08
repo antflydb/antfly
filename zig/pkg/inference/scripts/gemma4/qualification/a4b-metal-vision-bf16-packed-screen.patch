@@ -1,0 +1,206 @@
+--- frozen-bf16-projection.metal
++++ packed-replay.metal
+@@ -77,3 +77,60 @@
+         if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
+     }
+ }
++kernel void replay_bf16_prepacked_f32(
++    device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]],
++    device const float *bias [[buffer(2)]], device float *output [[buffer(3)]],
++    constant termite_metal_linear_params &p [[buffer(4)]],
++    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
++    uint2 tg [[threadgroup_position_in_grid]]) {
++    // Preserve the production M64/N32/8-SG layout and F32 accumulation order.
++    threadgroup float4 storage[512];
++    threadgroup float *shared = reinterpret_cast<threadgroup float *>(storage);
++    threadgroup float *a = shared;
++    const uint row0 = tg.y * 64u, col0 = tg.x * 32u;
++    const uint sr = (uint(sg) >> 1u) * 16u, sc = (uint(sg) & 1u) * 16u;
++    simdgroup_float8x8 acc[4];
++    TERMITE_FOR_UNROLL(uint i = 0u; i < 4u; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    for (uint k0 = 0u; k0 < p.in_dim; k0 += 32u) {
++        // Dispatch admits aligned input/weight bases. Aligned row strides
++        // and a complete tile let each lane issue float4/ushort4 global loads.
++        // Every row, column, K tail and misaligned slice uses scalar staging.
++        const bool full = (p.in_dim & 3u) == 0u &&
++            row0 + 64u <= p.rows && col0 + 32u <= p.out_dim && k0 + 32u <= p.in_dim;
++        if (full)
++            termite_bf16_matrix_stage_input_vec4(input, a, p, row0, k0, tid);
++        else
++            termite_bf16_matrix_stage_input_scalar(input, a, p, row0, k0, tid);
++        const uint col_tiles = ((p.out_dim + 31u) / 32u) * 4u;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        TERMITE_FOR_UNROLL(uint k = 0u; k < 32u; k += 8u) {
++            simdgroup_float8x8 ma[2], mb[2];
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) simdgroup_load(ma[r], a + (k / 8u * 8u + sr / 8u + r) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c) simdgroup_load(mb[c], weight + ((k0 + k) / 8u * col_tiles + (col0 + sc) / 8u + c) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++                simdgroup_multiply_accumulate(acc[r * 2u + c], ma[r], mb[c], acc[r * 2u + c]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++        simdgroup_store(acc[r * 2u + c], shared + (sr + r * 8u) * 32u + sc + c * 8u, 32u);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint i = uint(tid); i < 2048u; i += 256u) {
++        uint r = row0 + i / 32u, c = col0 + i % 32u;
++        if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
++    }
++}
++
++kernel void replay_pack_bf16_projection(device const ushort *weights [[buffer(0)]],
++                                       device float *packed [[buffer(1)]],
++                                       constant termite_metal_linear_params &p [[buffer(2)]],
++                                       uint i [[thread_position_in_grid]]) {
++    const uint column_tiles = ((p.out_dim + 31u) / 32u) * 4u;
++    const uint k_tiles = ((p.in_dim + 31u) / 32u) * 4u;
++    const uint tile = i / 64u;
++    if (tile >= k_tiles * column_tiles) return;
++    const uint column = tile % column_tiles * 8u + i % 8u;
++    const uint k = tile / column_tiles * 8u + i % 64u / 8u;
++    packed[i] = column < p.out_dim && k < p.in_dim ?
++        termite_bf16_to_f32(weights[column * p.in_dim + k]) : 0.0f;
++}
+--- frozen-bf16-projection.metal
++++ packed-compact-replay.metal
+@@ -77,3 +77,67 @@
+         if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
+     }
+ }
++kernel void replay_bf16_prepacked_u16(
++    device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]],
++    device const float *bias [[buffer(2)]], device float *output [[buffer(3)]],
++    constant termite_metal_linear_params &p [[buffer(4)]],
++    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
++    uint2 tg [[threadgroup_position_in_grid]]) {
++    // Preserve the production M64/N32/8-SG layout and F32 accumulation order.
++    threadgroup float4 storage[768];
++    threadgroup float *shared = reinterpret_cast<threadgroup float *>(storage);
++    threadgroup float *a = shared, *b = shared + 2048;
++    const uint row0 = tg.y * 64u, col0 = tg.x * 32u;
++    const uint sr = (uint(sg) >> 1u) * 16u, sc = (uint(sg) & 1u) * 16u;
++    simdgroup_float8x8 acc[4];
++    TERMITE_FOR_UNROLL(uint i = 0u; i < 4u; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    for (uint k0 = 0u; k0 < p.in_dim; k0 += 32u) {
++        // Dispatch admits aligned input/weight bases. Aligned row strides
++        // and a complete tile let each lane issue float4/ushort4 global loads.
++        // Every row, column, K tail and misaligned slice uses scalar staging.
++        const bool full = (p.in_dim & 3u) == 0u &&
++            row0 + 64u <= p.rows && col0 + 32u <= p.out_dim && k0 + 32u <= p.in_dim;
++        if (full)
++            termite_bf16_matrix_stage_input_vec4(input, a, p, row0, k0, tid);
++        else
++            termite_bf16_matrix_stage_input_scalar(input, a, p, row0, k0, tid);
++        const uint col_tiles = ((p.out_dim + 31u) / 32u) * 4u;
++        for (uint i = uint(tid); i < 256u; i += 256u) {
++            const uint k = i / 64u, col = i % 64u / 16u, word = (i % 16u) * 4u;
++            const uint source = ((k0 / 8u + k) * col_tiles + col0 / 8u + col) * 64u + word;
++            const ushort4 packed = *reinterpret_cast<const device ushort4 *>(weight + source);
++            *reinterpret_cast<threadgroup float4 *>(b + i * 4u) = as_type<float4>(uint4(packed) << 16u);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        TERMITE_FOR_UNROLL(uint k = 0u; k < 32u; k += 8u) {
++            simdgroup_float8x8 ma[2], mb[2];
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) simdgroup_load(ma[r], a + (k / 8u * 8u + sr / 8u + r) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c) simdgroup_load(mb[c], b + (k / 8u * 4u + sc / 8u + c) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++                simdgroup_multiply_accumulate(acc[r * 2u + c], ma[r], mb[c], acc[r * 2u + c]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++        simdgroup_store(acc[r * 2u + c], shared + (sr + r * 8u) * 32u + sc + c * 8u, 32u);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint i = uint(tid); i < 2048u; i += 256u) {
++        uint r = row0 + i / 32u, c = col0 + i % 32u;
++        if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
++    }
++}
++
++kernel void replay_pack_compact_bf16_projection(device const ushort *weights [[buffer(0)]],
++                                       device ushort *packed [[buffer(1)]],
++                                       constant termite_metal_linear_params &p [[buffer(2)]],
++                                       uint i [[thread_position_in_grid]]) {
++    const uint column_tiles = ((p.out_dim + 31u) / 32u) * 4u;
++    const uint k_tiles = ((p.in_dim + 31u) / 32u) * 4u;
++    const uint tile = i / 64u;
++    if (tile >= k_tiles * column_tiles) return;
++    const uint column = tile % column_tiles * 8u + i % 8u;
++    const uint k = tile / column_tiles * 8u + i % 64u / 8u;
++    packed[i] = column < p.out_dim && k < p.in_dim ?
++        weights[column * p.in_dim + k] : ushort(0);
++}
+--- frozen-bf16-projection.metal
++++ direct-store-replay.metal
+@@ -77,3 +77,70 @@
+         if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
+     }
+ }
++kernel void replay_bf16_direct_store(
++    device const float *input [[buffer(0)]], device const ushort *weight [[buffer(1)]],
++    device const float *bias [[buffer(2)]], device float *output [[buffer(3)]],
++    constant termite_metal_linear_params &p [[buffer(4)]],
++    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
++    uint2 tg [[threadgroup_position_in_grid]]) {
++    // Preserve the production M64/N32/8-SG layout and F32 accumulation order.
++    threadgroup float4 storage[768];
++    threadgroup float *shared = reinterpret_cast<threadgroup float *>(storage);
++    threadgroup float *a = shared, *b = shared + 2048;
++    const uint row0 = tg.y * 64u, col0 = tg.x * 32u;
++    const uint sr = (uint(sg) >> 1u) * 16u, sc = (uint(sg) & 1u) * 16u;
++    simdgroup_float8x8 acc[4];
++    TERMITE_FOR_UNROLL(uint i = 0u; i < 4u; ++i) acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    for (uint k0 = 0u; k0 < p.in_dim; k0 += 32u) {
++        // Dispatch admits aligned input/weight bases. Aligned row strides
++        // and a complete tile let each lane issue float4/ushort4 global loads.
++        // Every row, column, K tail and misaligned slice uses scalar staging.
++        const bool full = (p.in_dim & 3u) == 0u &&
++            row0 + 64u <= p.rows && col0 + 32u <= p.out_dim && k0 + 32u <= p.in_dim;
++        if (full) {
++            termite_bf16_matrix_stage_input_vec4(input, a, p, row0, k0, tid);
++            for (uint i = uint(tid); i < 256u; i += 256u) {
++                uint c = i / 8u, k = (i % 8u) * 4u;
++                ushort4 bits = *reinterpret_cast<device const ushort4 *>(weight + (col0 + c) * p.in_dim + k0 + k);
++                float4 values = as_type<float4>(uint4(bits) << 16u);
++                uint j = (k / 8u * 4u + c / 8u) * 64u + k % 8u * 8u + c % 8u;
++                TERMITE_FOR_UNROLL(uint q = 0u; q < 4u; ++q) b[j + q * 8u] = values[q];
++            }
++        } else {
++        termite_bf16_matrix_stage_input_scalar(input, a, p, row0, k0, tid);
++        for (uint i = uint(tid); i < 1024u; i += 256u) {
++            uint c = i / 32u, k = i % 32u;
++            b[(k / 8u * 4u + c / 8u) * 64u + k % 8u * 8u + c % 8u] =
++                col0 + c < p.out_dim && k0 + k < p.in_dim ? termite_bf16_to_f32(weight[(col0 + c) * p.in_dim + k0 + k]) : 0.0f;
++        }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        TERMITE_FOR_UNROLL(uint k = 0u; k < 32u; k += 8u) {
++            simdgroup_float8x8 ma[2], mb[2];
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) simdgroup_load(ma[r], a + (k / 8u * 8u + sr / 8u + r) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c) simdgroup_load(mb[c], b + (k / 8u * 4u + sc / 8u + c) * 64u, 8u);
++            TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++                simdgroup_multiply_accumulate(acc[r * 2u + c], ma[r], mb[c], acc[r * 2u + c]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    if (row0 + 64u <= p.rows && col0 + 32u <= p.out_dim) {
++        TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c) {
++            simdgroup_float8x8 values = acc[r * 2u + c];
++            // The no-bias API still adds FP32 +0, including for signed zero.
++            values.thread_elements()[0] += 0.0f;
++            values.thread_elements()[1] += 0.0f;
++            const uint row = row0 + sr + r * 8u, col = col0 + sc + c * 8u;
++            simdgroup_store(values, output + row * p.out_dim + col, p.out_dim);
++        }
++        return;
++    }
++    TERMITE_FOR_UNROLL(uint r = 0u; r < 2u; ++r) TERMITE_FOR_UNROLL(uint c = 0u; c < 2u; ++c)
++        simdgroup_store(acc[r * 2u + c], shared + (sr + r * 8u) * 32u + sc + c * 8u, 32u);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (uint i = uint(tid); i < 2048u; i += 256u) {
++        uint r = row0 + i / 32u, c = col0 + i % 32u;
++        if (r < p.rows && c < p.out_dim) output[r * p.out_dim + c] = shared[i] + bias[c];
++    }
++}
