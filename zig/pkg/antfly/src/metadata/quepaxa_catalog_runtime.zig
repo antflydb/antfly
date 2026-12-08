@@ -115,6 +115,7 @@ pub const Server = struct {
         try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
         try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
         try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
+        try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
         self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
         errdefer self.peer_listener.deinitWithTimeout(0) catch {};

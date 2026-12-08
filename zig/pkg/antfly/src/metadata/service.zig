@@ -14972,24 +14972,7 @@ pub const MetadataHttpService = struct {
         }
         try budget.checkpoint();
         snapshot.local_bootstrap_statuses = try self.listLocalBootstrapStatuses(self.alloc);
-        snapshot.replication_source_action_hints = try metadata_api.deriveReplicationSourceActionHints(
-            self.alloc,
-            snapshot.tables,
-            snapshot.replication_source_statuses,
-        );
-        snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(
-            self.alloc,
-            snapshot.tables,
-            snapshot.ranges,
-            snapshot.placement_intents,
-            snapshot.restore_progresses,
-            snapshot.stores,
-            snapshot.split_transitions,
-            snapshot.merge_transitions,
-            &.{},
-            &.{},
-        );
-        try budget.checkpoint();
+        try metadata_api.finishSnapshot(self.alloc, &snapshot, budget);
         return snapshot;
     }
 

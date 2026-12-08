@@ -92,6 +92,13 @@ def exercise(binary, root):
         assert status == 200, (status, body)
         original = json.loads(body)["tables"]
         assert len(original) == 1, original
+        admin_route = "/internal/v1/catalog/linearizable-snapshot"
+        status, body = request(cluster, 1, "POST", admin_route, {}, signed=False)
+        assert status == 403, (status, body)
+        status, body = request(cluster, 1, "POST", admin_route, {})
+        assert status == 200, (status, body)
+        admin_original = json.loads(body)["tables"]
+        assert len(admin_original) == 1, admin_original
         for node in (1, 2, 3):
             cluster.stop(node)
 
@@ -104,12 +111,19 @@ def exercise(binary, root):
         await_ready(cluster, (2, 3))
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 200 and json.loads(body)["tables"] == original, (status, body)
+        status, body = request(cluster, 2, "POST", admin_route, {})
+        assert status == 200 and json.loads(body)["tables"] == admin_original, (
+            status,
+            body,
+        )
         status, body = request(cluster, 3, "DELETE", table)
         assert status == 200, (status, body)
         status, body = request(cluster, 2, "POST", route, lookup)
         assert status == 200 and json.loads(body)["tables"] == [], (status, body)
         cluster.stop(3)
         status, body = request(cluster, 2, "POST", route, lookup)
+        assert status == 503, (status, body)
+        status, body = request(cluster, 2, "POST", admin_route, {})
         assert status == 503, (status, body)
 
 

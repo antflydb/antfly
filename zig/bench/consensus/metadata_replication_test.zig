@@ -433,6 +433,10 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer absent.deinit();
     try std.testing.expectEqual(0, absent.value.tables.len);
     try client.createTable(leader_uri, "signed", "{}");
+    const catalog = &hosts[0].?.voter.catalog;
+    const node = try catalog.propose(101, .{ .register_node = .{ .node_id = 99 } });
+    const store = try catalog.proposeAfter(try catalog.readCut(), 102, .{ .register_store = .{ .store_id = 99, .node_id = 99 } });
+    try std.testing.expect(store.index > node.index);
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
     hosts[0].?.deinit();
@@ -444,7 +448,31 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
     defer projected.deinit();
     try std.testing.expectEqual(1, projected.value.tables.len);
+    var admin = try client.fetchLinearizableSnapshot(follower_uri, null);
+    defer admin.deinit();
+    try std.testing.expectEqual(1, admin.value.tables.len);
+    try std.testing.expectEqual(1, admin.value.ranges.len);
+    try std.testing.expectEqual(projected.value.tables[0].table_id, admin.value.tables[0].table_id);
+    try std.testing.expectEqual(group, admin.value.status.metadata_group_id);
+    try std.testing.expectEqualDeep(@as(?[32]u8, profile.incarnation), admin.value.status.metadata_incarnation);
+    try std.testing.expect(admin.value.status.metadata_epoch >= store.index);
+    try std.testing.expectEqual(1, admin.value.nodes.len);
+    try std.testing.expectEqual(1, admin.value.stores.len);
+    try std.testing.expectEqual(99, admin.value.nodes[0].node_id);
+    try std.testing.expectEqual(99, admin.value.stores[0].node_id);
     try client.dropTable(follower_uri, "signed");
+
+    servers[2].?.deinit(shutdown.afterMilliseconds(5000));
+    servers[2] = null;
+    const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
+    var no_quorum = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = admin_uri,
+        .body = "{}",
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer no_quorum.deinit(a);
+    try std.testing.expectEqual(503, no_quorum.status);
 }
 
 // Match the document worker's persisted outer job and inner run record.

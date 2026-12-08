@@ -16,6 +16,7 @@
 //! Metadata routing and table lifecycle backed by the hosted QuePaxa catalog.
 const std = @import("std");
 const api = @import("api.zig");
+const AdminSnapshotSource = @import("admin_snapshot_source.zig");
 const http = @import("http_server.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const RoutingBudget = @import("../api/table_catalog.zig").RoutingBudget;
@@ -230,14 +231,64 @@ pub fn adminSource(group: anytype) http.AdminSource {
         fn status(_: *anyopaque) !api.MetadataStatus {
             return error.UnsupportedOperation;
         }
-        fn adminSnapshot(_: *anyopaque) !api.AdminSnapshot {
-            return error.UnsupportedOperation;
+        fn snapshotSource(self: *Group, index: u64) AdminSnapshotSource {
+            const cfg = self.peer.log.config;
+            return .{
+                .store = self.store,
+                .io = self.peer.io,
+                .snapshot_status = .{
+                    .metadata_group_id = cfg.group,
+                    .metadata_incarnation = cfg.incarnation,
+                    .metadata_epoch = index,
+                    .table_topology_protocol_version = Catalog.table_topology_version,
+                    .metrics = .{},
+                },
+            };
         }
-        fn freeAdminSnapshot(_: *anyopaque, _: *api.AdminSnapshot) void {}
+
+        const AdminCapture = struct {
+            group: *Group,
+            budget: RoutingBudget,
+            result: ?api.AdminSnapshot = null,
+
+            pub fn open(self: *@This(), index: u64) !void {
+                const cfg = self.group.peer.log.config;
+                try self.group.store.requireMetadataIncarnation(cfg.group, cfg.incarnation);
+                self.result = try api.captureSnapshotProjection(self.group.peer.alloc, snapshotSource(self.group, index), self.budget);
+            }
+        };
+
+        fn captureAdmin(self: *Group, capture: *AdminCapture) !void {
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = self.peer.readSnapshot(self, entropy.interface(), self.max_entries, self.max_rounds, capture) catch |err| switch (err) {
+                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.ConfigurationSealed, error.CatalogGenerationChanged => return error.MetadataSnapshotUnavailable,
+                else => return err,
+            };
+        }
+
+        fn linearizableAdminSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.AdminSnapshot {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            var capture: AdminCapture = .{ .group = self, .budget = try budget(request) };
+            errdefer if (capture.result) |*owned| freeAdminSnapshot(raw, owned);
+            try runRequest(void, self, request, captureAdmin, .{ self, &capture });
+            const result = &capture.result.?;
+            try api.finishSnapshot(self.peer.alloc, result, capture.budget);
+            return result.*;
+        }
+
+        fn adminSnapshot(raw: *anyopaque) !api.AdminSnapshot {
+            return linearizableAdminSnapshot(raw, .{});
+        }
+
+        fn freeAdminSnapshot(raw: *anyopaque, owned: *api.AdminSnapshot) void {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            api.freeSnapshot(self.peer.alloc, snapshotSource(self, 0), owned);
+        }
     };
     return .{ .ptr = group, .vtable = &.{
         .status = Adapter.status,
         .admin_snapshot = Adapter.adminSnapshot,
+        .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
         .free_admin_snapshot = Adapter.freeAdminSnapshot,
         .linearizable_routing_snapshot = Adapter.routingSnapshot,
         .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
