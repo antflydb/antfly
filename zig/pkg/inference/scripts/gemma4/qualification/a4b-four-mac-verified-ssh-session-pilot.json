@@ -1,0 +1,361 @@
+{
+  "method": "Direct Tailscale to three remote Macs plus one local process. All four workers began in parallel. Each emitted the SHA-256 of /usr/bin/true and then a four-byte readiness marker. Remote host keys were pinned. Digests matched across all runs per worker.",
+  "scope": "SSH and process startup only. The shared arm sent the start signal over the connection used for the digest. The separate arm closed that connection and started a new one. Neither arm loaded model weights or ran GPU inference.",
+  "paired_wins": 5,
+  "medians_s": {
+    "separate": 0.505220708,
+    "shared": 0.3041581670000002
+  },
+  "runs": [
+    {
+      "pair": 0,
+      "arm": "separate SSH sessions",
+      "ready_seconds": 1.227812916,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.009025541000000005,
+          "verify_to_ready_seconds": 0.0034092499999999956,
+          "start_to_ready_seconds": 0.012434791
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.179670084,
+          "verify_to_ready_seconds": 0.163080625,
+          "start_to_ready_seconds": 0.34275070900000004
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.7009955,
+          "verify_to_ready_seconds": 0.526817416,
+          "start_to_ready_seconds": 1.227812916
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.257128666,
+          "verify_to_ready_seconds": 0.22366779200000003,
+          "start_to_ready_seconds": 0.48079645800000004
+        }
+      ]
+    },
+    {
+      "pair": 0,
+      "arm": "shared SSH session",
+      "ready_seconds": 0.530339917,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.009723957999999921,
+          "verify_to_ready_seconds": 0.0016409170000000195,
+          "start_to_ready_seconds": 0.011364874999999941
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.16245500000000002,
+          "verify_to_ready_seconds": 0.016017791999999975,
+          "start_to_ready_seconds": 0.178472792
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.5159466670000001,
+          "verify_to_ready_seconds": 0.014393249999999913,
+          "start_to_ready_seconds": 0.530339917
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.264378875,
+          "verify_to_ready_seconds": 0.015631041000000012,
+          "start_to_ready_seconds": 0.280009916
+        }
+      ]
+    },
+    {
+      "pair": 1,
+      "arm": "shared SSH session",
+      "ready_seconds": 0.49752508299999976,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.007629874999999897,
+          "verify_to_ready_seconds": 0.0018639170000001037,
+          "start_to_ready_seconds": 0.009493792000000001
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.2973613329999998,
+          "verify_to_ready_seconds": 0.17545750000000027,
+          "start_to_ready_seconds": 0.47281883300000005
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.2938857909999997,
+          "verify_to_ready_seconds": 0.20363929200000008,
+          "start_to_ready_seconds": 0.49752508299999976
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.1976414999999998,
+          "verify_to_ready_seconds": 0.016458375000000025,
+          "start_to_ready_seconds": 0.21409987499999983
+        }
+      ]
+    },
+    {
+      "pair": 1,
+      "arm": "separate SSH sessions",
+      "ready_seconds": 0.5194504159999997,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.009360374999999976,
+          "verify_to_ready_seconds": 0.0032907920000000423,
+          "start_to_ready_seconds": 0.012651167000000019
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.15968058299999965,
+          "verify_to_ready_seconds": 0.3597698330000001,
+          "start_to_ready_seconds": 0.5194504159999997
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.19692850000000028,
+          "verify_to_ready_seconds": 0.30145299999999997,
+          "start_to_ready_seconds": 0.49838150000000025
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.21612041600000031,
+          "verify_to_ready_seconds": 0.19560033399999988,
+          "start_to_ready_seconds": 0.4117207500000002
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "arm": "separate SSH sessions",
+      "ready_seconds": 0.49192804200000007,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.008331250000000345,
+          "verify_to_ready_seconds": 0.0029070839999998377,
+          "start_to_ready_seconds": 0.011238334000000183
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.11985408299999989,
+          "verify_to_ready_seconds": 0.18240191699999997,
+          "start_to_ready_seconds": 0.30225599999999986
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.1491618749999999,
+          "verify_to_ready_seconds": 0.3427661670000002,
+          "start_to_ready_seconds": 0.49192804200000007
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.1929092080000001,
+          "verify_to_ready_seconds": 0.20170008400000006,
+          "start_to_ready_seconds": 0.39460929200000017
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "arm": "shared SSH session",
+      "ready_seconds": 0.21763262500000025,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.009593041000000024,
+          "verify_to_ready_seconds": 0.0016893339999999313,
+          "start_to_ready_seconds": 0.011282374999999956
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.15500033299999982,
+          "verify_to_ready_seconds": 0.018415209000000043,
+          "start_to_ready_seconds": 0.17341554199999987
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.14427708400000006,
+          "verify_to_ready_seconds": 0.023150833000000315,
+          "start_to_ready_seconds": 0.16742791700000037
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.1971383750000002,
+          "verify_to_ready_seconds": 0.020494250000000047,
+          "start_to_ready_seconds": 0.21763262500000025
+        }
+      ]
+    },
+    {
+      "pair": 3,
+      "arm": "shared SSH session",
+      "ready_seconds": 0.3041581670000002,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.008384667000000068,
+          "verify_to_ready_seconds": 0.0017512909999997106,
+          "start_to_ready_seconds": 0.010135957999999778
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.25320795900000004,
+          "verify_to_ready_seconds": 0.012583165999999757,
+          "start_to_ready_seconds": 0.2657911249999998
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.29136666700000013,
+          "verify_to_ready_seconds": 0.012791500000000067,
+          "start_to_ready_seconds": 0.3041581670000002
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.19683458300000023,
+          "verify_to_ready_seconds": 0.015207042000000115,
+          "start_to_ready_seconds": 0.21204162500000034
+        }
+      ]
+    },
+    {
+      "pair": 3,
+      "arm": "separate SSH sessions",
+      "ready_seconds": 0.505220708,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.009615707999999668,
+          "verify_to_ready_seconds": 0.0025745420000000685,
+          "start_to_ready_seconds": 0.012190249999999736
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.14799366699999972,
+          "verify_to_ready_seconds": 0.1706495410000004,
+          "start_to_ready_seconds": 0.3186432080000001
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.14538991599999962,
+          "verify_to_ready_seconds": 0.35983079200000034,
+          "start_to_ready_seconds": 0.505220708
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.19473229100000022,
+          "verify_to_ready_seconds": 0.2043211669999998,
+          "start_to_ready_seconds": 0.399053458
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "arm": "separate SSH sessions",
+      "ready_seconds": 0.3990542079999999,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.008279917000000303,
+          "verify_to_ready_seconds": 0.002876624999999855,
+          "start_to_ready_seconds": 0.011156542000000158
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.16313804199999993,
+          "verify_to_ready_seconds": 0.1694072499999999,
+          "start_to_ready_seconds": 0.3325452919999998
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.14760300000000015,
+          "verify_to_ready_seconds": 0.18099279199999962,
+          "start_to_ready_seconds": 0.3285957919999998
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.1952954999999994,
+          "verify_to_ready_seconds": 0.2037587080000005,
+          "start_to_ready_seconds": 0.3990542079999999
+        }
+      ]
+    },
+    {
+      "pair": 4,
+      "arm": "shared SSH session",
+      "ready_seconds": 0.2828496249999999,
+      "workers": [
+        {
+          "worker": "local Mac",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.008846042000000054,
+          "verify_to_ready_seconds": 0.0016891250000004021,
+          "start_to_ready_seconds": 0.010535167000000456
+        },
+        {
+          "worker": "Spiderbeetle",
+          "digest": "511602b8cf083bdff74d43242b71c27484bd63121c07f3b59575d35676e1f6cb",
+          "verify_seconds": 0.1574704580000006,
+          "verify_to_ready_seconds": 0.008074374999999634,
+          "start_to_ready_seconds": 0.16554483300000022
+        },
+        {
+          "worker": "Stinkbug",
+          "digest": "15f37d0373ed0cd76a3c5d6d742f017246e3006c2b5de47056f9f62b37163a6e",
+          "verify_seconds": 0.2761213749999998,
+          "verify_to_ready_seconds": 0.006728250000000102,
+          "start_to_ready_seconds": 0.2828496249999999
+        },
+        {
+          "worker": "Wolfspider",
+          "digest": "875c7eea9c66c826091ede3cc44599311dc6818caf17f9e53d97c54c288842b2",
+          "verify_seconds": 0.20115604200000003,
+          "verify_to_ready_seconds": 0.016040999999999528,
+          "start_to_ready_seconds": 0.21719704199999956
+        }
+      ]
+    }
+  ]
+}
