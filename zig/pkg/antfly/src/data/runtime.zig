@@ -5078,6 +5078,7 @@ pub const ManagedRaftRanges = struct {
     executor: HttpExecutor,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
+        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
         var incarnation: u128 = 0;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         if (incarnation == 0) return error.InvalidControlReceiptPosition;
@@ -5086,7 +5087,7 @@ pub const ManagedRaftRanges = struct {
             .alloc = a,
             .io = io,
             .router = .init(a, io, node_id),
-            .executor = .init(a, .{ .resolve_before_connect = true }),
+            .executor = .init(a, executor_config),
         };
     }
 
@@ -7335,10 +7336,11 @@ pub const DataServer = struct {
     const hot_standby_standby_replication_connect_timeout_ms = 10_000;
     const hot_standby_seed_snapshot_preflight_timeout_ns = 30 * std.time.ns_per_s;
 
-    fn hotStandbyStandbyReplicationHTTPExecutorConfig() antfly.common.http.StdHttpExecutorConfig {
+    fn hotStandbyStandbyReplicationHTTPExecutorConfig(policy: httpx.tls.KeyExchangePolicy) antfly.common.http.StdHttpExecutorConfig {
         return .{
             .max_response_bytes = hot_standby_replication_default_max_response_bytes,
             .resolve_before_connect = true,
+            .tls_key_exchange = policy,
             // DNS and connect are part of the failover transport. Bound that
             // phase without imposing an absolute deadline on a replication
             // response that is still making byte-level progress; the latter
@@ -11905,11 +11907,18 @@ pub const DataServer = struct {
         self: *DataServer,
         cfg: HotStandbyStandbyReplicationConfig,
     ) !antfly.common.http.RequestExecutor {
-        if (cfg.executor) |executor| return executor;
+        const policy: httpx.tls.KeyExchangePolicy = if (platform.env.getenvSlice("ANTFLY_STANDBY_TLS_KEY_EXCHANGE")) |raw|
+            std.meta.stringToEnum(httpx.tls.KeyExchangePolicy, raw) orelse return error.InvalidStandbyTlsKeyExchange
+        else
+            .compatible;
+        if (cfg.executor) |executor| {
+            if (policy != .compatible) return error.StandbyTlsPolicyRequiresNativeExecutor;
+            return executor;
+        }
         if (self.hot_standby_standby_replication_http_executor == null) {
             self.hot_standby_standby_replication_http_executor = antfly.common.http.StdHttpExecutor.init(
                 self.alloc,
-                hotStandbyStandbyReplicationHTTPExecutorConfig(),
+                hotStandbyStandbyReplicationHTTPExecutorConfig(policy),
             );
         }
         return self.hot_standby_standby_replication_http_executor.?.executor();
@@ -59921,13 +59930,14 @@ fn consumerTests() type {
         }
 
         test "data runtime HA replication HTTP budget covers base64 apply envelope" {
-            const cfg = DataServer.hotStandbyStandbyReplicationHTTPExecutorConfig();
+            const cfg = DataServer.hotStandbyStandbyReplicationHTTPExecutorConfig(.require_hybrid);
             const encoded_batch_bytes = std.base64.standard.Encoder.calcSize(
                 DataServer.hot_standby_replication_default_max_encoded_bytes_per_apply,
             );
             try std.testing.expect(cfg.max_response_bytes >= encoded_batch_bytes + 64 * 1024);
             try std.testing.expect(cfg.resolve_before_connect);
             try std.testing.expect(!cfg.cache_resolved_addresses);
+            try std.testing.expectEqual(.require_hybrid, cfg.tls_key_exchange);
             try std.testing.expectEqual(@as(u32, 10_000), cfg.connect_timeout_ms);
             try std.testing.expectEqual(@as(u32, 0), cfg.request_timeout_ms);
         }

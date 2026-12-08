@@ -3802,6 +3802,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // not collect tests declared by the raft library's own root module.
     const raft_runtime_default_filters = [_][]const u8{
         "http host reserves service workers through its runtime and rolls back overcommit",
+        "raft peer TLS policy protects the owned transport and isolated workers",
         "managed raft progress driver advances independently and joins on stop",
         "managed raft progress driver wakes immediately when deferred apply owner opens",
         "managed raft progress driver coalesces request wakes without accelerating ticks",

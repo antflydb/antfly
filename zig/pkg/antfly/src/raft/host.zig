@@ -305,6 +305,19 @@ pub const HttpHostConfig = struct {
     snapshot_artifact_policy: transport.SnapshotArtifactPolicy = .{},
 };
 
+pub fn peerHttpExecutorConfig(configured: transport.StdHttpExecutorConfig) !transport.StdHttpExecutorConfig {
+    return requirePeerKeyExchange(configured, @import("antfly_platform").env.getenvSlice("ANTFLY_RAFT_TLS_KEY_EXCHANGE"));
+}
+
+fn requirePeerKeyExchange(configured: transport.StdHttpExecutorConfig, setting: ?[]const u8) !transport.StdHttpExecutorConfig {
+    const raw = setting orelse return configured;
+    const Policy = @FieldType(transport.StdHttpExecutorConfig, "tls_key_exchange");
+    const minimum = std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
+    var result = configured;
+    result.tls_key_exchange = @fromBackingInt(@max(@backingInt(configured.tls_key_exchange), @backingInt(minimum)));
+    return result;
+}
+
 pub const HttpHostDeps = struct {
     host: HostDeps = .{},
     snapshot_store: ?transport.http_server.SnapshotStore = null,
@@ -1555,7 +1568,11 @@ pub const HttpHost = struct {
     server: *transport.HttpServer,
     listener: ?*transport.StdHttpListener,
 
-    pub fn init(alloc: std.mem.Allocator, cfg: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
+    pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
+        var cfg = configured;
+        cfg.executor = try peerHttpExecutorConfig(cfg.executor);
+        if (deps.request_executor != null and cfg.executor.tls_key_exchange != .compatible)
+            return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
             if (slot.*) |*lease| lease.release();
@@ -3289,6 +3306,39 @@ test "http host starts listener and serves health route" {
     defer resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("ok", resp.body);
+}
+
+test "raft peer TLS policy protects the owned transport and isolated workers" {
+    const alloc = std.testing.allocator;
+    const configured = try requirePeerKeyExchange(.{}, "require_mlkem1024");
+    try std.testing.expectError(error.InvalidRaftTlsKeyExchange, requirePeerKeyExchange(.{}, "invalid"));
+    const floor = try requirePeerKeyExchange(configured, "compatible");
+    try std.testing.expectEqual(.require_mlkem1024, floor.tls_key_exchange);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const cfg: HttpHostConfig = .{
+        .host = .{ .local_node_id = 1 },
+        .executor = floor,
+        .transport = .{ .snapshot = .{ .root_dir = root } },
+    };
+    const Injected = struct {
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            return error.UnexpectedRequest;
+        }
+    };
+    try std.testing.expectError(error.RaftTlsPolicyRequiresNativeExecutor, HttpHost.init(alloc, cfg, .{
+        .request_executor = .{ .ptr = undefined, .vtable = &.{ .execute = Injected.execute } },
+    }));
+    var host = try HttpHost.init(alloc, cfg, .{ .listener_disabled = true });
+    defer host.deinit();
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executors);
+    try std.testing.expectEqual(.require_mlkem1024, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_key_exchange);
+    try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, host.request_executor.execute(alloc, .{
+        .method = .POST,
+        .uri = "http://127.0.0.1:1/raft/v1/message",
+    }));
 }
 
 test "http host negotiates managed snapshots with enrolled peer roots before live upload" {

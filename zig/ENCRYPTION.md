@@ -345,6 +345,10 @@ SecP384r1MLKEM1024. Check real KMS calls in CloudTrail under
 discovery and an endpoint's certificate chain require their own
 qualification. [AWS KMS hybrid TLS](https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html)
 
+The Python SDK recovery fixture exercised both wrapping and unwrapping.
+A TLS 1.2-only endpoint accepted compatibility mode and received no
+requests from the strict client.
+
 In the local HTTPS fixture, 24 writes and their reads issued no KMS calls
 after open. A multi-frame database archive used one wrap for export and one
 unwrap for restore. The SDK restored after the fixture denied the original
@@ -382,9 +386,20 @@ accelerating adoption of NIST's post-quantum standards.
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 Set the native CLI policy separately for administration and SQL.
+For native Raft peer requests, including snapshots and managed cohorts,
+set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
+`ANTFLY_STANDBY_TLS_KEY_EXCHANGE=require_hybrid` for the native standby's
+upstream WAL fetches. Both settings also accept `require_mlkem1024`.
+Configure the peer URLs and replication upstream with HTTPS addresses
+that terminate TLS at a trusted proxy with the required group. Data
+servers register their peer address with `--raft-advertise-url`.
+Metadata peers use `metadata.raft_urls`. Test
+elections, snapshots and standby catch-up through those addresses before
+enforcing the policy. Keep each backend listener on its private network.
+
 Deployment qualification must also cover public HTTPS, PostgreSQL,
-Raft and service links, SDK transports, and their respective certificate
-chains. The separate store-root migration adds an ML-DSA-87 verifier
+other internal API links, SDK transports, and their certificate chains.
+The separate store-root migration adds an ML-DSA-87 verifier
 for initial foreign-key retirement proofs. Schema and audit attestations,
 deployment PKI and externally issued signatures need their own migration
 and recovery checks. [S3 TLS policy](../docs/reference/s3-storage.md#tls-key-exchange) · [CLI TLS policy](../docs/reference/cli-packaging.md#connecting-to-the-antfly-api) · [TLS hybrid groups](https://www.rfc-editor.org/rfc/rfc10024.html) · [Store-root migration](https://github.com/antflydb/antfly/pull/2007)
