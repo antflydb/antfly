@@ -3743,14 +3743,17 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     defer graph.deinit();
     var b = ml.graph.Builder.init(&graph);
     const table = try b.parameter("table", Shape.init(.f32, &.{ 2, 3 }));
-    const indices = try b.parameter("indices", Shape.init(.i64, &.{2}));
+    const indices = try b.parameter("indices", Shape.init(.i64, &.{ 2, 2 }));
+    // Metal's resident gather accepts every axis, but GatherElements stays a
+    // CPU boundary, so the activation between two of them runs in an actual
+    // native fallback with the final output already on the host.
     const gathered = try b.gather(table, indices, Shape.init(.f32, &.{ 2, 2 }));
-    // The resident Metal gather accepts axis 0 only. Axis 1 exercises an
-    // actual native fallback, with the final output already on the host.
     graph.nodeMut(gathered).op.gather.axis = 1;
+    graph.nodeMut(gathered).op.gather.elements = true;
     const activated = try b.relu(gathered);
     const final = try b.gather(activated, indices, Shape.init(.f32, &.{ 2, 2 }));
     graph.nodeMut(final).op.gather.axis = 1;
+    graph.nodeMut(final).op.gather.elements = true;
     try graph.markOutput(final);
     const bytes = try onnx_graph.exportGraph(a, &graph, .{});
     defer a.free(bytes);
@@ -3789,12 +3792,20 @@ test "ONNX host outputs export directly from a final CPU fallback" {
             copies += 1;
             return original.?(ctx, src, tensor);
         }
+        // The instrumented copy owns its Native buffers under its own table.
+        fn physicalView(ctx: *anyopaque, request: ops_mod.physical_storage.View) anyerror!?ops_mod.CT {
+            const owner = request.storage.backend.vtable;
+            const kernels = owner.kernels orelse return error.ForeignPhysicalExecutionScope;
+            if (kernels.implementation_table != @as(?*const anyopaque, @ptrCast(owner))) return error.ForeignPhysicalExecutionScope;
+            return native_mod.physicalTensorViewForTestTable(ctx, request, owner);
+        }
     };
     const fallback = impl.executable.runtime.fallback_native.?;
     var native_vtable = fallback.backend.vtable.*;
     native_vtable.relu = &Probe.nativeRelu;
     var functions = native_vtable.kernels.?.*;
     functions.runAssignedKernel = &Probe.nativeAssigned;
+    functions.physicalTensorView = &Probe.physicalView;
     functions.implementation_table = &native_vtable;
     functions.acceptsImplementation = null;
     native_vtable.kernels = &functions;
@@ -3812,7 +3823,7 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     impl.cb.vtable = &vtable;
     var values = try Tensor.initFloat32(a, "table", &.{ 2, 3 }, &.{ -1, 2, -3, 4, -5, 6 });
     defer values.deinit();
-    var index_values = try Tensor.initInt64(a, "indices", &.{2}, &.{ 1, 0 });
+    var index_values = try Tensor.initInt64(a, "indices", &.{ 2, 2 }, &.{ 1, 0, 1, 0 });
     defer index_values.deinit();
     var outputs = try session.run(&.{ values, index_values }, a);
     defer {
@@ -3823,14 +3834,15 @@ test "ONNX host outputs export directly from a final CPU fallback" {
     try std.testing.expectEqual(@as(usize, 0), Probe.copies);
     try std.testing.expectEqual(@as(usize, 1), Probe.native_relu_calls);
     const first_stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expectEqual(@as(u64, 1), first_stats.physical_transfer_dispatches);
-    try std.testing.expectEqual(@as(u64, 24), first_stats.physical_transfer_bytes);
+    // GatherElements reads the host inputs directly; no physical transfer.
+    try std.testing.expectEqual(@as(u64, 0), first_stats.physical_transfer_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), first_stats.physical_transfer_bytes);
     var resident = (try session.runResident(&.{ values, index_values }, a)).?;
     defer resident.deinit();
     try std.testing.expect(Probe.copies > 0);
     try std.testing.expectEqual(@as(usize, 2), Probe.native_relu_calls);
     const warm_stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expectEqual(@as(u64, 1), warm_stats.physical_transfer_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), warm_stats.physical_transfer_dispatches);
     try std.testing.expectEqual(@as(u64, 0), warm_stats.physical_storage_allocations);
 }
 
