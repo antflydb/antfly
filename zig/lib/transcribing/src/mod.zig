@@ -676,14 +676,18 @@ const AppleTranscriberState = struct {
             break :blk downloaded.?.data;
         };
         try state.options.checkEncodedAttachment(audio_bytes.len);
-        const remaining_ms = if (state.options.timeout_ms) |ms| blk: {
-            if (ms == 0) break :blk ms;
-            const deadline = started +| (ms *| std.time.ns_per_ms);
-            const now = apple_native.time.monotonicNs();
-            if (now >= deadline) return error.Timeout;
-            break :blk @max(1, (deadline - now) / std.time.ns_per_ms);
-        } else null;
-        const response_json = try apple_native.invoke(alloc, .transcribe, json_request, audio_bytes, state.cfg.max_response_bytes orelse (8 * 1024 * 1024), .{
+        const timeout_ms = state.options.timeout_ms orelse 0;
+        const deadline = if (timeout_ms == 0) null else started +| (timeout_ms *| std.time.ns_per_ms);
+        const control = AppleAudioControl{ .deadline = deadline, .cancellation = state.options.cancellation };
+        try AppleAudioControl.check(&control);
+        const wav = if (audio_codec.detectFormat(audio_bytes) == .webm)
+            try appleWebmToWav(alloc, audio_bytes, .{ .context = &control, .check_fn = AppleAudioControl.check })
+        else
+            null;
+        defer if (wav) |bytes| alloc.free(bytes);
+        try AppleAudioControl.check(&control);
+        const remaining_ms = if (deadline) |end| @max(1, (end -| apple_native.time.monotonicNs()) / std.time.ns_per_ms) else null;
+        const response_json = try apple_native.invoke(alloc, .transcribe, json_request, wav orelse audio_bytes, state.cfg.max_response_bytes orelse (8 * 1024 * 1024), .{
             .timeout_ms = remaining_ms,
             .cancellation = state.options.cancellation,
         });
@@ -693,6 +697,53 @@ const AppleTranscriberState = struct {
         return cloneResponse(alloc, parsed.value);
     }
 };
+
+const AppleAudioControl = struct {
+    deadline: ?u64,
+    cancellation: ?httpx.CancellationToken,
+
+    fn check(raw: ?*const anyopaque) !void {
+        const self: *const AppleAudioControl = @ptrCast(@alignCast(raw.?));
+        if (self.cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+        if (self.deadline) |end| if (apple_native.time.monotonicNs() >= end) return error.Timeout;
+    }
+};
+
+fn appleWebmToWav(alloc: Allocator, bytes: []const u8, control: audio_codec.work_control.Control) ![]u8 {
+    var decoded = audio_codec.decodeBounded(alloc, bytes, .{ .format_hint = .webm, .control = control }, apple_native.workspace_bytes) catch |err| switch (err) {
+        error.AudioTooLarge => return error.AppleNativeInputTooLarge,
+        error.OutOfMemory, error.Timeout, error.Cancelled => return err,
+        else => return error.UnsupportedAudioFormat,
+    };
+    defer decoded.deinit();
+    if (decoded.samples.len > @as(usize, decoded.sample_rate) * 3600) return error.AppleSpeechDurationExceeded;
+
+    const sample_rate = 16_000;
+    try control.check();
+    const samples = try audio_codec.copyOrResample(alloc, decoded.samples, decoded.sample_rate, sample_rate);
+    defer alloc.free(samples);
+    try control.check();
+    return audio_codec.wav.encodeMono(alloc, samples, .{ .audio_format = 1, .sample_rate = sample_rate, .bits_per_sample = 16 });
+}
+
+test "Apple transcription converts WebM Opus to mono PCM WAV" {
+    const alloc = std.testing.allocator;
+    const fixture = @embedFile("testdata/apple-speech.webm");
+    const wav = try appleWebmToWav(alloc, fixture, .{});
+    defer alloc.free(wav);
+    const pcm = try audio_codec.wav.parseData(wav);
+    try std.testing.expectEqual(@as(u16, 1), pcm.channels);
+    try std.testing.expectEqual(@as(u16, 1), pcm.format.audio_format);
+    try std.testing.expectEqual(@as(u16, 16), pcm.format.bits_per_sample);
+    try std.testing.expectEqual(@as(u32, 16_000), pcm.format.sample_rate);
+    const original = try audio_codec.wav.parseData(@embedFile("testdata/apple-speech.wav"));
+    try std.testing.expectEqual(original.data.len, pcm.data.len);
+    try std.testing.expectError(error.UnsupportedAudioFormat, appleWebmToWav(alloc, fixture[0..4], .{}));
+
+    const cancelled = std.atomic.Value(bool).init(true);
+    const control = AppleAudioControl{ .deadline = null, .cancellation = httpx.CancellationToken.fromAtomic(&cancelled) };
+    try std.testing.expectError(error.Cancelled, appleWebmToWav(alloc, fixture, .{ .context = &control, .check_fn = AppleAudioControl.check }));
+}
 
 test "Apple transcription validates native options and owns cloned timestamps" {
     try (Config{ .provider = .apple }).validate();
@@ -742,9 +793,11 @@ test "Apple transcription recognizes a recording with phrase and word timestamps
         try std.testing.expect(words.len > 0);
         for (words) |word| try std.testing.expect(word.start_ms.? >= segment.start_ms.? and word.end_ms.? <= segment.end_ms.?);
     }
-    // A permitted private document source is already fetched by extraction.
-    // Borrowed bytes must not cause a second URL fetch under provider defaults.
-    var borrowed = try transcribeWithConfig(alloc, &client, .{ .provider = .apple, .language_code = "en-US" }, .{ .url = "http://127.0.0.1:1/must-not-fetch.wav" }, .{ .resolved_audio = fixture });
+    // Framed dictation and document extraction pass borrowed audio bytes.
+    const webm = @embedFile("testdata/apple-speech.webm");
+    var borrowed = try transcribeWithConfig(alloc, &client, .{ .provider = .apple, .language_code = "en-US" }, .{
+        .url = "http://127.0.0.1:1/must-not-fetch.webm",
+    }, .{ .resolved_audio = webm, .timeout_ms = 60_000 });
     defer deinitResponse(alloc, &borrowed);
     try std.testing.expectEqualStrings("The quick brown fox jumps over the lazy dog.", borrowed.text.?);
     try std.testing.expectError(error.AppleNativeInputTooLarge, transcribeWithConfig(alloc, &client, .{ .provider = .apple, .max_download_bytes = 1 }, .{ .url = "http://127.0.0.1:1/must-not-fetch.wav" }, .{ .resolved_audio = fixture }));
