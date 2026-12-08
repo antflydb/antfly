@@ -755,7 +755,12 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                         return None
                 return response
 
-            response = wait_until(call, timeout_s=20, interval_s=0.25)
+            response = wait_until(
+                call,
+                timeout_s=20,
+                interval_s=0.25,
+                ready_when=lambda result: result is not None,
+            )
             assert response is not None, cluster.debug_logs()
             assert response.status_code == expected, response.text
             assert response.headers.get("Cache-Control") == "no-store"
