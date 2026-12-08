@@ -32132,6 +32132,9 @@ pub const RaftApplyStore = struct {
         var reader: [16]u8 = undefined;
         if (policy.read_role.len != 2 * reader.len) return error.InvalidCatalogRecord;
         _ = std.fmt.hexToBytes(&reader, policy.read_role) catch return error.InvalidCatalogRecord;
+        var decryptor: [16]u8 = undefined;
+        if (policy.decrypt_role.len != 2 * decryptor.len) return error.InvalidCatalogRecord;
+        _ = std.fmt.hexToBytes(&decryptor, policy.decrypt_role) catch return error.InvalidCatalogRecord;
         const physical = try a.dupe(u8, binding.physical_name);
         errdefer a.free(physical);
         const owned_schema = try a.dupe(u8, schema);
@@ -32143,6 +32146,7 @@ pub const RaftApplyStore = struct {
                 .schema_json = owned_schema,
                 .protected_column = try a.dupe(u8, policy.field),
                 .reader = reader,
+                .decryptor = decryptor,
                 .version = .{ .policy_id = policy.id, .generation = policy.generation, .catalog_epoch = policy.catalog_epoch },
             },
         };

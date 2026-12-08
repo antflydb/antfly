@@ -720,6 +720,7 @@ pub const Adapter = struct {
     revision: ?u64 = null,
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
+    managed_plaintext_projections: []const ast.Projection = &.{},
     outcome_transaction_id: ?[32]u8 = null,
     reports_existing_commit: bool = false,
     durable_http_session: bool = false,

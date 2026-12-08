@@ -239,11 +239,12 @@ pub const ManagedRelationalDefinition = struct {
     schema_json: []const u8,
     protected_column: []const u8,
     reader: [16]u8,
+    decryptor: ?[16]u8 = null,
 
     fn clone(self: @This(), a: std.mem.Allocator) !@This() {
         const schema = try a.dupe(u8, self.schema_json);
         errdefer a.free(schema);
-        return .{ .version = self.version, .schema_json = schema, .protected_column = try a.dupe(u8, self.protected_column), .reader = self.reader };
+        return .{ .version = self.version, .schema_json = schema, .protected_column = try a.dupe(u8, self.protected_column), .reader = self.reader, .decryptor = self.decryptor };
     }
     fn deinit(self: @This(), a: std.mem.Allocator) void {
         a.free(self.schema_json);

@@ -2504,6 +2504,7 @@ const OwnedRead = struct {
         schema_version: u32 = 0,
         graph_revision: ?u64 = null,
         managed_relational: ?@import("antfly_local_sources").system_catalog_domain.ManagedRelationalVersion = null,
+        managed_private_projection: ?[]const u8 = null,
         authority_table: ?catalog.Table = null,
         sql_authorization: ?@import("../../transactions.zig").TableCommitRequest.SqlAuthorization = null,
 
@@ -2520,6 +2521,7 @@ const OwnedRead = struct {
                 .id = table.id,
                 .schema_version = table.schema_version,
                 .managed_relational = table.managed_relational,
+                .managed_private_projection = if (table.managed_private_projection) |name| try a.dupe(u8, name) else null,
                 .name = if (table.scope) |scope| .{ .database = try a.dupe(u8, scope.database), .namespace = try a.dupe(u8, scope.namespace), .table = try a.dupe(u8, scope.name) } else null,
             };
         }
@@ -2576,6 +2578,8 @@ const OwnedRead = struct {
         self.authority.request.session_id = self.session_id;
         try request.read_requirements.validate(.sql);
         self.native_adapter = .{ .sequence_state = request.sequence_state, .server = server, .identity = &self.identity, .context = try self.authority.context(), .database = self.authority.request.database.?, .namespace = self.authority.request.namespace.?, .session_id = self.session_id, .read_requirements = request.read_requirements, .shared_receipt_wait_budget = request.read_receipt_budget, .lake_visibility = if (request.read_requirements.visibility) |visibility| if (visibility == .accepted) .accepted else .committed else @fromBackingInt(@intCast(@backingInt(request.lake_visibility))), .setting_overlay = self.authority.request.setting_overlay, .setting_overlay_source = .connection, .expected_setting_epoch = self.authority.request.setting_epoch };
+        if (request.session_id == null and request.capture_cursor_authority == .none and request.retained_result_allocator == null)
+            self.native_adapter.managed_plaintext_projections = @import("../execution/managed_relation.zig").plaintextProjections(plan.compiled().statement);
         self.native_adapter.prepared_bindings = try viewBindings(arena, self.authority.request.binding_guard);
         var captured_authorities: std.ArrayListUnmanaged(*const @import("../execution/read_authority.zig").Context) = .empty;
         self.native_adapter.setting_baseline = self.authority.request.setting_baseline;
@@ -2629,7 +2633,7 @@ const OwnedRead = struct {
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
         opening.install(&stream_backend);
-        const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, .{ .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit, .page_rows = 256, .parameter_cells = request.parameter_cells, .parameter_owner = request.parameter_owner });
+        const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, .{ .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit, .page_rows = 256, .spill_bytes = if (self.native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = request.parameter_cells, .parameter_owner = request.parameter_owner });
         if (opened == null) {
             if (self.native_cut) |cut| cut.release();
             if (self.decision_runtime) |*active| active.deinit();
@@ -2715,7 +2719,8 @@ const OwnedRead = struct {
         self.plan = plan;
         self.admission = admission;
         moved = true;
-        return .{ .context = self, .columns = columns, .next = next, .close = close, .detach = detach, .validate = validate, .copy_out = if (plan.compiled().statement == .copy_to) plan.compiled().statement.copy_to.options else null };
+        const plaintext = if (binding.table) |table| table.managed_private_projection != null else false;
+        return .{ .context = self, .columns = columns, .next = next, .close = close, .detach = if (plaintext) null else detach, .validate = validate, .copy_out = if (plan.compiled().statement == .copy_to) plan.compiled().statement.copy_to.options else null };
     }
 
     pub fn validate(raw: *anyopaque, alloc: std.mem.Allocator, request: wire.Request) !void {
@@ -2747,13 +2752,15 @@ const OwnedRead = struct {
         const catalog_backend = adapter.backend();
         for (self.policies) |policy| if (policy.name) |name| {
             var scoped = adapter;
+            const projection = [1]ast.Projection{.{ .field = policy.managed_private_projection orelse "" }};
+            if (policy.managed_private_projection != null) scoped.managed_plaintext_projections = &projection;
             var effective: ?http.AuthenticatedIdentity = null;
             defer if (effective) |*identity| identity.deinit(self.adapter.server.alloc);
             if (policy.authority_table) |pinned| {
                 effective = try http.cloneCatalogIdentity(self.adapter.server.alloc, @import("../execution/read_authority.zig").context(pinned).?.effective);
                 scoped.identity = &effective;
             }
-            const resolver = if (effective != null) scoped.backend() else catalog_backend;
+            const resolver = if (effective != null or policy.managed_private_projection != null) scoped.backend() else catalog_backend;
             const table = try resolver.vtable.resolve(resolver.ptr, alloc, name, .read);
             if (table.id != policy.id or table.schema_version != policy.schema_version or !std.mem.eql(u8, table.physical_name, policy.resource)) return error.CatalogGenerationChanged;
         };
@@ -3262,9 +3269,12 @@ const RetainedRead = struct {
                 .database = name.database orelse return error.InvalidSqlBackendResponse,
                 .namespace = name.namespace orelse return error.InvalidSqlBackendResponse,
             };
+            const projection = [1]ast.Projection{.{ .field = policy.managed_private_projection orelse "" }};
+            if (policy.managed_private_projection != null) adapter.managed_plaintext_projections = &projection;
             const backend = adapter.backend();
             const table = try backend.vtable.resolve(backend.ptr, a, name, .read);
             if (table.id != policy.id or !std.mem.eql(u8, table.physical_name, policy.resource) or
+                !std.mem.eql(u8, table.managed_private_projection orelse "", policy.managed_private_projection orelse "") or
                 !std.meta.eql(table.managed_relational, @as(?@TypeOf(expected), expected))) return error.CatalogGenerationChanged;
         }
     }
@@ -4020,6 +4030,8 @@ const Job = struct {
             .setting_overlay_source = .connection,
             .expected_setting_epoch = self.request.setting_epoch,
         };
+        if (self.request.session_id == null and self.request.capture_cursor_authority == .none and self.request.retained_result_allocator == null)
+            native_adapter.managed_plaintext_projections = @import("../execution/managed_relation.zig").plaintextProjections(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
         if (native_connection) |id| {
             var connection = try @import("../session/connections.zig").loadWithCommand(server.txn_sessions.durable.?, server.alloc, id, self.credential.sessionPrincipal(), server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, context.sql_command_fence);
@@ -4135,7 +4147,7 @@ const Job = struct {
             self.description = .{
                 .is_select = compiled.statement == .select,
                 .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
-                .cursor_readable = compiled.statement == .select,
+                .cursor_readable = compiled.statement == .select and (description.binding.table == null or description.binding.table.?.managed_private_projection == null),
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
                 .columns = if (@import("../copy/server.zig").target(compiled.statement) != null) &.{} else columns,
@@ -4163,7 +4175,7 @@ const Job = struct {
         execution_backend.parameter_descriptor_hints = self.request.parameter_descriptors;
         execution_backend.setting_capture = setting_capture;
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
-        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
+        var result = native_adapter.execute(result_allocator, compiled, parameters, .{ .result_rows = self.request.limit, .native_result = true, .spill_bytes = if (native_adapter.managed_plaintext_projections.len != 0) 0 else (@import("antfly_local_sources").sql_runtime.Limits{}).spill_bytes, .parameter_cells = self.request.parameter_cells, .parameter_owner = self.request.parameter_owner }, execution_backend) catch |err| {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
             if (err == error.SqlMutationOutcomeUnknown or err == error.SqlTransactionOutcomeUnknown or err == error.SessionLeaseLost) if (self.request.diagnostics) |diagnostic|
                 diagnostic.set("40003", "transaction outcome is unknown; do not replay this statement", native_adapter.outcome_transaction_id, false);

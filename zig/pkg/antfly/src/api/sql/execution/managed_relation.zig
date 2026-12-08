@@ -21,6 +21,27 @@ const domain = local.system_catalog_domain;
 const Adapter = @import("execution.zig").Adapter;
 const A = std.mem.Allocator;
 
+/// Only direct columns in one top-level exact-key SELECT can request
+/// plaintext. Other statements keep the protected column outside their
+/// bindings, including wildcard projections, subqueries and materialization.
+pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sql_ast.Projection {
+    if (statement != .select) return &.{};
+    const select = statement.select;
+    if (select.table == null or select.source != null or select.ctes.len != 0 or select.distinct != null or
+        select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
+        select.count_all or select.group_by.len != 0 or select.having != null or select.order_by.len != 0 or
+        select.locking != null or select.limit != null or select.offset != null) return &.{};
+    const predicate = select.predicate orelse return &.{};
+    if (predicate.* != .comparison) return &.{};
+    const comparison = predicate.comparison;
+    if (comparison.op != .eq or !std.mem.eql(u8, comparison.field, "_id") or
+        (comparison.value != .string and comparison.value != .parameter)) return &.{};
+    for (select.columns) |column| {
+        if (column.field.len == 0 or column.wildcard or column.expression != null) return &.{};
+    }
+    return select.columns;
+}
+
 pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedTable, revision: u64) !catalog.Table {
     const definition = table.managed_relational orelse return error.InvalidSqlBackendResponse;
     const authority = root.sql_authority orelse return error.Forbidden;
@@ -38,17 +59,28 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     if (!try manager.sqlCredentialPermits(identity.username, user, identity.credential_principal, logical, local.system_catalog_privileges.Access.bit(.select)))
         return error.Forbidden;
 
+    const decrypt = for (root.managed_plaintext_projections) |projection| {
+        const field = if (std.mem.lastIndexOfScalar(u8, projection.field, 0)) |at| projection.field[at + 1 ..] else projection.field;
+        if (std.mem.eql(u8, field, definition.protected_column)) break true;
+    } else false;
+    if (decrypt) {
+        const decryptor = definition.decryptor orelse return error.Forbidden;
+        for (authority.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &decryptor)) break;
+        } else return error.Forbidden;
+    }
+
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const schema = try local.storage_lite_protected_documents.column_schema.parse(scratch.allocator(), definition.schema_json, definition.protected_column);
-    const columns = try a.alloc(catalog.Column, schema.columns.count() - 1);
+    const columns = try a.alloc(catalog.Column, schema.columns.count() - @as(usize, @intFromBool(!decrypt)));
     var i: usize = 0;
     for (schema.columns.keys(), schema.columns.values()) |name, kind| {
         const column_type: local.sql_ast.ColumnType = switch (kind) {
             .keyword => .string,
             .integer => .integer,
             .boolean => .boolean,
-            .blob => continue,
+            .blob => if (decrypt) .bytea else continue,
         };
         const field = try a.dupe(u8, name);
         columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
@@ -56,6 +88,7 @@ pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedT
     }
     const binding: catalog.Table = .{
         .managed_relational = definition.version,
+        .managed_private_projection = if (decrypt) try a.dupe(u8, definition.protected_column) else null,
         .id = table.table_id,
         .physical_name = table.name,
         .schema_version = 1,
@@ -73,7 +106,6 @@ const Point = struct {
     key: []const u8,
     columns: []const catalog.Column,
     cursor: catalog.Cursor,
-    consumed: bool = false,
 
     fn close(raw: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -86,14 +118,20 @@ const Point = struct {
 
     fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (limit == 0 or self.consumed or self.result == null) return .{ .rows = &.{} };
+        if (limit == 0 or self.result == null) return .{ .rows = &.{} };
         const row = self.result.?.row;
         var owned = std.heap.ArenaAllocator.init(alloc);
         errdefer owned.deinit();
         const a = owned.allocator();
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, row.json, .{ .allocate = .alloc_always });
-        if (value != .object or value.object.count() != self.columns.len) return error.InvalidManagedReadResult;
+        const private = row.private_value;
+        const public_count = self.columns.len - @intFromBool(private != null);
+        if (value != .object or value.object.count() != public_count) return error.InvalidManagedReadResult;
         for (self.columns) |column| {
+            if (column.type == .bytea) {
+                if (private == null or value.object.contains(column.path)) return error.InvalidManagedReadResult;
+                continue;
+            }
             const stored = value.object.get(column.path) orelse return error.InvalidManagedReadResult;
             const valid = switch (column.type) {
                 .string => stored == .string,
@@ -105,7 +143,23 @@ const Point = struct {
         }
         const rows = try a.alloc(catalog.Row, 1);
         rows[0] = .{ .id = try a.dupe(u8, self.key), .version = row.version orelse return error.InvalidManagedReadResult, .value = value };
-        self.consumed = true;
+        if (private) |bytes| {
+            const scalar = local.sql_scalar;
+            const values = try a.alloc(catalog.Row.Cell, self.columns.len);
+            const names = try a.alloc([]const u8, self.columns.len);
+            for (self.columns, values, names) |column, *cell, *name| {
+                name.* = try a.dupe(u8, column.path);
+                if (column.type == .bytea) {
+                    const binary = try a.create(scalar.ByteaValue);
+                    binary.* = .{ .bytes = try a.dupe(u8, bytes) };
+                    cell.* = scalar.Datum.typedBytes(binary);
+                } else cell.* = scalar.Datum.fromJson(value.object.get(column.path).?);
+            }
+            rows[0].typed_cells = .{ .values = values, .layout = try catalog.Row.TypedLayout.init(a, names) };
+            rows[0].value = .null;
+        }
+        self.result.?.deinit();
+        self.result = null;
         return .{ .rows = rows, .owned_arena = owned };
     }
 };
@@ -141,7 +195,7 @@ pub fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.Stateme
         entry.table.physical_name,
         expected,
         0,
-        false,
+        entry.table.managed_private_projection != null,
         root.context,
     );
     point.* = .{

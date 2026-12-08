@@ -77,6 +77,8 @@ pub const ReadFailure = enum(u8) {
         };
     }
 };
+pub const ByteaValue = @import("bytea_value.zig").Value;
+
 pub const Datum = struct {
     pub const ExtensionKind = enum(u8) { none, patterns, temporal, range, enumeration, bytea, void };
 
@@ -143,7 +145,7 @@ pub const Datum = struct {
     pub fn range(self: Datum) ?*const @import("range/value.zig").Value {
         return if (self.extension_kind == .range and self.extension != null) @ptrCast(@alignCast(self.extension.?)) else null;
     }
-    pub fn typedBytes(value: *const @import("bytea_value.zig").Value) Datum {
+    pub fn typedBytes(value: *const ByteaValue) Datum {
         return .{ .extension_kind = .bytea, .extension = value, .sql_null = false };
     }
     pub fn bytes(self: Datum) ?[]const u8 {

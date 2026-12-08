@@ -42637,6 +42637,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         route: birth.PointRoute,
         delivered: usize = 0,
         transport_error: ?anyerror = null,
+        decrypted: usize = 0,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 1, .metrics = .{} };
@@ -42664,6 +42665,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                             .schema_json = relational_schema,
                             .protected_column = "notes",
                             .reader = @splat(17),
+                            .decryptor = @splat(51),
                         },
                     }},
                     .sql_authority = membership,
@@ -42677,7 +42679,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             return std.json.Stringify.valueAlloc(alloc, self.route, .{});
         }
 
-        fn check(self: *@This(), alloc: std.mem.Allocator, lookup: birth.PointRouteRequest, token: []const u8, access: authority.Access) !void {
+        fn check(self: *@This(), alloc: std.mem.Allocator, lookup: birth.PointRouteRequest, token: []const u8, access: authority.Access, decrypt: bool) !void {
             try std.testing.expect(!lookup.include_data_urls and !lookup.include_grant_authority and lookup.sql_principal == null and lookup.require_serving);
             try std.testing.expectEqualStrings("726f77", lookup.key_hex);
             var scope = self.route.scope;
@@ -42689,7 +42691,8 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             try std.testing.expectEqualStrings("clinician", verified.value.principal);
             if (self.route.grant_authority.?.kind == .relational) {
                 try std.testing.expectEqualStrings(self.route.grant_authority.?.read_role, verified.value.sql_roles[0]);
-                try std.testing.expectEqual(self.route.sql_authority.?.roles.len, verified.value.sql_roles.len);
+                try std.testing.expectEqual(@as(usize, if (decrypt) 2 else 1), verified.value.sql_roles.len);
+                if (decrypt) try std.testing.expectEqualStrings(self.route.grant_authority.?.decrypt_role, verified.value.sql_roles[1]);
             }
             try std.testing.expectError(error.Forbidden, authority.verify(alloc, "fedcba9876543210fedcba9876543210", issuer, scope, now, token));
         }
@@ -42707,18 +42710,19 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             if (std.mem.endsWith(u8, request.uri, points.read_path)) {
                 var parsed = try std.json.parseFromSlice(points.Request, alloc, request.body, .{});
                 defer parsed.deinit();
-                try self.check(alloc, parsed.value.lookup, parsed.value.grant, .read);
+                try self.check(alloc, parsed.value.lookup, parsed.value.grant, .read, parsed.value.decrypt);
                 try std.testing.expect(parsed.value.minimum_index == 8 or (parsed.value.minimum_index == 0 and self.route.grant_authority.?.kind == .relational));
+                if (parsed.value.decrypt) self.decrypted += 1;
                 return .{ .status = 200, .body = try (points.Row{
                     .json = if (self.route.grant_authority.?.kind == .relational) "{\"visits\":3}" else "{}",
                     .version = 9007199254740993,
-                    .private_value = if (parsed.value.decrypt) "notes" else null,
+                    .private_value = if (parsed.value.decrypt) "notes\x00\xff" else null,
                 }).encode(alloc) };
             }
             try std.testing.expect(std.mem.endsWith(u8, request.uri, points.write_path));
             var parsed = try std.json.parseFromSlice(points.WriteRequest, alloc, request.body, .{});
             defer parsed.deinit();
-            try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write);
+            try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write, false);
             try std.testing.expect(parsed.value.row == null);
             const body = try alloc.dupe(u8, "{\"term\":3,\"index\":9}");
             errdefer alloc.free(body);
@@ -42790,7 +42794,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     {
         var row = (try server.readManagedDocumentPoint(a, &identity, lookup, 8, true, .{})).?;
         defer row.deinit();
-        try std.testing.expectEqualStrings("notes", row.row.private_value.?);
+        try std.testing.expectEqualStrings("notes\x00\xff", row.row.private_value.?);
     }
     const receipt = try server.writeManagedDocumentPoint(a, &identity, lookup, null, .{});
     try std.testing.expectEqual(@as(u64, 9), receipt.index);
@@ -42831,7 +42835,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     {
         var row = (try server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, true, .{})).?;
         defer row.deinit();
-        try std.testing.expectEqualStrings("notes", row.row.private_value.?);
+        try std.testing.expectEqualStrings("notes\x00\xff", row.row.private_value.?);
     }
     fixture.route.sql_authority.?.principal.instance = @splat(7);
     try std.testing.expectError(error.InvalidSqlGrant, server.readManagedRelationalPoint(a, &identity, lookup, 7, "table:7", null, 8, true, .{}));
@@ -42866,15 +42870,57 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         try std.testing.expectEqual(@as(i64, 3), (try result.cell(ra, 0, 1)).value.integer);
     }
     req.statement = "SELECT notes FROM research.records WHERE _id = 'row'";
-    try std.testing.expectError(error.UndefinedColumn, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
+    try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
     req.statement = "SELECT visits FROM research.records";
     try std.testing.expectError(error.SqlStatementSnapshotRequired, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
     try std.testing.expectEqual(@as(usize, 6), fixture.delivered);
-    req.statement = "SELECT visits FROM research.records WHERE _id = 'row'";
+
+    fixture.route.sql_authority.?.roles = &.{ reader, decryptor };
+    const before = fixture.decrypted;
+    req.statement = "SELECT * FROM research.records WHERE _id = 'row'";
+    {
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.columns.len);
+        try std.testing.expectEqualStrings("visits", result.columns[0].name);
+        try std.testing.expectEqual(before, fixture.decrypted);
+    }
+    for ([_][]const u8{
+        "SELECT length(notes) FROM research.records WHERE _id = 'row'",
+        "SELECT notes FROM research.records WHERE _id = 'row' ORDER BY notes",
+    }) |statement| {
+        const calls_before = fixture.delivered;
+        req.statement = statement;
+        if (pg_backend.vtable.execute(pg_backend.context, ra, login, req)) |unexpected| {
+            var result = unexpected;
+            result.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == error.UnknownColumn or err == error.UndefinedColumn);
+        try std.testing.expectEqual(calls_before, fixture.delivered);
+    }
+    req.statement = "SELECT notes AS payload, visits FROM research.records WHERE _id = 'row'";
+    {
+        var result = pg_backend.vtable.execute(pg_backend.context, ra, login, req) catch |err| return fixture.transport_error orelse err;
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.rowCount());
+        try std.testing.expectEqual(wire.Type.bytea, result.columns[0].type);
+        try std.testing.expectEqualStrings("payload", result.columns[0].name);
+        try std.testing.expectEqualStrings("notes\x00\xff", (try result.cell(ra, 0, 0)).bytea.?);
+        try std.testing.expectEqual(@as(i64, 3), (try result.cell(ra, 0, 1)).value.integer);
+        try std.testing.expectEqual(before + 1, fixture.decrypted);
+    }
+    {
+        const live = (try pg_backend.vtable.open_stream.?(pg_backend.context, ra, login, req)).?;
+        defer live.close(live.context);
+        try std.testing.expect(live.detach == null);
+        var page = try live.next(live.context, ra, req, 1);
+        defer page.result.deinit();
+        try std.testing.expectEqualStrings("notes\x00\xff", (try page.result.cell(ra, 0, 0)).bytea.?);
+    }
     const stream = (try pg_backend.vtable.open_stream.?(pg_backend.context, ra, login, req)).?;
     defer stream.close(stream.context);
     const delivered = fixture.delivered;
-    fixture.route.sql_authority.?.roles = &.{};
+    fixture.route.sql_authority.?.roles = &.{reader};
     try std.testing.expectError(error.Forbidden, stream.next(stream.context, ra, req, 1));
     try std.testing.expectError(error.Forbidden, pg_backend.vtable.execute(pg_backend.context, ra, login, req));
     try std.testing.expectEqual(delivered, fixture.delivered);
