@@ -7422,7 +7422,23 @@ fn extractionResultsJsonAlloc(
     return extractionResultsJsonAllocExpected(alloc, response_json, .{ .model = expected_model, .item_count = wire_ids.len }, wire_ids, output_ids);
 }
 
-fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation) !std.json.Parsed(std.json.Value) {
+fn retainExtractionProofFields(object: *std.json.ObjectMap, fields: []const []const u8) void {
+    var index: usize = 0;
+    while (index < object.count()) {
+        const name = object.keys()[index];
+        for (fields) |field| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else {
+            _ = object.swapRemove(name);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+const extraction_model_attribution_fields: []const []const u8 = &.{ "alias", "provider", "model", "revision", "revision_source", "identity" };
+
+fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, materialize_shared: bool) !std.json.Parsed(std.json.Value) {
     var raw = extracting.parseResponse(alloc, response_json, expected) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidExtractorResponse,
@@ -7439,31 +7455,42 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
     defer typed.deinit();
     const version = if (raw.value.object.get("schema_version")) |value| try extractionInteger(alloc, value) else 1;
     const data = raw.value.object.get("data").?.array.items;
-    for (data, typed.value.data) |item, typed_item| {
-        try validateExtractionResult(alloc, item, typed_item, version == 2);
+    for (data, typed.value.data) |*item, typed_item| {
+        try validateExtractionResult(alloc, item.*, typed_item, version == 2);
         if (typed_item.extraction_provenance) |provenance| {
             if (provenance.version != 1) return error.InvalidExtractorResponse;
-            if (provenance.verifiers) |verifiers| if (verifiers.len > 16) return error.InvalidExtractorResponse;
+            const proof = &item.object.getPtr("extraction_provenance").?.object;
+            retainExtractionProofFields(proof, &.{ "version", "producer", "verifiers" });
+            retainExtractionProofFields(&proof.getPtr("producer").?.object, extraction_model_attribution_fields);
+            if (provenance.verifiers) |verifiers| {
+                if (verifiers.len > 16) return error.InvalidExtractorResponse;
+                for (proof.getPtr("verifiers").?.array.items) |*verifier|
+                    retainExtractionProofFields(&verifier.object, extraction_model_attribution_fields);
+            }
         }
     }
-    // Assets materialize individual rows. Transfer a shared execution identity
-    // to each accepted row before the provider envelope is discarded.
-    if (raw.value.object.get("model_attribution")) |model| if (model != .null) {
-        const a = raw.arena.allocator();
-        var fields: std.json.ObjectMap = .{};
-        try fields.put(a, "version", .{ .integer = 1 });
-        try fields.put(a, "producer", model);
-        for (data) |*item| {
-            const supplied = item.object.get("extraction_provenance") orelse .null;
-            if (supplied == .null) try item.object.put(a, "extraction_provenance", .{ .object = fields });
+    // Persist only the public provenance fields from the provider response.
+    // The envelope shares its execution identity across accepted rows.
+    if (typed.value.model_attribution != null) {
+        const model = raw.value.object.getPtr("model_attribution").?;
+        retainExtractionProofFields(&model.object, extraction_model_attribution_fields);
+        if (materialize_shared) {
+            const a = raw.arena.allocator();
+            var fields: std.json.ObjectMap = .{};
+            try fields.put(a, "version", .{ .integer = 1 });
+            try fields.put(a, "producer", model.*);
+            for (data) |*item| {
+                const supplied = item.object.get("extraction_provenance") orelse .null;
+                if (supplied == .null) try item.object.put(a, "extraction_provenance", .{ .object = fields });
+            }
         }
-    };
+    }
     return raw;
 }
 
 fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, wire_id: ?[]const u8, whole_envelope: bool) ![]u8 {
     if (expected.item_count != 1) return error.InvalidWorkIdentity;
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, !whole_envelope);
     defer raw.deinit();
     const item = raw.value.object.get("data").?.array.items[0];
     const id = item.object.get("id") orelse .null;
@@ -7472,7 +7499,11 @@ fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expect
     } else if (id != .null) return error.InvalidExtractorResponse;
     // The single-item wire request remains anonymous, even if the enclosing
     // enrichment has a durable item_id. Never invent or accept another ID.
-    if (whole_envelope) return alloc.dupe(u8, response_json);
+    if (whole_envelope) {
+        if ((raw.value.object.get("model_attribution") orelse .null) != .null or (item.object.get("extraction_provenance") orelse .null) != .null)
+            return std.json.Stringify.valueAlloc(alloc, raw.value, .{});
+        return alloc.dupe(u8, response_json);
+    }
     return std.json.Stringify.valueAlloc(alloc, item, .{});
 }
 
@@ -7494,7 +7525,7 @@ fn extractionResultsJsonAllocExpected(
         entry.value_ptr.* = index;
     }
 
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, true);
     defer raw.deinit();
     const raw_data = raw.value.object.get("data").?;
 
@@ -7679,6 +7710,17 @@ test "asset producer runtime retains shared extractor attribution in artifact ro
     defer parsed.deinit();
     const provenance = parsed.value.object.get("extraction_provenance").?.object;
     try std.testing.expectEqualStrings("owner/extractor:safetensors", provenance.get("producer").?.object.get("model").?.string);
+
+    const with_private_metadata =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/model","private_trace":"private"},"data":[{"entities":[],"extraction_provenance":{"version":1,"private_trace":"private","producer":{"alias":"leaf","provider":"antfly","model":"owner/leaf","private_trace":"private"},"verifiers":[{"alias":"check","provider":"antfly","model":"owner/check","private_trace":"private"}]}}]}
+    ;
+    for ([_]bool{ false, true }) |whole| {
+        const cleaned = try extractionResultJsonAlloc(a, with_private_metadata, .{ .model = "alias", .item_count = 1 }, null, whole);
+        defer a.free(cleaned);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "private_trace") == null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/leaf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/check") != null);
+    }
 }
 
 test "asset producer runtime single extractor response rejects malformed envelopes and typed values" {
