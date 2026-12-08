@@ -4799,6 +4799,23 @@ pub fn glinerCudaBf16Enabled(session: Session) ?bool {
     return if (self.backend_type == .cuda) self.backend_data.cuda.compute.gliner_bf16_reference else null;
 }
 
+/// Choose the measured tensor-core prompt widths before idle scheduler and
+/// scratch admission. A caller with an explicit chunk bypasses this ceiling.
+pub fn cudaTextPrefillCeiling(session: Session, tokens: usize, has_media: bool, ceiling: usize) usize {
+    if (comptime !build_options.enable_cuda) return ceiling;
+    if (has_media or tokens == 0 or tokens > 4096 or session.vtable != &arch_vtable or
+        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEXT_PREFILL_CHUNKS")) return ceiling;
+    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (owner.backend_type != .cuda) return ceiling;
+    const compute = owner.backend_data.cuda.compute;
+    const experts = if (compute.a4b_runtime) |*resident| resident else return ceiling;
+    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or
+        experts.config.residency_mode != .resident) return ceiling;
+    // 512 rows qualified the short/medium grid. Larger prompts repay the
+    // 1,024-row schedule, which admits full-width packed gates when enabled.
+    return @min(ceiling, if (tokens <= 1024) @as(usize, 512) else @as(usize, 1024));
+}
+
 pub fn getCudaRuntimeStats(session: Session) ?CudaRuntimeStats {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
@@ -7965,7 +7982,7 @@ pub fn configureSharedCacheAdmissionForSession(
     defer if (comptime build_options.enable_metal) {
         if (resume_reader_prefetch) gpuBackendData(self).prefetch.start() catch unreachable;
     };
-    cache.configureHardBudget(hard_budget);
+    try cache.configureHardBudget(hard_budget);
     if (self.backend_type == .native or self.backend_type == .metal) {
         try cache.configureManagedAdmissionOutsideExecution(controller, backend_class, limits, sharedCacheBaseline(self, resident));
         // Manually published canonical Sessions may already own their Domain.
@@ -21271,7 +21288,7 @@ fn nativeCacheActualStageCase(a: std.mem.Allocator, cancel_during_fund: bool, mo
     native_mod.initPrefetchQueue(data, a);
     try data.tier_cache.?.configureManagedAdmissionOutsideExecution(pin.controller(), .cpu, .{ .host_limit_bytes = 1 << 20 }, .{});
     try data.tier_cache.?.installRetirementDomainOutsideExecution(&pin);
-    if (mode == .audio_denied) data.tier_cache.?.configureHardBudget(.{ .host_limit_bytes = 1 });
+    if (mode == .audio_denied) try data.tier_cache.?.configureHardBudget(.{ .host_limit_bytes = 1 });
     var raw: [2][64 * 64]u16 = .{ @splat(0x3f80), @splat(0x4000) };
     for (names, 0..) |name, index| {
         const key = try a.dupe(u8, name);
@@ -23051,6 +23068,18 @@ pub fn createSessionFromManifestWithCudaOptions(
     allow_unqualified_precision: bool,
     cuda_options: CudaLoadOptions,
 ) !Session {
+    if (manifest.isDiffusionGemmaGguf()) {
+        if (jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
+        const resident = @import("../architectures/diffusion_gemma_session.zig");
+        if (comptime build_options.enable_metal) {
+            if (backend == .metal) return resident.Runtime(.metal).load(allocator, manifest);
+        }
+        if (comptime build_options.enable_cuda) {
+            if (backend == .cuda) return resident.Runtime(.cuda).loadWithHostAdmission(allocator, manifest, cuda_options.plane_host_admission, cuda_options.bf16_host_funded);
+        }
+        return error.UnsupportedBackend;
+    }
+
     if (manifest.isQwen4()) {
         if (backend != .cuda or !manifest.usesGgufWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;

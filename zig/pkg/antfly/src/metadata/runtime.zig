@@ -1430,6 +1430,9 @@ pub fn runFromIterator(
             return supervisor.fail("metadata", "raft-progress", err);
         };
     }
+    // Keep the Raft driver alive until already-admitted SQL can publish its
+    // terminal outcome. The deferred teardown joins the driver afterwards.
+    server.server.drainSqlConnections(supervisor.deadline());
 }
 
 fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConfig {

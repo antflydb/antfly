@@ -5327,7 +5327,7 @@ pub const ApiHttpServer = struct {
 
     /// Invoked after ingress and its request borrowers have joined, while the
     /// catalog, transport, session store and native owners can still advance.
-    fn stopPgwireIngress(self: *ApiHttpServer) void {
+    fn stopPgwireIngress(self: *ApiHttpServer, deadline: ?@import("../common/runtime_lifecycle.zig").ShutdownDeadline) void {
         const listener = blk: {
             self.pgwire_mutex.lockUncancelable(self.embedding_provider_runtime.io);
             defer self.pgwire_mutex.unlock(self.embedding_provider_runtime.io);
@@ -5335,13 +5335,12 @@ pub const ApiHttpServer = struct {
             self.pgwire_listener = null;
             break :blk listener;
         };
-        // Listener.deinit cancels and joins accept and connection tasks before
-        // freeing Adapter callbacks; sessions/backend owners are still live.
+        if (deadline) |limit| listener.server.drain(limit.remainingMilliseconds());
         listener.deinit();
     }
 
     pub fn drainSqlConnections(self: *ApiHttpServer, deadline: @import("../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
-        self.stopPgwireIngress();
+        self.stopPgwireIngress(deadline);
         self.stopSqlCommandUpkeep();
         if (self.cfg.backend_runtime) |runtime| {
             if (self.session_maintenance_owner_id != 0) {
@@ -5353,7 +5352,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn deinit(self: *ApiHttpServer) void {
-        self.stopPgwireIngress();
+        self.stopPgwireIngress(null);
         self.stopSqlCommandUpkeep();
         // Join agent query workers before releasing any of their query dependencies.
         platform_sync.lockYielding(&self.agent_job_mutex);

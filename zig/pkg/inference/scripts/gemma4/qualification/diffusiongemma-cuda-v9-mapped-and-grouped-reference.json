@@ -1,0 +1,90 @@
+{
+  "fixture": "45-token LSM prompt and first 256-token canvas",
+  "device": "Glowworm NVIDIA GB10",
+  "measure": "first refinement per fresh process",
+  "arms": {
+    "wide-0": "uploaded expert matrices, eight experts per group",
+    "wide-1": "uploaded expert matrices, 32 experts per group",
+    "touch": "mapped experts with per-page CPU prefault"
+  },
+  "runs": {
+    "wide-0": [
+      {
+        "load_ms": 44993,
+        "prefill_ms": 434,
+        "refinement_ms": 570,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 21938,
+        "prefill_ms": 455,
+        "refinement_ms": 532,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 20965,
+        "prefill_ms": 456,
+        "refinement_ms": 488,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      }
+    ],
+    "wide-1": [
+      {
+        "load_ms": 84887,
+        "prefill_ms": 549,
+        "refinement_ms": 469,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 22636,
+        "prefill_ms": 448,
+        "refinement_ms": 483,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 21129,
+        "prefill_ms": 453,
+        "refinement_ms": 546,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      }
+    ],
+    "touch": [
+      {
+        "load_ms": 17738,
+        "prefill_ms": 472,
+        "refinement_ms": 493,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 18256,
+        "prefill_ms": 473,
+        "refinement_ms": 494,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      },
+      {
+        "load_ms": 17282,
+        "prefill_ms": 474,
+        "refinement_ms": 490,
+        "different_words": 0,
+        "actual_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+        "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+      }
+    ]
+  }
+}

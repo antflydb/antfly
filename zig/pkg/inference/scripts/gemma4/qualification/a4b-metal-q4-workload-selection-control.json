@@ -1,0 +1,269 @@
+{
+  "host": "Stinkbug",
+  "native_sha256": "861076bcb130054a43348395db2a9b1df2483a2784a81454945603de4893f964",
+  "workload": "3750 prompt / 512 output, high-memory A4B. Workload override labels request the named variant only for attention or FFN down. Both directions reproduced the four-row control dispatch counts. These timings do not compare alternate kernels.",
+  "runs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.703292583930306,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6751.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 11.867139084031805,
+      "prefill_ms": 4671.0,
+      "decode_ms": 6759.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.858613207936287,
+      "prefill_ms": 4667.0,
+      "decode_ms": 6754.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 11.847595583996736,
+      "prefill_ms": 4670.0,
+      "decode_ms": 6759.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 11.729326084023342,
+      "prefill_ms": 4667.0,
+      "decode_ms": 6757.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 0,
+      "wall_s": 11.752394374925643,
+      "prefill_ms": 4667.0,
+      "decode_ms": 6765.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.782109958003275,
+      "prefill_ms": 4671.0,
+      "decode_ms": 6764.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "ATTENTION:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 11.835720334085636,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6758.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.757925832993351,
+      "prefill_ms": 4671.0,
+      "decode_ms": 6764.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "FFN_DOWN:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 11.694808459025808,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6754.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 11.887245875084773,
+      "prefill_ms": 4665.0,
+      "decode_ms": 6770.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 1,
+      "wall_s": 11.854791290941648,
+      "prefill_ms": 4670.0,
+      "decode_ms": 6748.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    }
+  ],
+  "explicit_global_override_screen": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.831730874953791,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6753.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 12.01589091704227,
+      "prefill_ms": 4669.0,
+      "decode_ms": 7008.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 0,
+      "wall_s": 11.747650625067763,
+      "prefill_ms": 4670.0,
+      "decode_ms": 6754.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 11.868935332982801,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6741.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.882182957953773,
+      "prefill_ms": 4675.0,
+      "decode_ms": 6758.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 12.046760375029407,
+      "prefill_ms": 4663.0,
+      "decode_ms": 7025.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 1,
+      "wall_s": 11.748477292014286,
+      "prefill_ms": 4664.0,
+      "decode_ms": 6752.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 11.725827374961227,
+      "prefill_ms": 4669.0,
+      "decode_ms": 6755.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    }
+  ]
+}

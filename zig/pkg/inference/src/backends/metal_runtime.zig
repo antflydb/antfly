@@ -7130,6 +7130,30 @@ pub fn decoderRuntimeMoeForwardQ4_0MappedLayer0Device(
     );
 }
 
+pub extern fn antfly_metal_use_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime, rows: usize) c_int;
+pub extern fn antfly_metal_supports_grouped_q4_routed_prefill(runtime: *RawMetalDecodeRuntime) c_int;
+
+extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, rows: usize, slots: *const [3]usize, dims: *const [3]usize, offsets: *const [3]usize, activation: u32, input: ?*anyopaque, input_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
+
+pub fn groupedQ4RoutedFfn(provider: anytype, projections: [3]PackedMoeLinearDescriptor, rows: usize, activation: ops.DecoderRuntimeActivationKind, input: MetalTensor, scale: MetalTensor) !MetalTensor {
+    const runtime = provider.raw_decode_runtime orelse return error.A4bMetalRouteUnavailable;
+    if (rows < 2 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
+        return error.A4bMetalRouteUnavailable;
+    var slots: [3]usize = undefined;
+    var dims: [3]usize = undefined;
+    var offsets: [3]usize = undefined;
+    for (projections, 0..) |p, i| {
+        if (p.format != .q4_0 or p.expert_count != 128) return error.A4bMetalRouteUnavailable;
+        slots[i] = p.slot;
+        dims[i] = p.source_out_dim;
+        offsets[i] = p.row_offset;
+    }
+    var output = try MetalTensor.deviceAllocate(runtime, rows * 2816 * @sizeOf(f32), .private, input.shape());
+    errdefer output.deinit();
+    if (antfly_metal_grouped_q4_routed_ffn(runtime, rows, &slots, &dims, &offsets, @backingInt(activation), input.deviceHandle(), input.deviceByteOffset(), scale.deviceHandle(), scale.deviceByteOffset(), output.deviceHandle(), output.deviceByteOffset()) != 0) return error.A4bMetalRouteDispatchFailed;
+    return output;
+}
+
 pub fn decoderRuntimeMoeForwardQ4_0MappedDevice(
     self: anytype,
     layer_index: usize,
@@ -10976,15 +11000,15 @@ pub fn decoderRuntimeAudioFrontend(self: anytype, input: MetalTensor, auxiliary:
 }
 extern fn antfly_metal_audio_frontend(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, aux: ?*anyopaque, aux_offset: usize, params: *const @import("../ops/ops.zig").AudioFrontendParams, output: ?*anyopaque, output_offset: usize) c_int;
 
-pub fn decoderRuntimeSpatialPoolPrepare(self: anytype, input: MetalTensor, bias: ?MetalTensor, scale: ?MetalTensor, batch: u32, gx: u32, gy: u32, merge: u32, dim: u32) !?MetalTensor {
+pub fn decoderRuntimeSpatialPoolPrepare(self: anytype, input: MetalTensor, bias: ?MetalTensor, scale: ?MetalTensor, batch: u32, gx: u32, gy: u32, merge: u32, dim: u32, source_bf16: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     const rows = @as(usize, batch) * (gx / merge) * (gy / merge);
     var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
+    const rc = termite_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, @intFromBool(source_bf16), gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
-pub extern fn termite_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn termite_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, source_bf16: u32, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeClampSilu(self: anytype, input: MetalTensor, min_value: ?f32, max_value: ?f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
@@ -14162,8 +14186,11 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
 
     // The checked-in renderer output and embedded hd256 source both start at
     // the first 32-token tile that can intersect the live sliding window.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
+    const hd256_start = std.mem.indexOf(u8, source, "kernel void antfly_paged_attention_prefill_flash_generated_msl_v1(") orelse return error.TestUnexpectedResult;
+    const hd256_end = std.mem.indexOf(u8, source[hd256_start..], "kernel void antfly_paged_attention_prefill_flash_hd512_generated_msl_v1(") orelse return error.TestUnexpectedResult;
+    const hd256 = source[hd256_start..][0..hd256_end];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hd256, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hd256, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u)"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u)"));
 
@@ -14174,11 +14201,16 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "runtime.swa_scan_clamp_enabled = source_runtime->swa_scan_clamp_enabled"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "termite_metal_swa_scan_clamp_disabled"));
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "(uint64_t)base + (uint64_t)(kv_tokens - 1u) > UINT32_MAX"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "contiguous &= start == expected;"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, ".block_count = (uint32_t)needed_blocks"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const size_t block_table_bytes = needed_blocks * sizeof(uint32_t)"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg)"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, source, "params.contiguous_blocks = 1u"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(
+        u8,
+        source,
+        "if (use_prefill_direct_kv) {\n        params.contiguous_base_token = block_table[0];\n        params.contiguous_blocks = 1u;",
+    ));
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, source, "termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
@@ -15299,6 +15331,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 }
 
 pub extern fn termite_metal_device_available() c_int;
+pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
 pub fn isM4Max() bool {
     var name: [64]u8 = undefined;
     const len = termite_metal_copy_device_name(&name, name.len);
@@ -19963,6 +19996,7 @@ pub extern fn termite_metal_decode_runtime_end_planned_compute_scope(runtime: ?*
 pub extern fn termite_metal_decode_runtime_push_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn termite_metal_decode_runtime_pop_planned_compute_barrier_suppression(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn termite_metal_decode_runtime_set_concurrent_planned_dispatch(runtime: ?*RawMetalDecodeRuntime, requested: c_int) c_int;
+pub extern fn antfly_metal_configure_grouped_flash_prefill(runtime: ?*RawMetalDecodeRuntime, enable: c_int) c_int;
 pub extern fn termite_metal_decode_runtime_configure_a4b_dag_scheduler(runtime: ?*RawMetalDecodeRuntime, qualified_a4b_model: c_int) c_int;
 pub extern fn termite_metal_decode_runtime_begin_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn termite_metal_decode_runtime_end_a4b_concurrent_ffn_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
@@ -27331,13 +27365,13 @@ test "A4B Metal Q4_0 expert-id linear and routed scatter match host reference" {
         try std.testing.expectApproxEqAbs(want_second, second_value, 2e-3);
     }
 
-    const base_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const base_data = [_]f32{ 1, 2, 3, 10, 20, 30, 4, 5, 6 };
     const update_data = [_]f32{ 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4 };
-    var base = try testDeviceTensorFromSlice(runtime, &base_data, &[_]i32{ 2, 3 });
+    var base = try testDeviceTensorFromSlice(runtime, &base_data, &[_]i32{ 3, 3 });
     defer base.deinit();
     var updates = try testDeviceTensorFromSlice(runtime, &update_data, &[_]i32{ 4, 3 });
     defer updates.deinit();
-    const row_ids = [_]u32{ 0, 1, 0, 1 };
+    const row_ids = [_]u32{ 0, 2, 0, 2 };
     const route_weights = [_]f32{ 0.25, 0.5, 0.75, 1.0 };
     var scattered = (try decoderRuntimeMoeScatterAdd(
         &provider,
@@ -27349,7 +27383,7 @@ test "A4B Metal Q4_0 expert-id linear and routed scatter match host reference" {
     )) orelse return error.UnexpectedNull;
     defer scattered.deinit();
     const scattered_host = try tensorHostSlice(&scattered);
-    try std.testing.expectEqualSlices(f32, &.{ 3.5, 4.5, 5.5, 9.0, 10.0, 11.0 }, scattered_host);
+    try std.testing.expectEqualSlices(f32, &.{ 3.5, 4.5, 5.5, 10, 20, 30, 9.0, 10.0, 11.0 }, scattered_host);
 }
 
 /// GLiNER2.5's reduced encoder route has no host tail, debug reference branch,

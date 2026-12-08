@@ -1,0 +1,4 @@
+bundle,symbol,registers,static_shared_bytes,stack_bytes,local_bytes
+frozen,antfly_sdpa_f32_hd72_scores_q8k32,37,12672,0,0
+candidate,antfly_sdpa_f32_hd72_scores_q64k32,52,28800,0,0
+candidate,antfly_sdpa_f32_hd72_scores_q8k32,37,12672,0,0

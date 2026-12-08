@@ -1,0 +1,318 @@
+{
+  "host": "Wolfspider M4 Max",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+  "cache_dtype": "F16",
+  "model_cache": "GGUF read through before each fresh process",
+  "arms": {
+    "control": "named long profile with grouped prefill routing disabled",
+    "router": "grouped prefill routing, original register selector",
+    "v2": "grouped prefill routing and v2 register selector, including decode"
+  },
+  "prompt_tokens": 3750,
+  "output_tokens": 512,
+  "runs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 12.22883833409287,
+      "prefill_ms": 5238.0,
+      "decode_ms": 6594.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "router",
+      "rep": 0,
+      "wall_s": 12.092464749934152,
+      "prefill_ms": 5165.0,
+      "decode_ms": 6588.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 0,
+      "wall_s": 12.099302500020713,
+      "prefill_ms": 5138.0,
+      "decode_ms": 6601.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 12.179466124856845,
+      "prefill_ms": 5222.0,
+      "decode_ms": 6603.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "router",
+      "rep": 1,
+      "wall_s": 12.13391208392568,
+      "prefill_ms": 5192.0,
+      "decode_ms": 6606.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 1,
+      "wall_s": 12.009095499990508,
+      "prefill_ms": 5146.0,
+      "decode_ms": 6531.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 2,
+      "wall_s": 12.176533250138164,
+      "prefill_ms": 5242.0,
+      "decode_ms": 6596.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "router",
+      "rep": 2,
+      "wall_s": 11.995805082842708,
+      "prefill_ms": 5141.0,
+      "decode_ms": 6489.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 2,
+      "wall_s": 12.118952665943652,
+      "prefill_ms": 5156.0,
+      "decode_ms": 6600.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 12.202097542118281,
+      "prefill_ms": 5215.0,
+      "decode_ms": 6597.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "router",
+      "rep": 0,
+      "wall_s": 12.138441582908854,
+      "prefill_ms": 5150.0,
+      "decode_ms": 6595.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 0,
+      "wall_s": 12.003678334178403,
+      "prefill_ms": 5157.0,
+      "decode_ms": 6560.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 12.235318958992139,
+      "prefill_ms": 5236.0,
+      "decode_ms": 6634.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "router",
+      "rep": 1,
+      "wall_s": 12.111025833059102,
+      "prefill_ms": 5142.0,
+      "decode_ms": 6615.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 1,
+      "wall_s": 12.21935833292082,
+      "prefill_ms": 5151.0,
+      "decode_ms": 6602.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "control",
+      "rep": 2,
+      "wall_s": 12.238458208041266,
+      "prefill_ms": 5208.0,
+      "decode_ms": 6574.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "router",
+      "rep": 2,
+      "wall_s": 12.13670845888555,
+      "prefill_ms": 5155.0,
+      "decode_ms": 6614.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 2,
+      "wall_s": 12.129391666967422,
+      "prefill_ms": 5164.0,
+      "decode_ms": 6618.0,
+      "matches_frozen": true,
+      "prefix": 512
+    }
+  ],
+  "alternating_pinned_pairs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 9.713134584017098,
+      "prefill_ms": 3075.39,
+      "decode_ms": 5474.2,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 0,
+      "wall_s": 12.164189874893054,
+      "prefill_ms": 5163.0,
+      "decode_ms": 6610.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.720093208132312,
+      "prefill_ms": 3077.32,
+      "decode_ms": 5482.6,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 1,
+      "wall_s": 12.245597207918763,
+      "prefill_ms": 5193.0,
+      "decode_ms": 6641.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.752826207783073,
+      "prefill_ms": 3080.82,
+      "decode_ms": 5481.9,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "v2",
+      "rep": 2,
+      "wall_s": 12.090839375043288,
+      "prefill_ms": 5161.0,
+      "decode_ms": 6580.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 9.873065375024453,
+      "prefill_ms": 3068.31,
+      "decode_ms": 5499.87,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 0,
+      "wall_s": 12.069575125118718,
+      "prefill_ms": 5150.0,
+      "decode_ms": 6553.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.855197499971837,
+      "prefill_ms": 3067.75,
+      "decode_ms": 5477.58,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 1,
+      "wall_s": 12.23452137503773,
+      "prefill_ms": 5159.0,
+      "decode_ms": 6613.0,
+      "matches_frozen": true,
+      "prefix": 512
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.75294433394447,
+      "prefill_ms": 3072.42,
+      "decode_ms": 5484.08,
+      "matches_frozen": null,
+      "prefix": null
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "v2",
+      "rep": 2,
+      "wall_s": 12.204127583187073,
+      "prefill_ms": 5172.0,
+      "decode_ms": 6623.0,
+      "matches_frozen": true,
+      "prefix": 512
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "model": "DiffusionGemma 26B-A4B",
+  "backend": "CUDA",
+  "host": "Glowworm",
+  "prompt_tokens": 45,
+  "canvas_positions": 256,
+  "vocab_size": 262144,
+  "first": {
+    "fp32_words": 67108864,
+    "different_words": 0,
+    "sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+    "reference_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1"
+  },
+  "conditioning": {
+    "fp32_words": 720896,
+    "different_words": 0,
+    "elapsed_ms": 300,
+    "source": "Reference first logits divided by the reference temperature and rounded to BF16 on the host; native full-canvas projection."
+  },
+  "second": {
+    "fp32_words": 67108864,
+    "different_words": 0,
+    "relative_l2": 0,
+    "canvas_source": "Second canvas IDs captured from upstream; native first cache and native conditioning projection."
+  },
+  "timing_ms": {
+    "load": 151061,
+    "prefill": 599,
+    "first_refinement": 462
+  },
+  "compact_dense_projections": true,
+  "binary_sha256": "b6f1f8b6d2a1d36f511769198ebf88ce9bad788dce36ccaf9e569b113e83e326"
+}

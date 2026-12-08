@@ -1239,6 +1239,7 @@ pub fn Adapter(comptime native: type) type {
             const logical_scan: catalog.Scan = .{ .fields = projection, .limit = owned.req.limit };
             const fields = try dependencies.sql_search_cursor.storageFields(alloc, try logical_scan.physicalFields(alloc, table));
             owned.req.include_stored = table.storage_mode == .document;
+            owned.req.preserve_json_numbers = true;
             owned.req.fields = if (fields.len == 0) &.{"_id"} else fields;
             owned.req.include_all_fields = logical_scan.needsDocument(table);
             const highlights = for (projection) |field| {

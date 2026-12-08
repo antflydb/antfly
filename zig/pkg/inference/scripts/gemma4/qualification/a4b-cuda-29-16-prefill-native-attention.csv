@@ -1,0 +1,7 @@
+configuration,case,gpu_samples,wall_s,prefill_ms,decode_ms,output_sha256
+shape-planes-native-dense-attn-29-16,0-antfly,18,4.671241573058069,120,205,c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8
+shape-planes-native-dense-attn-29-16,0-llama,16,4.286519892979413,196.32,205.8,
+shape-planes-native-dense-attn-29-16,1-llama,14,3.7320924000814557,184.65,201.39,
+shape-planes-native-dense-attn-29-16,1-antfly,18,4.5691666540224105,121,206,c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8
+shape-planes-native-dense-attn-29-16,2-antfly,18,4.39013459905982,121,206,c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8
+shape-planes-native-dense-attn-29-16,2-llama,16,4.101703966036439,186.61,203.17,

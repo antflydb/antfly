@@ -233,6 +233,18 @@ A mark inside a cell, overlapping text, or unsupported page artwork keeps the
 page eligible for OCR under the usual quality settings. Use `ocr.mode: "always"`
 to send even a verified empty form to the configured reader.
 
+For raw image requests, LightOnOCR’s default transcription mode can recognize a
+leading ruled table on an opaque, lossless PNG or simple lossless WebP. For a
+verified grid, `/read` returns the row and column counts in `data[].tables`.
+It transcribes isolated occupied cells in reading order, followed by any
+separate footer. Cell coordinates are zero-based. Empty cells add no text or
+cell entries. All regions share the page’s output-token allowance.
+
+Ambiguous rules, ink touching a rule, crowded forms, and grounding requests
+use the full image. A length-limited strict read reports `OUTPUT_TRUNCATED`.
+Use the finish reason and generated-token count in the inference logs when
+investigating a truncation.
+
 After changing extraction settings, reprocess affected documents so stored text,
 geometry, chunks, and vectors use the new policy.
 

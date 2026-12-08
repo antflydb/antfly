@@ -1756,7 +1756,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-transcriber-credentials-test", "Verify native STT credentials, source ownership and batching").dependOn(&b.addRunArtifact(transcriber_credential_tests).step);
     const asset_inference_connection_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
-        .filters = &.{ "asset producer runtime resolves native extraction", "asset producer runtime resolves an inference connection", "asset producer runtime resolves a managed reader connection" },
+        .filters = &.{
+            "asset producer runtime resolves native extraction",
+            "asset producer runtime retains shared extractor attribution",
+            "asset producer runtime single extractor response",
+            "asset producer runtime typed extractor response parsing",
+            "asset producer runtime resolves an inference connection",
+            "asset producer runtime resolves a managed reader connection",
+        },
     });
     b.step("antfly-asset-inference-connection-test", "Verify managed connections for asset generation and extraction").dependOn(&b.addRunArtifact(asset_inference_connection_tests).step);
     const index_document_producer_tests = b.addTest(.{ .root_module = index_document_producer_mod, .filters = &.{"index document checkpoint producer"} });

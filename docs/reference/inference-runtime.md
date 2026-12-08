@@ -394,3 +394,28 @@ most 1 MiB of the existing funded workspace, preserving its allocation and
 lifetime. Vendor plans and audio capture identities distinguish this policy
 from the default full funded capacity. Numerical and performance qualification
 is required before deployment; no particular vendor algorithm is forced.
+
+### Qualify a LightOnOCR GPU reader before indexing
+
+Load the pinned reader on the intended inference worker with
+`POST /ai/v1/models/instances`. Then send one representative full-page PNG
+or JPEG to the same worker. Set the output allowance used by the extraction
+recipe. The response describes the continuous GPU reader's full-image
+singleton admission floor, before sparse-form splitting. Supply the same optional `cache_dtype` and `prompt` as the planned read.
+
+```sh
+base64 < page.png | tr -d '\n' | jq -Rs --arg model "$MODEL" \
+  '{model: $model, image_base64: ., max_tokens: 8192}' | \
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+    "$INFERENCE_URL/_placement/read"
+```
+
+`INFERENCE_URL` includes `/ai/v1`. Compare `floor.required_scratch_bytes`
+with the configured limits. A zero limit means that scope imposes no cap.
+A false `fits_single_page_floor` includes the first limiting resource and
+its required and allowed byte counts. A true result still depends on current
+free memory and scheduler capacity at execution time. For a prepared KV bank,
+the floor includes the encoded rows for one sequence and its required pages.
+Device allocation rounding and a wider reader epoch can raise the reservation. Qualification does
+prompt preparation without decoding any output tokens or reserving a reader
+epoch. A cold model returns 409. Unsupported execution routes return 422 `PLACEMENT_UNAVAILABLE`. A limit reached during preparation, before the reader can compute its complete floor, returns 422 `PLACEMENT_PLAN_LIMIT`.

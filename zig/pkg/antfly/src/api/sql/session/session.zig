@@ -56,7 +56,7 @@ pub const Coordinator = struct {
         if (state.terminal_abort) return;
         if (state.execution_started or state.terminal != null or state.terminal_prepare) return error.SqlTransactionOutcomeUnknown;
         const result = try @import("prepared_coordinator.zig").commitScoped(self.server, self.identity.*, self.context, id, &.{}, true);
-        if (result.outcome != .aborted) return error.SqlTransactionOutcomeUnknown;
+        if (result.outcome != .aborted or result.pending_abort_cleanup) return error.SqlTransactionOutcomeUnknown;
     }
 
     /// Publish SQL metadata and native control intent together. Recovery only
@@ -507,7 +507,7 @@ pub const Adapter = struct {
         if (state.metadata.failed) return error.SqlTransactionAborted;
         const result = try self.commit_fn(self.commit_context, scope, self.admitted.?);
         if (self.connection_id) |connection| {
-            const action: connections.Action = if (result.outcome == .unknown)
+            const action: connections.Action = if (result.outcome == .unknown or result.pending_abort_cleanup)
                 .{ .uncertain = .{ .id = connection, .guard = self.admitted.? } }
             else
                 .{ .terminal = .{ .id = connection, .txn_id = id } };

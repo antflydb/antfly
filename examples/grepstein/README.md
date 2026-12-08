@@ -205,6 +205,11 @@ inference. For a throughput pilot, pass
 changes the extraction recipe. Use a separate pilot table or corpus before
 promoting it to a production profile. Qualify both sizes on the deployed pool
 and compare extraction quality across representative PDFs before backfill.
+On continuous Metal or CUDA workers, check a representative rendered page with
+the [reader admission preflight](../../docs/reference/inference-runtime.md#qualify-a-lightonocr-gpu-reader-before-indexing)
+before starting the pilot. Use the pilot's model revision, render size and
+output allowance. The reported scratch floor is for one page; measure throughput
+and transcription quality separately.
 The native `/read` contract uses
 an image-only prompt; the extraction producer sends no prompt to readers.
 The profile permits up to 8192 output tokens per page, matching the native
@@ -232,6 +237,39 @@ when their visible word count is modest. Do not change sampling, rendering,
 model revision, or source identity while comparing output-budget policies.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
+
+#### Qualify the OCR ladder
+
+For a small comparison table, pass
+`--reader-config lightonocr-ladder-reader.example.json`. The inference
+coordinator serves `antfly/grepstein-ocr`. Install
+`lightonocr-ladder.document_agent.example.json` as
+`models/readers/antfly/grepstein-ocr/document_agent.json` next to a
+`config.json` containing `{}`. In the coordinator's `readers` configuration,
+register the Antfly reader aliases with their leaf endpoints and credentials.
+
+| Alias | Exact model | `max_tokens` on the managed route |
+| --- | --- | --- |
+| `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors@36d8636925327c671bd8e479c517a004f7566bd9` | 8192 |
+| `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a` | 8192 |
+| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c` | 512 |
+
+Also configure `document/ocr-verifier` with a fourth pinned OCR model on
+an inference endpoint you operate. Grepstein submits rasterized pages, so a
+replacement transcript needs independent visual corroboration. Configure the
+verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
+deployment limits.
+
+For a local run, the aliases can point at a separate Antfly process that
+hosts the pinned models. For Cloud, the managed route places 0.8B on the L4
+or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
+Gemma cap makes that fallback suitable for short pages or crops. For
+longer transcripts, use a separate Gemma deployment with a higher read
+limit and configure the alias and binding to match. Point the qualification
+run at the coordinator through its default endpoint or `--inference-url`.
+The existing 4B profile remains the default until the accuracy and throughput
+comparison passes on the same pages.
+
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
 boundary. The synthetic probe does not establish corpus coverage.
@@ -244,6 +282,15 @@ before backfill or enrichment, and use durable table repair jobs for long-runnin
 retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
+
+For a complete result from a pinned Antfly reader binding, the coordinator
+reports the accepted model and configured revision in `data[].reader_attribution`.
+Native indexing saves those values in the published unit's
+`provenance.reader_model` and `provenance.reader_revision` when it selects that
+whole-page OCR text. Mixed results use `base_reader_attribution` and regional
+overrides. Published units can carry those ranges in
+`provenance.reader_provenance_json`. Configured revisions record the binding
+chosen for execution. Older units can continue to report unknown attribution.
 
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a pinned reader
@@ -414,6 +461,13 @@ export, derived-bucket upload, or source re-ingestion:
 grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
 grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+For a hosted table, supply the table's bearer credential through
+`GREPAF_TABLE_TOKEN` before running these commands. The older
+`ANTFLY_GREP_TABLE_TOKEN` variable belongs to the prerelease `antfly-grep` binary.
+With a hosted table binding, `IndexAuthorizationFailed` can occur on the
+index-readiness request before grep searches any text. Check the variable name
+and the credential's access to the configured table.
 
 ### Substring indexing for pages and transcripts
 

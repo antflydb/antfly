@@ -312,9 +312,13 @@ pub fn encodedComponentMatches(encoded: []const u8, raw: []const u8) bool {
 }
 
 pub fn stripUnitFingerprintAlloc(alloc: std.mem.Allocator, stored: []const u8) ![]u8 {
+    return stripUnitFingerprintWithOptions(alloc, stored, .{});
+}
+
+pub fn stripUnitFingerprintWithOptions(alloc: std.mem.Allocator, stored: []const u8, options: std.json.ParseOptions) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, scratch.allocator(), stored, options);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionState;
     stripUnitFingerprintValue(scratch.allocator(), &parsed.value);

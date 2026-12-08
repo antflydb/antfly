@@ -1,0 +1,70 @@
+{
+  "host": "Spiderbeetle",
+  "workload": "Hash the complete GGUF and raw invoice; five alternating orders. Each duration starts before creating the local digest process.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "invoice_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "file_sizes": [
+    14439363584,
+    29689
+  ],
+  "median_seconds": {
+    "openssl": 6.8454395,
+    "mmap": 52.260862958000004
+  },
+  "methods": {
+    "openssl": "/usr/bin/openssl dgst -sha256 -binary",
+    "mmap": "/usr/bin/python3 hashlib.sha256 over whole-file read-only mmap"
+  },
+  "runs": [
+    {
+      "rep": 0,
+      "method": "openssl",
+      "elapsed_ns": 6945115958
+    },
+    {
+      "rep": 0,
+      "method": "mmap",
+      "elapsed_ns": 53568139083
+    },
+    {
+      "rep": 1,
+      "method": "mmap",
+      "elapsed_ns": 51157271125
+    },
+    {
+      "rep": 1,
+      "method": "openssl",
+      "elapsed_ns": 6880201875
+    },
+    {
+      "rep": 2,
+      "method": "openssl",
+      "elapsed_ns": 6845439500
+    },
+    {
+      "rep": 2,
+      "method": "mmap",
+      "elapsed_ns": 54646143542
+    },
+    {
+      "rep": 3,
+      "method": "mmap",
+      "elapsed_ns": 52260862958
+    },
+    {
+      "rep": 3,
+      "method": "openssl",
+      "elapsed_ns": 6756993666
+    },
+    {
+      "rep": 4,
+      "method": "openssl",
+      "elapsed_ns": 6724081834
+    },
+    {
+      "rep": 4,
+      "method": "mmap",
+      "elapsed_ns": 51886671541
+    }
+  ]
+}

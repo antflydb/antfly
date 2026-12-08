@@ -65,6 +65,8 @@ pub fn sameColumnType(a: Column, b: Column) bool {
 pub const TransactionStatus = enum(u8) { idle = 'I', in_transaction = 'T', failed = 'E' };
 
 pub const Identity = struct {
+    // Borrowed from the authenticated identity until release.
+    principal: ?[]const u8 = null,
     renewable: bool = false,
     context: *anyopaque,
     release: *const fn (*anyopaque, std.mem.Allocator) void,

@@ -335,3 +335,121 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// Preserve the 128-entry reduction tree, including the lower-ID tie break.
+extern "C" __global__ void antfly_top8_f32_warp_128(
+    unsigned* route_ids, float* route_weights, const float* logits,
+    const float* expert_scale, unsigned rows, unsigned num_experts, unsigned top_k, float logit_scale) {
+    const unsigned lane = threadIdx.x;
+    float local[4];
+    unsigned local_id[4];
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        local_id[j] = lane + 32 * j;
+        local[j] = __fmul_rn(logits[local_id[j]], logit_scale);
+    }
+    unsigned winner = 0;
+    float score = 0;
+    #pragma unroll
+    for (unsigned slot = 0; slot < 8; ++slot) {
+        float first = local[0], second = local[1];
+        unsigned i = local_id[0], j = local_id[1];
+        if (termite_a4b_route_better(local[2], local_id[2], first, i)) {
+            first = local[2]; i = local_id[2];
+        }
+        if (termite_a4b_route_better(local[3], local_id[3], second, j)) {
+            second = local[3]; j = local_id[3];
+        }
+        if (termite_a4b_route_better(second, j, first, i)) {
+            first = second; i = j;
+        }
+        #pragma unroll
+        for (unsigned stride = 16; stride; stride >>= 1) {
+            const float rhs = __shfl_down_sync(0xffffffffu, first, stride);
+            const unsigned rhs_id = __shfl_down_sync(0xffffffffu, i, stride);
+            if (lane < stride && termite_a4b_route_better(rhs, rhs_id, first, i)) {
+                first = rhs; i = rhs_id;
+            }
+        }
+        const unsigned selected = __shfl_sync(0xffffffffu, i, 0);
+        const float selected_value = __shfl_sync(0xffffffffu, first, 0);
+        if (lane == slot) { winner = selected; score = selected_value; }
+        #pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            if (local_id[k] == selected) { local[k] = -3.402823466e38f; local_id[k] = 0xffffffffu; }
+        }
+    }
+    float maximum = __shfl_sync(0xffffffffu, score, 0);
+    float weight = termite_a4b_exp_approx_f32(__fsub_rn(score, maximum));
+    float sum = 0;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, weight, k));
+    if (lane < 8) {
+        weight = sum > 0 ? weight / sum : 0;
+        route_ids[lane] = winner;
+        route_weights[lane] = expert_scale ? __fmul_rn(weight, expert_scale[winner]) : weight;
+    }
+}
+#endif
+// native-program:entry termite_probability_top8_f32_128
+extern "C" __global__ void termite_probability_top8_f32_128(
+    const float *probabilities, uint2 *routes) {
+    __shared__ float scores[128];
+    __shared__ unsigned ranked[8], gathered[8];
+    const unsigned id = threadIdx.x;
+    const float value = probabilities[blockIdx.x * 128u + id];
+    scores[id] = value;
+    const bool invalid = __syncthreads_or(!isfinite(value) || value < 0.f);
+    if (invalid) {
+        if (id < 8) routes[blockIdx.x * 8u + id] = make_uint2(128u, 0u);
+        return;
+    }
+    // Only the best eight ranks matter. Equal probabilities at the cutoff
+    // enter in expert-ID order, including on completely flat rows.
+    unsigned rank = 0;
+    for (unsigned peer = 0; peer < 128 && rank < 8; ++peer) {
+        const float candidate = scores[peer];
+        rank += candidate > value || (candidate == value && peer < id);
+    }
+    if (rank < 8) ranked[rank] = id;
+    __syncthreads();
+    if (id >= 32) return;
+    if (id < 8) {
+        const unsigned expert = ranked[id];
+        const float cutoff = scores[ranked[7]];
+        const bool tied = scores[expert] == cutoff;
+        unsigned slot = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned other = ranked[i];
+            const bool other_tied = scores[other] == cutoff;
+            slot += (other_tied < tied) || (other_tied == tied && other < expert);
+        }
+        gathered[slot] = expert;
+    }
+    __syncwarp();
+    unsigned expert = id < 8 ? gathered[id] : 128u;
+    // The upstream CUDA network swaps equal valid scores on descending
+    // stages. Preserve those swaps and the original 32-lane padding.
+    #pragma unroll
+    for (unsigned span = 2; span <= 32; span *= 2) {
+        #pragma unroll
+        for (unsigned stride = span / 2; stride; stride /= 2) {
+            const unsigned peer = __shfl_xor_sync(0xffffffffu, expert, stride);
+            const unsigned left = (id & stride) ? peer : expert;
+            const unsigned right = (id & stride) ? expert : peer;
+            const bool left_first = right == 128u || (left != 128u && scores[left] > scores[right]);
+            if (left_first != ((id & span) == 0u)) expert = peer;
+        }
+    }
+    const float selected = id < 8 ? scores[expert] : 0.f;
+    float sum = selected;
+    #pragma unroll
+    for (unsigned stride = 4; stride; stride /= 2)
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, stride));
+    const float total = __shfl_sync(0xffffffffu, sum, 0);
+    if (id < 8)
+        routes[blockIdx.x * 8u + id] = total > 0.f
+            ? make_uint2(expert, __float_as_uint(__fdiv_rn(selected, total)))
+            : make_uint2(128u, 0u);
+}

@@ -1876,6 +1876,7 @@ class PdfOcrE2EServer:
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
         self.truncate_reads = False
+        self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
@@ -2128,10 +2129,18 @@ class PdfOcrE2EServer:
                 if outer.truncate_reads:
                     for item in data:
                         item.update(status="truncated", finish_reason="length")
+                document = {}
+                if outer.composed_reader_envelope:
+                    for item in data:
+                        item.update(source_id=f"image-{item.pop('index')}", number=1)
+                        del item["object"]
+                    data.reverse()
+                    document = {"document": {"page_count": len(data)}}
                 body = json.dumps(
                     {
                         "object": "list",
                         "data": data,
+                        **document,
                         "model": payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
@@ -2880,10 +2889,15 @@ def _models_dir() -> Path:
 
 
 def _embeddinggemma2_model_dir() -> Path:
-    # Match registry.modelInstallDirAlloc: explicit variants have separate installs.
+    # Match registry.modelInstallDirAlloc: <models>/<owner>/<name>/<install>,
+    # falling back to the pre-container `<repo>--antfly-<hash>` location.
     repo, variant = EMBEDDINGGEMMA2_MODEL.split(":", 1)
+    current = _models_dir() / repo / variant.replace("/", "%2F")
+    if current.exists():
+        return current
     suffix = hashlib.sha256(variant.encode()).hexdigest()[:16]
-    return _models_dir() / f"{repo}--antfly-{suffix}"
+    legacy = _models_dir() / f"{repo}--antfly-{suffix}"
+    return legacy if legacy.exists() else current
 
 
 def _embeddinggemma2_available(model_dir: Path) -> bool:

@@ -1,0 +1,10 @@
+prompt_tokens,output_tokens,paired_public_ordinary_cli,paired_public_matched_eog,previous_evidence,native_process_s,pinned_process_s,parity_scope
+29,16,3 rotations,missing,a4b-cuda-packaged-compensated-prefill-grid.csv,4.2749,4.0364,native control 16/16 frozen and 14 leading independent pinned raw replay IDs; paired pinned CLI IDs unrecorded
+29,128,missing,missing,a4b-gb10-short-warp-text.csv,5.507,5.329,earlier development executable with 128/128 prior native control IDs; pinned rendered text only
+29,512,missing,missing,a4b-q4-output-lengths-20261203.csv,12.117,10.587,development graph medians; native digest only
+870,16,missing,missing,,,,no archived fixed-length paired CUDA text receipt identified
+870,128,3 rotations,missing,a4b-cuda-packed-gate-scope-870-128.csv,5.3657,4.9557,public planes-off IDs match 128/128 frozen and independent raw pinned replay; paired pinned CLI IDs unrecorded
+870,512,missing,missing,a4b-gb10-vendor-prefill.csv,15.5153,10.7101,development cuBLASLt schedule shares 16 leading native control IDs
+3750,16,native only,missing,a4b-cuda-public-packed-gate-upload-workers.csv,5.781,,public 8-worker 128-MiB staging median and 16/16 frozen; separate development-binary paired study
+3750,128,missing,missing,a4b-gb10-expert-group-generation.csv,12.3971,5.7376,development grouped schedule preserved 128/128 native control IDs; paired pinned CLI IDs unrecorded
+3750,512,3 rotations,3 rotations,a4b-cuda-3750-sampling-contracts.csv,11.5093,11.6499,public standard on raw matched EOG 512/512 frozen and 17 leading and total actual pinned sampled IDs; natural termination measured separately

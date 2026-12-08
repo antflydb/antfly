@@ -21,12 +21,15 @@ pub const Pool = struct {
     capacity: u16,
     max_waiters: u16,
     wait_timeout_ms: u32,
+    max_waiters_per_principal: ?u16 = null,
     mutex: std.Io.Mutex = .init,
     queue: std.DoublyLinkedList = .{},
     used: u16 = 0,
     waiting: u16 = 0,
+    draining: bool = false,
     open_transactions: u16 = 0,
     rejected: u64 = 0,
+    principal_rejected: u64 = 0,
     timed_out: u64 = 0,
     waits: u64 = 0,
     wait_ns: u64 = 0,
@@ -34,6 +37,7 @@ pub const Pool = struct {
     pub const Slot = struct {
         node: std.DoublyLinkedList.Node = .{},
         wake: std.Io.Event = .unset,
+        principal: ?[]const u8 = null,
         held: bool = false,
         explicit: bool = false,
     };
@@ -48,12 +52,14 @@ pub const Pool = struct {
     pub fn tryAcquire(self: *Pool, io: std.Io, slot: *Slot) !bool {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (self.draining) return error.AdminShutdown;
         return self.takeAvailable(slot);
     }
 
     pub fn wait(self: *Pool, io: std.Io, slot: *Slot, canceled: *const std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !void {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
+        if (self.draining) return error.AdminShutdown;
         if (canceled.load(.acquire)) return error.QueryCanceled;
         if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
             self.timed_out += 1;
@@ -62,6 +68,11 @@ pub const Pool = struct {
         if (self.takeAvailable(slot)) return;
         if (self.waiting == self.max_waiters) {
             self.rejected += 1;
+            return error.TransactionPoolFull;
+        }
+        if (self.principalQueueFull(slot)) {
+            self.rejected += 1;
+            self.principal_rejected += 1;
             return error.TransactionPoolFull;
         }
         const start = std.Io.Clock.awake.now(io);
@@ -75,6 +86,7 @@ pub const Pool = struct {
             self.wakeNext(io);
         }
         while (true) {
+            if (self.draining) return error.AdminShutdown;
             if (canceled.load(.acquire)) return error.QueryCanceled;
             if (deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds) {
                 self.timed_out += 1;
@@ -93,6 +105,33 @@ pub const Pool = struct {
                 error.Timeout => {},
                 error.Canceled => return err,
             };
+        }
+    }
+
+    fn principalQueueFull(self: *Pool, slot: *const Slot) bool {
+        const limit = self.max_waiters_per_principal orelse return false;
+        if (self.waiting < limit) return false;
+        const principal = slot.principal orelse return false;
+        var matching: u16 = 0;
+        var current = self.queue.first;
+        while (current) |node| : (current = node.next) {
+            const queued: *Slot = @fieldParentPtr("node", node);
+            const queued_principal = queued.principal orelse continue;
+            if (!std.mem.eql(u8, principal, queued_principal)) continue;
+            matching += 1;
+            if (matching == limit) return true;
+        }
+        return false;
+    }
+
+    pub fn beginDrain(self: *Pool, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.draining = true;
+        var next = self.queue.first;
+        while (next) |node| : (next = node.next) {
+            const slot: *Slot = @fieldParentPtr("node", node);
+            slot.wake.set(io);
         }
     }
 

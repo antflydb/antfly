@@ -1,0 +1,222 @@
+{
+  "host": "Stinkbug",
+  "workload": "3750 prompt / 512 output, each engine checked against its own frozen result",
+  "native_sha256": "861076bcb130054a43348395db2a9b1df2483a2784a81454945603de4893f964",
+  "arms_in_run_order": [
+    [
+      "control",
+      "device",
+      "pinned"
+    ],
+    [
+      "pinned",
+      "control",
+      "device"
+    ],
+    [
+      "device",
+      "pinned",
+      "control"
+    ]
+  ],
+  "medians": {
+    "second-prompt-frozen": {
+      "control": {
+        "prefill_ms": 5307.0,
+        "decode_ms": 6753.0,
+        "wall_s": 12.400284375064075
+      },
+      "device": {
+        "prefill_ms": 4659.0,
+        "decode_ms": 6746.0,
+        "wall_s": 11.756391750066541
+      },
+      "pinned": {
+        "prefill_ms": 2937.97,
+        "decode_ms": 5479.18,
+        "wall_s": 9.425635457970202
+      }
+    },
+    "separate-prefill-pairs": {
+      "control": {
+        "prefill_ms": 5318.0,
+        "decode_ms": 6757.0,
+        "wall_s": 12.488320915959775
+      },
+      "device": {
+        "prefill_ms": 4673.0,
+        "decode_ms": 6723.0,
+        "wall_s": 11.809313042089343
+      },
+      "pinned": {
+        "prefill_ms": 2949.56,
+        "decode_ms": 5466.28,
+        "wall_s": 9.412675166968256
+      }
+    }
+  },
+  "runs": [
+    {
+      "case": "second-prompt-frozen",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 12.400284375064075,
+      "prefill_ms": 5311.0,
+      "decode_ms": 6753.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "device",
+      "rep": 0,
+      "wall_s": 11.834150167065673,
+      "prefill_ms": 4653.0,
+      "decode_ms": 6746.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 9.464883207925595,
+      "prefill_ms": 2937.97,
+      "decode_ms": 5481.13,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 12.390598375000991,
+      "prefill_ms": 5302.0,
+      "decode_ms": 6750.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "device",
+      "rep": 1,
+      "wall_s": 11.75326462497469,
+      "prefill_ms": 4662.0,
+      "decode_ms": 6761.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.425635457970202,
+      "prefill_ms": 2945.34,
+      "decode_ms": 5469.8,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "control",
+      "rep": 2,
+      "wall_s": 12.480494749965146,
+      "prefill_ms": 5307.0,
+      "decode_ms": 6766.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "device",
+      "rep": 2,
+      "wall_s": 11.756391750066541,
+      "prefill_ms": 4659.0,
+      "decode_ms": 6731.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "second-prompt-frozen",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.35928358300589,
+      "prefill_ms": 2933.38,
+      "decode_ms": 5479.18,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 19.01551466609817,
+      "prefill_ms": 5313.0,
+      "decode_ms": 6742.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "rep": 0,
+      "wall_s": 11.809313042089343,
+      "prefill_ms": 4772.0,
+      "decode_ms": 6740.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 12.543510708026588,
+      "prefill_ms": 2974.64,
+      "decode_ms": 5478.44,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 12.41796437499579,
+      "prefill_ms": 5325.0,
+      "decode_ms": 6757.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "rep": 1,
+      "wall_s": 11.838727207970805,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6715.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.333504874957725,
+      "prefill_ms": 2949.25,
+      "decode_ms": 5461.41,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 2,
+      "wall_s": 12.488320915959775,
+      "prefill_ms": 5318.0,
+      "decode_ms": 6758.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "device",
+      "rep": 2,
+      "wall_s": 11.681357707944699,
+      "prefill_ms": 4673.0,
+      "decode_ms": 6723.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.412675166968256,
+      "prefill_ms": 2949.56,
+      "decode_ms": 5466.28,
+      "matches_frozen": true
+    }
+  ]
+}

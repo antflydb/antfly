@@ -1,0 +1,134 @@
+{
+  "machine": "Stinkbug",
+  "built_on": "Wolfspider",
+  "native_sha256": "26e532d91fea0eb380a32d5136faf95582ab9acb53f11ee53a28e791bd55aa3b",
+  "native_reference": "512-token frozen Stinkbug trajectory, truncated to each requested limit",
+  "runs": [
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.291,
+      "decode_s": 1.687,
+      "first_different_id": null,
+      "rep": 0,
+      "arm": "native",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 8.315025333024096
+    },
+    {
+      "prefill_s": 2.9478400000000002,
+      "decode_s": 1.35554,
+      "rep": 0,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 5.295888958033174
+    },
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.285,
+      "decode_s": 1.687,
+      "first_different_id": null,
+      "rep": 1,
+      "arm": "native",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 8.297149749996606
+    },
+    {
+      "prefill_s": 2.94851,
+      "decode_s": 1.35782,
+      "rep": 1,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 5.1893383340211585
+    },
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.296,
+      "decode_s": 1.688,
+      "first_different_id": null,
+      "rep": 2,
+      "arm": "native",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 8.327181457949337
+    },
+    {
+      "prefill_s": 2.9466799999999997,
+      "decode_s": 1.35862,
+      "rep": 2,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 128,
+      "wall_s": 5.310333458008245
+    },
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.292,
+      "decode_s": 0.231,
+      "first_different_id": null,
+      "rep": 0,
+      "arm": "native",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 11.406836208014283
+    },
+    {
+      "prefill_s": 2.94929,
+      "decode_s": 0.16234,
+      "rep": 0,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 4.092621417017654
+    },
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.305,
+      "decode_s": 0.233,
+      "first_different_id": null,
+      "rep": 1,
+      "arm": "native",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 6.923092791985255
+    },
+    {
+      "prefill_s": 2.95018,
+      "decode_s": 0.16281,
+      "rep": 1,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 4.0682870839955285
+    },
+    {
+      "admitted_chunk": 2048,
+      "effective_chunk": 896,
+      "prefill_s": 6.287,
+      "decode_s": 0.233,
+      "first_different_id": null,
+      "rep": 2,
+      "arm": "native",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 6.831413292034995
+    },
+    {
+      "prefill_s": 2.9464699999999997,
+      "decode_s": 0.16319,
+      "rep": 2,
+      "arm": "pinned",
+      "input": 3750,
+      "output": 16,
+      "wall_s": 3.9775349170085974
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+host,case,http_status,finish_reason,prompt_tokens,completion_tokens,visible_text,first_content_s,end_to_end_s,sampled_peak_physical_bytes
+local-m4-max,complete,200,stop,22,5,Paris,,76.037167,21350229352
+local-m4-max,stream,200,stop,22,5,Paris,74.956689,74.965413,21355996688
+local-m4-max,retry,200,stop,22,5,Paris,,83.987569,21054481192
+local-m4-max,limited,200,length,22,1,,,73.749743,21165941448
+wolfspider-m4-max,complete,200,stop,22,5,Paris,,193.100132,21472060536
+wolfspider-m4-max,stream,200,stop,22,5,Paris,189.330443,189.330773,21570561144
+wolfspider-m4-max,retry,200,stop,22,5,Paris,,165.416892,21102077072
+wolfspider-m4-max,limited,200,length,22,1,,,177.189509,21164745344

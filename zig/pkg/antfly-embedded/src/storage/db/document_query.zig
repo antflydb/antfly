@@ -41,6 +41,7 @@ pub const BorrowedSpanProjection = struct {
     fields: []const []const u8,
     include_all_fields: bool,
     pub fn matches(self: @This(), opts: types.LookupOptions) bool {
+        if (self.plan.preserve_json_numbers != opts.preserve_json_numbers) return false;
         if (!std.mem.eql(u8, self.plan.projection_json, opts.cypher_projection_json)) return false;
         for (self.plan.presence, 0..) |name, i| if (i >= opts.cypher_presence_fields.len or !std.mem.eql(u8, name, opts.cypher_presence_fields[i])) return false;
         return self.fields.ptr == opts.fields.ptr and self.fields.len == opts.fields.len and self.include_all_fields == opts.include_all_fields and self.plan.presence.len == opts.cypher_presence_fields.len;
@@ -54,6 +55,7 @@ pub const SpanProjectionPlan = struct {
     excluded: []const []const u8,
     include_all: bool,
     passthrough: bool,
+    preserve_json_numbers: bool,
     presence: []const []const u8 = &.{},
     projection_json: []const u8 = "",
     property_projection: []const @import("cypher").read_fields.Projection = &.{},
@@ -102,6 +104,7 @@ pub const SpanProjectionPlan = struct {
             .excluded = excluded.items,
             .include_all = include_all or (!has_positive and has_negative),
             .passthrough = opts.fields.len == 0 and opts.include_all_fields,
+            .preserve_json_numbers = opts.preserve_json_numbers,
             .presence = presence,
             .projection_json = try a.dupe(u8, opts.cypher_projection_json),
             .property_projection = try @import("query/cypher_projection.zig").decode(a, opts.cypher_projection_json),
@@ -230,7 +233,7 @@ fn lookupJsonDestination(alloc: Allocator, output: Allocator, raw: []const u8, p
     const a = arena.allocator();
     const JsonView = @import("query/json_view.zig").View;
     var view = JsonView.init(a, raw);
-    view.parse_numbers = true;
+    view.parse_numbers = !plan.preserve_json_numbers;
     var ranges = JsonView.ValidatedRanges.init(a);
     defer ranges.deinit();
     try view.prepareProjectionWithOptions(plan.selector, .all, .object_only, .{ .defer_fanout = true, .retain_root_fields = plan.include_all or plan.passthrough, .root_excluded = plan.excluded, .ranges = &ranges });
@@ -289,7 +292,7 @@ pub const PublicPlan = struct {
     }
     pub fn apply(self: *const PublicPlan, scratch: Allocator, output: Allocator, raw: []const u8) !types.LookupResult {
         if (self.span) |*span| return lookupJsonWithSourcesPolicy(scratch, output, raw, span, &.{}, self.opts.output_exact);
-        var parsed = try std.json.parseFromSlice(std.json.Value, scratch, raw, .{});
+        var parsed = try std.json.parseFromSlice(std.json.Value, scratch, raw, .{ .parse_numbers = !self.opts.preserve_json_numbers });
         defer parsed.deinit();
         var projected = try projectLookupView(scratch, parsed.value, self.opts);
         defer deinitProjectionView(scratch, &projected);
@@ -308,7 +311,7 @@ pub fn lookupJsonWithOutput(alloc: Allocator, output: Allocator, raw: []const u8
         defer plan.deinit();
         return lookupJsonWithSourcesPolicy(alloc, output, raw, &plan, &.{}, opts.output_exact);
     }
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = !opts.preserve_json_numbers });
     defer parsed.deinit();
     var projected = try projectLookupView(alloc, parsed.value, opts);
     defer deinitProjectionView(alloc, &projected);
@@ -350,7 +353,7 @@ pub fn projectLookupJsonValue(
     raw: []const u8,
     opts: types.LookupOptions,
 ) !std.json.Value {
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .parse_numbers = !opts.preserve_json_numbers });
     defer parsed.deinit();
 
     return try projectLookupValue(alloc, parsed.value, opts);

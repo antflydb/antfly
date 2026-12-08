@@ -1,0 +1,7 @@
+fixture,kernel,calls,gpu_ms
+image,antfly_sdpa_f32_hd72_scores_q8k32,270,222.125
+image,antfly_sdpa_f32_hd72_values_ordered_q8,243,174.871
+image,antfly_sdpa_f32_hd72_values_ordered,27,19.836
+video,antfly_sdpa_f32_hd72_scores_q8k32,162,25.658
+video,antfly_sdpa_f32_hd72_values_ordered_q8,108,9.849
+video,antfly_sdpa_f32_hd72_values_ordered,54,3.511

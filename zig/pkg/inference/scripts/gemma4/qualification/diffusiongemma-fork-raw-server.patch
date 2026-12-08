@@ -1,0 +1,34 @@
+--- a/examples/diffusion-gemma-server/diffusion-gemma-visual-server.cpp
++++ b/examples/diffusion-gemma-server/diffusion-gemma-visual-server.cpp
+@@ -314,9 +314 @@
+-            std::vector<common_chat_msg> messages = common_chat_msgs_parse_oaicompat(req.at("messages"));
+-            common_chat_templates_inputs inputs;
+-            inputs.messages              = messages;
+-            if (req.contains("tools")) {
+-                inputs.tools = common_chat_tools_parse_oaicompat(req.at("tools"));
+-            }
+-            inputs.add_generation_prompt = true;
+-            const std::string prompt = common_chat_templates_apply(chat_templates.get(), inputs).prompt.str();
+-            prefix = common_tokenize(vocab, prompt, /*add special*/ true, /*parse special*/ true);
++            prefix = req.value("prompt_ids", std::vector<llama_token>{});
+@@ -362 +354 @@
+-            const size_t cut = trim_canvas(vocab, canvas, (size_t) canvas_length);
++            size_t cut = 0; while (cut < (size_t) canvas_length && canvas[cut] != 1 && canvas[cut] != 106 && canvas[cut] != 50) ++cut;
+--- a/examples/diffusion-gemma-server/CMakeLists.txt
++++ b/examples/diffusion-gemma-server/CMakeLists.txt
+@@ -13,0 +14,15 @@
++
++# Build only in the dedicated raw-media qualification checkout.
++if(ANTFLY_DIFFUSION_RAW_MEDIA)
++    set(TARGET antfly-fork-raw-media)
++    add_executable(${TARGET}
++        diffusion-gemma-visual-server.cpp
++        raw-diffusion.cpp
++        diffusiongemma-fork-raw-projector.cpp
++        diffusiongemma-fork-raw-prompt.cpp)
++    target_include_directories(${TARGET} PRIVATE
++        ../diffusion ../../src ../../tools/mtmd ../../ggml/src ../../vendor)
++    target_compile_definitions(${TARGET} PRIVATE DIFFUSION_PROJECTOR_LIBRARY_ONLY)
++    target_compile_features(${TARGET} PRIVATE cxx_std_17)
++    target_link_libraries(${TARGET} PRIVATE mtmd llama llama-common ${CMAKE_THREAD_LIBS_INIT})
++endif()

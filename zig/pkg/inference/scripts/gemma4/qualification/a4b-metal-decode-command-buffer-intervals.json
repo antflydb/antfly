@@ -1,0 +1,26 @@
+{
+  "host": "Wolfspider",
+  "workload": "3,750 input / 512 output, four-row Metal control and pinned llama.cpp. One unsampled timestamp trace per engine. Reported periods start with the last 511 single-token groups and end at the last completed command buffer. GPU intervals are unioned to avoid double counting. Gap is time between GPU intervals inside that window. Tracing can affect timings.",
+  "engines": {
+    "Antfly": {
+      "trace_sha256": "aad8e30c0a87ba9b684e9b38ee3b5972b4335a1de97888b47711a1833fb719b9",
+      "groups": 511,
+      "dispatches_per_group": 696,
+      "command_buffers": 541,
+      "envelope_seconds": 6.598251666640863,
+      "gpu_active_seconds": 6.302198000019416,
+      "inter_buffer_gap_seconds": 0.2960536666214466,
+      "median_start_interval_ms": 12.711250106804073
+    },
+    "llama.cpp": {
+      "trace_sha256": "e93363d6eb1217fe842c140b8e80737233837ba5fc8231783671e802c0d5f2ea",
+      "groups": 511,
+      "dispatches_per_group": 1113,
+      "command_buffers": 1533,
+      "envelope_seconds": 5.763985458295792,
+      "gpu_active_seconds": 5.152213042601943,
+      "inter_buffer_gap_seconds": 0.6117724156938493,
+      "median_start_interval_ms": 11.273749871179461
+    }
+  }
+}

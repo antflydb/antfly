@@ -56,7 +56,7 @@ for all of its ordered content. Post this to `/ai/v1/embed`:
 From the CLI, point `antfly inference embed` at the installed model directory:
 
 ```sh
-MODEL_DIR=$(ls -d ~/.antfly/inference/models/google/embeddinggemma-2--antfly-*)
+MODEL_DIR=~/.antfly/inference/models/google/embeddinggemma-2/bf16-safetensors-bundle-v1
 antfly inference embed "$MODEL_DIR" --group \
   --title 'Account recovery' --dimensions 256 \
   --text 'Reset a forgotten password.' --image reset.png

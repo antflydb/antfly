@@ -637,6 +637,8 @@ pub const PreparedCudaWeights = struct {
 /// pointer or re-read from mutable process policy after the session is built.
 pub const LoadOptions = struct {
     glide_nf4: bool = false,
+    plane_host_admission: ?cuda_load_plan.PlaneHostAdmission = null,
+    bf16_host_funded: bool = false,
     host_lease: ?*?runtime.tier.memory.AdmissionLease = null,
     allow_automatic_plan: bool = true,
 };
@@ -927,6 +929,9 @@ pub fn prepareWithOptions(
         return error.A4bCudaKernelUnavailable;
     }
     cuda_compute.a4b_inference = a4b_inference;
+    cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_inference != null and
+        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
+        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
     defer resident_uploads.deinit(allocator);
     var it = host_weights_owner.weights.resident_weights.iterator();
@@ -964,7 +969,13 @@ pub fn prepareWithOptions(
     var nf4_count: usize = 0;
     var nf4_bytes: usize = 0;
     if (!packed_glide) for (resident_uploads.items) |upload| {
-        if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesSequential(bytes);
+        if (upload.mmap_bytes) |bytes| {
+            c_file.MmapRegion.adviseBytesSequential(bytes);
+            if (a4b_inference != null and bytes.len >= 64 * 1024) {
+                const scan = c_file.MmapRegion.SequentialRead{ .bytes = bytes };
+                scan.populateForRead();
+            }
+        }
         if (options.glide_nf4 and isGlideProjectionWeight(upload.key, upload.loaded.tensor.shape.len)) {
             if (upload.loaded.quantized or upload.loaded.quantized_storage != null) return error.UnsupportedGlideCheckpoint;
             nf4_bytes += try cuda_compute.insertOffloadedNf4(upload.key, &upload.loaded.tensor);
@@ -1004,6 +1015,7 @@ pub fn prepareWithOptions(
             &host_weights_owner.weights,
             model_path,
             model_manifest.gguf_path orelse return error.A4bCudaPackedStoreUnavailable,
+            options.plane_host_admission,
         );
         if (!a4b_inference.?.drop_host_cache_after_load) {
             if (host_weights_owner.weights.tensor_store) |store| {

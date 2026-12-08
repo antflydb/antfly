@@ -1,0 +1,44 @@
+{
+  "workload": "raw invoice PNG, Metal builtin MPS, compact expert read",
+  "package_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+  "reference": "previous packaged builtin-MPS raw invoice, qualified against upstream MPS",
+  "comparison": "fresh processes with first-pass dump and other host activity; correctness only",
+  "first_pass_fp32_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+  "first_pass_fp32_words": 67108864,
+  "output_ids": [
+    100,
+    45518,
+    107,
+    101,
+    818,
+    43189,
+    1548,
+    563,
+    236743,
+    236770,
+    236778,
+    236800,
+    236812,
+    236810,
+    236761
+  ],
+  "answer": "The invoice number is 12345.",
+  "runs": [
+    {
+      "mapped_weights_requested": false,
+      "compact_matrix_calls": 10692,
+      "peak_rss_bytes": 5496012800,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "committed_blocks": 1,
+      "refinement_passes": 2
+    },
+    {
+      "mapped_weights_requested": true,
+      "compact_matrix_calls": 10692,
+      "peak_rss_bytes": 10236837888,
+      "peak_metal_owned_tensor_bytes": 10332590320,
+      "committed_blocks": 1,
+      "refinement_passes": 2
+    }
+  ]
+}

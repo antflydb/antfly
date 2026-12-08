@@ -1,0 +1,6 @@
+frame,samples
+main_thread,1231
+inside_encoder,1155
+expert_upload_ensure_device_resident,436
+expert_upload_wait_until_completed,320
+pread,144

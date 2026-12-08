@@ -1,0 +1,95 @@
+[
+  {
+    "arm": "named0",
+    "flags": {},
+    "chunk": null,
+    "wall": 14.242827834095806,
+    "prefill": 7.313,
+    "decode": 6.591,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "ordered0",
+    "flags": {
+      "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+    },
+    "chunk": null,
+    "wall": 12.930251374840736,
+    "prefill": 6.045,
+    "decode": 6.592,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "pinned0",
+    "wall": 9.490058416035026,
+    "prefill": 3.07263,
+    "decode": 5.47098,
+    "stdout_sha256": "6ce8887e70e1debb00d069f1ed018ff56b30d15db6bc70f7180e85bf44446983"
+  },
+  {
+    "arm": "pinned1",
+    "wall": 9.62579816696234,
+    "prefill": 3.0665,
+    "decode": 5.46251,
+    "stdout_sha256": "6ce8887e70e1debb00d069f1ed018ff56b30d15db6bc70f7180e85bf44446983"
+  },
+  {
+    "arm": "ordered1",
+    "flags": {
+      "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+    },
+    "chunk": null,
+    "wall": 13.113281833007932,
+    "prefill": 6.049,
+    "decode": 6.598,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "named1",
+    "flags": {},
+    "chunk": null,
+    "wall": 14.274285541847348,
+    "prefill": 7.309,
+    "decode": 6.601,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "ordered2",
+    "flags": {
+      "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+    },
+    "chunk": null,
+    "wall": 13.011257249861956,
+    "prefill": 6.048,
+    "decode": 6.61,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "named2",
+    "flags": {},
+    "chunk": null,
+    "wall": 14.31205420801416,
+    "prefill": 7.322,
+    "decode": 6.598,
+    "stable_prefix": 512,
+    "output_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+    "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  {
+    "arm": "pinned2",
+    "wall": 9.633613874902949,
+    "prefill": 3.07286,
+    "decode": 5.46695,
+    "stdout_sha256": "6ce8887e70e1debb00d069f1ed018ff56b30d15db6bc70f7180e85bf44446983"
+  }
+]

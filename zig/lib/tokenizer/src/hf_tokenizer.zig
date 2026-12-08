@@ -202,6 +202,8 @@ pub const HfTokenizer = struct {
     cache_resource_budget: ?BpeCacheResourceBudget,
     end_of_word_suffix: []const u8,
     byte_fallback: bool,
+    /// GGUF distinguishes BYTE and NORMAL pieces even when their spelling matches.
+    typed_byte_ids: ?TypedByteFallback = null,
     // Unigram fields
     unigram_vocab: std.ArrayListUnmanaged(UnigramPiece),
     unigram_unk_id: i32,
@@ -217,6 +219,13 @@ pub const HfTokenizer = struct {
     metaspace_replacement: []const u8,
     // Owned strings storage — freed on deinit.
     arena_strings: std.ArrayListUnmanaged([]const u8),
+    string_storage: []u8,
+    string_storage_used: usize,
+
+    const TypedByteFallback = struct {
+        by_id: std.AutoHashMapUnmanaged(i32, void) = .empty,
+        by_byte: [256]i32 = @splat(-1),
+    };
 
     const UnigramPiece = struct {
         token: []const u8,
@@ -945,6 +954,9 @@ pub const HfTokenizer = struct {
         /// implemented. Generic loaders retain their existing compatibility
         /// behavior for legacy profiles such as SentencePiece Precompiled.
         strict_unigram_normalizer: bool = false,
+        /// Importers with known string table sizes can allocate the table
+        /// payload once. Additional strings retain normal ownership.
+        string_storage_bytes: usize = 0,
     };
 
     pub fn loadFromBytesWithOptions(allocator: std.mem.Allocator, json_bytes: []const u8, options: LoadOptions) !*HfTokenizer {
@@ -964,7 +976,12 @@ pub const HfTokenizer = struct {
         });
         defer parsed.deinit();
 
-        const root = parsed.value;
+        return loadFromValue(allocator, parsed.value, options);
+    }
+
+    /// Build from a borrowed tokenizer configuration. Strings retained for
+    /// encoding or decoding are copied before this function returns.
+    pub fn loadFromValue(allocator: std.mem.Allocator, root: std.json.Value, options: LoadOptions) !*HfTokenizer {
         if (root != .object) return error.InvalidTokenizerJson;
 
         const self = try allocator.create(HfTokenizer);
@@ -1020,8 +1037,13 @@ pub const HfTokenizer = struct {
             .metaspace_split = true,
             .metaspace_replacement = "\xe2\x96\x81", // ▁ (U+2581) in UTF-8
             .arena_strings = .empty,
+            .string_storage = &.{},
+            .string_storage_used = 0,
         };
         errdefer self.deinitSelf();
+        if (options.string_storage_bytes != 0) {
+            self.string_storage = allocator.alloc(u8, options.string_storage_bytes) catch &.{};
+        }
         self.added_trie = try AddedTokenTrie.init(allocator);
         self.unigram_trie = try VocabTrie.init(allocator);
 
@@ -1125,6 +1147,12 @@ pub const HfTokenizer = struct {
         self: *HfTokenizer,
         bytes: []const u8,
     ) ![]const u8 {
+        if (self.string_storage.len - self.string_storage_used >= bytes.len) {
+            const dest = self.string_storage[self.string_storage_used..][0..bytes.len];
+            @memcpy(dest, bytes);
+            self.string_storage_used += bytes.len;
+            return dest;
+        }
         return self.adoptArenaString(try self.allocator.dupe(u8, bytes));
     }
 
@@ -7275,15 +7303,7 @@ pub const HfTokenizer = struct {
                 } else if (self.vocab.get(bytes)) |id| {
                     try ids.append(allocator, id);
                 } else if (self.byte_fallback) {
-                    for (bytes) |byte| {
-                        var hex_buf: [6]u8 = undefined;
-                        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch continue;
-                        if (self.vocab.get(hex)) |id| {
-                            try ids.append(allocator, id);
-                        } else {
-                            try ids.append(allocator, self.special.unk_id);
-                        }
-                    }
+                    try self.appendBpeFallbackBytes(allocator, ids, bytes);
                 } else {
                     try ids.append(allocator, self.special.unk_id);
                 }
@@ -7352,18 +7372,7 @@ pub const HfTokenizer = struct {
             const end_cp = @min(start + cp_len, word.len);
             const piece = word[start..end_cp];
             if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7403,18 +7412,7 @@ pub const HfTokenizer = struct {
             if (self.vocab.get(piece)) |id| {
                 try ids.append(allocator, id);
             } else if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7760,24 +7758,10 @@ pub const HfTokenizer = struct {
             try ids.append(allocator, id);
             return;
         }
-        if (self.byte_fallback) {
-            var complete = true;
-            for (piece) |byte| {
-                var buffer: [6]u8 = undefined;
-                const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                if (!self.vocab.contains(key)) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) {
-                for (piece) |byte| {
-                    var buffer: [6]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                    try ids.append(allocator, self.vocab.get(key).?);
-                }
-                return;
-            }
+        if (self.byte_fallback) fallback: {
+            for (piece) |byte| if (self.byteFallbackId(byte) == null) break :fallback;
+            for (piece) |byte| try ids.append(allocator, self.byteFallbackId(byte).?);
+            return;
         }
         try ids.append(allocator, self.unigram_unk_id);
     }
@@ -7886,20 +7870,48 @@ pub const HfTokenizer = struct {
     // Decoding
     // =====================================================================
 
-    fn byteFallbackValue(self: *const HfTokenizer, token: []const u8) ?u8 {
-        if (!self.byte_fallback or token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
+    fn parseByteFallbackPiece(token: []const u8) ?u8 {
+        if (token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
         return std.fmt.parseInt(u8, token[3..5], 16) catch null;
+    }
+
+    pub fn registerTypedByteFallback(self: *HfTokenizer, id: i32, token: []const u8) !void {
+        const byte = parseByteFallbackPiece(token) orelse return;
+        const typed = &self.typed_byte_ids.?;
+        try typed.by_id.put(self.allocator, id, {});
+        typed.by_byte[byte] = id;
+    }
+
+    fn byteFallbackId(self: *const HfTokenizer, byte: u8) ?i32 {
+        if (self.typed_byte_ids) |*typed| {
+            const id = typed.by_byte[byte];
+            return if (id >= 0) id else null;
+        }
+        var hex_buf: [6]u8 = undefined;
+        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch unreachable;
+        return self.vocab.get(hex);
+    }
+
+    fn appendBpeFallbackBytes(self: *const HfTokenizer, allocator: std.mem.Allocator, ids: *std.ArrayListUnmanaged(i32), bytes: []const u8) !void {
+        for (bytes) |byte| try ids.append(allocator, self.byteFallbackId(byte) orelse self.special.unk_id);
+    }
+
+    fn byteFallbackValue(self: *const HfTokenizer, id: i32, token: []const u8) ?u8 {
+        if (!self.byte_fallback) return null;
+        const byte = parseByteFallbackPiece(token) orelse return null;
+        if (self.typed_byte_ids) |*typed| if (!typed.by_id.contains(id)) return null;
+        return byte;
     }
     fn tokenPieceForVTable(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ?Tokenizer.TokenPiece {
         const bytes = self.tokenBytes(allocator, id) catch return null;
-        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(token) != null else false;
+        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(id, token) != null else false;
         return .{ .bytes = bytes, .is_byte_fallback = fallback };
     }
 
     fn tokenBytes(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ![]u8 {
         const token = self.id_to_token.get(id) orelse return allocator.dupe(u8, "");
         if (self.added_tokens.contains(token)) return allocator.dupe(u8, "");
-        if (self.byteFallbackValue(token)) |byte| return allocator.dupe(u8, &.{byte});
+        if (self.byteFallbackValue(id, token)) |byte| return allocator.dupe(u8, &.{byte});
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
         switch (self.model_type) {
@@ -7941,10 +7953,22 @@ pub const HfTokenizer = struct {
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
 
+        const metaspace = self.model_type == .unigram or
+            (self.model_type == .bpe and (self.pre_tokenizer_type == .metaspace or self.replace_space_with != null));
+        var normalized_end: usize = 0;
         for (token_ids) |id| {
             if (self.id_to_token.get(id)) |token| {
                 // Skip special tokens in decode output
                 if (self.added_tokens.contains(token)) continue;
+
+                if (self.byteFallbackValue(id, token)) |byte| {
+                    // Only vocabulary text goes through metaspace normalization.
+                    // A literal scalar assembled from bytes (including ▁) stays intact.
+                    if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
+                    try result.append(allocator, byte);
+                    normalized_end = result.items.len;
+                    continue;
+                }
 
                 switch (self.model_type) {
                     .word_piece => {
@@ -7979,16 +8003,7 @@ pub const HfTokenizer = struct {
             }
         }
 
-        // For metaspace/unigram or BPE with ▁ normalizer: replace ▁ with spaces and strip leading space
-        if (self.model_type == .unigram or
-            (self.model_type == .bpe and self.pre_tokenizer_type == .metaspace) or
-            (self.model_type == .bpe and self.replace_space_with != null))
-        {
-            const cleaned = try replaceMetaspaceWithPrefix(allocator, result.items, self.metaspace_replacement, at_start);
-            result.deinit(allocator);
-            return cleaned;
-        }
-
+        if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
         return try result.toOwnedSlice(allocator);
     }
 
@@ -8042,10 +8057,12 @@ pub const HfTokenizer = struct {
             allocator.free(s);
         }
         self.arena_strings.deinit(allocator);
+        allocator.free(self.string_storage);
         if (self.template_prepend_ids.len > 0) allocator.free(self.template_prepend_ids);
         if (self.template_append_ids.len > 0) allocator.free(self.template_append_ids);
         self.vocab.deinit(allocator);
         self.id_to_token.deinit(allocator);
+        if (self.typed_byte_ids) |*typed| typed.by_id.deinit(allocator);
         self.added_tokens.deinit(allocator);
         self.special_token_ids.deinit(allocator);
         self.added_trie.deinit(allocator);
@@ -9526,24 +9543,29 @@ fn replaceMetaspace(allocator: std.mem.Allocator, text: []const u8, replacement:
     return replaceMetaspaceWithPrefix(allocator, text, replacement, true);
 }
 fn replaceMetaspaceWithPrefix(allocator: std.mem.Allocator, text: []const u8, replacement: []const u8, strip_leading: bool) ![]u8 {
-    var result = std.ArrayListUnmanaged(u8).empty;
-    errdefer result.deinit(allocator);
-    var i: usize = 0;
-    var at_start = strip_leading;
-    while (i < text.len) {
-        if (i + replacement.len <= text.len and std.mem.eql(u8, text[i .. i + replacement.len], replacement)) {
-            if (!at_start) {
-                try result.append(allocator, ' ');
+    const bytes = try allocator.dupe(u8, text);
+    errdefer allocator.free(bytes);
+    return allocator.realloc(bytes, replaceMetaspaceInPlace(bytes, replacement, strip_leading));
+}
+
+fn replaceMetaspaceInPlace(bytes: []u8, replacement: []const u8, strip_leading: bool) usize {
+    if (replacement.len == 0) return bytes.len;
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < bytes.len) {
+        if (std.mem.startsWith(u8, bytes[read..], replacement)) {
+            if (read != 0 or !strip_leading) {
+                bytes[written] = ' ';
+                written += 1;
             }
-            i += replacement.len;
-            at_start = false;
+            read += replacement.len;
         } else {
-            try result.append(allocator, text[i]);
-            i += 1;
-            at_start = false;
+            bytes[written] = bytes[read];
+            written += 1;
+            read += 1;
         }
     }
-    return try result.toOwnedSlice(allocator);
+    return written;
 }
 
 fn unicodeToByte(cp: u21) ?u8 {
@@ -12981,6 +13003,9 @@ test "raw token bytes retain metaspace and split byte fallback without sequence 
     const byte = try tokenizer.tokenBytes(a, 5);
     defer a.free(byte);
     try std.testing.expectEqualSlices(u8, &.{0xc3}, byte);
+    const joined = try tokenizer.decode(a, &.{ 2, 5, 6, 2 });
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("1é 1", joined);
 }
 
 const ordered_wordpiece_model =

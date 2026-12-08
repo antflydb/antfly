@@ -245,6 +245,7 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/kernels/scalar_argmax_fold.cuh",
         "src/ops/cuda/kernels/q8_1_zero_sum_store.cuh",
         "src/ops/cuda/kernels/q4_q8_half_block_load.cuh",
+        "src/ops/cuda/kernels/routed_q4_q8_warp_columns.cuh",
         "src/ops/cuda/kernels/tq_mma_visible_range.cuh",
         "src/ops/cuda/kernels/tq_mma_stage_kv.cuh",
         "src/ops/cuda/kernels/tq_mma_prefill.cuh",

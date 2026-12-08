@@ -1,0 +1,17 @@
+image,input_positions,outputs,graph_steady_steps,kernel,launches,total_device_ms,mean_us
+prior,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd256_f32_v1,3100,430.773,138.959
+prior,1747,128,124,antfly_linear_q4_0_q8_1_f32_tile2_w8,16120,367.076,22.771
+prior,1747,128,124,termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b,124,343.017,2766.268
+prior,1747,128,124,termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32,3720,321.778,86.499
+prior,1747,128,124,antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4,3100,194.379,62.703
+prior,1747,128,124,antfly_routed_down_q4_0_q8_1_f32_tile2_w2,3720,167.504,45.028
+prior,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1,3100,162.184,52.317
+prior,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1,620,147.068,237.207
+staged,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd256_f32_v1,3100,408.431,131.752
+staged,1747,128,124,antfly_linear_q4_0_q8_1_f32_tile2_w8,16120,356.541,22.118
+staged,1747,128,124,termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b,124,339.143,2735.024
+staged,1747,128,124,termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32,3720,316.383,85.049
+staged,1747,128,124,antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4,3100,188.19,60.707
+staged,1747,128,124,antfly_routed_down_q4_0_q8_1_f32_tile2_w2,3720,166.159,44.666
+staged,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1,3100,155.789,50.254
+staged,1747,128,124,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1,620,138.835,223.928

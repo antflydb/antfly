@@ -2679,6 +2679,24 @@ test "quant kernel metal runtime attention checks cover generated decode attenti
 test "quant kernel metal runtime flash prefill checks cover the generated flash artifact" {
     try std.testing.expect(flash_prefill_checks.len > 0);
     try std.testing.expectEqual(@as(usize, flashPrefillRuntimeCheckCount()), flash_prefill_checks.len);
+    inline for (quant_kernel_compiler.first_generated_attention_artifacts) |artifact| {
+        if (comptime isFlashPrefillArtifact(artifact)) {
+            const op = artifact.attentionOp().?;
+            var match_count: usize = 0;
+            for (flash_prefill_checks) |check| {
+                if (!std.mem.eql(u8, check.kernel_name, artifact.kernel_id)) continue;
+                match_count += 1;
+                try std.testing.expectEqual(@as(usize, op.head_dim), check.shape.head_dim);
+                try std.testing.expectEqual(@as(u32, op.schedule.key_chunk), check.key_chunk);
+                try std.testing.expectEqual(@as(u32, op.schedule.threads_per_threadgroup), check.threads_per_threadgroup);
+                try std.testing.expectEqualStrings(
+                    quant_kernel_compiler.generatedSourceForArtifact(artifact) orelse return error.MissingGeneratedSource,
+                    check.source,
+                );
+            }
+            try std.testing.expectEqual(if (op.head_dim == 512) flash_prefill_hd512_shapes.len else flash_prefill_shapes.len, match_count);
+        }
+    }
     for (flash_prefill_checks) |check| {
         // Every case is a valid multi-query GQA prefill tile that never masks all
         // KV (the first query at qpo must see at least token 0).
@@ -2686,14 +2704,9 @@ test "quant kernel metal runtime flash prefill checks cover the generated flash 
         try std.testing.expectEqual(@as(usize, 0), check.shape.num_heads % check.shape.num_kv_heads);
         try std.testing.expect(check.shape.head_dim % 32 == 0);
         if (check.shape.head_dim == 512) {
-            try std.testing.expectEqual(@as(u32, quant_kernel_compiler.first_prefill_flash_hd512_metal_schedule.key_chunk), check.key_chunk);
-            try std.testing.expectEqual(@as(u32, 256), check.threads_per_threadgroup);
             try std.testing.expectEqual(@as(u32, 13_888), check.threadgroup_memory_bytes);
             try std.testing.expectEqual(@as(usize, 16), check.shape.page_size);
             try std.testing.expect(check.shape.permuted_pages);
-        } else {
-            try std.testing.expectEqual(@as(u32, quant_kernel_compiler.first_prefill_flash_metal_schedule.key_chunk), check.key_chunk);
-            try std.testing.expectEqual(@as(u32, 128), check.threads_per_threadgroup);
         }
     }
 }

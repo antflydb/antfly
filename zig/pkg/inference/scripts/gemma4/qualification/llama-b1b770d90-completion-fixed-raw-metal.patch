@@ -1,0 +1,120 @@
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <clocale>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
+@@ -95,6 +96,21 @@
+         return 1;
+     }
+ 
++    const bool qualification_raw = std::getenv("ANTFLY_QUALIFICATION_FIXED_RAW_GREEDY") != nullptr;
++    if (qualification_raw) {
++        if (params.n_predict <= 0 || params.sampling.temp != 0.0f || !params.sampling.ignore_eos) {
++            fprintf(stderr, "fixed raw greedy requires --temp 0 --ignore-eos and a positive token count\n");
++            return 1;
++        }
++        // Keep all logits eligible; fixed step count controls termination.
++        params.sampling.ignore_eos = false;
++        fprintf(stderr, "qualification_fixed_raw_greedy: EOG eligible, limit=%d\n", params.n_predict);
++    }
++    const char * replay_path = std::getenv("ANTFLY_QUALIFICATION_REPLAY_IDS");
++    if (replay_path && (!qualification_raw || params.interactive || params.interactive_first)) {
++        fprintf(stderr, "fixed replay requires noninteractive fixed raw greedy generation\n");
++        return 1;
++    }
+     auto & sparams = params.sampling;
+ 
+     // save choice to use color for later
+@@ -153,6 +169,31 @@
+ 
+     llama_memory_t mem = llama_get_memory(ctx);
+     const llama_vocab * vocab = llama_model_get_vocab(model);
++    std::vector<llama_token> replay_ids;
++    size_t replay_index = 0;
++    if (replay_path) {
++        // Shared CUDA/Metal fixture format: one little-endian signed int32 per output token.
++        std::ifstream replay(replay_path, std::ios::binary | std::ios::ate);
++        if (!replay || replay.tellg() != std::streamoff(params.n_predict) * 4) {
++            fprintf(stderr, "invalid replay file size for %d output tokens\n", params.n_predict);
++            return 1;
++        }
++        replay.seekg(0);
++        for (int i = 0; i < params.n_predict; ++i) {
++            unsigned char b[4];
++            if (!replay.read(reinterpret_cast<char *>(b), sizeof(b))) {
++                fprintf(stderr, "cannot read replay token %d\n", i);
++                return 1;
++            }
++            const uint32_t id = uint32_t(b[0]) | (uint32_t(b[1]) << 8) |
++                                (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24);
++            if (id >= uint32_t(llama_vocab_n_tokens(vocab))) {
++                fprintf(stderr, "replay token %d is outside the vocabulary\n", i);
++                return 1;
++            }
++            replay_ids.push_back(static_cast<llama_token>(id));
++        }
++    }
+ 
+     // note: the time for chat template initialization is not negligible:
+     auto chat_templates = common_chat_templates_init(model, params.chat_template);
+@@ -284,6 +325,9 @@
+ 
+         LOG_DBG("prompt: \"%s\"\n", prompt.c_str());
+         LOG_DBG("tokens: %s\n", string_from(ctx, embd_inp).c_str());
++        fprintf(stderr, "qualification_prompt_ids:");
++        for (auto token : embd_inp) fprintf(stderr, " %d", (int) token);
++        fprintf(stderr, "\n");
+     }
+ 
+     // Should not run without any tokens
+@@ -664,7 +708,15 @@
+ 
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+ 
+-            const llama_token id = common_sampler_sample(smpl, ctx, -1);
++            llama_token id = common_sampler_sample(smpl, ctx, -1);
++            if (replay_path) {
++                if (replay_index == replay_ids.size()) {
++                    fprintf(stderr, "fixed replay exhausted before generation finished\n");
++                    return 1;
++                }
++                id = replay_ids[replay_index++];
++            }
++            fprintf(stderr, "\nqualification_output_id %d\n", (int) id);
+ 
+             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
+ 
+@@ -774,7 +826,7 @@
+             }
+ 
+             // deal with end of generation tokens in interactive mode
+-            if (!waiting_for_first_input && llama_vocab_is_eog(vocab, common_sampler_last(smpl))) {
++            if (!qualification_raw && !waiting_for_first_input && llama_vocab_is_eog(vocab, common_sampler_last(smpl))) {
+                 LOG_DBG("found an EOG token\n");
+ 
+                 if (params.interactive) {
+@@ -925,7 +977,7 @@
+         }
+ 
+         // end of generation
+-        if (!embd.empty() && llama_vocab_is_eog(vocab, embd.back()) && !(params.interactive)) {
++        if (!qualification_raw && !embd.empty() && llama_vocab_is_eog(vocab, embd.back()) && !(params.interactive)) {
+             LOG(" [end of text]\n");
+             break;
+         }
+@@ -947,6 +999,10 @@
+     }
+ 
+     LOG("\n\n");
++    if (replay_path && replay_index != replay_ids.size()) {
++        fprintf(stderr, "fixed replay consumed %zu of %zu tokens\n", replay_index, replay_ids.size());
++        return 1;
++    }
+     common_perf_print(ctx, smpl);
+ 
+     llama_backend_free();

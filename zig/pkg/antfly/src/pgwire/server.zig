@@ -66,8 +66,10 @@ pub const Server = struct {
         in_use: u16,
         open_transactions: u16,
         max_waiters: u16,
+        principal_waiter_limit: u16 = 0,
         waiting: u16,
         rejected: u64,
+        principal_rejected: u64 = 0,
         session_bytes: u64 = 0,
         session_limit_bytes: u64 = 0,
         retained_bytes: u64 = 0,
@@ -88,8 +90,10 @@ pub const Server = struct {
             try append(writer, "antfly_pgwire_transaction_slots_in_use", "gauge", "Slots held by explicit transactions or implicit query cycles", self.in_use);
             try append(writer, "antfly_pgwire_open_transactions", "gauge", "Open explicit transactions including idle and failed transactions", self.open_transactions);
             try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
+            try append(writer, "antfly_pgwire_transaction_principal_queue_capacity", "gauge", "Maximum queued clients sharing one authenticated principal", self.principal_waiter_limit);
             try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
-            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by transaction queue admission", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_principal_rejections_total", "counter", "Requests rejected by the per-principal wait queue limit", self.principal_rejected);
             try append(writer, "antfly_pgwire_session_bytes", "gauge", "Charged session heap, session structures and socket buffer bytes", self.session_bytes);
             try append(writer, "antfly_pgwire_session_limit_bytes", "gauge", "Maximum session bytes including reserved cleanup capacity", self.session_limit_bytes);
             try append(writer, "antfly_pgwire_retained_bytes", "gauge", "Charged prepared statement, portal and cursor bytes", self.retained_bytes);
@@ -118,8 +122,10 @@ pub const Server = struct {
             .in_use = state.pool.used,
             .open_transactions = state.pool.open_transactions,
             .max_waiters = state.pool.max_waiters,
+            .principal_waiter_limit = state.pool.max_waiters_per_principal orelse state.pool.max_waiters,
             .waiting = state.pool.waiting,
             .rejected = state.pool.rejected,
+            .principal_rejected = state.pool.principal_rejected,
             .session_bytes = state.memory.used.load(.monotonic) - state.reserved_control + state.memory.control_used.load(.monotonic),
             .session_limit_bytes = state.config.max_session_bytes,
             .retained_bytes = state.retained.used.load(.monotonic),
@@ -134,14 +140,33 @@ pub const Server = struct {
         };
     }
 
+    /// Called by the lifecycle owner while native execution is still available.
+    /// The regular deinit path joins any owners left when the deadline expires.
+    pub fn drain(self: *Server, grace_ms: u64) void {
+        const state = self.state orelse return;
+        const io = state.config.io;
+        const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(@intCast(grace_ms)) });
+        state.stopAccept();
+        state.mutex.lockUncancelable(io);
+        state.pool.beginDrain(io);
+        var sessions = state.sessions.valueIterator();
+        while (sessions.next()) |session| session.*.requestDrain();
+        state.draining = true;
+        // The cleanup reserve lives through receipt delivery. A half-finished
+        // login has no reserve and cannot delay a planned shutdown.
+        const has_sessions = state.reserved_control != 0;
+        state.mutex.unlock(io);
+        if (has_sessions) state.empty.waitTimeout(io, .{ .deadline = deadline }) catch {};
+    }
+
     pub fn deinit(self: *Server) void {
         const state = self.state orelse return;
         self.state = null;
         // Structured cancellation joins accept, the timer and every connection
         // before freeing callbacks, sockets or registry entries. No detached
         // thread, timed leak, or shared-state use-after-free during shutdown.
+        state.stopAccept();
         state.tasks.cancel(state.config.io);
-        state.listener.deinit(state.config.io);
         std.debug.assert(state.active.load(.acquire) == 0);
         std.debug.assert(state.cancel_probes.load(.acquire) == 0);
         std.debug.assert(state.sessions.count() == 0);
@@ -168,9 +193,20 @@ const State = struct {
     idle_cleanup: std.Io.Semaphore,
     deadlines: deadlines.Queue = .{},
     tasks: std.Io.Group = .init,
+    accept: std.Io.Group = .init,
+    accepting: bool = true,
+    draining: bool = false,
+    empty: std.Io.Event = .unset,
     active: std.atomic.Value(u32) = .init(0),
     mutex: std.Io.Mutex = .init,
     sessions: std.AutoHashMapUnmanaged(i32, *protocol.Session) = .empty,
+
+    fn stopAccept(self: *State) void {
+        if (!self.accepting) return;
+        self.accept.cancel(self.config.io);
+        self.listener.deinit(self.config.io);
+        self.accepting = false;
+    }
 
     fn acceptLoop(self: *State) void {
         const io = self.config.io;
@@ -215,6 +251,7 @@ const State = struct {
         const self: *State = @ptrCast(@alignCast(raw));
         try self.mutex.lock(self.config.io);
         defer self.mutex.unlock(self.config.io);
+        if (self.draining) return error.AdminShutdown;
         if (self.sessions.count() >= self.config.max_connections) return error.TooManyConnections;
         // Every admitted client must be able to make progress on cleanup,
         // even when a large configured connection limit is sparsely occupied.
@@ -303,6 +340,11 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         .pool = .{
             .capacity = capacity,
             .max_waiters = config.max_transaction_waiters,
+            // Bound the scan under the admission mutex to 32 waiters.
+            .max_waiters_per_principal = switch (config.max_transaction_waiters) {
+                8...32 => config.max_transaction_waiters - 2,
+                else => null,
+            },
             .wait_timeout_ms = config.transaction_wait_timeout_ms,
         },
         .idle_cleanup = .{ .permits = capacity },
@@ -310,7 +352,7 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
     errdefer self.listener.deinit(config.io);
     try self.tasks.concurrent(config.io, deadlines.Queue.run, .{ &self.deadlines, config.io });
     errdefer self.tasks.cancel(config.io);
-    try self.tasks.concurrent(config.io, State.acceptLoop, .{self});
+    try self.accept.concurrent(config.io, State.acceptLoop, .{self});
     return .{ .state = self };
 }
 
@@ -367,6 +409,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
         std.debug.assert(budget.used == 0 and budget.control_used == 0);
         state.reserved_control -= budget.control_limit;
         state.memory.release(budget.control_limit);
+        if (state.draining and state.reserved_control == 0) state.empty.set(io);
     };
     var retained = Budget{ .child = budget.allocator(), .limit = state.retained.limit, .shared = &state.retained };
     var read_buffer: [io_buffer_bytes]u8 = undefined;
@@ -380,6 +423,7 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
     } else null else null;
     var timer = deadlines.Timer{ .queue = &state.deadlines };
     var session = protocol.Session{
+        .stream = stream,
         .timer = &timer,
         .retained_allocator = retained.allocator(),
         .connection_budget = &budget,

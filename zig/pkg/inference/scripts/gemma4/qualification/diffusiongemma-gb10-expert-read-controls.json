@@ -1,0 +1,1132 @@
+{
+  "device": "Glowworm GB10",
+  "bank": "blk.0.ffn_gate_up_exps.weight",
+  "method": "Three rotating trials read one warm file range. Mapped controls allocated a fresh device bank and copied in 32 MiB chunks from a private, sequential file mapping. The fenced arm synchronized after each chunk. The managed arm read the file range into a new CUDA managed allocation with preadv. Timed first GPU read was a device-to-device copy of the whole bank. After timing, every device byte was read back and SHA-256 checked against the GGUF. These curves do not include full model admission, execution or teardown.",
+  "runs": [
+    {
+      "rep": 0,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7641.44305896759,
+      "first_gpu_copy_ms": 9.367557048797607,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 0,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7518.535554885864,
+      "first_gpu_copy_ms": 9.385427951812744,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 0,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 198.92504787445068,
+      "first_gpu_copy_ms": 9.177462100982666,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7360.791069984436,
+      "first_gpu_copy_ms": 9.393364906311035,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 199.40027689933777,
+      "first_gpu_copy_ms": 9.16016697883606,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7625.413360118866,
+      "first_gpu_copy_ms": 9.408947944641113,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 198.95299983024597,
+      "first_gpu_copy_ms": 9.169350147247314,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7446.2432980537415,
+      "first_gpu_copy_ms": 9.39792513847351,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7440.359613895416,
+      "first_gpu_copy_ms": 9.391493082046509,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    }
+  ],
+  "shared_file_controls": {
+    "method": "Three rotating trials. Open the same GGUF range read-only with MAP_SHARED and sequential advice. Copy each 32 MiB window with cuMemcpyHtoDAsync, synchronize, then MADV_DONTNEED. The populated control also uses MADV_POPULATE_READ on each window. The candidate uses eight disjoint preadv ranges into a private CUDA managed allocation. After a full device-to-device read, compare SHA-256 over all bytes.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 420.7958559989929,
+        "first_gpu_copy_ms": 9.401521921157837,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 127.07272577285767,
+        "first_gpu_copy_ms": 9.37394118309021,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 80.43847393989563,
+        "first_gpu_copy_ms": 9.29568886756897,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 144.4202117919922,
+        "first_gpu_copy_ms": 9.384549140930176,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 66.78425884246826,
+        "first_gpu_copy_ms": 9.203103065490723,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 457.6111500263214,
+        "first_gpu_copy_ms": 9.410036087036133,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.01936388015747,
+        "first_gpu_copy_ms": 9.17075490951538,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 391.1901960372925,
+        "first_gpu_copy_ms": 9.418131828308105,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 124.87887215614319,
+        "first_gpu_copy_ms": 9.337433815002441,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  },
+  "reader_scaling": {
+    "method": "Four rotating trials of 1, 2, 4 and 8 direct readers per bank. Time includes allocating the previously absent managed buffer.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 196.90684294700623,
+        "first_gpu_copy_ms": 9.251669883728027,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 139.01839089393616,
+        "first_gpu_copy_ms": 9.207974195480347,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 92.38722801208496,
+        "first_gpu_copy_ms": 9.217574119567871,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 76.43478393554688,
+        "first_gpu_copy_ms": 9.315845012664795,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 126.22488689422607,
+        "first_gpu_copy_ms": 9.202742099761963,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 87.17127704620361,
+        "first_gpu_copy_ms": 9.219350099563599,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 73.42160320281982,
+        "first_gpu_copy_ms": 9.218853950500488,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 200.69051480293274,
+        "first_gpu_copy_ms": 9.243414163589478,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 84.3159658908844,
+        "first_gpu_copy_ms": 9.188935041427612,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.18791103363037,
+        "first_gpu_copy_ms": 9.347381114959717,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 195.74741101264954,
+        "first_gpu_copy_ms": 9.192181825637817,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 124.05526900291443,
+        "first_gpu_copy_ms": 9.200805902481079,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 69.73493814468384,
+        "first_gpu_copy_ms": 9.202853918075562,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 195.77128195762634,
+        "first_gpu_copy_ms": 9.202486991882324,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 136.73984503746033,
+        "first_gpu_copy_ms": 9.349941968917847,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 89.335373878479,
+        "first_gpu_copy_ms": 9.21741509437561,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  },
+  "registered_and_pinned_controls": {
+    "method": "Three rotating trials against the same 1,015,021,568-byte BF16 bank. Read-only MAP_SHARED file registration used DEVICEMAP | READ_ONLY. The pinned and managed arms read eight disjoint stripes directly into final allocations, copied the whole device-visible bank and checked its SHA-256 against the checkpoint.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 0,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 310.73160696029663,
+        "first_gpu_copy_ms": 17.40602993965149,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 80.66223287582397,
+        "first_gpu_copy_ms": 9.25446605682373,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 232.52278089523315,
+        "first_gpu_copy_ms": 17.231359004974365,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 68.3472330570221,
+        "first_gpu_copy_ms": 9.390881061553955,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.41928100585938,
+        "first_gpu_copy_ms": 9.206337928771973,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 2,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 235.66854906082153,
+        "first_gpu_copy_ms": 17.209759950637817,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ],
+    "device_attributes": {
+      "pageable_memory_access": 1,
+      "host_register_supported": 1,
+      "pageable_memory_access_uses_host_page_tables": 1,
+      "direct_managed_mem_access_from_host": 0,
+      "read_only_host_register_supported": 0
+    }
+  },
+  "private_mapping_controls": {
+    "method": "Three rotating trials on one warm expert bank. The file descriptor is read-only. Both file mappings are private. Ordinary host registration can fault pages during registration. The unregistered mapping defers faults to first GPU use.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 441.97419786453247,
+        "first_gpu_copy_ms": 32.784422159194946,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.4410209655761719,
+        "first_gpu_copy_ms": 444.23872804641724,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 193.34277987480164,
+        "first_gpu_copy_ms": 20.59173607826233,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.09644699096679688,
+        "first_gpu_copy_ms": 416.6440501213074,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 142.58958196640015,
+        "first_gpu_copy_ms": 20.84706211090088,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 440.37986397743225,
+        "first_gpu_copy_ms": 32.9019410610199,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 155.24674701690674,
+        "first_gpu_copy_ms": 21.03840398788452,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 461.16025495529175,
+        "first_gpu_copy_ms": 32.83205485343933,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.27292585372924805,
+        "first_gpu_copy_ms": 488.0619361400604,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  },
+  "tied_embedding_controls": {
+    "method": "Three rotating trials on the tied 1,476,395,008-byte BF16 table. Compared copying from the file mapping into ordinary host storage then uploading, against eight reads into final managed storage. Both paths performed a full device copy and verified every byte against the GGUF. Isolated timings coincided with host compilation.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 442.48904299736023,
+        "first_gpu_copy_ms": 29.922505855560303,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 215.06525206565857,
+        "first_gpu_copy_ms": 29.44492506980896,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 210.0528209209442,
+        "first_gpu_copy_ms": 30.515015125274658,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 1,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 368.47502398490906,
+        "first_gpu_copy_ms": 29.51305389404297,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 2,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 369.7690169811249,
+        "first_gpu_copy_ms": 27.91335105895996,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 184.56825494766235,
+        "first_gpu_copy_ms": 28.590627908706665,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      }
+    ]
+  },
+  "v12_device_controls": {
+    "fused_eight_expert_reduction": [
+      {
+        "rows": 1,
+        "width": 1,
+        "words": 1,
+        "different": 0
+      },
+      {
+        "rows": 3,
+        "width": 37,
+        "words": 111,
+        "different": 0
+      },
+      {
+        "rows": 45,
+        "width": 2816,
+        "words": 126720,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "width": 2816,
+        "words": 720896,
+        "different": 0
+      }
+    ],
+    "rotary_products": [
+      {
+        "rows": 1,
+        "heads": 1,
+        "dim": 2,
+        "offset": 0,
+        "words": 2,
+        "different": 0
+      },
+      {
+        "rows": 45,
+        "heads": 16,
+        "dim": 256,
+        "offset": 0,
+        "words": 184320,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 8,
+        "dim": 256,
+        "offset": 45,
+        "words": 524288,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 16,
+        "dim": 512,
+        "offset": 593,
+        "words": 2097152,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 2,
+        "dim": 512,
+        "offset": 2048,
+        "words": 262144,
+        "different": 0
+      }
+    ],
+    "parallel_read_extent_test": [
+      "1/1 goal-managed-read-test.test.parallel checkpoint reads preserve unaligned extents and join on short reads...OK",
+      "All 1 tests passed."
+    ]
+  },
+  "v12_same_binary_quiet_loader_screen": {
+    "binary_sha256": "46413347d7e91dfe377a22150e12ce4e921f277e07d1d53b44ca67caa6dbb73a",
+    "method": "Rotating three-arm fresh processes with file-warmed BF16 GGUF on Glowworm. Exclusive timing and build locks. Foreign GPU processes or compiler samples trigger a retry. Correctness covers all 512 output IDs, two commits, and the 29-pass trajectory.",
+    "runs": [
+      {
+        "arm": "direct",
+        "fresh": 41.478273926,
+        "first": 30.8414843,
+        "loaded": 14.200525631,
+        "outside": 27.277748295000002,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50227564544,
+        "storage_read_bytes": 6139424768,
+        "pre_run_memavailable_kb": 124037724
+      },
+      {
+        "arm": "managed",
+        "fresh": 52.928936536,
+        "first": 43.627408472,
+        "loaded": 13.995580403,
+        "outside": 38.933356133000004,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50752614400,
+        "storage_read_bytes": 5717057536,
+        "pre_run_memavailable_kb": 123562416
+      },
+      {
+        "arm": "upload",
+        "fresh": 35.159971661,
+        "first": 26.74880683,
+        "loaded": 13.320752166,
+        "outside": 21.839219495000002,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5674332160,
+        "storage_read_bytes": 0,
+        "pre_run_memavailable_kb": 123579288
+      },
+      {
+        "arm": "direct",
+        "fresh": 37.869931042,
+        "first": 29.00021132,
+        "loaded": 13.801535306,
+        "outside": 24.068395736,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 51030859776,
+        "storage_read_bytes": 6657306624,
+        "pre_run_memavailable_kb": 124039268
+      },
+      {
+        "arm": "managed",
+        "fresh": 47.412953492,
+        "first": 38.452288441,
+        "loaded": 13.884110515,
+        "outside": 33.528842977,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50283261952,
+        "storage_read_bytes": 11380097024,
+        "pre_run_memavailable_kb": 123999448
+      },
+      {
+        "arm": "upload",
+        "fresh": 46.439973858,
+        "first": 38.427515643,
+        "loaded": 12.884353259,
+        "outside": 33.555620599,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5676195840,
+        "storage_read_bytes": 0,
+        "pre_run_memavailable_kb": 124022376
+      },
+      {
+        "arm": "direct",
+        "fresh": 39.503510038,
+        "first": 30.402964826,
+        "loaded": 14.041962419,
+        "outside": 25.461547619,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 51100004352,
+        "storage_read_bytes": 7651246080,
+        "pre_run_memavailable_kb": 123663256
+      },
+      {
+        "arm": "managed",
+        "fresh": 49.098334631,
+        "first": 39.815051828,
+        "loaded": 14.028036303,
+        "outside": 35.070298328,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 49487900672,
+        "storage_read_bytes": 3854163968,
+        "pre_run_memavailable_kb": 123867588
+      },
+      {
+        "arm": "upload",
+        "fresh": 39.918577684,
+        "first": 31.866256105,
+        "loaded": 12.954512595,
+        "outside": 26.964065088999998,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5666652160,
+        "storage_read_bytes": 8712192,
+        "pre_run_memavailable_kb": 124077832
+      }
+    ]
+  },
+  "direct_loader_diagnostic": {
+    "pass_tracing": true,
+    "outer_weights_s": 24.391685782,
+    "expert_banks": 60,
+    "expert_loads_within_weights_s": 6.466435269999999,
+    "tied_embedding_within_weights_s": 0.101647685,
+    "at_each_gate_up_begin": [
+      {
+        "layer": 0,
+        "elapsed_s": 1.0063,
+        "read_bytes": 19021824,
+        "rchar": 1476548666,
+        "peak_rss_bytes": 2102603776
+      },
+      {
+        "layer": 1,
+        "elapsed_s": 1.3035,
+        "read_bytes": 19021824,
+        "rchar": 2999081018,
+        "peak_rss_bytes": 3726655488
+      },
+      {
+        "layer": 2,
+        "elapsed_s": 1.597,
+        "read_bytes": 19021824,
+        "rchar": 4521613370,
+        "peak_rss_bytes": 5359620096
+      },
+      {
+        "layer": 3,
+        "elapsed_s": 1.8857,
+        "read_bytes": 19021824,
+        "rchar": 6044145722,
+        "peak_rss_bytes": 7037460480
+      },
+      {
+        "layer": 4,
+        "elapsed_s": 2.1909,
+        "read_bytes": 19021824,
+        "rchar": 7566678074,
+        "peak_rss_bytes": 9128370176
+      },
+      {
+        "layer": 5,
+        "elapsed_s": 2.3833,
+        "read_bytes": 19021824,
+        "rchar": 9089210426,
+        "peak_rss_bytes": 10278043648
+      },
+      {
+        "layer": 6,
+        "elapsed_s": 2.6411,
+        "read_bytes": 19021824,
+        "rchar": 10611742778,
+        "peak_rss_bytes": 11906945024
+      },
+      {
+        "layer": 7,
+        "elapsed_s": 2.9089,
+        "read_bytes": 19021824,
+        "rchar": 12134275130,
+        "peak_rss_bytes": 13882986496
+      },
+      {
+        "layer": 8,
+        "elapsed_s": 3.1812,
+        "read_bytes": 19021824,
+        "rchar": 13656807482,
+        "peak_rss_bytes": 15198195712
+      },
+      {
+        "layer": 9,
+        "elapsed_s": 3.4729,
+        "read_bytes": 19021824,
+        "rchar": 15179339834,
+        "peak_rss_bytes": 16798687232
+      },
+      {
+        "layer": 10,
+        "elapsed_s": 3.7693,
+        "read_bytes": 19021824,
+        "rchar": 16701872186,
+        "peak_rss_bytes": 18469593088
+      },
+      {
+        "layer": 11,
+        "elapsed_s": 4.1559,
+        "read_bytes": 19021824,
+        "rchar": 18224404538,
+        "peak_rss_bytes": 20446945280
+      },
+      {
+        "layer": 12,
+        "elapsed_s": 4.4951,
+        "read_bytes": 19021824,
+        "rchar": 19746936890,
+        "peak_rss_bytes": 21715087360
+      },
+      {
+        "layer": 13,
+        "elapsed_s": 4.7943,
+        "read_bytes": 19021824,
+        "rchar": 21269469242,
+        "peak_rss_bytes": 23344181248
+      },
+      {
+        "layer": 14,
+        "elapsed_s": 5.1028,
+        "read_bytes": 19021824,
+        "rchar": 22792001594,
+        "peak_rss_bytes": 24973017088
+      },
+      {
+        "layer": 15,
+        "elapsed_s": 5.4037,
+        "read_bytes": 19021824,
+        "rchar": 24314533946,
+        "peak_rss_bytes": 26601914368
+      },
+      {
+        "layer": 16,
+        "elapsed_s": 5.7021,
+        "read_bytes": 19021824,
+        "rchar": 25837066298,
+        "peak_rss_bytes": 28232212480
+      },
+      {
+        "layer": 17,
+        "elapsed_s": 6.0386,
+        "read_bytes": 19021824,
+        "rchar": 27359598650,
+        "peak_rss_bytes": 30063562752
+      },
+      {
+        "layer": 18,
+        "elapsed_s": 6.2337,
+        "read_bytes": 19021824,
+        "rchar": 28882131002,
+        "peak_rss_bytes": 31828144128
+      },
+      {
+        "layer": 19,
+        "elapsed_s": 6.4202,
+        "read_bytes": 19021824,
+        "rchar": 30404663354,
+        "peak_rss_bytes": 33692106752
+      },
+      {
+        "layer": 20,
+        "elapsed_s": 6.7347,
+        "read_bytes": 19021824,
+        "rchar": 31927195706,
+        "peak_rss_bytes": 35065716736
+      },
+      {
+        "layer": 21,
+        "elapsed_s": 7.0051,
+        "read_bytes": 19152896,
+        "rchar": 33449728058,
+        "peak_rss_bytes": 36469166080
+      },
+      {
+        "layer": 22,
+        "elapsed_s": 7.4386,
+        "read_bytes": 276692992,
+        "rchar": 34972260410,
+        "peak_rss_bytes": 38012911616
+      },
+      {
+        "layer": 23,
+        "elapsed_s": 8.2428,
+        "read_bytes": 956755968,
+        "rchar": 36494792762,
+        "peak_rss_bytes": 39681019904
+      },
+      {
+        "layer": 24,
+        "elapsed_s": 8.9094,
+        "read_bytes": 1374629888,
+        "rchar": 38017325114,
+        "peak_rss_bytes": 41175207936
+      },
+      {
+        "layer": 25,
+        "elapsed_s": 10.9892,
+        "read_bytes": 2451726336,
+        "rchar": 39539857466,
+        "peak_rss_bytes": 42790989824
+      },
+      {
+        "layer": 26,
+        "elapsed_s": 13.397,
+        "read_bytes": 3718856704,
+        "rchar": 41062389818,
+        "peak_rss_bytes": 44015370240
+      },
+      {
+        "layer": 27,
+        "elapsed_s": 16.5847,
+        "read_bytes": 4554481664,
+        "rchar": 42584922170,
+        "peak_rss_bytes": 45741658112
+      },
+      {
+        "layer": 28,
+        "elapsed_s": 20.2583,
+        "read_bytes": 5304430592,
+        "rchar": 44107454522,
+        "peak_rss_bytes": 47417630720
+      },
+      {
+        "layer": 29,
+        "elapsed_s": 24.1082,
+        "read_bytes": 5928894464,
+        "rchar": 45629986874,
+        "peak_rss_bytes": 48932052992
+      }
+    ],
+    "pre_run_memory_pressure": "some avg10=29.90 avg60=11.36 avg300=4.86 total=3787915819\nfull avg10=29.90 avg60=11.36 avg300=4.86 total=3782319349"
+  },
+  "fork_gdb_startup_diagnostic": {
+    "method": "Pinned BF16 fork on a warmed Glowworm. GDB entry/return breakpoints and Linux process counters. Diagnostic durations exclude launch through the first breakpoint.",
+    "phases": [
+      {
+        "function": "llama_backend_init",
+        "seconds": 0.32666894,
+        "read_char_delta": 96090,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 333758464
+      },
+      {
+        "function": "llama_model_load_from_file",
+        "seconds": 5.917796301,
+        "read_char_delta": 52019241360,
+        "storage_read_delta": 688697344,
+        "peak_rss_at_return": 1944535040
+      },
+      {
+        "function": "llama_init_from_model",
+        "seconds": 1.663988507,
+        "read_char_delta": 1543,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_free",
+        "seconds": 0.070117808,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_model_free",
+        "seconds": 0.730861025,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_backend_free",
+        "seconds": 0.002025872,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      }
+    ]
+  },
+  "direct_loader_refinement_screen": {
+    "method": "Same 45/512 fixture and packaged executable. Each combination of fused reduction and compact K/V ran one first-pass oracle plus two fresh timing runs. Timing runs reject any pass fingerprints. Each arm reproduced all frozen IDs and both commits.",
+    "runs": [
+      {
+        "trial": "compute-0-0-logits",
+        "fresh": 45.404521435,
+        "loaded": 14.161436492,
+        "first": 36.394559694,
+        "outside": 31.243084943,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51302760448,
+        "sampled_gpu_peak_bytes": 5354733568,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-0-0-timing-0-untraced",
+        "fresh": 42.437915378,
+        "loaded": 14.043571101,
+        "first": 33.188460627,
+        "outside": 28.394344277000002,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50248687616,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-0-0-timing-1-untraced",
+        "fresh": 38.175815621,
+        "loaded": 13.872926121,
+        "first": 29.297181507,
+        "outside": 24.3028895,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50802782208,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-0-1-logits",
+        "fresh": 37.959402079,
+        "loaded": 13.297772251,
+        "first": 29.579839092,
+        "outside": 24.661629828000002,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51323723776,
+        "sampled_gpu_peak_bytes": 5320982528,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-0-1-timing-0-untraced",
+        "fresh": 38.289530719,
+        "loaded": 13.340716422,
+        "first": 29.879529389,
+        "outside": 24.948814297,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51103412224,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-0-1-timing-1-untraced",
+        "fresh": 43.365515141,
+        "loaded": 13.301580173,
+        "first": 34.577188143,
+        "outside": 30.063934968000005,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50888441856,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-1-0-logits",
+        "fresh": 37.403916323,
+        "loaded": 12.525978938,
+        "first": 29.357243397,
+        "outside": 24.877937384999996,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51299676160,
+        "sampled_gpu_peak_bytes": 5354733568,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-1-0-timing-0-untraced",
+        "fresh": 37.399053362,
+        "loaded": 12.684166909,
+        "first": 29.312601191,
+        "outside": 24.714886453,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51081158656,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-1-0-timing-1-untraced",
+        "fresh": 37.111033802,
+        "loaded": 13.037338857,
+        "first": 29.012993973,
+        "outside": 24.073694945,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51012636672,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-1-1-logits",
+        "fresh": 66.438390982,
+        "loaded": 12.479706156,
+        "first": 58.319001389,
+        "outside": 53.958684826,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 50634907648,
+        "sampled_gpu_peak_bytes": 5320982528,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-1-1-timing-0-untraced",
+        "fresh": 28.074297579,
+        "loaded": 11.78194935,
+        "first": 19.947976794,
+        "outside": 16.292348228999998,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 49954349056,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-1-1-timing-1-untraced",
+        "fresh": 36.660179611,
+        "loaded": 12.550593308,
+        "first": 28.750990709,
+        "outside": 24.109586302999997,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50817388544,
+        "sampled_gpu_peak_bytes": 5320982528
+      }
+    ]
+  }
+}

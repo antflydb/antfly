@@ -175,6 +175,40 @@ extern "C" __global__ void termite_gemma4_a4b_parallel_ffn_post_residual_f32(
         dst[idx] = dst[idx] * combined_scale * combined_weight[i] + residual[idx];
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_parallel_ffn_post_residual_f32_register_2816(
+    float* dst, const float* shared, const float* shared_weight, const float* routed,
+    const float* routed_weight, const float* combined_weight, const float* residual,
+    unsigned rows, unsigned dim, float eps) {
+    __shared__ float shared_partial[256], routed_partial[256], combined_partial[256];
+    float x[11], y[11], wx[11], wy[11], wc[11], skip[11], combined[11];
+    float shared_sum = 0.0f, routed_sum = 0.0f, combined_sum = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        const unsigned i = threadIdx.x + 256 * j;
+        x[j] = shared[i];
+        y[j] = routed[i];
+        wx[j] = shared_weight[i];
+        wy[j] = routed_weight[i];
+        wc[j] = combined_weight[i];
+        skip[j] = residual[i];
+        shared_sum += x[j] * x[j];
+        routed_sum += y[j] * y[j];
+    }
+    const float shared_scale = antfly_register_row_rms_inverse_2816(shared_sum, shared_partial, eps);
+    const float routed_scale = antfly_register_row_rms_inverse_2816(routed_sum, routed_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j) {
+        combined[j] = x[j] * shared_scale * wx[j] + y[j] * routed_scale * wy[j];
+        combined_sum += combined[j] * combined[j];
+    }
+    const float scale = antfly_register_row_rms_inverse_2816(combined_sum, combined_partial, eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 11; ++j)
+        dst[threadIdx.x + 256 * j] = combined[j] * scale * wc[j] + skip[j];
+}
+#endif
 // native-program:entry termite_elementwise_f32
 extern "C" __global__ void termite_elementwise_f32(
     float* dst,

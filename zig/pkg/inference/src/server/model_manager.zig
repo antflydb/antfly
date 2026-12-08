@@ -170,6 +170,16 @@ test "Qwen3-VL projectors are paired only with Qwen3-VL decoders" {
     try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image, qwen));
 }
 
+test "DiffusionGemma GGUF and config architectures accept the vision projector" {
+    for ([_][]const u8{ "diffusion-gemma", "diffusion_gemma" }) |name| {
+        const decoder = ProjectorDecoderContract{ .family = backend_compatibility.projectorDecoderFamilyForArchitecture(name) };
+        try std.testing.expect(projectorMatchesDecoder(.clip_gemma4_image, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_qwen3vl_image, decoder));
+    }
+}
+
 const validateNativeCompanionsForBackend = backend_compatibility.validateNativeCompanionsForBackend;
 
 const validateClipclapBundleForBackend = backend_compatibility.validateClipclapBundleForBackend;
@@ -2589,6 +2599,14 @@ pub const ModelManager = struct {
         var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
         _ = try prepareGenerationRequests(requests, &remaining);
         try self.validateGenerationRemainder(remaining[0..requests.len]);
+    }
+
+    pub fn inspectGenerationFloor(self: *ModelManager, request: GenerationAdmissionRequest) !runtime.tier.memory.SingleRequestFloor {
+        var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
+        _ = try prepareGenerationRequests(&.{request}, &remaining);
+        try self.ensureResourceOwnerReady();
+        self.applyPhysicalRunLimits(remaining[0..1]);
+        return self.admissionController().inspectSingleRequest(remaining[0]);
     }
 
     fn validateGenerationRemainder(self: *ModelManager, remaining: []runtime.tier.memory.AdmissionRequest) !void {
@@ -8713,25 +8731,28 @@ test "required backend is applied before model manager backend planning" {
     try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, policy_backends);
 }
 
-test "model manager rejects an unavailable required backend before artifact selection" {
+test "unavailable required backend fails readiness and never falls back" {
     const allocator = std.testing.allocator;
+    // Availability is a build option: pick a backend this build omits rather
+    // than assuming one (PJRT is compiled into some builds). Every backend now
+    // supports direct session loads, so planning keeps the compiled-out backend
+    // and readiness validation is what rejects it; the manager must never fall
+    // back to a compiled backend along the way.
+    const unavailable = for (std.enums.values(backends.BackendType)) |backend| {
+        if (!backend.available()) break backend;
+    } else return error.SkipZigTest;
     var session_manager = backends.SessionManager.init(allocator);
-    session_manager.required_backend = .pjrt;
+    session_manager.required_backend = unavailable;
     session_manager.required_backend_invalid = false;
-    var manager = ModelManager.init(allocator, session_manager);
-    defer manager.deinit();
-
     try std.testing.expectError(
         error.RequiredBackendUnavailable,
-        manager.acquireFromDir("/nonexistent/required-backend-model"),
+        session_manager.validateRequiredBackendPolicy(),
     );
-    try std.testing.expectError(
-        error.RequiredBackendUnavailable,
-        manager.componentLoaderForPaths(
-            "/nonexistent/required-backend-model",
-            &.{.native},
-            &.{"/nonexistent/component"},
-        ),
+    var required_scratch: [1]backends.BackendType = undefined;
+    try std.testing.expectEqualSlices(
+        backends.BackendType,
+        &.{unavailable},
+        try session_manager.requiredBackendCandidates(&.{ .native, .metal }, &required_scratch),
     );
 }
 
@@ -9142,6 +9163,38 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
     )).?;
     try std.testing.expectEqual(model_compatibility.Level.incompatible, summary.level);
     try std.testing.expectEqual(model_compatibility.Code.unsupported_tensor_type, summary.code);
+}
+
+test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTinyProjectorGgufForModelManagerTest(tmp.dir, a, "mmproj.gguf", .gemma4_image);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var man = manifest_mod.ModelManifest{
+        .allocator = a,
+        .model_type = .generator,
+        .config_model_arch = try a.dupe(u8, "diffusion-gemma"),
+        .gguf_path = try std.fs.path.join(a, &.{ root, "model.gguf" }),
+        .gguf_projector_path = try std.fs.path.join(a, &.{ root, "mmproj.gguf" }),
+    };
+    defer man.deinit();
+    for ([_]backends.BackendType{ .native, .wasm, .pjrt }) |backend| {
+        try std.testing.expect(backend_compatibility.artifactCandidateForBackend(man, backend) == null);
+    }
+    for ([_]u32{ 4, 8, 0 }) |width| {
+        try writeTinyGgufForModelManagerTest(tmp.dir, a, "model.gguf", &.{
+            .{ .key = "general.architecture", .value = .{ .string = "diffusion-gemma" } },
+            .{ .key = "diffusion-gemma.embedding_length", .value = .{ .u32 = width } },
+        }, .{ .known = .F32 });
+        for ([_]backends.BackendType{ .metal, .cuda }) |backend| {
+            const summary = (try compatibilitySummaryForBackend(a, root, &man, backend)).?;
+            try std.testing.expectEqual(if (width == 4) model_compatibility.Level.compatible else .incompatible, summary.level);
+            if (width == 8) try std.testing.expectEqual(model_compatibility.Code.missing_required_tensor, summary.code);
+            if (width == 0) try std.testing.expectEqual(model_compatibility.Code.artifact_unreadable, summary.code);
+        }
+    }
 }
 
 test "published Gemma 4 E2B decoder and projector pass native admission when configured" {

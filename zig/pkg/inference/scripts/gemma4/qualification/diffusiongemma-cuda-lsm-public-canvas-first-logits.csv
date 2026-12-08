@@ -1,0 +1,3 @@
+prompt_tokens,canvas_tokens,mode,load_ms,prefill_ms,first_refine_ms,different_words,compared,logits_sha256
+45,256,streamed,16114,39885,24929,0,67108864,626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1
+45,256,grouped,118953,9216,10051,0,67108864,626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1

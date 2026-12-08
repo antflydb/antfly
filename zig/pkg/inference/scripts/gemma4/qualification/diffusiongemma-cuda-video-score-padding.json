@@ -1,0 +1,77 @@
+{
+  "host": "Glowworm",
+  "scope": "First vision layer of four decoded frames in both orders. CUDA events include padding and persistent FP32 row softmax. Cloning, the score product, and the BF16 value product are outside timing.",
+  "checks": "Every FP32 probability compared bitwise against the separate-bias control. Logical BF16 probabilities and value-product outputs compared against Transformers CUDA.",
+  "forward": {
+    "logical": 576,
+    "physical": 630,
+    "frames": 4,
+    "heads": 16,
+    "exact_f32_words": 25401600,
+    "exact_valid_mixed_words": 2654208,
+    "samples_ms": {
+      "bias": [
+        2.01529598236084,
+        1.9203840494155884,
+        1.9228479862213135,
+        1.8994879722595215,
+        2.1707839965820312,
+        1.9187840223312378,
+        1.9932479858398438,
+        1.9099199771881104,
+        2.073024034500122
+      ],
+      "fill": [
+        1.1120320558547974,
+        1.099519968032837,
+        1.0382720232009888,
+        1.0813440084457397,
+        1.0457600355148315,
+        1.084671974182129,
+        1.0544639825820923,
+        1.080288052558899,
+        1.0496000051498413
+      ]
+    },
+    "median_ms": {
+      "bias": 1.9228479862213135,
+      "fill": 1.080288052558899
+    }
+  },
+  "reverse": {
+    "logical": 576,
+    "physical": 630,
+    "frames": 4,
+    "heads": 16,
+    "exact_f32_words": 25401600,
+    "exact_valid_mixed_words": 2654208,
+    "samples_ms": {
+      "bias": [
+        1.902400016784668,
+        1.8984639644622803,
+        1.9136320352554321,
+        1.8903039693832397,
+        1.8952319622039795,
+        1.9025919437408447,
+        2.028640031814575,
+        1.9078079462051392,
+        1.913856029510498
+      ],
+      "fill": [
+        1.0117440223693848,
+        1.092576026916504,
+        1.003551959991455,
+        1.0782400369644165,
+        1.005568027496338,
+        1.1313600540161133,
+        1.0568000078201294,
+        1.1612160205841064,
+        1.0924479961395264
+      ]
+    },
+    "median_ms": {
+      "bias": 1.9025919437408447,
+      "fill": 1.0782400369644165
+    }
+  }
+}

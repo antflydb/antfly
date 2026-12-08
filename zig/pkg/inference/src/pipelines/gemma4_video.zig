@@ -229,8 +229,8 @@ pub fn encode(cb: *const ComputeBackend, admission: Admission, a: std.mem.Alloca
         // NVDEC takes a narrower set of clips than the catalog advertises, and
         // some rejections only surface mid-bitstream. Portable decoding decides
         // what's really invalid; either route projects on the device.
-        if (!std.mem.startsWith(u8, bytes, "\x1a\x45\xdf\xa3") and !media.transport_stream.isTransportStream(bytes)) {
-            if (projector_mod.encodeProjectedVideoWithSession(cb, a, projector orelse return error.MissingProjector, bytes, admission.explicit_scratch_limit == 0, admission.session)) |projected| {
+        if (!(projector != null and projector.?.diffusion_source) and !std.mem.startsWith(u8, bytes, "\x1a\x45\xdf\xa3") and !media.transport_stream.isTransportStream(bytes)) {
+            if (projector_mod.encodeProjectedVideoWithBudget(cb, a, projector orelse return error.MissingProjector, bytes, admission.explicit_scratch_limit == 0, admission.session, admission.run_budget)) |projected| {
                 return projected;
             } else |err| {
                 // Decoder envelope rejections can retry under portable admission.

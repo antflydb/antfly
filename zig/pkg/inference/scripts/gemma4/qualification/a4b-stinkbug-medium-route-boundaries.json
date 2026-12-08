@@ -1,0 +1,20 @@
+{
+  "host": "Stinkbug M4 Max",
+  "output_tokens": 16,
+  "native_sha256": "861076bcb130054a43348395db2a9b1df2483a2784a81454945603de4893f964",
+  "measure": "One instrumented native prefill per length. Buffer durations include all enclosed dispatches.",
+  "input_tokens": {
+    "29": {
+      "layer_pairs": 30,
+      "ms_in_buffers_ending_in_route_select": 53.064624895341694,
+      "ms_in_buffers_beginning_with_gather": 48.724208725616336,
+      "ms_between_these_buffers": 89.53237475361675
+    },
+    "870": {
+      "layer_pairs": 30,
+      "ms_in_buffers_ending_in_route_select": 1069.0337502164766,
+      "ms_in_buffers_beginning_with_gather": 769.9255000334233,
+      "ms_between_these_buffers": 301.61474947817624
+    }
+  }
+}

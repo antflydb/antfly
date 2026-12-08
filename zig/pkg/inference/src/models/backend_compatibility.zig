@@ -53,6 +53,7 @@ pub fn artifactCandidateForBackend(
     man: manifest_mod.ModelManifest,
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
+    if (man.isDiffusionGemmaGguf() and backend != .metal and backend != .cuda) return null;
     if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
     if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;
@@ -114,6 +115,7 @@ pub const NativeCompanion = struct {
 };
 
 pub const ProjectorDecoderFamily = enum {
+    diffusion_gemma,
     gemma3,
     gemma4,
     qwen3vl,
@@ -130,6 +132,7 @@ pub const ProjectorDecoderContract = struct {
 };
 
 pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) ProjectorDecoderFamily {
+    if (std.mem.eql(u8, architecture, "diffusion-gemma") or std.mem.eql(u8, architecture, "diffusion_gemma")) return .diffusion_gemma;
     if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
     if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
@@ -150,7 +153,7 @@ pub fn projectorMatchesDecoder(
         .antfly_gemma3 => decoder.family == .gemma3,
         .clip_qwen3vl_image => decoder.family == .qwen3vl,
         .clip_inkling2v_image => decoder.family == .inkling2,
-        .clip_gemma4_image,
+        .clip_gemma4_image => decoder.family == .gemma4 or decoder.family == .diffusion_gemma,
         .clip_gemma4_audio,
         .clip_gemma4_image_audio,
         => decoder.family == .gemma4,
@@ -583,7 +586,16 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
         if (maybe_report) |*report| {
             defer report.deinit();
             projector_decoder.family = projectorDecoderFamilyForArchitecture(report.architecture);
-            if (report.gpt_config) |config| {
+            if (projector_decoder.family == .diffusion_gemma) {
+                // The block decoder has its own model loader. A causal GPT
+                // configuration or the manifest default cannot size its projector.
+                projector_decoder.hidden_size = report.diffusion_hidden_size;
+                if (man.gguf_projector_path != null and projector_decoder.hidden_size == 0) return .{
+                    .level = .incompatible,
+                    .code = .artifact_unreadable,
+                    .message = "the DiffusionGemma GGUF must declare its embedding length for the vision projector",
+                };
+            } else if (report.gpt_config) |config| {
                 projector_decoder.hidden_size = config.hidden_size;
                 projector_decoder.tokens_per_image = config.mm_tokens_per_image;
                 // Gemma 3 needs decoder-side image-token geometry at runtime.

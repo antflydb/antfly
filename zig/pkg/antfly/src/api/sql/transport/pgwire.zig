@@ -1898,7 +1898,7 @@ pub const Adapter = struct {
         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
-        return .{ .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
+        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
     }
 
     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
@@ -2610,11 +2610,13 @@ const OwnedRead = struct {
             self.native_adapter.admitted_mutation = statement_admission.guard;
             self.native_adapter.staged = &self.staged;
             if (state.metadata.isolation != .read_committed) {
-                self.native_cut = try self.native_adapter.pinTransactionSnapshot(id);
-                self.native_adapter.dynamic_snapshot = &self.native_cut.?.snapshot;
+                // Use the same bound-statement validator as materialized SQL.
+                // It checks the physical receipt before selecting this owner's
+                // repeatable cut; installing the cut locks the characteristics.
+                self.native_adapter.pending_transaction_cut = .{ .id = id, .slot = &self.native_cut };
+                self.native_adapter.statistics_reads_started = true;
                 self.native_adapter.range_reads = &self.range_guards;
-            }
-            try server.txn_sessions.lockSqlCharacteristics(server.alloc, id);
+            } else try server.txn_sessions.lockSqlCharacteristics(server.alloc, id);
         }
         self.decision_runtime = try self.native_adapter.decisionRuntime();
         errdefer if (self.decision_runtime) |*active| active.deinit();

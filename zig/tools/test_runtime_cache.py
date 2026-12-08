@@ -1308,34 +1308,32 @@ class RuntimeCacheTest(unittest.TestCase):
             'check.root_module.addImport(b.fmt("command_{d}", .{index}), module);'
         )
         self.assertIn(attachment, contents)
-        common.write_text(
-            contents.replace(
-                attachment,
-                'module.addImport("undeclared-test-import", ctx.jinja_mod);\n'
-                + attachment,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("received undeclared import undeclared-test-import", failure)
-        document_import = '            module.addImport("antfly_document_runs", ctx.document_runs_mod);'
-        self.assertIn(document_import, contents)
-        for replacement in (
-            "",
-            document_import.replace("ctx.document_runs_mod", "ctx.jinja_mod"),
+        # Corrupt only the command module at the registration boundary. The
+        # group root must keep its real imports as the identity reference.
+        for mutation, diagnostic in (
+            (
+                'module.addImport("undeclared-test-import", ctx.jinja_mod);',
+                "received undeclared import undeclared-test-import",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_document_runs");',
+                "command lost its shared document-run identity",
+            ),
+            (
+                'module.addImport("antfly_document_runs", ctx.jinja_mod);',
+                "command lost its shared document-run identity",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_runtime_abi");',
+                "command lost its shared runtime ABI identity",
+            ),
         ):
-            with self.subTest(document_run_import=replacement):
-                common.write_text(contents.replace(document_import, replacement, 1))
+            with self.subTest(mutation=mutation):
+                common.write_text(
+                    contents.replace(attachment, mutation + "\n" + attachment)
+                )
                 failure = self.build("cache-finetune-registry", succeeds=False)
-                self.assertIn("command lost its shared document-run identity", failure)
-        common.write_text(
-            contents.replace(
-                '            module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);',
-                "",
-                1,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("command lost its shared runtime ABI identity", failure)
+                self.assertIn(diagnostic, failure)
 
     def test_finetune_shared_test_ownership(self):
         shutil.copyfile(

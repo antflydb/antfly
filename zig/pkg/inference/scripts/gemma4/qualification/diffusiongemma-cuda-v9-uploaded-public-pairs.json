@@ -1,0 +1,234 @@
+{
+  "device": "Glowworm NVIDIA GB10",
+  "model": "DiffusionGemma BF16",
+  "prompt_tokens": 45,
+  "requested_output_tokens": 512,
+  "native_sha256": "d09e15055c65182c396dc8c8f54ecb4b5eff2c9dd82fd17a1ef7c73ec3a5c42c",
+  "fork_sha256": "8ef5c74a4801d707082e0b3332b9278c3aa921b67bd0418b1e3e0c2909148c95",
+  "definition": "Same model file, prompt IDs, and warm file cache per fresh process. Loaded time is native request time and fork READY-to-DONE. First commit is from process start.",
+  "median_seconds": {
+    "native": {
+      "fresh_s": 44.36784971691668,
+      "first_commit_s": 36.382225933,
+      "loaded_s": 12.893628741
+    },
+    "fork": {
+      "fresh_s": 17.97000499209389,
+      "first_commit_s": 12.342736744089052,
+      "loaded_s": 9.768678633030504
+    }
+  },
+  "runs": [
+    {
+      "case": "long",
+      "rep": 0,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 44.36784971691668,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 12.867260392,
+      "first_commit_s": 36.382225933,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "flags": {
+        "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE": "0",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION": "1",
+        "ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS": "1"
+      },
+      "peak_rss": 5973340160,
+      "peak_cuda": 52223516144,
+      "matching_v7_uploaded_ids": 512,
+      "matching_v7_passes": 29
+    },
+    {
+      "case": "long",
+      "rep": 0,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 18.544041829183698,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.778007640037686,
+      "first_commit_s": 12.906925714109093,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    },
+    {
+      "case": "long",
+      "rep": 1,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 48.04814653005451,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 12.893628741,
+      "first_commit_s": 40.029920698,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "peak_rss": 5973430272,
+      "peak_cuda": 52223516144,
+      "matching_v7_uploaded_ids": 512,
+      "matching_v7_passes": 29
+    },
+    {
+      "case": "long",
+      "rep": 1,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 17.965877196984366,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.768678633030504,
+      "first_commit_s": 12.333145184908062,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    },
+    {
+      "case": "long",
+      "rep": 2,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 44.318461855174974,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 12.894411207,
+      "first_commit_s": 36.312544792,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "peak_rss": 5973630976,
+      "peak_cuda": 52223516144,
+      "matching_v7_uploaded_ids": 512,
+      "matching_v7_passes": 29
+    },
+    {
+      "case": "long",
+      "rep": 2,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 17.97000499209389,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.746641723904759,
+      "first_commit_s": 12.342736744089052,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    }
+  ],
+  "short_control": {
+    "request": "What is the capital of France? Give just the city name.",
+    "limit": 16,
+    "runs": [
+      {
+        "case": "short",
+        "rep": 0,
+        "engine": "fork",
+        "pack": true,
+        "fresh_s": 9.071878843940794,
+        "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+        "loaded_s": 0.9982253629714251,
+        "first_commit_s": 8.103790841065347,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5
+      },
+      {
+        "case": "short",
+        "rep": 0,
+        "engine": "native",
+        "pack": true,
+        "fresh_s": 34.850644088117406,
+        "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+        "loaded_s": 1.077440571,
+        "first_commit_s": 33.999899679,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5,
+        "peak_rss": 5973843968,
+        "peak_cuda": 51898762992,
+        "matching_v7_ids": true
+      },
+      {
+        "case": "short",
+        "rep": 1,
+        "engine": "fork",
+        "pack": true,
+        "fresh_s": 10.041793431853876,
+        "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+        "loaded_s": 1.0805860748514533,
+        "first_commit_s": 9.072777176974341,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5
+      },
+      {
+        "case": "short",
+        "rep": 1,
+        "engine": "native",
+        "pack": true,
+        "fresh_s": 35.361046799924225,
+        "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+        "loaded_s": 1.077460199,
+        "first_commit_s": 34.516193288,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5,
+        "peak_rss": 5973884928,
+        "peak_cuda": 51898762992,
+        "matching_v7_ids": true
+      },
+      {
+        "case": "short",
+        "rep": 2,
+        "engine": "fork",
+        "pack": true,
+        "fresh_s": 9.37282164907083,
+        "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+        "loaded_s": 0.9522430789656937,
+        "first_commit_s": 8.455336605897173,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5
+      },
+      {
+        "case": "short",
+        "rep": 2,
+        "engine": "native",
+        "pack": true,
+        "fresh_s": 33.88882349105552,
+        "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+        "loaded_s": 1.07412941,
+        "first_commit_s": 33.043851991,
+        "steps": 2,
+        "blocks": 1,
+        "output": 5,
+        "peak_rss": 5973815296,
+        "peak_cuda": 51898762992,
+        "matching_v7_ids": true
+      }
+    ],
+    "median_seconds": {
+      "native": {
+        "loaded_s": 1.077440571,
+        "first_commit_s": 33.999899679,
+        "fresh_s": 34.850644088117406
+      },
+      "fork": {
+        "loaded_s": 0.9982253629714251,
+        "first_commit_s": 8.455336605897173,
+        "fresh_s": 9.37282164907083
+      }
+    }
+  }
+}

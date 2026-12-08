@@ -42,6 +42,13 @@ pub const ResolvedModel = struct {
     pub fn binding(self: ResolvedModel) Constraint {
         return .{ .directory = directoryIdentity(self.path), .publication = self.publication };
     }
+    /// A caller pin for this operation must match both the directory and
+    /// publication before the executor can replace it with its own selection.
+    pub fn requireConstraint(self: ResolvedModel, constraint: ?Constraint) !void {
+        const pinned = constraint orelse return;
+        if (!pinned.matches(self.path) or !std.meta.eql(pinned.publication, self.publication)) return error.ModelArtifactsChanging;
+    }
+
     pub fn bind(self: ResolvedModel, control: anytype) @TypeOf(control) {
         var bound = control;
         // Preserve an earlier proof for this directory across nested dispatch.

@@ -1,0 +1,74 @@
+{
+  "host": "Wolfspider M4 Max",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+  "cache_dtype": "F16",
+  "model_cache": "GGUF read through before each fresh process",
+  "arms": {
+    "plain": "resident eager public CLI without Metal environment overrides",
+    "both": "explicit prepared decode and high-memory kernels",
+    "pinned": "llama-completion"
+  },
+  "prompt_tokens": 870,
+  "output_tokens": 512,
+  "runs": [
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 0,
+      "arm": "both",
+      "prefill_ms": 2956.0,
+      "decode_ms": 6406.0,
+      "fresh_s": 9.749520750017837,
+      "ids_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 0,
+      "arm": "pinned",
+      "prefill_ms": 690.37,
+      "decode_ms": 5259.81,
+      "fresh_s": 7.072642375016585
+    },
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 0,
+      "arm": "plain",
+      "prefill_ms": 3231.0,
+      "decode_ms": 66406.0,
+      "fresh_s": 70.00831887498498,
+      "ids_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 1,
+      "arm": "both",
+      "prefill_ms": 2943.0,
+      "decode_ms": 6392.0,
+      "fresh_s": 9.70158650004305,
+      "ids_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    },
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 1,
+      "arm": "pinned",
+      "prefill_ms": 690.19,
+      "decode_ms": 5262.92,
+      "fresh_s": 7.111728499876335
+    },
+    {
+      "case": "medium",
+      "cap": 512,
+      "rep": 1,
+      "arm": "plain",
+      "prefill_ms": 3241.0,
+      "decode_ms": 66449.0,
+      "fresh_s": 69.96467108395882,
+      "ids_sha256_le_i32": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65"
+    }
+  ]
+}

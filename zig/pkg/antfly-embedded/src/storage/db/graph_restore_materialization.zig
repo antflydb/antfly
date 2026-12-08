@@ -29,6 +29,26 @@ pub fn freeGraphWriteFields(alloc: Allocator, write: types.GraphEdgeWrite) void 
     owned.deinit(alloc);
 }
 
+test "graph artifact mappings can project accepted extractor identity" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"relations":[{"target":"b","type":"rel"}],"extraction_provenance":{"version":1,"producer":{"alias":"alias","provider":"antfly","model":"owner/leaf:safetensors"}}}
+    , .{});
+    defer parsed.deinit();
+    const source: index_manager_mod.GraphArtifactSource = .{
+        .format = .extraction_graph,
+        .artifact_name = @constCast("extracted"),
+        .mapping = .{ .metadata_template_json = @constCast("{\"producer\":\"{{_artifact.value.extraction_provenance.producer.model}}\"}") },
+    };
+    const page = try graphWritesFromArtifactParsedPageAlloc(a, "graph", "a", parsed.value, source, "application/json", null, 0, 16, 4096, 16);
+    defer {
+        for (page.writes) |write| freeGraphWriteFields(a, write);
+        a.free(page.writes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), page.writes.len);
+    try std.testing.expectEqualStrings("{\"producer\":\"owner/leaf:safetensors\"}", page.writes[0].metadata_json);
+}
+
 pub fn graphWritesFromArtifactParsedPageAlloc(
     alloc: Allocator,
     index_name: []const u8,

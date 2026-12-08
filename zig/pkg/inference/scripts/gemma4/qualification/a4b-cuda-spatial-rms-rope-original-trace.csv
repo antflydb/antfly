@@ -1,0 +1,10 @@
+source,projection,stage,calls,total_device_ms
+goal-ordered-video-canonical-traces/staged.sqlite,query,rms,162,30.282656
+goal-ordered-video-canonical-traces/staged.sqlite,query,transpose_in,162,56.26768
+goal-ordered-video-canonical-traces/staged.sqlite,query,spatial_rope,162,13.849952
+goal-ordered-video-canonical-traces/staged.sqlite,query,transpose_out,162,54.512704
+goal-ordered-video-canonical-traces/staged.sqlite,query,scale,162,11.59776
+goal-ordered-video-canonical-traces/staged.sqlite,key,rms,162,29.685088
+goal-ordered-video-canonical-traces/staged.sqlite,key,transpose_in,162,54.937504
+goal-ordered-video-canonical-traces/staged.sqlite,key,spatial_rope,162,13.55952
+goal-ordered-video-canonical-traces/staged.sqlite,key,transpose_out,162,54.625984

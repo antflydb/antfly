@@ -1,0 +1,135 @@
+{
+  "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+  "host": "Wolfspider",
+  "input_tokens": 3750,
+  "output_tokens": 512,
+  "control": "Three alternating pairs per prompt plus one separate diagnostic per prompt. An independent vector-input screen failed with Metal memory pressure during the session.",
+  "runs": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "default",
+      "rep": 0,
+      "wall_s": 12.241943000117317,
+      "prefill_ms": 4991.0,
+      "decode_ms": 6923.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 9.656211209017783,
+      "prefill_ms": 3083.1,
+      "decode_ms": 5471.62,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "trace",
+      "rep": 0,
+      "wall_s": 20.374934499850497,
+      "prefill_ms": 5091.0,
+      "decode_ms": 8512.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "default",
+      "rep": 1,
+      "wall_s": 12.15813741600141,
+      "prefill_ms": 4996.0,
+      "decode_ms": 6879.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.551384583115578,
+      "prefill_ms": 3077.9,
+      "decode_ms": 5465.11,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "default",
+      "rep": 2,
+      "wall_s": 12.278632833156735,
+      "prefill_ms": 4999.0,
+      "decode_ms": 6870.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.548603292088956,
+      "prefill_ms": 3081.2,
+      "decode_ms": 5454.23,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "default",
+      "rep": 0,
+      "wall_s": 12.304381625028327,
+      "prefill_ms": 4993.0,
+      "decode_ms": 6868.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 0,
+      "wall_s": 9.512845166958869,
+      "prefill_ms": 3062.45,
+      "decode_ms": 5462.91,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "trace",
+      "rep": 0,
+      "wall_s": 12.197000333108008,
+      "prefill_ms": 4979.0,
+      "decode_ms": 6865.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "default",
+      "rep": 1,
+      "wall_s": 12.20841099997051,
+      "prefill_ms": 4984.0,
+      "decode_ms": 6865.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 1,
+      "wall_s": 9.68641929095611,
+      "prefill_ms": 3069.41,
+      "decode_ms": 5486.19,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "default",
+      "rep": 2,
+      "wall_s": 12.181911332998425,
+      "prefill_ms": 4994.0,
+      "decode_ms": 6805.0,
+      "matches_frozen": true
+    },
+    {
+      "case": "separate-prefill-second-prompt",
+      "arm": "pinned",
+      "rep": 2,
+      "wall_s": 9.541860040975735,
+      "prefill_ms": 3068.38,
+      "decode_ms": 5473.39,
+      "matches_frozen": true
+    }
+  ]
+}
