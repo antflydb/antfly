@@ -1163,7 +1163,10 @@ test "CUDA actual temporary recurrent producer reuses one cold peak only after c
 test "GLiDE CUDA chunked linear core matches recurrence and resets row history" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.glide.cuda = true;
     compute.lighton.cached_recurrent_gates = true;

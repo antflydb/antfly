@@ -402,7 +402,10 @@ pub fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, reques
 test "GLiDE CUDA shared projection staging matches independent projections" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.glide.cuda = true;
     const cb = compute.computeBackend();
@@ -460,7 +463,10 @@ test "GLiDE CUDA shared projection staging matches independent projections" {
 test "GLiDE CUDA packed encoder preserves local global and pruned row attention" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.glide.cuda = true;
     compute.gliner.encoder_attention = true;
@@ -554,7 +560,10 @@ test "GLiDE CUDA dense attention workspace remains bounded" {
 test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.glide.cuda = true;
     const cb = compute.computeBackend();
@@ -613,7 +622,10 @@ test "GLiDE CUDA compact attention preserves KV groups and query tile tails" {
 test "GLiDE CUDA grouped attention matches dense oracle and rejects invalid work before launch" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.init(a);
+    var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.glide.cuda = true;
     const cb = compute.computeBackend();

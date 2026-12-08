@@ -412,6 +412,10 @@ test "metal_compute: GLiNER v1 position-zero GRU and projector stay resident and
         metal_store.lazy_weights.deinit(a);
     }
     for (weights) |weight| try addLegacyGlinerMpsTestWeight(&metal_store, weight.name, weight.values, weight.shape);
+    // Lazy weight lookups lock the store's prefetch queue; an uninstalled
+    // queue is undefined memory and can hang depending on prior stack contents.
+    initPrefetchQueue(&metal_store, a);
+    defer deinitPrefetchQueue(&metal_store);
     var metal_compute = try MetalCompute.init(a, &metal_store, null);
     defer metal_compute.deinit();
     var metal_cb = metal_compute.computeBackend();

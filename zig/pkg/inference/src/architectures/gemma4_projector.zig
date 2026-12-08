@@ -10311,7 +10311,10 @@ test "Gemma4 CUDA mapped F32 projector linear preserves orientation and repeated
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
-    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.gemma4.e4b_sm89_qualified = true;
     const cb = compute.computeBackend();
@@ -13632,7 +13635,10 @@ test "Gemma4 CUDA projector request caches share weights only within one store i
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compat = @import("../io/compat.zig");
-    var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+    var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     compute.capability_profile = .gemma4;
     compute.gemma4.e4b_sm89_qualified = true;
@@ -13680,7 +13686,10 @@ test "Gemma4 CUDA fused audio frontend preserves FFT oracle and masked mel rows"
     const name = "ANTFLY_INFERENCE_CUDA_GEMMA4_AUDIO_LOGMEL_FUSED";
     const setting = try AudioTestEnv.set(name, "1");
     defer setting.deinit();
-    var compute = try cuda.CudaCompute.init(a);
+    var compute = cuda.CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     try compute.configureGemma4Dense(true, true);
     const cb = compute.computeBackend();

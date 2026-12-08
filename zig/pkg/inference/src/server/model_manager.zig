@@ -17302,7 +17302,10 @@ const CudaHostAdmissionTests = if (build_options.enable_cuda) struct {
         var host: ?memory.AdmissionLease = try manager.admissionController().tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 4096 }, false);
         defer if (host) |*lease| lease.release();
         host.?.lifetime = (try manager.retainResourceLifetime()).leaseLifetime();
-        var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a);
+        var compute = @import("../ops/cuda/cuda_compute.zig").CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            else => return err,
+        };
         var alive = true;
         defer {
             if (alive) compute.deinit();
