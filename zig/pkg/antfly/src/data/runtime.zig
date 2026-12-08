@@ -26218,6 +26218,7 @@ pub const DataServer = struct {
             .failure_domain = registration.failure_domain,
             .live = true,
         };
+        var registration_uncertain = false;
         while (true) {
             remote_metadata.registerNode(record) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => {
@@ -26233,12 +26234,20 @@ pub const DataServer = struct {
                     record.replica_root_incarnation = 0;
                     continue;
                 },
+                error.MetadataMutationOutcomeUnknown => {
+                    // The server may have committed the registration before
+                    // the response was lost. Observe the current authority
+                    // before a later bootstrap round can attempt it again.
+                    registration_uncertain = true;
+                    remote_metadata.invalidateCache();
+                    break;
+                },
                 else => return err,
             };
             break;
         }
         var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote_metadata, .{})) orelse
-            return error.StoreRootIdentityUnconfirmed;
+            return if (registration_uncertain) error.StoreRegistrationNotVisible else error.StoreRootIdentityUnconfirmed;
         defer freeAdminSnapshotOwned(self.alloc, &snapshot);
         self.provisioned_storage.setDenseNativeAuthorityPermitted(
             snapshot.status.dense_native_storage_protocol_activated_version >=
