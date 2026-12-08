@@ -993,16 +993,21 @@ pub fn stageCompletion(txn: anytype, namespace: Namespace, publication_digest: D
         return;
     }
     if (try DagCustody.holdsUpload(txn, namespace, publication_digest)) return error.GraphConstraintBusy;
-    const manifest_key = manifestKey(namespace, publication_digest);
-    const manifest = try decodeManifest((try optionalGet(txn, &manifest_key)) orelse return error.ArtifactPublicationUploadMissing);
-    const actual_root = manifest.root();
-    if (!std.mem.eql(u8, &actual_root, &root)) return error.ArtifactPublicationUploadChanged;
-    if (manifest.created_index != created_index) return error.ArtifactPublicationUploadChanged;
+    const manifest = try requireUploadIncarnation(txn, namespace, publication_digest, root, created_index);
     // Chunks are immutable in this incarnation; the only removal path also
     // removes its manifest atomically. Rechecking the root AND incarnation
     // therefore certifies the off-lock assembly without 68 MiB of point IO.
     try stageTerminal(txn, namespace, publication_digest, .{ .root = root, .command_digest = manifest.command_digest, .decided_index = decided_index });
     try retireUpload(txn, manifest, root);
+}
+
+pub fn requireUploadIncarnation(txn: anytype, namespace: Namespace, publication_digest: Digest, root: Digest, created_index: u64) !Manifest {
+    const manifest_key = manifestKey(namespace, publication_digest);
+    const manifest = try decodeManifest((try optionalGet(txn, &manifest_key)) orelse return error.ArtifactPublicationUploadMissing);
+    const actual_root = manifest.root();
+    if (!std.mem.eql(u8, &actual_root, &root)) return error.ArtifactPublicationUploadChanged;
+    if (manifest.created_index != created_index) return error.ArtifactPublicationUploadChanged;
+    return manifest;
 }
 
 fn retireUpload(txn: anytype, manifest: Manifest, root: Digest) !void {

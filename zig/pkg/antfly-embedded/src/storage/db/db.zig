@@ -10390,6 +10390,12 @@ pub const DB = struct {
                 mutation.index_owner_control != null or mutation.context_dependency_effects != null or
                 !types.canBindContextArtifactOutput(mutation.request)))
             return error.InvalidBatchRequest;
+        if (mutation.journaled_finalize_outcome != null) {
+            const upload = mutation.request.artifact_publication_transport orelse return error.InvalidBatchRequest;
+            if (!upload.standby_journal or upload.action != .finalize or upload.created_index == 0 or sequence == 0 or mutation.receipt != .ordered or
+                mutation.accepted_inherited_publication or mutation.index_owner_control != null or mutation.context_dependency_effects != null)
+                return error.InvalidBatchRequest;
+        }
         if (mutation.context_dependency_effects) |frame| {
             if (mutation.receipt != .none or mutation.index_owner_control != null) return error.InvalidBatchRequest;
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
@@ -10524,6 +10530,7 @@ pub const DB = struct {
             .bypass_replication_write_gate = true,
             .replication_applied_lsn_marker = sequence,
             .require_inherited_publication = mutation.accepted_inherited_publication,
+            .journaled_finalize_outcome = mutation.journaled_finalize_outcome,
         };
         switch (mutation.receipt) {
             .native => |position| options.native_topology_position = position,
@@ -37665,7 +37672,9 @@ pub const DB = struct {
                 read.abort();
                 read_open = false;
                 var publication_opts = opts;
-                publication_opts.artifact_upload_finalize = .{ .control = control, .created_index = manifest.created_index };
+                var finalized_control = control;
+                if (control.standby_journal) finalized_control.created_index = manifest.created_index;
+                publication_opts.artifact_upload_finalize = .{ .control = finalized_control, .created_index = manifest.created_index };
                 var publication_request: types.BatchRequest = .{ .artifact_publication = decoded.command, .sync_level = req.sync_level };
                 publication_request.bind_context_artifact_output = req.bind_context_artifact_output and types.canBindContextArtifactOutput(publication_request);
                 publication_request.record_context_artifact_audience = publication_request.bind_context_artifact_output and req.record_context_artifact_audience;
@@ -37678,6 +37687,10 @@ pub const DB = struct {
             if (try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?)) return;
             return error.InheritedPublicationReplayMismatch;
         }
+        if (opts.journaled_finalize_outcome != null) {
+            if (try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?)) return;
+            return error.ArtifactPublicationUploadIncomplete;
+        }
         if (!opts.bypass_replication_write_gate) {
             try self.enforceReplicationWriteGate();
             try self.ensureDurableReplicationStartupBarrier();
@@ -37689,7 +37702,8 @@ pub const DB = struct {
             try self.enforceReplicationWriteGate();
             try self.preflightReplicationBatchSyncCommit();
         }
-        const replication_payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
+        const replication_payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null and
+            !(control.standby_journal and control.action == .finalize))
             try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, req, entry)
         else
             null;
@@ -37772,6 +37786,7 @@ pub const DB = struct {
 
     fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool, replication_mutation: *?MutationBarrier.SharedLease) !void {
         if (opts.require_inherited_publication) return error.InheritedPublicationReplayMismatch;
+        if (opts.journaled_finalize_outcome) |outcome| if (outcome == .accepted) return error.ArtifactPublicationOutcomeMismatch;
         if (opts.dag_publication_resolution != null) return error.GraphConstraintNotReady;
         // A source/catalog race is an ordered outcome, not an apply failure.
         // Keep accepted provenance intact and commit the rejection with the
@@ -37787,7 +37802,14 @@ pub const DB = struct {
         if (reason == .graph_cycle) try publication.stageGraphCycleCoverage(self.alloc, &txn, command);
         std.log.debug("artifact publication rejected mode={s} producer={s} index={d} reason={s}", .{ @tagName(command.mode), command.producer_name, entry.index, @tagName(reason) });
         // Retryable outcomes retain the immutable upload for a later apply.
-        if (!reason.preservesUpload()) try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
+        if (!reason.preservesUpload()) {
+            try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
+        } else if (opts.artifact_upload_finalize) |upload| {
+            if (upload.control.standby_journal) {
+                const transport = @import("artifact_publication_transport.zig");
+                _ = try transport.requireUploadIncarnation(&txn, upload.control.namespace, upload.control.publication_digest, upload.control.manifest_root, upload.created_index);
+            }
+        }
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_buf);
         try txn.put(marker.key, marker.value);
@@ -37799,13 +37821,44 @@ pub const DB = struct {
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
         for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);
-        try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
+        if (replication_payload != null and opts.artifact_upload_finalize != null and opts.artifact_upload_finalize.?.control.standby_journal) {
+            const finalized = opts.artifact_upload_finalize.?;
+            const rejected_payload = try replication_effects_mod.encodeJournaledFinalizeOutcomeAlloc(self.alloc, .{
+                .artifact_publication_transport = finalized.control,
+                .sync_level = .write,
+            }, entry, .{ .rejected = reason });
+            defer self.alloc.free(rejected_payload);
+            try self.stageRestoreStagingReplicationOutbox(&txn, rejected_payload);
+        } else try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         try txn.commit();
         txn_open = false;
         self.core.unlockApply();
         apply_held.* = false;
         releaseReplicationMutationShared(replication_mutation);
         if (replication_payload != null) try self.flushDurableReplicationOutboxes();
+    }
+
+    fn replayJournaledPublicationRejection(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, entry: OrderedApplyReceipt, reason: @import("artifact_publication.zig").Rejection) !void {
+        const sequence = opts.replication_applied_lsn_marker orelse return error.InvalidBatchRequest;
+        if (opts.artifact_upload_finalize == null) return error.InvalidBatchRequest;
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
+        try self.tryLockApplyForPortableRuntime();
+        var apply_held = true;
+        defer if (apply_held) self.core.unlockApply();
+        if (try self.replicationMutationAlreadyApplied(sequence)) return;
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) != .apply)
+            return error.ArtifactPublicationOutcomeMismatch;
+        var namespace: [24]u8 = undefined;
+        doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
+        if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
+        {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
+        }
+        var lease: ?MutationBarrier.SharedLease = null;
+        return self.rejectArtifactPublicationAssumeApply(command, opts, null, reason, &apply_held, &lease);
     }
 
     fn applyArtifactPublicationBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
@@ -37821,6 +37874,8 @@ pub const DB = struct {
             command.producer_kind != .graph or self.local_execution.replication_async_batch_mirror != null))
             return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (opts.journaled_finalize_outcome) |outcome| if (outcome == .rejected)
+            return self.replayJournaledPublicationRejection(command, opts, entry, outcome.rejected);
         if (!opts.bypass_replication_write_gate) {
             try self.enforceReplicationWriteGate();
             try self.ensureDurableReplicationStartupBarrier();
@@ -37839,8 +37894,11 @@ pub const DB = struct {
             .sync_level = req.sync_level,
         } else req;
         const replication_payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
-            if (opts.artifact_upload_finalize != null)
-                try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, replication_request, entry)
+            if (opts.artifact_upload_finalize) |upload|
+                if (upload.control.standby_journal)
+                    try replication_effects_mod.encodeJournaledFinalizeOutcomeAlloc(self.alloc, replication_request, entry, .accepted)
+                else
+                    try replication_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(self.alloc, replication_request, entry)
             else
                 try replication_effects_mod.encodeArtifactPublicationMutationRequestAlloc(self.alloc, replication_request, entry)
         else
@@ -38062,6 +38120,8 @@ pub const DB = struct {
         if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
             if (opts.require_inherited_publication and !try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?))
                 return error.InheritedPublicationReplayMismatch;
+            if (opts.journaled_finalize_outcome != null and !try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?))
+                return error.ArtifactPublicationOutcomeMismatch;
             return;
         }
         var namespace: [24]u8 = undefined;

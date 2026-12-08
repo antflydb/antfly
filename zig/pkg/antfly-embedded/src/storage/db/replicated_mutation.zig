@@ -30,7 +30,13 @@ pub const ContextDependencyEffects = struct {
     }
 };
 
+pub const JournaledFinalizeOutcome = union(enum) {
+    accepted,
+    rejected: @import("artifact_publication.zig").Rejection,
+};
+
 pub const Batch = struct {
+    journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,
     context_dependency_effects: ?ContextDependencyEffects = null,

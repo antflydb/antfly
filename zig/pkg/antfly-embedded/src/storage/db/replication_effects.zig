@@ -51,6 +51,7 @@ pub const AppendMetadataMutationOptions = struct {
 };
 
 pub const BatchMutationPayload = struct {
+    journaled_finalize_outcome: ?replicated_mutation.JournaledFinalizeOutcome = null,
     accepted_inherited_publication: ?struct {} = null,
     context_dependency_effects: ?replicated_mutation.ContextDependencyEffects = null,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,
@@ -85,7 +86,7 @@ pub const BatchMutationPayload = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication"))
+            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome"))
                 value != null
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -104,6 +105,7 @@ pub const committed_context_dependency_version: u32 = 37;
 const accepted_inherited_publication_version = 38;
 const accepted_inherited_finalize_version = 39;
 pub const artifact_upload_journal_version = 40;
+pub const artifact_upload_finalize_outcome_version = 41;
 
 const ContextDependencyEnvelope = struct {
     schema_version: u32,
@@ -133,6 +135,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != inherited_context_audience_intent_version and
         payload.accepted_inherited_publication == null and
         payload.schema_version != artifact_upload_journal_version and
+        payload.schema_version != artifact_upload_finalize_outcome_version and
         db_types.requiresGraphRelationshipProtocol(payload.request))
     {
         payload.apply_schema_version = payload.schema_version;
@@ -779,10 +782,28 @@ pub fn encodeArtifactPublicationMutationRequestAlloc(alloc: Allocator, request: 
 }
 
 pub fn encodeArtifactPublicationTransportMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
-    if (request.artifact_publication_transport == null or entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
+    const upload = request.artifact_publication_transport orelse return error.InvalidBatchRequest;
+    if ((upload.standby_journal and upload.action == .finalize) or entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
     try db_types.validateContextArtifactOutputBinding(request);
     try @import("artifact_publication_transport.zig").validateBatchRequest(request);
     return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = batchMutationVersion(request), .request = request, .artifact_publication_transport_raft_entry = entry });
+}
+
+fn isJournaledFinalize(request: db_types.BatchRequest) bool {
+    const upload = request.artifact_publication_transport orelse return false;
+    return upload.standby_journal and upload.action == .finalize;
+}
+
+pub fn encodeJournaledFinalizeOutcomeAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt, outcome: replicated_mutation.JournaledFinalizeOutcome) ![]u8 {
+    if (!isJournaledFinalize(request) or request.artifact_publication_transport.?.created_index == 0 or entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
+    try db_types.validateContextArtifactOutputBinding(request);
+    try @import("artifact_publication_transport.zig").validateBatchRequest(request);
+    return encodeBatchPayloadAlloc(alloc, .{
+        .schema_version = artifact_upload_finalize_outcome_version,
+        .request = request,
+        .artifact_publication_transport_raft_entry = entry,
+        .journaled_finalize_outcome = outcome,
+    });
 }
 
 pub fn encodeAcceptedInheritedPublicationAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
@@ -883,6 +904,35 @@ test "storage.hot_standby marked artifact uploads reject a downgraded envelope" 
     const legacy = try encodeBatchPayloadAlloc(alloc, .{ .schema_version = 16, .request = request, .artifact_publication_transport_raft_entry = entry });
     defer alloc.free(legacy);
     record.payload = legacy;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
+}
+
+test "storage.hot_standby journaled upload finalization carries an exact outcome" {
+    const alloc = std.testing.allocator;
+    const request: db_types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .finalize,
+        .namespace = @splat(1),
+        .publication_digest = @splat(2),
+        .manifest_root = @splat(3),
+        .created_index = 4,
+        .standby_journal = true,
+    } };
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 1, .index = 5 };
+    try std.testing.expectError(error.InvalidBatchRequest, encodeArtifactPublicationTransportMutationRequestAlloc(alloc, request, entry));
+    for ([_]replicated_mutation.JournaledFinalizeOutcome{ .accepted, .{ .rejected = .baseline_pending }, .{ .rejected = .stale_source } }) |outcome| {
+        const wire = try encodeJournaledFinalizeOutcomeAlloc(alloc, request, entry, outcome);
+        defer alloc.free(wire);
+        const record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = wire };
+        var decoded = try decodeBatchMutationRequest(alloc, record);
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(outcome, decoded.value.journaled_finalize_outcome.?);
+        try std.testing.expectEqualDeep(request, decoded.value.request);
+        try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+    }
+    const old = try encodeBatchPayloadAlloc(alloc, .{ .schema_version = artifact_upload_journal_version, .request = request, .artifact_publication_transport_raft_entry = entry });
+    defer alloc.free(old);
+    const record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = old };
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
 }
@@ -1089,6 +1139,11 @@ pub fn decodeBatchMutationRequest(
     const accepted_version = parsed.value.schema_version == accepted_inherited_publication_version or
         parsed.value.schema_version == accepted_inherited_finalize_version;
     if (accepted != accepted_version) return error.UnsupportedBatchMutationPayloadVersion;
+    const carries_outcome = parsed.value.journaled_finalize_outcome != null;
+    if (carries_outcome != (parsed.value.schema_version == artifact_upload_finalize_outcome_version)) return error.UnsupportedBatchMutationPayloadVersion;
+    if (carries_outcome and (!isJournaledFinalize(parsed.value.request) or parsed.value.request.artifact_publication_transport.?.created_index == 0))
+        return error.InvalidBatchRequest;
+    if (isJournaledFinalize(parsed.value.request) and !carries_outcome and !accepted) return error.UnsupportedBatchMutationPayloadVersion;
     if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
         if (parsed.value.schema_version != committed_context_dependency_version) return error.UnsupportedBatchMutationPayloadVersion;
         var strict = std.json.parseFromSlice(ContextDependencyEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -1131,7 +1186,7 @@ pub fn decodeBatchMutationRequest(
     }
     if (parsed.value.native_topology_position != null) return error.InvalidControlReceiptPosition;
     try db_types.validateGraphEndpointCleanupCommand(parsed.value.request);
-    const version: u32 = if (accepted) switch (batchMutationVersion(parsed.value.request)) {
+    const version: u32 = if (carries_outcome) artifact_upload_finalize_outcome_version else if (accepted) switch (batchMutationVersion(parsed.value.request)) {
         audience_artifact_publication_version => accepted_inherited_publication_version,
         audience_artifact_finalize_version, artifact_upload_journal_version => blk: {
             if (!parsed.value.request.record_context_artifact_audience) return error.InvalidBatchRequest;
@@ -1145,7 +1200,7 @@ pub fn decodeBatchMutationRequest(
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("merge_proof_adoption.zig").validateRequest(parsed.value.request);
     }
-    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version or parsed.value.schema_version == artifact_upload_journal_version;
+    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version or parsed.value.schema_version == artifact_upload_journal_version or parsed.value.schema_version == artifact_upload_finalize_outcome_version;
     if (finalize_envelope != (parsed.value.artifact_publication_transport_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.artifact_publication_transport_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
@@ -1224,6 +1279,7 @@ pub fn decodeRestoreFinishForReplay(
     if (record.payload_codec != .json) return error.UnsupportedBatchMutationCodec;
     const Finish = @FieldType(@import("restore_staging_contract.zig").Control, "finish");
     const Projection = struct {
+        journaled_finalize_outcome: ?replicated_mutation.JournaledFinalizeOutcome = null,
         accepted_inherited_publication: ?struct {} = null,
         context_dependency_effects: ?struct {} = null,
         index_owner_control: ?struct {} = null,
@@ -1264,7 +1320,9 @@ pub fn decodeRestoreFinishForReplay(
         return null;
     }
     const journal_upload = if (parsed.value.request.artifact_publication_transport) |upload| upload.standby_journal else false;
-    if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version) {
+    if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version or
+        parsed.value.journaled_finalize_outcome != null or parsed.value.schema_version == artifact_upload_finalize_outcome_version)
+    {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

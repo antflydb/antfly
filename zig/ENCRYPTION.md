@@ -728,11 +728,15 @@ standby format 40 support journaled uploads. The begin record binds
 that choice into the manifest root, and recovery retains the choice
 when it submits finalization or abandonment. A standby refuses a
 journaled chunk unless its begin record is present. A quota refusal on
-the primary creates no standby obligation. Legacy uploads retain
-their original root and recovery behavior. Cluster activation still
-requires checking standby reader and promotion capabilities before a
-producer chooses journaled uploads, and enabling resolver capture at
-the negotiated floor.
+the primary creates no standby obligation. Format 41 records either a
+successful finalization or the primary's exact rejection, together
+with the original begin index. Replay preserves bytes for retryable
+rejections and retires the upload for terminal ones. An acceptance
+that fails validation on standby leaves the replay cursor in place.
+Legacy uploads retain their original root and recovery behavior.
+Cluster activation still requires checking standby reader and
+promotion capabilities before a producer chooses journaled uploads,
+and enabling resolver capture at the negotiated floor.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 
