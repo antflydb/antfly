@@ -16,6 +16,7 @@
 """Qualify Antfly's supported pgcrypto overloads against a private PostgreSQL instance."""
 
 import os
+import random
 import secrets
 import shutil
 from pathlib import Path
@@ -181,6 +182,34 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                     == b"\x00\n\r\n\xff"
                 )
 
+            compressed_text = "雪\nfirst\r\nsecond\rlast\n\r" * 2500
+            compressed_binary = random.Random(1).randbytes(32 * 1024)
+            for src, dst in ((antfly, reference), (reference, antfly)):
+                for algorithm in (1, 2):
+                    options = f"compress-algo={algorithm},s2k-count=1024"
+                    message = src.execute(
+                        "SELECT pgp_sym_encrypt(%s::text, %s, %s)",
+                        (compressed_text, password, options + ",convert-crlf=1"),
+                    ).fetchone()[0]
+                    assert len(message) < 4096
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt(%s::bytea, %s, 'convert-crlf=1')",
+                            (message, password),
+                        ).fetchone()[0]
+                        == compressed_text
+                    )
+                    message = src.execute(
+                        "SELECT pgp_sym_encrypt_bytea(%s::bytea, %s, %s)",
+                        (compressed_binary, password, options + ",compress-level=1"),
+                    ).fetchone()[0]
+                    assert (
+                        dst.execute(
+                            "SELECT pgp_sym_decrypt_bytea(%s::bytea, %s)",
+                            (message, password),
+                        ).fetchone()[0]
+                        == compressed_binary
+                    )
             for src, dst in ((antfly, reference), (reference, antfly)):
                 for suffix, data in (("", text), ("_bytea", text.encode())):
                     kind = "bytea" if suffix else "text"

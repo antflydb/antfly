@@ -27,12 +27,28 @@ const mdc_header = [2]u8{ 0xd3, 20 };
 pub const Cipher = enum(u8) { aes128 = 7, aes256 = 9 };
 
 pub const S2kHash = enum(u8) { sha1 = 2, sha256 = 8 };
+const Compression = enum(u8) {
+    none = 0,
+    zip = 1,
+    zlib = 2,
+
+    fn container(self: Compression) std.compress.flate.Container {
+        return switch (self) {
+            .none => unreachable,
+            .zip => .raw,
+            .zlib => .zlib,
+        };
+    }
+};
+
 pub const Options = struct {
     cipher: Cipher = .aes128,
     s2k_hash: S2kHash = .sha1,
     s2k_count_code: ?u8 = null,
     unicode_mode: bool = false,
     convert_crlf: bool = false,
+    compression: Compression = .none,
+    compression_level: u4 = 6,
 };
 
 fn s2kByteCount(code: u8) u32 {
@@ -86,7 +102,14 @@ pub fn parseOptions(options: []const u8) !Options {
             result.unicode_mode = parseBoolOption(value);
         } else if (std.ascii.eqlIgnoreCase(name, "convert-crlf")) {
             result.convert_crlf = parseBoolOption(value);
-        } else if (!std.ascii.eqlIgnoreCase(name, "compress-algo") or !std.mem.eql(u8, value, "0")) return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "compress-algo")) {
+            const id = std.fmt.parseInt(u8, value, 10) catch return error.PgpInvalidOption;
+            result.compression = std.enums.fromInt(Compression, id) orelse return error.PgpInvalidOption;
+        } else if (std.ascii.eqlIgnoreCase(name, "compress-level")) {
+            const level = std.fmt.parseInt(u4, value, 10) catch return error.PgpInvalidOption;
+            if (level > 9) return error.PgpInvalidOption;
+            result.compression_level = level;
+        } else return error.PgpInvalidOption;
         remaining = if (comma == remaining.len) "" else remaining[comma + 1 ..];
     }
     return result;
@@ -175,6 +198,118 @@ const Packet = struct {
         return .{ .bytes = bytes, .owned = bytes };
     }
 };
+
+/// Keep plaintext (including compressed plaintext) within the value limit.
+/// If a buffer must move, erase the old allocation before releasing it.
+const SecretWriter = struct {
+    alloc: Allocator,
+    limit: usize,
+    failure: ?anyerror = null,
+    writer: std.Io.Writer = .{
+        .buffer = &.{},
+        .vtable = &.{ .drain = drain, .rebase = rebase, .flush = std.Io.Writer.noopFlush },
+    },
+
+    fn deinit(self: *SecretWriter) void {
+        std.crypto.secureZero(u8, self.writer.buffer);
+        self.alloc.free(self.writer.buffer);
+    }
+
+    fn reserve(self: *SecretWriter, added: usize) !void {
+        if (added <= self.writer.buffer.len - self.writer.end) return;
+        if (added > self.limit - self.writer.end) return error.PgpValueTooLarge;
+        const capacity = @min(self.limit, @max(self.writer.end + added, @max(512, self.writer.buffer.len *| 2)));
+        if (self.alloc.resize(self.writer.buffer, capacity)) {
+            self.writer.buffer = self.writer.buffer.ptr[0..capacity];
+        } else {
+            const next = try self.alloc.alloc(u8, capacity);
+            @memcpy(next[0..self.writer.end], self.writer.buffered());
+            self.deinit();
+            self.writer.buffer = next;
+        }
+    }
+
+    fn rebase(writer: *std.Io.Writer, _: usize, capacity: usize) std.Io.Writer.Error!void {
+        const self: *SecretWriter = @fieldParentPtr("writer", writer);
+        self.reserve(capacity) catch |err| {
+            self.failure = err;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const count = std.Io.Writer.countSplat(data, splat);
+        try rebase(writer, 0, count);
+        for (data[0 .. data.len - 1]) |bytes| {
+            @memcpy(writer.buffer[writer.end..][0..bytes.len], bytes);
+            writer.end += bytes.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len != 0) {
+            for (0..splat) |_| {
+                @memcpy(writer.buffer[writer.end..][0..last.len], last);
+                writer.end += last.len;
+            }
+        }
+        return count;
+    }
+};
+
+// Expose authenticated input a page at a time so the decoder polls even
+// when it consumes many empty blocks without producing output.
+const InflateInput = struct {
+    work: *Context,
+    reader: std.Io.Reader,
+
+    fn init(data: []const u8, work: *Context) InflateInput {
+        return .{ .work = work, .reader = .{ .buffer = @constCast(data), .seek = 0, .end = 0, .vtable = &.{
+            .stream = stream,
+            .rebase = rebase,
+        } } };
+    }
+
+    fn stream(reader: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        if (reader.end == reader.buffer.len) return error.EndOfStream;
+        const self: *InflateInput = @fieldParentPtr("reader", reader);
+        self.work.poll() catch return error.ReadFailed;
+        reader.end += @min(4096, reader.buffer.len - reader.end);
+        return 0;
+    }
+
+    fn rebase(_: *std.Io.Reader, _: usize) std.Io.Reader.RebaseError!void {
+        return error.EndOfStream;
+    }
+};
+
+fn inflate(alloc: Allocator, packet: []const u8, output: *SecretWriter, work: *Context) !void {
+    if (packet.len < 2) return error.InvalidPgpMessage;
+    const algorithm = std.enums.fromInt(Compression, packet[0]) orelse return error.UnsupportedPgpProfile;
+    if (algorithm == .none) return error.UnsupportedPgpProfile;
+    const data = packet[1..];
+    if (algorithm == .zlib and (data.len < 6 or data[1] & 0x20 != 0 or std.mem.readInt(u16, data[0..2], .big) % 31 != 0))
+        return error.InvalidPgpMessage;
+    try work.charge(std.math.divCeil(usize, data.len, 64) catch unreachable);
+    var input = InflateInput.init(data, work);
+    const history = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer {
+        std.crypto.secureZero(u8, history);
+        alloc.free(history);
+    }
+    var decoder = std.compress.flate.Decompress.init(&input.reader, algorithm.container(), history);
+    var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
+    var adler: std.hash.Adler32 = .{};
+    while (true) {
+        try work.poll();
+        const count = decoder.reader.readSliceShort(&chunk) catch return work.failure orelse error.InvalidPgpMessage;
+        try work.charge(std.math.divCeil(usize, count, 64) catch unreachable);
+        output.writer.writeAll(chunk[0..count]) catch return output.failure orelse error.InvalidPgpMessage;
+        if (algorithm == .zlib) adler.update(chunk[0..count]);
+        if (count < chunk.len) break;
+    }
+    if (input.reader.seek != data.len) return error.InvalidPgpMessage;
+    if (algorithm == .zlib and adler.adler != std.mem.readInt(u32, data[data.len - 4 ..][0..4], .big)) return error.InvalidPgpMessage;
+}
 
 // Account compression blocks as work units and poll at bounded intervals,
 // including when a single caller-supplied passphrase spans many blocks.
@@ -307,6 +442,53 @@ fn lineEndingCount(comptime encrypting: bool, data: []const u8, work: *Context) 
     return count;
 }
 
+fn writeLiteralHeader(writer: *std.Io.Writer, options: Options, kind: Kind, literal_len: usize) !void {
+    try writePacketHeader(writer, 11, literal_len);
+    try writer.writeByte(if (kind == .text and options.unicode_mode) 'u' else @backingInt(kind));
+    try writer.writeAll(&.{ 0, 0, 0, 0, 0 });
+}
+
+fn deflateLiteral(alloc: Allocator, output: *SecretWriter, options: Options, kind: Kind, literal_len: usize, data: []const u8, newlines: usize, work: *Context) !void {
+    const levels = [_]std.compress.flate.Compress.Options{
+        .level_1, .level_2, .level_3, .level_4, .level_5, .level_6, .level_7, .level_8, .level_9,
+    };
+    const level = levels[options.compression_level - 1];
+    const units = std.math.divCeil(usize, literal_len, 64) catch unreachable;
+    try work.charge(units *| @max(1, level.chain / 32));
+    try output.reserve(16);
+    const history = try alloc.alloc(u8, std.compress.flate.max_window_len);
+    defer {
+        std.crypto.secureZero(u8, history);
+        alloc.free(history);
+    }
+    const compressor = try alloc.create(std.compress.flate.Compress);
+    defer {
+        std.crypto.secureZero(u8, std.mem.asBytes(compressor));
+        alloc.destroy(compressor);
+    }
+    compressor.* = std.compress.flate.Compress.init(&output.writer, history, options.compression.container(), level) catch return output.failure orelse error.PgpValueTooLarge;
+    writeLiteralHeader(&compressor.writer, options, kind, literal_len) catch return output.failure orelse error.PgpValueTooLarge;
+    var remaining = data;
+    while (remaining.len != 0) {
+        try work.poll();
+        const size = @min(4096, remaining.len);
+        const chunk = remaining[0..size];
+        remaining = remaining[size..];
+        if (newlines != 0) {
+            var start: usize = 0;
+            for (chunk, 0..) |byte, at| {
+                if (byte == '\n') {
+                    compressor.writer.writeAll(chunk[start..at]) catch return output.failure orelse error.PgpValueTooLarge;
+                    compressor.writer.writeByte('\r') catch return output.failure orelse error.PgpValueTooLarge;
+                    start = at;
+                }
+            }
+            compressor.writer.writeAll(chunk[start..]) catch return output.failure orelse error.PgpValueTooLarge;
+        } else compressor.writer.writeAll(chunk) catch return output.failure orelse error.PgpValueTooLarge;
+    }
+    compressor.finish() catch return output.failure orelse error.PgpValueTooLarge;
+}
+
 pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8, password: []const u8, entropy: *const [entropy_size]u8, max_bytes: usize, work: *Context) ![]u8 {
     try work.charge(0);
     if (password.len == 0) return error.PgpEmptyPassphrase;
@@ -315,7 +497,15 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     const payload_len = std.math.add(usize, data.len, newlines) catch return error.PgpValueTooLarge;
     if (payload_len > std.math.maxInt(u32) - 128) return error.PgpValueTooLarge;
     const literal_len = payload_len + 6;
-    const encrypted_len = 1 + 18 + 1 + lengthBytes(literal_len) + literal_len + 22;
+    const use_compression = options.compression != .none and options.compression_level != 0;
+    var compressed: SecretWriter = .{ .alloc = alloc, .limit = @min(max_bytes, std.math.maxInt(u32) - 128) };
+    defer compressed.deinit();
+    if (use_compression) {
+        if (payload_len > max_bytes) return error.PgpValueTooLarge;
+        try deflateLiteral(alloc, &compressed, options, kind, literal_len, data, newlines, work);
+    }
+    const body_len = if (use_compression) 1 + compressed.writer.end else literal_len;
+    const encrypted_len = 1 + 18 + 1 + lengthBytes(body_len) + body_len + 22;
     const total = 15 + 1 + lengthBytes(encrypted_len) + encrypted_len;
     if (total > max_bytes) return error.PgpValueTooLarge;
     const out = try alloc.alloc(u8, total);
@@ -335,24 +525,28 @@ pub fn encrypt(alloc: Allocator, options: Options, kind: Kind, data: []const u8,
     const start = writer.end;
     try writer.writeAll(entropy[0..16]);
     try writer.writeAll(entropy[14..16]);
-    try writePacketHeader(&writer, 11, literal_len);
-    try writer.writeByte(if (kind == .text and options.unicode_mode) 'u' else @backingInt(kind));
-    try writer.writeAll(&.{ 0, 0, 0, 0, 0 });
-    if (newlines == 0) {
-        try writer.writeAll(data);
+    if (use_compression) {
+        try writePacketHeader(&writer, 8, body_len);
+        try writer.writeByte(@backingInt(options.compression));
+        try writer.writeAll(compressed.writer.buffered());
     } else {
-        const payload = out[writer.end..][0..payload_len];
-        var written: usize = 0;
-        for (data, 0..) |byte, offset| {
-            if (offset % 4096 == 0) try work.poll();
-            if (byte == '\n') {
-                payload[written] = '\r';
+        try writeLiteralHeader(&writer, options, kind, literal_len);
+        if (newlines == 0) {
+            try writer.writeAll(data);
+        } else {
+            const payload = out[writer.end..][0..payload_len];
+            var written: usize = 0;
+            for (data, 0..) |byte, offset| {
+                if (offset % 4096 == 0) try work.poll();
+                if (byte == '\n') {
+                    payload[written] = '\r';
+                    written += 1;
+                }
+                payload[written] = byte;
                 written += 1;
             }
-            payload[written] = byte;
-            written += 1;
+            writer.end += written;
         }
-        writer.end += written;
     }
     try writer.writeAll(&mdc_header);
     var digest: [20]u8 = undefined;
@@ -397,7 +591,18 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     if (!std.crypto.timing_safe.eql([20]u8, digest, plain[end..][0..20].*)) return error.InvalidPgpMessage;
     if (!std.mem.eql(u8, plain[end - 2 .. end], &mdc_header) or !std.mem.eql(u8, plain[14..16], plain[16..18])) return error.InvalidPgpMessage;
     input = plain[18 .. end - 2];
-    const literal = try Packet.read(alloc, &input, 11, max_bytes);
+    const literal_body_limit = max_bytes +| (6 + 255);
+    const literal_stream_limit = literal_body_limit +| (max_bytes / 512 * 5 +| 6);
+    var inflated: SecretWriter = .{ .alloc = alloc, .limit = literal_stream_limit };
+    defer inflated.deinit();
+    if (input.len != 0 and input[0] == 0xc8) {
+        const compressed = try Packet.read(alloc, &input, 8, max_bytes);
+        defer compressed.deinit(alloc);
+        if (input.len != 0) return error.InvalidPgpMessage;
+        try inflate(alloc, compressed.bytes, &inflated, work);
+        input = inflated.writer.buffered();
+    }
+    const literal = try Packet.read(alloc, &input, 11, literal_body_limit);
     defer literal.deinit(alloc);
     if (input.len != 0 or literal.bytes.len < 6) return error.InvalidPgpMessage;
     const literal_kind = literal.bytes[0];
@@ -406,6 +611,7 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
     const data_start = 6 + @as(usize, literal.bytes[1]);
     if (data_start > literal.bytes.len) return error.InvalidPgpMessage;
     const data = literal.bytes[data_start..];
+    if (data.len > max_bytes) return error.PgpValueTooLarge;
     if (requested == .text and (!std.unicode.utf8ValidateSlice(data) or std.mem.indexOfScalar(u8, data, 0) != null)) return error.InvalidPgpText;
     if (requested != .text or !decode_options.convert_crlf) return alloc.dupe(u8, data);
     const pairs = try lineEndingCount(false, data, work);
@@ -423,6 +629,57 @@ pub fn decryptWithOptions(alloc: Allocator, decode_options: Options, requested: 
         written += 1;
     }
     return result;
+}
+
+test "pgcrypto authenticates and bounds ZIP and ZLIB message expansion" {
+    const a = std.testing.allocator;
+    const pattern = "雪\nfoo\r\nbar\x01";
+    var data: [pattern.len * 3000]u8 = undefined;
+    for (0..3000) |i| @memcpy(data[i * pattern.len ..][0..pattern.len], pattern);
+    const entropy: [entropy_size]u8 = @splat(7);
+    var work: Context = .{ .alloc = a };
+    for ([_][]const u8{
+        "compress-algo=1,compress-level=1,convert-crlf=1,s2k-count=1024",
+        "compress-algo=2,compress-level=9,convert-crlf=1,s2k-count=1024",
+    }) |options| {
+        const profile = try parseOptions(options);
+        const ciphertext = try encrypt(a, profile, .text, &data, "password", &entropy, 128 * 1024, &work);
+        defer a.free(ciphertext);
+        try std.testing.expect(ciphertext.len < 4096);
+        const text = try decryptWithOptions(a, profile, .text, ciphertext, "password", 128 * 1024, &work);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(&data, text);
+        try std.testing.expectError(error.PgpValueTooLarge, decrypt(a, .text, ciphertext, "password", 4096, &work));
+        try std.testing.expectError(error.InvalidPgpMessage, decrypt(a, .text, ciphertext, "wrong", 4096, &work));
+    }
+    const disabled = try parseOptions("compress-algo=2,compress-level=0,s2k-count=1024");
+    const plain = try parseOptions("s2k-count=1024");
+    const uncompressed = try encrypt(a, plain, .binary, &data, "password", &entropy, 128 * 1024, &work);
+    defer a.free(uncompressed);
+    const explicit_level_zero = try encrypt(a, disabled, .binary, &data, "password", &entropy, 128 * 1024, &work);
+    defer a.free(explicit_level_zero);
+    try std.testing.expectEqualSlices(u8, uncompressed, explicit_level_zero);
+}
+
+test "pgcrypto polls while consuming compressed blocks that produce no output" {
+    const a = std.testing.allocator;
+    const Checkpoint = struct {
+        fn check(ctx: ?*anyopaque) !void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+            if (count.* == 4) return error.Canceled;
+        }
+    };
+    var polls: usize = 0;
+    var work: Context = .{ .alloc = a, .checkpoint = Checkpoint.check, .ptr = &polls };
+    // An empty, nonfinal DEFLATE stored block is five bytes.
+    var packet: [1 + 5 * 3000]u8 = undefined;
+    packet[0] = @backingInt(Compression.zip);
+    for (0..3000) |i| @memcpy(packet[1 + i * 5 ..][0..5], &[5]u8{ 0, 0, 0, 255, 255 });
+    var output: SecretWriter = .{ .alloc = a, .limit = 8192 };
+    defer output.deinit();
+    try std.testing.expectError(error.Canceled, inflate(a, &packet, &output, &work));
+    try std.testing.expectEqual(0, output.writer.end);
 }
 
 test "pgcrypto converts text line endings after authentication without changing bytea" {
