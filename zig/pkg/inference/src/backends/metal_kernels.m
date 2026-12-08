@@ -35984,11 +35984,23 @@ static int termite_metal_encode_rms_norm_add_rows_for(
     );
 }
 
-// Small row counts over a wide hidden dim (decode and MTP-verify shapes) may route to
-// the threadgroup-per-row reduce kernel: the thread-per-row kernel dispatches
-// only `rows` threads total, each serially scanning hidden_size twice, which
-// on the serial planned frame encoder is a near-idle GPU stall per norm. The
-// shape gate is deliberately narrow; bounded M4 embeddings default on.
+// Cache the process switches without publishing the caller's request state.
+static bool termite_metal_a4b_parallel_rms_norm_enabled(void) {
+    static dispatch_once_t once;
+    static bool process_enabled;
+    static bool request_enabled;
+    dispatch_once(&once, ^{
+        const bool disable_norm = termite_metal_env_flag_truthy(getenv("TERMITE_METAL_DISABLE_A4B_PARALLEL_RMS_NORM"));
+        request_enabled = !disable_norm &&
+            !termite_metal_env_flag_truthy(getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"));
+        process_enabled = (!disable_norm &&
+            termite_metal_env_flag_truthy(getenv("TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM"))) ||
+            (request_enabled && termite_metal_env_flag_truthy(getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH")));
+    });
+    return process_enabled || (request_enabled && antfly_metal_resident_decode_request);
+}
+
+// A threadgroup per row avoids serial scans in short, wide decode norms.
 static bool termite_metal_rms_norm_rows_reduce_preferred(
     termite_metal_decode_runtime *runtime,
     size_t rows,
@@ -35997,17 +36009,11 @@ static bool termite_metal_rms_norm_rows_reduce_preferred(
     if (runtime == NULL || runtime->rms_norm_rows_reduce_pipeline == nil) return false;
     if (runtime->rms_norm_rows_reduce_pipeline.maxTotalThreadsPerThreadgroup < 256) return false;
     static int small_rows_enabled = -1;
-    static int a4b_enabled = -1;
     if (small_rows_enabled < 0) {
         small_rows_enabled = termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE")) &&
             !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE"));
     }
-    if (a4b_enabled < 0) {
-        a4b_enabled = termite_metal_a4b_high_memory_feature_enabled(
-            "TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-            "TERMITE_METAL_DISABLE_A4B_PARALLEL_RMS_NORM");
-    }
-    if (a4b_enabled == 1) {
+    if (termite_metal_a4b_parallel_rms_norm_enabled()) {
         return rows >= 1u && rows <= 32u && hidden_size >= 128u;
     }
     if (termite_metal_qwen_short_rows_enabled(runtime) &&
@@ -36042,18 +36048,13 @@ static bool termite_metal_a4b_simd4_rms_norm_rows_preferred(
         (hidden_size == 1024u || hidden_size == 128u) &&
         !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS")) &&
         !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM"))) return true;
-    static int enabled = -1;
-    if (enabled < 0) {
-        enabled = termite_metal_a4b_high_memory_feature_enabled(
-            "TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
-            "TERMITE_METAL_DISABLE_A4B_PARALLEL_RMS_NORM");
-    }
+    const bool enabled = termite_metal_a4b_parallel_rms_norm_enabled();
     // The qualified long-prompt profile can exercise the same SIMD reduction
     // on wide prefill rows. Keep the changed FP32 summation order opt-in.
-    if (enabled == 1 && runtime->grouped_flash_prefill && hidden_size == 2816u &&
+    if (enabled && runtime->grouped_flash_prefill && hidden_size == 2816u &&
         rows > 32u && rows <= 896u &&
         termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_SIMD"))) return true;
-    return enabled == 1 && rows >= 1u && rows <= 32u && hidden_size >= 128u && (hidden_size % 4u) == 0u;
+    return enabled && rows >= 1u && rows <= 32u && hidden_size >= 128u && (hidden_size % 4u) == 0u;
 }
 
 // Model-scoped policy; dispatchers check the actual pipeline's resource limits.

@@ -725,10 +725,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
                 (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
             gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
-            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
-            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE") == null
+            a4b_flags.residentDecodeEnvironmentUnspecified()
     else
         false;
     const previous_metal_request = if (comptime build_options.enable_metal) blk: {

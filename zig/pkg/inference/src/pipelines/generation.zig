@@ -2116,7 +2116,7 @@ fn decodeContinuation(model: *const gpt_mod.Config, config: GenerationConfig, re
     };
 }
 
-fn isPureGreedyConfig(config: GenerationConfig) bool {
+pub fn isPureGreedyConfig(config: GenerationConfig) bool {
     return config.temperature <= 0 and !hasSamplingPenalties(config);
 }
 

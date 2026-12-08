@@ -19374,6 +19374,35 @@ pub const Node = struct {
                 if (prepared_generation) |prepared| prepared.closeBackend(0, &cb) else cb.deinit();
             } else cb.deinit();
         };
+        // The session shares its Metal provider across requests. Apply the
+        // per-request schedule after that provider has been acquired.
+        const a4b_features = @import("../util/a4b_feature_flags.zig");
+        const resident_metal_fast_path = if (comptime build_options.enable_metal)
+            platform.env.getenvBool("ANTFLY_INFERENCE_METAL_SERVER_RESIDENT_FAST_PATH") and
+                backend_kind == .metal and kv_dtype == .f16 and owns_generation_lock and
+                model.residency_mode == .resident and native_transfer == null and
+                !backend_selection.graph_mode_requested and effective_compiled_partition_backend == null and !graphModeEnabled() and
+                !config.prompt_cache_enabled and draft_model_for_generation == null and !config.speculation_requested and
+                !generateMessagesHaveMedia(effective_messages) and tool_parser == null and config.grammar == null and
+                generation.isPureGreedyConfig(config) and prompt_tokens > 0 and prompt_tokens <= 870 and
+                config.max_tokens > 0 and config.max_tokens <= 512 and
+                @import("../architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+                a4b_features.residentDecodeEnvironmentUnspecified()
+        else
+            false;
+        const previous_resident_request = a4b_features.resident_decode_request;
+        const previous_metal_request = if (comptime build_options.enable_metal) blk: {
+            if (!resident_metal_fast_path) break :blk false;
+            a4b_features.resident_decode_request = true;
+            if (serverGenerateTimingEnabled()) std.log.info("metal_a4b_resident_decode: enabled for admitted HTTP request", .{});
+            break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
+        } else false;
+        defer if (comptime build_options.enable_metal) {
+            if (resident_metal_fast_path) {
+                _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
+                a4b_features.resident_decode_request = previous_resident_request;
+            }
+        };
         if (setup_scope) |*scope| scope.bind(cb) catch |err| return inferenceFailureResponse(ctx, err);
         // Native checkpoint preparation runs direct prefill before its first
         // response write. Bind the request-local wrapper so weight acquisition

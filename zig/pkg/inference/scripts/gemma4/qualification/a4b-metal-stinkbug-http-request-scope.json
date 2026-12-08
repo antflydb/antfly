@@ -1,0 +1,221 @@
+{
+  "package": {
+    "sha256": "19287cd459f964f9ae5548fffee69bd98fcc014d087b89e7894c8f191f0a6f51",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patches": {
+      "change.patch": "1e8c3070e6734048f272b1ee7b947296b0f7dfd3e772231f8eecacb71dc74000",
+      "shader-terminator-repair.patch": "c37fa85e621e5010b5d284f5c48d410118be5791e328dc5eed82acbff95d16a1",
+      "retired-page-owner.patch": "903737248e030844b7e18ca8463975411ef36fdd8d62360ba36b6489994444c2",
+      "retired-page-candidate.patch": "660ca143e1fe26b3abdbb5a9dce06470338c1a8a8aaadf02f275dcfbda3c3f1f"
+    }
+  },
+  "runs": {
+    "control": [
+      {
+        "request": 0,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.5932221659459174,
+        "total_s": 0.6182963330065832,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 561,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 561
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.661371499998495,
+        "total_s": 0.6864896250190213,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 635,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 635
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 2,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.6142767500132322,
+        "total_s": 0.6367985419929028,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 589,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 589
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 3,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.6516019999980927,
+        "total_s": 0.6745102079585195,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 627,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 627
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      }
+    ],
+    "scoped": [
+      {
+        "request": 0,
+        "scope_enabled": true,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.3417033749865368,
+        "total_s": 0.3434012499637902,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 303,
+          "decode": 1,
+          "text_decode": 0,
+          "total": 304
+        },
+        "residency_requests": [
+          [
+            67140167,
+            28850864128
+          ]
+        ],
+        "concurrent_processes": []
+      },
+      {
+        "request": 1,
+        "scope_enabled": true,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.26001249998807907,
+        "total_s": 0.2618061250541359,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 234,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 234
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 2,
+        "scope_enabled": false,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.5536132920533419,
+        "total_s": 0.5550147499889135,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 528,
+          "decode": 1,
+          "text_decode": 0,
+          "total": 529
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      },
+      {
+        "request": 3,
+        "scope_enabled": true,
+        "text": "L",
+        "usage": {
+          "prompt_tokens": 29,
+          "completion_tokens": 1,
+          "total_tokens": 30
+        },
+        "first_visible_s": 0.2572064169216901,
+        "total_s": 0.2589259169762954,
+        "request_timing_ms": {
+          "prompt_format": 0,
+          "tokenize": 0,
+          "multimodal_prepare": 0,
+          "runtime_prepare": 0,
+          "prefill": 232,
+          "decode": 0,
+          "text_decode": 0,
+          "total": 232
+        },
+        "residency_requests": [],
+        "concurrent_processes": []
+      }
+    ]
+  },
+  "warm_prefill_ms": {
+    "control": 631.0,
+    "scoped": 233.0
+  },
+  "advance": true
+}

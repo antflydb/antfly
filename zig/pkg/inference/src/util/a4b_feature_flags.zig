@@ -22,11 +22,12 @@ fn cachedEnvBool(comptime name: [*:0]const u8) bool {
     // instantiations.
     const Cache = struct {
         const key = name;
-        var value: ?bool = null;
+        var value = std.atomic.Value(u8).init(0);
     };
-    if (Cache.value) |value| return value;
+    const cached = Cache.value.load(.monotonic);
+    if (cached != 0) return cached == 2;
     const value = platform.env.getenvBool(Cache.key);
-    Cache.value = value;
+    Cache.value.store(if (value) 2 else 1, .monotonic);
     return value;
 }
 
@@ -42,8 +43,15 @@ pub fn highMemoryFeatureEnabledForValues(
     return (umbrella or enable) and !disable;
 }
 
-// The standalone Metal CLI scopes this to one admitted synchronous request.
+// Synchronous Metal entry points scope this to one admitted resident request.
 pub threadlocal var resident_decode_request: bool = false;
+
+pub fn residentDecodeEnvironmentUnspecified() bool {
+    return platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+        platform.env.getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+        platform.env.getenv("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
+        platform.env.getenv("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE") == null;
+}
 
 pub fn highMemoryFastPathEnabled() bool {
     return highMemoryFastPathEnabledForValues(
