@@ -1,0 +1,86 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+    ]
+  },
+  "runs": [
+    {
+      "case": "medium",
+      "arm": "rollback",
+      "cap": 16,
+      "wall_s": 2.507260416052304,
+      "dispatch": [],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f",
+      "prefill_ms": 1258,
+      "decode_ms": 249
+    },
+    {
+      "case": "medium",
+      "arm": "auto",
+      "cap": 512,
+      "wall_s": 8.271492167026736,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=870 kv_rows=870 scratch_bytes=12496 policy=auto"
+      ],
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "prefill_ms": 1091,
+      "decode_ms": 6765
+    },
+    {
+      "case": "original",
+      "arm": "rollback",
+      "cap": 16,
+      "wall_s": 11.258945957990363,
+      "dispatch": [],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prefill_ms": 8728,
+      "decode_ms": 2132
+    },
+    {
+      "case": "original",
+      "arm": "auto",
+      "cap": 512,
+      "wall_s": 74.98392341600265,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800 policy=auto"
+      ],
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+      "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "prefill_ms": 7293,
+      "decode_ms": 67276
+    },
+    {
+      "case": "alternate",
+      "arm": "rollback",
+      "cap": 16,
+      "wall_s": 11.084306207951158,
+      "dispatch": [],
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+      "prefill_ms": 8650,
+      "decode_ms": 2137
+    },
+    {
+      "case": "alternate",
+      "arm": "auto",
+      "cap": 512,
+      "wall_s": 74.79397062503267,
+      "dispatch": [
+        "metal_ordered_gqa2_prefill: rows=896 kv_rows=896 scratch_bytes=12800 policy=auto"
+      ],
+      "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+      "output_sha256": "aa99a2108edd60de4b8384a4a217c718d860548c02be02c38054e9ce751ce7de",
+      "prefill_ms": 7265,
+      "decode_ms": 67244
+    }
+  ],
+  "scope": "One 512-output automatic run and one 16-output scalar rollback per prompt on Stinkbug. No interposer. Medium used the public resident defaults. Long controls fixed the same streamed model, default memory limits, 896-row chunks and the qualified projection switches."
+}
