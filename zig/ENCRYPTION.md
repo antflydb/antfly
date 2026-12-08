@@ -658,15 +658,16 @@ a supplied set of unrestricted source grants under the apply read lease.
 The internal query, preflight, and query-form text statistics routes can
 carry these grants. Their clients require the peer to acknowledge the
 exact scope before accepting a response. Authenticated native search
-collects recorded source identities from every shard for selected artifacts
-and their current same-table producer inputs. It checks those identities
-and the declared sources before sending the grants to search owners.
-Each shard must support the audience read and scope acknowledgment for
-the query to succeed.
+collects recorded source identities from every shard for selected
+artifacts and their current producer inputs, including upstream producers
+on other tables. It checks those identities and the declared sources
+before sending the grants to search owners. Each participating shard must
+support the audience read. Search owners must acknowledge the authorized
+scope before sending results.
 Specialized distributed graph and statistics paths that cannot carry the
 grant reject scoped requests. Qualifying pre-81 and portable restore
-coverage and carrying historical transitive sources and field grants
-through producers remain open.
+coverage remain open. Persisting the exact transitive source audience
+and its field grants with each downstream publication remains open.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

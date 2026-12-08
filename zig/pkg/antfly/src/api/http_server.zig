@@ -19141,7 +19141,12 @@ pub const ApiHttpServer = struct {
         };
         var lineage = try ArtifactLineage.init(a, tables, producers.source_tables);
         var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
-        try self.collectRecordedContextAudience(a, request, reads, owner, producers.owner_artifacts, &lineage, &allowed);
+        var audience_request = try request.platformDeadline();
+        audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        try self.collectRecordedContextAudience(a, audience_request, reads, owner, producers.owner_artifacts, &lineage, &allowed);
+        for (producers.upstream) |upstream| {
+            try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &allowed);
+        }
         var caller = identity;
         caller.catalog_aliases = &.{};
         const logical = try self.logicalTableNamesInArena(a, request, lineage.sources.keys());
@@ -19158,6 +19163,8 @@ pub const ApiHttpServer = struct {
             if (lineage.sources.contains(source_table.name))
                 try allowed.put(a, try host.identityAlloc(a, source_table.table_id), {});
         }
+        // An empty recorded ID is relative to the specific producer's
+        // table. Only this owner uses the empty ID in the query wire scope.
         if (lineage.sources.contains(owner.name)) try allowed.put(a, "", {});
         std.mem.sort([]const u8, allowed.keys(), {}, scope.lessThan);
         query.recorded_context_audience = .{
@@ -19176,8 +19183,8 @@ pub const ApiHttpServer = struct {
         lineage: *ArtifactLineage,
         allowed: *std.StringArrayHashMapUnmanaged(void),
     ) !void {
-        const bounded = try request.platformDeadline();
-        const deadline = @min(bounded.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        try request.ensureActive();
+        const deadline = request.deadline_ns.?;
         var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), owner.name, "", "", deadline);
         defer span.deinit(a);
         if (span.table_id != owner.table_id or span.group_ids.len == 0) return error.CatalogGenerationChanged;
@@ -19194,7 +19201,7 @@ pub const ApiHttpServer = struct {
                 var result = (reads.lookupGroupLocal(a, group, owner.name, "", .{
                     .relational_topology_json = control,
                     .execution_deadline_ns = deadline,
-                    .cancellation = bounded.cancellation,
+                    .cancellation = request.cancellation,
                 }, .read_index) catch |err| switch (err) {
                     error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => return error.StorageReadTemporarilyUnavailable,
                     else => return err,
@@ -19204,10 +19211,12 @@ pub const ApiHttpServer = struct {
                 for (ids) |id| {
                     if (@import("antfly_local_sources").storage_db_enrichment_context_dependency_store.isUnqualifiedRestoredAudience(id))
                         return error.Forbidden;
-                    if (allowed.contains(id)) continue;
                     if (id.len == 0) {
                         try lineage.sources.put(a, owner.name, .{});
-                    } else lineage.add(a, id, null) catch |err| switch (err) {
+                        continue;
+                    }
+                    if (allowed.contains(id)) continue;
+                    lineage.add(a, id, null) catch |err| switch (err) {
                         error.NotFound => return error.Forbidden,
                         else => return err,
                     };

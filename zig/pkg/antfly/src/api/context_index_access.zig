@@ -96,9 +96,15 @@ pub fn selectAlloc(a: Allocator, indexes_json: []const u8, request: db.SearchReq
 }
 
 const Visit = struct { table: u64, name: []const u8 };
+pub const ProducerArtifacts = struct {
+    table: context_host.TableInfo,
+    artifacts: []const []const u8,
+};
+
 pub const ProducerScope = struct {
     source_tables: []const []const u8,
     owner_artifacts: []const []const u8,
+    upstream: []const ProducerArtifacts,
 };
 
 /// Collect the current source audience of selected producers. A resource can
@@ -159,12 +165,21 @@ pub fn producerScopeAlloc(
             }
         }
     }
-    const owner_artifacts = walk.visited.get(owner.table_id) orelse return .{ .source_tables = source_tables.keys(), .owner_artifacts = &.{} };
-    const artifact_names = try a.alloc([]const u8, owner_artifacts.count());
-    var keys = owner_artifacts.keyIterator();
-    for (artifact_names) |*name| name.* = keys.next().?.*;
-    std.mem.sort([]const u8, artifact_names, {}, lessThan);
-    return .{ .source_tables = source_tables.keys(), .owner_artifacts = artifact_names };
+    var owner_artifacts: []const []const u8 = &.{};
+    var upstream: std.ArrayListUnmanaged(ProducerArtifacts) = .empty;
+    // Catalog order is stable for a captured table set. Each shard read
+    // receives that table's own sorted set of physical producer names.
+    for (tables) |table| {
+        const visited = walk.visited.get(table.table_id) orelse continue;
+        const artifacts = try a.alloc([]const u8, visited.count());
+        var keys = visited.keyIterator();
+        for (artifacts) |*name| name.* = keys.next().?.*;
+        std.mem.sort([]const u8, artifacts, {}, lessThan);
+        if (table.table_id == owner.table_id) {
+            owner_artifacts = artifacts;
+        } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });
+    }
+    return .{ .source_tables = source_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
 }
 
 pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
@@ -197,8 +212,39 @@ test "auth row filter search scopes follow registered artifact producer inputs" 
     const producers = try producerScopeAlloc(a, &.{table}, table, selected.roots);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"docs"}), producers.source_tables);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "chunks", "summary" }), producers.owner_artifacts);
+    try std.testing.expectEqual(@as(usize, 0), producers.upstream.len);
 
     query.index_name = "plain";
     const ordinary = try selectAlloc(a, catalog, query);
     try std.testing.expectEqual(@as(usize, 0), ordinary.roots.len);
+}
+
+test "auth row filter search scopes retain historical producer names on upstream tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var declaration = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"peers","key_from":"/peer"},"fields":["_artifacts.upstream-summary"]}}
+    , "");
+    defer declaration.deinit();
+    @constCast(&declaration.sources[0]).table_id = "srv:20";
+    const stored = try declaration.canonicalJsonAlloc(a);
+    const table: context_host.TableInfo = .{
+        .table_id = 10,
+        .name = "docs",
+        .indexes_json = try std.fmt.allocPrint(a, "{{\"enrichments\":[{{\"name\":\"summary\",\"kind\":\"asset\",\"field\":\"body\",\"context_sources_json\":{f}}}]}}", .{std.json.fmt(stored, .{})}),
+    };
+    const peer: context_host.TableInfo = .{
+        .table_id = 20,
+        .name = "peers",
+        .indexes_json =
+        \\{"enrichments":[{"name":"upstream-summary","kind":"asset","field":"body","source_artifact_name":"legacy-summary"}]}
+        ,
+    };
+    const producers = try producerScopeAlloc(a, &.{ table, peer }, table, &.{"summary"});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"peers"}), producers.source_tables);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"summary"}), producers.owner_artifacts);
+    try std.testing.expectEqual(@as(usize, 1), producers.upstream.len);
+    try std.testing.expectEqual(@as(u64, 20), producers.upstream[0].table.table_id);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "legacy-summary", "upstream-summary" }), producers.upstream[0].artifacts);
 }

@@ -303,6 +303,70 @@ def test_context_asset_point_projection_requires_source_access(
         response = api.request_raw("POST", query_path, json=query)
         assert response.status_code == 403, response.text
 
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("proof_reports", {"num_shards": NUM_SHARDS})
+    api.put(
+        "/tables/proof_reports/artifacts/digest/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "outputs": {
+                    "query": {
+                        "table": "proof_outputs",
+                        "filter_query": {"field": "org", "term": {"$source": "/org"}},
+                    },
+                    "fields": ["_artifacts.brief"],
+                    "max_documents": 10,
+                }
+            },
+        ),
+    )
+    api.post(
+        "/tables/proof_reports/indexes/digest_search",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "digest", "field": "statement"}],
+        },
+    )
+    api.batch_write(
+        "proof_reports",
+        {
+            "inserts": {"report:1": {"org": "one", "body": "public report"}},
+            "sync_level": "enrichments",
+        },
+    )
+    report_query_path = "/tables/proof_reports/query"
+    report_search = {
+        **search,
+        "full_text_index": "digest_search",
+        "full_text_search": {"field": "statement", "match": "report"},
+    }
+
+    def report_visible():
+        response = api.request_raw("POST", report_query_path, json=report_search)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return response.json() if "report:1" in response.text else None
+
+    assert _wait_until(report_visible, timeout=60)
+    current_report_grants = [
+        (name, "read")
+        for name in ("proof_reports", "proof_outputs", "proof_replacement")
+    ]
+    _create_user(api, "proof_report_reader", current_report_grants)
+    _create_user(
+        api,
+        "proof_report_history_reader",
+        [*current_report_grants, ("proof_sources", "read")],
+    )
+    _as(api, "proof_report_reader", "proof_report_reader")
+    for query in (report_search, {**report_search, "count": True, "limit": 0}):
+        response = api.request_raw("POST", report_query_path, json=query)
+        assert response.status_code == 403, response.text
+    _as(api, "proof_report_history_reader", "proof_report_history_reader")
+    assert _wait_until(report_visible, timeout=60)
+
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_sources_honor_auth_and_row_policies(
