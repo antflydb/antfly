@@ -1236,7 +1236,8 @@ pub fn Adapter(comptime native: type) type {
         /// `hierarchy.children` admission.
         fn pushSearchConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, table: catalog.Table, conditions: []const catalog.Condition) !void {
             if (try pushHierarchyConditions(alloc, body, conditions)) return;
-            var filters = std.json.Array.init(alloc);
+            const ir = native.public_api.query.predicate;
+            var filters: std.ArrayList(ir.Predicate) = .empty;
             for (conditions) |condition| {
                 if (std.mem.eql(u8, condition.column, "score") or std.mem.eql(u8, condition.column, "_score") or
                     std.mem.eql(u8, condition.column, "_highlights") or std.mem.eql(u8, condition.column, "_id") or
@@ -1244,35 +1245,38 @@ pub fn Adapter(comptime native: type) type {
                 const column = table.column(condition.column) catch continue;
                 const numeric = column.type == .integer or column.type == .number;
                 if (!numeric and column.type != .string and column.type != .boolean) continue;
-                const pointer = try searchColumnPointer(alloc, column);
-                const leaf: std.json.Value = switch (condition.op) {
-                    .is_not_null => try jsonObject1(alloc, "exists", try jsonObject1(alloc, "path", .{ .string = pointer })),
-                    .is_null => try mustNot(alloc, try jsonObject1(alloc, "exists", try jsonObject1(alloc, "path", .{ .string = pointer }))),
+                const target: ir.Target = .{ .path = try searchColumnPointer(alloc, column) };
+                const leaf: ir.Predicate = switch (condition.op) {
+                    .is_not_null => .{ .exists = target },
+                    .is_null => try ir.not(alloc, .{ .exists = target }),
                     .eq, .neq => blk: {
                         const value = searchConditionValue(condition.value) orelse continue;
-                        var term = std.json.ObjectMap.empty;
-                        try term.put(alloc, "path", .{ .string = pointer });
-                        try term.put(alloc, "value", value);
-                        const leaf = try jsonObject1(alloc, "term", .{ .object = term });
+                        const term: ir.Predicate = .{ .term = .{ .target = target, .value = value } };
                         // SQL <> rejects NULL; must_not admits it, a superset.
-                        break :blk if (condition.op == .eq) leaf else try mustNot(alloc, leaf);
+                        break :blk if (condition.op == .eq) term else try ir.not(alloc, term);
                     },
                     .lt, .lte, .gt, .gte => blk: {
                         // String order follows collation in SQL; push only numbers.
                         if (!numeric) continue;
                         const value = searchConditionValue(condition.value) orelse continue;
                         if (value != .integer and value != .float) continue;
-                        const bound = try jsonObject1(alloc, @tagName(condition.op), value);
-                        break :blk try jsonObject1(alloc, "range", try jsonObject1(alloc, pointer, bound));
+                        const bound: ir.Bound = .{ .value = value, .inclusive = condition.op == .lte or condition.op == .gte };
+                        break :blk .{ .range = .{
+                            .target = target,
+                            .lower = if (condition.op == .gt or condition.op == .gte) bound else null,
+                            .upper = if (condition.op == .lt or condition.op == .lte) bound else null,
+                        } };
                     },
                 };
-                try filters.append(leaf);
+                try filters.append(alloc, leaf);
             }
             if (filters.items.len == 0) return;
-            if (body.get("filter_query")) |existing| if (existing != .null) try filters.append(existing);
-            var bool_body = std.json.ObjectMap.empty;
-            try bool_body.put(alloc, "filter", .{ .array = filters });
-            try body.put(alloc, "filter_query", try jsonObject1(alloc, "bool", .{ .object = bool_body }));
+            if (body.get("filter_query")) |existing| if (existing != .null) try filters.append(alloc, ir.parse(alloc, existing) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Query-string and other opaque filters ride along unchanged.
+                else => .{ .opaque_leaf = existing },
+            });
+            try body.put(alloc, "filter_query", try ir.toJson(alloc, .{ .boolean = .{ .filter = filters.items } }));
         }
 
         /// The `_hierarchy.*` field name a `_hierarchy_*` SQL column pushes
@@ -1308,10 +1312,7 @@ pub fn Adapter(comptime native: type) type {
                 if (condition.op != .eq) continue;
                 const value = searchConditionValue(condition.value) orelse continue;
                 if (value != .string) continue;
-                var term = std.json.ObjectMap.empty;
-                try term.put(alloc, "field", .{ .string = field });
-                try term.put(alloc, "value", value);
-                try leaves.append(try jsonObject1(alloc, "term", .{ .object = term }));
+                try leaves.append(try native.public_api.query.predicate.toJson(alloc, .{ .term = .{ .target = .{ .field = field }, .value = value } }));
             }
             if (leaves.items.len == 0) return false;
             if (body.get("query")) |existing| if (existing != .null) try leaves.append(existing);
@@ -1354,12 +1355,6 @@ pub fn Adapter(comptime native: type) type {
             var object = std.json.ObjectMap.empty;
             try object.put(alloc, key, value);
             return .{ .object = object };
-        }
-
-        fn mustNot(alloc: std.mem.Allocator, leaf: std.json.Value) !std.json.Value {
-            var clauses = std.json.Array.init(alloc);
-            try clauses.append(leaf);
-            return try jsonObject1(alloc, "bool", try jsonObject1(alloc, "must_not", .{ .array = clauses }));
         }
 
         pub fn waitSearchIndexes(self: *Self, alloc: std.mem.Allocator, req: types.SearchRequest, deadline_ns: u64) !u64 {
