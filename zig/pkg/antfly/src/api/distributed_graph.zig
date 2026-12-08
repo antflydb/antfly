@@ -46,6 +46,7 @@ const algebraic_law = @import("antfly_local_sources").api_local_graph.algebraic_
 const algebraic_planner = @import("antfly_local_sources").api_local_graph.algebraic_planner;
 
 const table_catalog = @import("table_catalog.zig");
+const hierarchy_graph_index_name = "_hierarchy";
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
 const metadata_table_manager = @import("../metadata/table_manager.zig");
@@ -3964,6 +3965,41 @@ const DistributedEdgeReader = struct {
         return selection.edges;
     }
 
+    /// `_hierarchy` edges live with their source document: a unit, member or
+    /// chunk is stored under its document's key, so one read on the group
+    /// owning that document answers both directions.
+    fn hierarchyEdgesAlloc(
+        self: @This(),
+        a: std.mem.Allocator,
+        table_name: []const u8,
+        topology_epoch: u64,
+        key: []const u8,
+        edge_types: []const []const u8,
+        direction: graph_mod.EdgeDirection,
+        max_edges: usize,
+        max_owned_bytes: usize,
+    ) ![]graph_mod.Edge {
+        const artifact_ids = @import("antfly_local_sources").storage_db_artifact_ids;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const owner = if (try artifact_ids.decodeArtifactPublicIdAlloc(scratch.allocator(), key)) |artifact| artifact.document_id else key;
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, table_name, owner, topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
+            return error.TableNotFound;
+        var response = try self.worker.executeGraphGetEdges(a, group_id, table_name, .{
+            .index_name = @constCast(self.index_name),
+            .key = @constCast(key),
+            .edge_types = @constCast(edge_types),
+            .direction = direction,
+            .ttl_now_ns = self.ttl_now_ns,
+            .max_edges = @intCast(@min(max_edges, graph_pattern_mod.default_max_explored_edges)),
+            .max_owned_bytes = @intCast(@min(max_owned_bytes, graph_pattern_mod.default_max_explored_edge_bytes)),
+        }, self.consistency);
+        defer response.deinit(a);
+        const edges = response.edges;
+        response.edges = &.{};
+        return edges;
+    }
+
     fn getEdgeSelection(
         self: @This(),
         a: std.mem.Allocator,
@@ -3986,6 +4022,11 @@ const DistributedEdgeReader = struct {
         const table_name = table orelse self.source_table;
         const table_state = try self.admission.ensureTable(table_name);
         if (!table_state.allowed) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
+        if (std.mem.eql(u8, self.index_name, hierarchy_graph_index_name)) {
+            // `_hierarchy` stays inside the queried table.
+            if (!std.mem.eql(u8, table_name, self.source_table)) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
+            return .{ .edges = try self.hierarchyEdgesAlloc(a, table_state.table_name, table_state.topology_epoch, key, edge_types, direction, max_edges, max_owned_bytes) };
+        }
         // Cross-table endpoints remain useful result nodes even when their table
         // does not expose the same graph index. Treat those nodes as terminals
         // instead of turning an explicit multi-hop traversal into IndexNotFound.
@@ -6364,7 +6405,8 @@ fn executeDistributedTraverse(
     var read_cache = TraversalReadCache{};
     defer read_cache.deinit();
     const reuse_reads = !state.traversal_deduplicate or (include_paths and state.traversal_seen.count() > 1);
-    const batch_edges = defer_result_limit or result_limit == 0;
+    // `_hierarchy` reads route by owning document, not by batched key range.
+    const batch_edges = (defer_result_limit or result_limit == 0) and !std.mem.eql(u8, graph_query.query.index_name, hierarchy_graph_index_name);
     while (frontier.len > 0 and state.nodes.items.len < collection_limit) {
         var completed_depth: u32 = 0;
         for (frontier) |item| completed_depth = @max(completed_depth, item.depth);
@@ -12572,6 +12614,8 @@ fn catalogGraphIndexNeedsCanonicalEdgeReads(
     table_name: []const u8,
     index_name: []const u8,
 ) !bool {
+    // `_hierarchy` edges are read where their source document lives.
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
@@ -12634,6 +12678,7 @@ fn catalogTableHasGraphIndex(
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return true;
     var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
     defer lookup.deinit();
     return indexes_api.inferIndexType(index_name, lookup.config) == .graph;
@@ -12741,6 +12786,8 @@ fn catalogGraphIndexIdentity(
     var snapshot = try catalog.adminSnapshot();
     defer catalog.freeAdminSnapshot(&snapshot);
     const table = tables_api.findTableByName(&snapshot, table_name) orelse return null;
+    // The built-in `_hierarchy` graph has no catalog entry or incarnation.
+    if (std.mem.eql(u8, index_name, hierarchy_graph_index_name)) return .{ .incarnation = 0, .config_hash = 0 };
     var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return null;
     defer lookup.deinit();
     if (indexes_api.inferIndexType(index_name, lookup.config) != .graph) return null;

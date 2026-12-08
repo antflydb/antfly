@@ -147,6 +147,8 @@ const snapshot_admission_mod = @import("snapshot_admission.zig");
 const db_core = @import("core.zig");
 const internal_keys = @import("../internal_keys.zig");
 const hierarchy_navigation = @import("../hierarchy_navigation.zig");
+const hierarchy_graph = @import("hierarchy_graph.zig");
+const HierarchyGraphSource = hierarchy_graph.Source(DB);
 const doc_identity = @import("doc_identity.zig");
 const document_content_hash = @import("document_content_hash.zig");
 const range_cardinality = @import("range_cardinality.zig");
@@ -39010,6 +39012,12 @@ pub const DB = struct {
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
         _ = try self.currentIdentityReadGenerationForRequest(request.identity_read_generation);
+        if (hierarchy_graph.isIndex(request.index_name)) {
+            var result = try self.hierarchyEdgesForInternalRead(alloc, request);
+            errdefer result.deinit(alloc);
+            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            return result;
+        }
         const entry = self.core.graphIndex(request.index_name) orelse return error.IndexNotFound;
         // Preserve batched key prefixes and generation-fenced continuation
         // cursors through the storage owner, just as direct native readers do.
@@ -39022,6 +39030,62 @@ pub const DB = struct {
         errdefer result.deinit(alloc);
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
+    }
+
+    /// Shard side of a distributed `_hierarchy` read: the same edges a local
+    /// traversal sees, with the batched-key prefix contract of
+    /// `readGraphEdgesRequest` (complete keys only; the rest are retried).
+    fn hierarchyEdgesForInternalRead(
+        self: *DB,
+        alloc: Allocator,
+        request: @import("../../api/graph.zig").GraphEdgesRequest,
+    ) !@import("../../api/graph.zig").GraphEdgesResponse {
+        if (request.resume_cursor != null) return error.InvalidQueryRequest;
+        var source = HierarchyGraphSource.init(self, alloc, .{
+            .execution_deadline_ns = request.execution_deadline_ns,
+            .cancellation = request.cancellation,
+            .identity_read_generation = request.identity_read_generation,
+        });
+        defer source.deinit();
+        if (request.keys.len == 0) {
+            const edges = try source.edgesAlloc(alloc, request.key, request.edge_types, request.direction, request.max_edges, request.max_owned_bytes);
+            return .{ .edges = edges, .scanned_rows = @intCast(edges.len) };
+        }
+        if (request.keys.len > 64 or !std.mem.eql(u8, request.key, request.keys[0])) return error.InvalidQueryRequest;
+        var edges = std.ArrayListUnmanaged(graph_mod.Edge).empty;
+        errdefer {
+            for (edges.items) |edge| graph_mod.GraphIndex.freeEdge(alloc, edge);
+            edges.deinit(alloc);
+        }
+        var offsets = std.ArrayListUnmanaged(u32).empty;
+        defer offsets.deinit(alloc);
+        var scans = std.ArrayListUnmanaged(u32).empty;
+        defer scans.deinit(alloc);
+        try offsets.append(alloc, 0);
+        var owned_bytes: usize = 0;
+        for (request.keys) |key| {
+            if (edges.items.len >= request.max_edges or owned_bytes >= request.max_owned_bytes) break;
+            if (request.cancellation) |token| try token.check();
+            const page = source.edgesAlloc(alloc, key, request.edge_types, request.direction, request.max_edges - edges.items.len, request.max_owned_bytes - owned_bytes) catch |err| switch (err) {
+                error.GraphExploredEdgesBudgetExceeded, error.GraphExploredEdgeBytesBudgetExceeded => break,
+                else => return err,
+            };
+            defer alloc.free(page);
+            try edges.ensureUnusedCapacity(alloc, page.len);
+            for (page) |edge| {
+                owned_bytes += @sizeOf(graph_mod.Edge) + edge.source.len + edge.target.len + edge.edge_type.len + edge.metadata.len;
+                edges.appendAssumeCapacity(edge);
+            }
+            try scans.append(alloc, @intCast(page.len));
+            try offsets.append(alloc, @intCast(edges.items.len));
+        }
+        const owned_edges = try edges.toOwnedSlice(alloc);
+        errdefer graph_mod.GraphIndex.freeEdges(alloc, owned_edges);
+        const owned_offsets = try offsets.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_offsets);
+        var scanned: u32 = 0;
+        for (scans.items) |count| scanned += count;
+        return .{ .edges = owned_edges, .key_offsets = owned_offsets, .key_scanned_rows = try scans.toOwnedSlice(alloc), .scanned_rows = scanned };
     }
 
     /// Graph language reads require a retained immutable query cut. Physical
@@ -39080,11 +39144,53 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         try self.requireGraphEndpointCleanupReady();
         if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
+        if (hierarchy_graph.isIndex(index_name)) {
+            var page = try self.hierarchyCypherEdgePageLocked(alloc, key, edge_types, direction, cursor, limits);
+            errdefer page.deinit(alloc);
+            try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            return page;
+        }
         const entry = self.core.graphIndex(index_name) orelse return error.IndexNotFound;
         var result = try entry.index.getCypherEdgesByTypesPageAtProjected(alloc, key, edge_types, direction, cursor, limits, ttl_now_ns, try @import("query/cypher_projection.zig").EdgeProjection.init(alloc, limits.metadata_projection_json));
         errdefer result.deinit(alloc);
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
+    }
+
+    /// `_hierarchy` adjacency for Cypher (`hierarchy_graph.zig`). Caller holds
+    /// the apply-shared lock. The edges come from the published hierarchy, so
+    /// a statement that sees a newer publication sees its new children.
+    pub fn hierarchyCypherEdgePageLocked(self: *DB, alloc: Allocator, key: []const u8, edge_types: []const []const u8, direction: graph_mod.EdgeDirection, cursor: ?graph_mod.CypherEdgeScanCursor, limits: graph_mod.EdgePageLimits) !graph_mod.CypherEdgePage {
+        var source = HierarchyGraphSource.init(self, alloc, .{});
+        defer source.deinit();
+        return try source.cypherPage(alloc, key, edge_types, direction, cursor, limits);
+    }
+
+    /// Cypher names `_hierarchy` children by public artifact id.
+    pub fn cypherArtifactKey(key: []const u8) bool {
+        return artifact_ids.isPublicArtifactId(key);
+    }
+
+    /// An artifact's public payload as a Cypher node, readable exactly when
+    /// its source document is readable under `opts` (row policy, privacy).
+    pub fn getCypherArtifactDocument(self: *DB, alloc: Allocator, key: []const u8, opts: types.LookupOptions) !?types.LookupResult {
+        var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, key)) orelse return null;
+        defer ref.deinit(alloc);
+        var source = (try self.getDocument(alloc, ref.document_id, opts)) orelse return null;
+        source.deinit(alloc);
+        return try self.cypherArtifactPayload(alloc, key);
+    }
+
+    /// The node body of an artifact the caller has already authorized.
+    pub fn cypherArtifactPayload(self: *DB, alloc: Allocator, key: []const u8) !?types.LookupResult {
+        var artifact = (try self.getPublicArtifact(alloc, key)) orelse return null;
+        defer artifact.deinit(alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const value = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), artifact.value, .{}) catch std.json.Value{ .string = artifact.value };
+        // Scalar artifacts project under the reserved "$" field, as in search.
+        const json = if (value == .object) try alloc.dupe(u8, artifact.value) else try std.json.Stringify.valueAlloc(alloc, .{ .@"$" = value }, .{});
+        return .{ .json = json };
     }
 
     pub const CypherPinnedDatabase = @import("cypher_pinned_read.zig").Database(DB);
@@ -39306,6 +39412,8 @@ pub const DB = struct {
 
     pub fn cypherGraphIndexIdentity(self: *const DB, alloc: Allocator, index_name: []const u8) !?@import("cypher").catalog.IndexIdentity {
         if (comptime storage_engine.enabled) return storage_engine.call("cypherGraphIndexIdentity", .{ self, alloc, index_name });
+        // The built-in graph has no catalog incarnation; its identity is fixed.
+        if (hierarchy_graph.isIndex(index_name)) return .{ .incarnation = 1, .config_hash = 1 };
         self.core.lockApplyShared();
         defer self.core.unlockApplyShared();
         self.core.index_manager.catalog_mutex.lockShared();
@@ -62173,6 +62281,41 @@ pub const DB = struct {
         return try filterExpiredSearchResult(self, alloc, raw);
     }
 
+    /// `_hierarchy` (`hierarchy_graph.zig`): the built-in graph of
+    /// derivations, run by the ordinary graph engine over an edge source read
+    /// from the navigation scans. Artifact nodes are admitted with their
+    /// source document.
+    fn executeHierarchyGraphQuery(
+        self: *DB,
+        alloc: Allocator,
+        graph_query: graph_query_mod.GraphQuery,
+        start_key_refs: []const []const u8,
+        target_keys: [][]u8,
+        admission: ?NodeAdmission,
+        work_budget: ?*graph_pattern_mod.WorkBudget,
+        scope: graph_query_mod.ExecutionScope,
+    ) !graph_query_mod.GraphQueryResult {
+        var resolved_query = graph_query;
+        if (graph_query.target_nodes != null) {
+            resolved_query.target_nodes = .{ .keys = try castOwnedKeysToConst(alloc, target_keys) };
+        }
+        defer if (graph_query.target_nodes != null) switch (resolved_query.target_nodes.?) {
+            .keys => |owned| alloc.free(owned),
+            .identities, .result_ref => unreachable,
+        };
+        var source = HierarchyGraphSource.init(self, alloc, .{});
+        defer source.deinit();
+        var source_admission: ?hierarchy_graph.SourceDocumentAdmission = if (admission) |inner| .{ .inner = inner } else null;
+        var graph_engine = graph_query_mod.GraphQueryEngine{
+            .alloc = alloc,
+            .node_admission = if (source_admission) |*value| value.iface() else null,
+            .work_budget = work_budget,
+            .ttl_now_ns = scope.ttl_now_ns,
+            .scope = scope,
+        };
+        return try graph_engine.executeWithEdgeReaders(source.readers(), resolved_query, start_key_refs);
+    }
+
     fn executeGraphQueryWithTargets(
         self: *DB,
         alloc: Allocator,
@@ -62182,6 +62325,9 @@ pub const DB = struct {
         work_budget: ?*graph_pattern_mod.WorkBudget,
         scope: graph_query_mod.ExecutionScope,
     ) !graph_query_mod.GraphQueryResult {
+        if (hierarchy_graph.isIndex(graph_query.index_name)) {
+            return try self.executeHierarchyGraphQuery(alloc, graph_query, start_key_refs, target_keys, null, work_budget, scope);
+        }
         const entry = self.core.graphIndex(graph_query.index_name) orelse {
             try self.failIfIndexQuarantined(graph_query.index_name);
             return error.IndexNotFound;
@@ -62222,6 +62368,9 @@ pub const DB = struct {
         scope: graph_query_mod.ExecutionScope,
     ) !graph_query_mod.GraphQueryResult {
         try self.requireGraphEndpointCleanupReady();
+        if (hierarchy_graph.isIndex(graph_query.index_name)) {
+            return try self.executeHierarchyGraphQuery(alloc, graph_query, start_key_refs, target_keys, admission, work_budget, scope);
+        }
         const entry = self.core.graphIndex(graph_query.index_name) orelse {
             try self.failIfIndexQuarantined(graph_query.index_name);
             return error.IndexNotFound;
@@ -100711,6 +100860,161 @@ test "db hierarchy navigation seeks only the descriptor blocks needed by the pag
         .include_all_fields = false,
         .fields = &.{},
     }));
+}
+
+/// Test fixtures shared by DB and C API tests.
+pub const testing_fixtures = if (@import("builtin").is_test) struct {
+    /// Publishes `count` extracted units (`page:1`..) for `source` under the
+    /// document-extraction artifact `artifact`, as one navigation block.
+    pub fn installDocumentUnits(db: *DB, alloc: Allocator, source: []const u8, artifact: []const u8, count: u32) !void {
+        const descriptors = try alloc.alloc(DocumentExtractionUnitDescriptor, count);
+        var initialized: usize = 0;
+        defer {
+            for (descriptors[0..initialized]) |descriptor| {
+                alloc.free(@constCast(descriptor.key));
+                alloc.free(@constCast(descriptor.fingerprint));
+            }
+            alloc.free(descriptors);
+        }
+        for (descriptors, 0..) |*descriptor, ordinal| {
+            const unit_id = try std.fmt.allocPrint(alloc, "page:{d}", .{ordinal + 1});
+            defer alloc.free(unit_id);
+            descriptor.* = .{
+                .key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, source, artifact, unit_id),
+                .fingerprint = try std.fmt.allocPrint(alloc, "fingerprint-{d}", .{ordinal + 1}),
+            };
+            initialized += 1;
+            const payload = try std.fmt.allocPrint(alloc, "{{\"_artifact_unit_fingerprint\":\"fingerprint-{d}\",\"unit_type\":\"page\",\"page\":{d}}}", .{ ordinal + 1, ordinal + 1 });
+            defer alloc.free(payload);
+            try db.core.store.put(descriptor.key, payload);
+        }
+        const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, source, "asset", artifact);
+        defer alloc.free(manifest_key);
+        try db.core.store.put(
+            manifest_key,
+            "{\"artifact_type\":\"document_units\",\"generation\":1," ++
+                "\"merge_plan\":{\"from_generation\":0,\"to_generation\":1,\"status\":\"converged\"}}",
+        );
+        const digest = try hierarchyNavigationArtifactDigestAlloc(alloc, descriptors);
+        defer alloc.free(digest);
+        const summary_key = try internal_keys.documentUnitNavigationSummaryKeyAlloc(alloc, source, artifact);
+        defer alloc.free(summary_key);
+        const block_count = hierarchyNavigationBlockCount(count);
+        const summary = try hierarchyNavigationSummaryValueAlloc(alloc, 1, digest, count, block_count);
+        defer alloc.free(summary);
+        try db.core.store.put(summary_key, summary);
+        var block: u32 = 0;
+        while (block < block_count) : (block += 1) {
+            const first = block * hierarchy_navigation_block_size;
+            const last = @min(count, first + hierarchy_navigation_block_size);
+            const block_key = try internal_keys.documentUnitNavigationBlockKeyAlloc(alloc, source, artifact, block);
+            defer alloc.free(block_key);
+            const value = try hierarchyNavigationBlockValueAlloc(alloc, block, descriptors[first..last]);
+            defer alloc.free(value);
+            try db.core.store.put(block_key, value);
+        }
+    }
+} else struct {};
+
+test "db _hierarchy graph traverses _contains edges in position order with edge properties" {
+    const alloc = std.testing.allocator;
+
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var db = try DB.open(alloc, std.mem.span(path), .{});
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "document_units_v1",
+        .kind = .asset,
+        .field = "url",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try db.batch(.{
+        .writes = &.{
+            .{ .key = "doc:h", .value = "{\"title\":\"report\"}" },
+            .{ .key = "doc:empty", .value = "{\"title\":\"no units\"}" },
+        },
+        .sync_level = .write,
+    });
+
+    try testing_fixtures.installDocumentUnits(&db, alloc, "doc:h", "document_units_v1", 3);
+
+    const children = [_]types.NamedGraphQuery{.{ .name = "units", .query = .{
+        .query_type = .traverse,
+        .index_name = "_hierarchy",
+        .start_nodes = .{ .keys = &.{"doc:h"} },
+        .params = .{ .edge_types = &.{"_contains"}, .max_depth = 1, .max_results = 10 },
+    } }};
+    var out = try db.search(alloc, .{ .graph_queries = &children, .limit = 0 });
+    defer out.deinit();
+    const units = out.graph_results[0].nodes;
+    try std.testing.expectEqual(@as(usize, 3), units.len);
+    for (units, 1..) |node, page| {
+        var ref = (try artifact_ids.decodeArtifactPublicIdAlloc(alloc, node.key)).?;
+        defer ref.deinit(alloc);
+        const expected = try std.fmt.allocPrint(alloc, "page:{d}", .{page});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, ref.unit_id.?);
+        try std.testing.expectEqualStrings("doc:h", ref.document_id);
+    }
+
+    // The reverse edge leads back to the source.
+    const parents = [_]types.NamedGraphQuery{.{ .name = "parent", .query = .{
+        .query_type = .neighbors,
+        .index_name = "_hierarchy",
+        .start_nodes = .{ .keys = &.{units[1].key} },
+        .params = .{ .direction = .in, .max_results = 10 },
+    } }};
+    var up = try db.search(alloc, .{ .graph_queries = &parents, .limit = 0 });
+    defer up.deinit();
+    try std.testing.expectEqual(@as(usize, 1), up.graph_results[0].nodes.len);
+    try std.testing.expectEqualStrings("doc:h", up.graph_results[0].nodes[0].key);
+
+    // Edges carry the child's navigation position and source revision, and
+    // the same edge is seen from either end.
+    db.core.lockApplyShared();
+    defer db.core.unlockApplyShared();
+    var source = HierarchyGraphSource.init(&db, alloc, .{});
+    defer source.deinit();
+    const out_edges = try source.edgesAlloc(alloc, "doc:h", &.{}, .out, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, out_edges);
+    try std.testing.expectEqual(@as(usize, 3), out_edges.len);
+    var previous: []const u8 = "";
+    for (out_edges) |edge| {
+        try std.testing.expectEqualStrings("_contains", edge.edge_type);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, edge.metadata, .{});
+        defer parsed.deinit();
+        const position = parsed.value.object.get("position").?.string;
+        try std.testing.expect(std.mem.order(u8, previous, position) == .lt);
+        previous = position;
+        try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("revision").?.string, "source@"));
+        try std.testing.expectEqualStrings("document_units_v1", parsed.value.object.get("artifact").?.string);
+    }
+    const in_edges = try source.edgesAlloc(alloc, out_edges[2].target, &.{"_contains"}, .in, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, in_edges);
+    try std.testing.expectEqual(@as(usize, 1), in_edges.len);
+    try std.testing.expectEqualStrings(out_edges[2].metadata, in_edges[0].metadata);
+    const other_type = try source.edgesAlloc(alloc, "doc:h", &.{"cites"}, .out, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, other_type);
+    try std.testing.expectEqual(@as(usize, 0), other_type.len);
+    const none = try source.edgesAlloc(alloc, "doc:empty", &.{}, .both, 100, 1 << 20);
+    defer graph_mod.GraphIndex.freeEdges(alloc, none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, source.edgesAlloc(alloc, "doc:h", &.{}, .out, 2, 1 << 20));
+
+    // Cypher pages continue from an offset cursor.
+    var first = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, null, .{ .max_edges = 2, .max_owned_bytes = 1 << 20 });
+    defer first.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), first.edges.len);
+    var rest = try source.cypherPage(alloc, "doc:h", &.{"_contains"}, .out, first.next_cursor, .{ .max_edges = 2, .max_owned_bytes = 1 << 20 });
+    defer rest.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), rest.edges.len);
+    try std.testing.expect(rest.next_cursor == null);
+    try std.testing.expectEqualStrings(out_edges[2].target, rest.edges[0].target);
 }
 
 test "db hierarchy cursor binds every unit artifact revision under its source" {

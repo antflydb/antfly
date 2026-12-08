@@ -2027,6 +2027,15 @@ const Builder = struct {
                         // `score` is the pre-v0.5 spelling of `_score`.
                         .{ .name = "score", .path = "score", .type = .number },
                         .{ .name = "_highlights", .path = "_highlights", .type = .json },
+                        // `docs/design/query-api.md` "Hierarchy" column view,
+                        // filled from each hit's `artifact_ref`/`sort_values`.
+                        // Always nullable: an ordinary hit outside the
+                        // containment tree, or one with no navigation
+                        // position, simply carries SQL NULL here.
+                        .{ .name = "_hierarchy_level", .path = "_hierarchy_level", .type = .string },
+                        .{ .name = "_hierarchy_parent", .path = "_hierarchy_parent", .type = .string },
+                        .{ .name = "_hierarchy_artifact", .path = "_hierarchy_artifact", .type = .string },
+                        .{ .name = "_hierarchy_position", .path = "_hierarchy_position", .type = .string },
                     };
                     const augmented = try self.alloc.alloc(catalog.Column, table.columns.len + extra.len);
                     @memcpy(augmented[0..table.columns.len], table.columns);

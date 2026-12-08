@@ -5471,12 +5471,64 @@ fn artifactRefJsonValue(alloc: std.mem.Allocator, artifact_ref: db_mod.types.Art
     return .{ .object = obj };
 }
 
-fn artifactRefLevel(artifact_ref: db_mod.types.ArtifactRef) []const u8 {
+pub fn artifactRefLevel(artifact_ref: db_mod.types.ArtifactRef) []const u8 {
     return switch (artifact_ref.kind) {
         .chunk => "chunk",
         .asset => if (artifact_ref.unit_id != null) "unit" else "artifact",
         .embedding => "embedding",
     };
+}
+
+/// `_hierarchy.*` pseudo-column values for one hit, shared by SQL's
+/// `_hierarchy_*` columns and (eventually) any other front end that wants
+/// column-shaped access to the containment edge without repeating the
+/// derivation. `level`/`parent`/`artifact` come straight from the hit's
+/// `artifact_ref` and are available on any hit that has one, not only
+/// navigation reads. `position` is traversal state (`appendHierarchyNavigationMetadata`
+/// documents why): it borrows `sort_values[0]` only when that string parses
+/// as a real position for this artifact, so an ordinary ranked hit whose
+/// sort key happens to be two strings never gets mistaken for one.
+pub const HierarchyHitColumns = struct {
+    level: []const u8,
+    parent: ?[]const u8 = null,
+    artifact: ?[]const u8 = null,
+    position: ?[]const u8 = null,
+};
+
+pub fn hierarchyHitColumns(alloc: std.mem.Allocator, hit: db_mod.types.SearchHit) !HierarchyHitColumns {
+    const artifact_ref = hit.artifact_ref orelse return .{ .level = "source" };
+    // A chunk (or an embedding over a chunk) nests inside its unit, named by
+    // the unit's public artifact id as in the `_hierarchy` graph; an asset's
+    // own `unit_id` names itself as that unit, so its parent is the source.
+    const parent = if (artifact_ref.kind != .asset and artifact_ref.unit_id != null)
+        try hierarchyUnitParentIdAlloc(alloc, artifact_ref)
+    else
+        artifact_ref.document_id;
+    var position: ?[]const u8 = null;
+    if (hit.sort_values.len == 2 and hit.sort_values[0] == .string and hit.sort_values[1] == .string) {
+        if (hierarchy_navigation.parsePositionForArtifact(artifact_ref.name, hit.sort_values[0].string)) |_| {
+            position = hit.sort_values[0].string;
+        } else |_| {}
+    }
+    return .{
+        .level = artifactRefLevel(artifact_ref),
+        .parent = parent,
+        .artifact = artifact_ref.name,
+        .position = position,
+    };
+}
+
+/// The public id of the unit a chunk was cut from, or its raw unit id when
+/// the chunk does not record the producing extraction.
+fn hierarchyUnitParentIdAlloc(alloc: std.mem.Allocator, chunk: db_mod.types.ArtifactRef) ![]const u8 {
+    const source = chunk.source orelse return chunk.unit_id.?;
+    if (source.kind != .asset) return chunk.unit_id.?;
+    return try db_mod.artifact_ids.artifactPublicIdAlloc(alloc, .{
+        .document_id = chunk.document_id,
+        .name = source.name,
+        .kind = .asset,
+        .unit_id = source.unit_id orelse chunk.unit_id,
+    });
 }
 
 fn artifactKindString(kind: db_mod.types.ArtifactKind) []const u8 {

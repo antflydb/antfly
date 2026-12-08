@@ -1225,11 +1225,22 @@ pub fn Adapter(comptime native: type) type {
         /// filter, so the ranked window holds only rows SQL can accept. SQL
         /// keeps the full predicate as a residual, so every pushed filter
         /// must admit a superset of the rows the SQL comparison admits.
+        ///
+        /// `_hierarchy_*` conjuncts push through a different path
+        /// (`pushHierarchyConditions`): they name a pseudo-column the
+        /// navigation scan understands, not a document field, and they drive
+        /// `query`/`order_by` rather than `filter_query`. A request mixing
+        /// them with ordinary document predicates keeps the hierarchy read
+        /// and leaves the rest to SQL's residual evaluation, since nothing
+        /// here proves an ordinary `filter_query` composes with
+        /// `hierarchy.children` admission.
         fn pushSearchConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, table: catalog.Table, conditions: []const catalog.Condition) !void {
+            if (try pushHierarchyConditions(alloc, body, conditions)) return;
             var filters = std.json.Array.init(alloc);
             for (conditions) |condition| {
                 if (std.mem.eql(u8, condition.column, "score") or std.mem.eql(u8, condition.column, "_score") or
-                    std.mem.eql(u8, condition.column, "_highlights") or std.mem.eql(u8, condition.column, "_id")) continue;
+                    std.mem.eql(u8, condition.column, "_highlights") or std.mem.eql(u8, condition.column, "_id") or
+                    hierarchyQueryField(condition.column) != null or std.mem.eql(u8, condition.column, "_hierarchy_position")) continue;
                 const column = table.column(condition.column) catch continue;
                 const numeric = column.type == .integer or column.type == .number;
                 if (!numeric and column.type != .string and column.type != .boolean) continue;
@@ -1262,6 +1273,57 @@ pub fn Adapter(comptime native: type) type {
             var bool_body = std.json.ObjectMap.empty;
             try bool_body.put(alloc, "filter", .{ .array = filters });
             try body.put(alloc, "filter_query", try jsonObject1(alloc, "bool", .{ .object = bool_body }));
+        }
+
+        /// The `_hierarchy.*` field name a `_hierarchy_*` SQL column pushes
+        /// equality predicates onto, or null when the column is not a
+        /// predicate leaf (`_hierarchy_position` only ever comes from
+        /// `ORDER BY`/the hit itself; `query_shape.hierarchyColumn` has no
+        /// case for it).
+        fn hierarchyQueryField(column: []const u8) ?[]const u8 {
+            if (std.mem.eql(u8, column, "_hierarchy_parent")) return "_hierarchy.parent";
+            if (std.mem.eql(u8, column, "_hierarchy_level")) return "_hierarchy.level";
+            if (std.mem.eql(u8, column, "_hierarchy_artifact")) return "_hierarchy.artifact";
+            return null;
+        }
+
+        /// Pushes `_hierarchy_parent`/`_hierarchy_level`/`_hierarchy_artifact`
+        /// equality conjuncts into `query.bool.filter` as `_hierarchy.*` term
+        /// leaves and forces `order_by: [{"field": "_hierarchy.position"}]`,
+        /// which is what `query_shape.Lowering.lowerHierarchyRead`
+        /// (`docs/design/query-api.md` "Hierarchy" / "Column view") requires
+        /// to recognize the read and lower it onto `hierarchy.children`, the
+        /// navigation scan that returns a document's units or an artifact's
+        /// members in position order. The order is forced unconditionally
+        /// so `WHERE s._hierarchy_parent = ...` alone (no explicit SQL
+        /// `ORDER BY`) still reads through the navigation scan rather than
+        /// filtering `_hierarchy.parent` as an ordinary, nonexistent document
+        /// field. Returns whether a hierarchy read was pushed.
+        fn pushHierarchyConditions(alloc: std.mem.Allocator, body: *std.json.ObjectMap, conditions: []const catalog.Condition) !bool {
+            var leaves = std.json.Array.init(alloc);
+            for (conditions) |condition| {
+                const field = hierarchyQueryField(condition.column) orelse continue;
+                // The navigation scan reads one parent set at a time; a
+                // richer predicate (`<>`, ranges, `IS NULL`) stays residual.
+                if (condition.op != .eq) continue;
+                const value = searchConditionValue(condition.value) orelse continue;
+                if (value != .string) continue;
+                var term = std.json.ObjectMap.empty;
+                try term.put(alloc, "field", .{ .string = field });
+                try term.put(alloc, "value", value);
+                try leaves.append(try jsonObject1(alloc, "term", .{ .object = term }));
+            }
+            if (leaves.items.len == 0) return false;
+            if (body.get("query")) |existing| if (existing != .null) try leaves.append(existing);
+            var bool_body = std.json.ObjectMap.empty;
+            try bool_body.put(alloc, "filter", .{ .array = leaves });
+            try body.put(alloc, "query", try jsonObject1(alloc, "bool", .{ .object = bool_body }));
+            var position_field = std.json.ObjectMap.empty;
+            try position_field.put(alloc, "field", .{ .string = "_hierarchy.position" });
+            var order = std.json.Array.init(alloc);
+            try order.append(.{ .object = position_field });
+            try body.put(alloc, "order_by", .{ .array = order });
+            return true;
         }
 
         fn searchColumnPointer(alloc: std.mem.Allocator, column: catalog.Column) ![]const u8 {
@@ -1387,6 +1449,11 @@ pub fn Adapter(comptime native: type) type {
                 const score_slot = layout.ordinals.get("score");
                 const underscore_score_slot = layout.ordinals.get("_score");
                 const highlight_slot = layout.ordinals.get("_highlights");
+                const hierarchy_level_slot = layout.ordinals.get("_hierarchy_level");
+                const hierarchy_parent_slot = layout.ordinals.get("_hierarchy_parent");
+                const hierarchy_artifact_slot = layout.ordinals.get("_hierarchy_artifact");
+                const hierarchy_position_slot = layout.ordinals.get("_hierarchy_position");
+                const any_hierarchy_slot = hierarchy_level_slot != null or hierarchy_parent_slot != null or hierarchy_artifact_slot != null or hierarchy_position_slot != null;
                 var produced: usize = 0;
                 var bytes: usize = 0;
                 var document_values: []const DB.DocumentRows.Source = &.{};
@@ -1418,6 +1485,28 @@ pub fn Adapter(comptime native: type) type {
                                 values[slot] = if (highlights) |value| catalog.Row.Cell.json(value) else .{};
                                 presence[slot] = highlights != null;
                             }
+                            // Relational tables never carry document-extraction
+                            // artifacts, so this is always the trivial "source"
+                            // answer; filled for consistency with the document path.
+                            if (any_hierarchy_slot) {
+                                const h = try native.public_api.query.hierarchyHitColumns(a, hit);
+                                if (hierarchy_level_slot) |slot| {
+                                    values[slot] = catalog.Row.Cell.json(.{ .string = h.level });
+                                    presence[slot] = true;
+                                }
+                                if (hierarchy_parent_slot) |slot| {
+                                    values[slot] = if (h.parent) |value| catalog.Row.Cell.json(.{ .string = value }) else .{};
+                                    presence[slot] = h.parent != null;
+                                }
+                                if (hierarchy_artifact_slot) |slot| {
+                                    values[slot] = if (h.artifact) |value| catalog.Row.Cell.json(.{ .string = value }) else .{};
+                                    presence[slot] = h.artifact != null;
+                                }
+                                if (hierarchy_position_slot) |slot| {
+                                    values[slot] = if (h.position) |value| catalog.Row.Cell.json(.{ .string = value }) else .{};
+                                    presence[slot] = h.position != null;
+                                }
+                            }
                             out.* = .{ .id = row.key, .version = row.version, .value = .null, .typed_cells = cells, .expected_content_digest = row.expected_content_digest };
                             bytes +|= out.id.len;
                             for (values) |value| bytes +|= try dependencies.sql_operators.datumBytes(value);
@@ -1442,9 +1531,17 @@ pub fn Adapter(comptime native: type) type {
                             .fields => |fields| .{ .fields = fields },
                         } else if (hit.source_value) |value| .{ .value = value } else if (hit.stored_data) |data| .{ .bytes = data } else return error.InvalidSqlBackendResponse;
                         const highlights = if (highlight_slot != null) try highlightsValueLeaky(document_scratch.allocator(), hit.highlights) else null;
+                        const hierarchy = if (any_hierarchy_slot) try native.public_api.query.hierarchyHitColumns(a, hit) else null;
                         const out = &rows[produced];
                         const encoded: ?[]?[]const u8 = if (encoded_mode) json_slots[produced * self.projection.columns.len ..][0..self.projection.columns.len] else null;
-                        out.* = try self.projection.projectSearchEncoded(a, document_scratch.allocator(), layout, hit.id, source, .{ .score = if (hit.score) |score| @as(f64, score) else null, .highlights = highlights }, encoded);
+                        out.* = try self.projection.projectSearchEncoded(a, document_scratch.allocator(), layout, hit.id, source, .{
+                            .score = if (hit.score) |score| @as(f64, score) else null,
+                            .highlights = highlights,
+                            .hierarchy_level = if (hierarchy) |h| h.level else null,
+                            .hierarchy_parent = if (hierarchy) |h| h.parent else null,
+                            .hierarchy_artifact = if (hierarchy) |h| h.artifact else null,
+                            .hierarchy_position = if (hierarchy) |h| h.position else null,
+                        }, encoded);
                         bytes +|= out.id.len;
                         for (try out.fieldNames(), 0..) |name, column| bytes +|= if (encoded_mode and encoded.?[column] != null) encoded.?[column].?.len else try dependencies.sql_operators.datumBytes(try out.cell(name));
                         produced += 1;
@@ -1509,6 +1606,9 @@ pub fn Adapter(comptime native: type) type {
                 const encoded = try std.json.Stringify.valueAlloc(a, value, .{});
                 return try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{ .parse_numbers = false });
             }
+            pub fn hierarchy(a: std.mem.Allocator, hit: types.SearchHit) !native.public_api.query.HierarchyHitColumns {
+                return native.public_api.query.hierarchyHitColumns(a, hit);
+            }
         };
         const SearchCursor = dependencies.sql_search_cursor.Cursor(SearchProvider);
 
@@ -1524,6 +1624,18 @@ pub fn Adapter(comptime native: type) type {
                 (view.storageMode() == .relational) != (table.storage_mode == .relational)) return error.PreparedGenerationChanged;
             var search = prepared.query.req;
             if (!prepared.highlights) search.highlight = null;
+            // `hierarchy.children` hits key off internal unit/member keys,
+            // not a relational table's primary key, so the reader-backed
+            // batch lookup below would reject every row. Document storage is
+            // the only shape the navigation scan's hits fit; fail closed
+            // rather than surface a confusing read error per row.
+            if (search.hierarchy_children != null and table.storage_mode == .relational) return error.UnsupportedSqlShape;
+            // `_hierarchy_position` ordering is satisfied exactly when the
+            // search is itself a hierarchy navigation read: its hits are
+            // already in position order (`navigateHierarchyChildren`,
+            // `navigateArtifactMembers`), so SQL need not re-sort them.
+            const hierarchy_order_satisfied = search.hierarchy_children != null and request.order.len == 1 and
+                std.mem.eql(u8, request.order[0].column, "_hierarchy_position") and !request.order[0].descending;
             const document_root = table.storage_mode == .document and request.needsDocument(table);
             var ranked = search;
             const delayed_hydration = !document_root and search.query != .graph and search.graph_queries.len == 0 and
@@ -1539,7 +1651,9 @@ pub fn Adapter(comptime native: type) type {
             if (document_root) {
                 var policy = try lease.retainPolicy();
                 errdefer policy.release();
-                return (try SearchCursor.init(alloc, table, request.fields, captured.result, null, policy)).iface();
+                var cursor_iface = (try SearchCursor.init(alloc, table, request.fields, captured.result, null, policy)).iface();
+                cursor_iface.order_satisfied = hierarchy_order_satisfied;
+                return cursor_iface;
             }
             const cursor = try alloc.create(RelationalSearchCursor);
             errdefer alloc.destroy(cursor);
@@ -1550,7 +1664,7 @@ pub fn Adapter(comptime native: type) type {
             var output_names: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (request.fields) |field| {
                 if (!std.mem.eql(u8, field, "_id")) try output_names.put(a, try a.dupe(u8, field), {});
-                if (!std.mem.eql(u8, field, "_id") and !std.mem.eql(u8, field, "score") and !std.mem.eql(u8, field, "_score") and !std.mem.eql(u8, field, "_highlights")) try fields.append(a, field);
+                if (!std.mem.eql(u8, field, "_id") and !dependencies.sql_document_row.Projection.isSearchMetadataName(field)) try fields.append(a, field);
             }
             var reader: ?DB.RelationalRows.Reader = if (table.storage_mode == .relational) try lease.relationalRows(alloc, prepared.fields, table.schema_version) else null;
             errdefer if (reader) |*value| value.deinit();
@@ -1560,7 +1674,7 @@ pub fn Adapter(comptime native: type) type {
             const projection: dependencies.sql_document_row.Projection = if (reader == null) try dependencies.sql_document_row.Projection.initSearch(a, table, request.fields) else .{ .columns = &.{} };
             var source_fields: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (projection.columns) |column| {
-                if (!std.mem.eql(u8, column.path, "score") and !std.mem.eql(u8, column.path, "_score") and !std.mem.eql(u8, column.path, "_highlights")) try source_fields.put(a, column.path, {});
+                if (!dependencies.sql_document_row.Projection.isSearchMetadataName(column.path)) try source_fields.put(a, column.path, {});
             }
             const needs_document = source_fields.count() != 0;
             if (!needs_document) if (documents) |*document_reader| {
@@ -1570,7 +1684,7 @@ pub fn Adapter(comptime native: type) type {
             // Finish allocating before moving the arena: a later allocation
             // could add a chunk that the cursor's earlier copy would not own.
             cursor.* = .{ .alloc = alloc, .arena = arena, .result = captured.result, .reader = reader, .documents = documents, .policy = policy, .needs_document = needs_document, .source_fields = source_fields.keys(), .layout = layout, .projection = projection };
-            return .{ .ptr = cursor, .next = RelationalSearchCursor.next, .next_columns = if (reader == null) RelationalSearchCursor.nextColumns else null, .close = RelationalSearchCursor.close };
+            return .{ .ptr = cursor, .next = RelationalSearchCursor.next, .next_columns = if (reader == null) RelationalSearchCursor.nextColumns else null, .close = RelationalSearchCursor.close, .order_satisfied = hierarchy_order_satisfied };
         }
 
         fn resolveGraph(ptr: *anyopaque, alloc: std.mem.Allocator, definition: ast.GraphTable) !catalog.Table {
