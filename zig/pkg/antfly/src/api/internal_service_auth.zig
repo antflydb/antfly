@@ -64,7 +64,8 @@ pub fn requestTargetsInternalApi(uri: []const u8) bool {
     const path_end = std.mem.indexOfAny(u8, target, "?#") orelse target.len;
     const path = target[0..path_end];
     return std.mem.eql(u8, path, "/internal/v1") or
-        std.mem.startsWith(u8, path, "/internal/v1/");
+        std.mem.startsWith(u8, path, "/internal/v1/") or
+        std.mem.startsWith(u8, path, "/internal/v2/catalog/");
 }
 
 /// Execute a request with a short-lived service credential only when its

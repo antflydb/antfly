@@ -336,6 +336,107 @@ test "QuePaxa HTTP hosted catalog shares peer listeners through restart" {
     };
 }
 
+test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engine root" {
+    const runtime = antfly.metadata.quepaxa_catalog_runtime;
+    const Server = runtime.Server;
+    const host_module = antfly.metadata.quepaxa_catalog_host;
+    const group = 42;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const root = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    const peers = [_]struct { node_id: u64, raft_url: []const u8 }{
+        .{ .node_id = 11, .raft_url = "http://127.0.0.1:1" },
+        .{ .node_id = 12, .raft_url = "http://127.0.0.1:1" },
+        .{ .node_id = 13, .raft_url = "http://127.0.0.1:1" },
+    };
+    const credentials: runtime.ServiceAuth = .{ .primary = .{ .secret = "catalog-test-signing-secret-32-bytes", .issuer = "metadata-node" } };
+    const key: [32]u8 = @splat(89);
+    const profile: host_module.Profile = .{ .group = group, .incarnation = @splat('3'), .mode = .provision };
+    var roots: [3][]const u8 = undefined;
+    var locks: [3]?std.Io.File = @splat(null);
+    var hosts: [3]?*Server.Host = @splat(null);
+    var servers: [3]?*Server = @splat(null);
+    const shutdown = antfly.common.runtime_lifecycle.ShutdownDeadline;
+    defer for (locks) |lock| if (lock) |file| file.close(io);
+    defer for (hosts) |maybe_host| if (maybe_host) |host| host.deinit();
+    defer for (servers) |maybe_server| if (maybe_server) |server| server.deinit(shutdown.afterMilliseconds(5000));
+    for (peers, 0..) |peer, i| {
+        roots[i] = try std.fmt.allocPrint(tmp, "{s}/catalog-{d}", .{ root, peer.node_id });
+        locks[i] = try runtime.lockMetadataRoot(a, io, roots[i], .quepaxa);
+        try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, roots[i], .raft));
+        hosts[i] = try Server.Host.open(a, io, profile, peer.node_id, &peers, roots[i], key, null);
+        const local: Server.Address = .{ .host = "127.0.0.1", .port = 0 };
+        servers[i] = try Server.start(a, io, hosts[i].?, local, local, credentials);
+    }
+    try dir.dir.symLink(io, "catalog-11", "catalog-alias", .{ .is_directory = true });
+    const alias = try std.fmt.allocPrint(tmp, "{s}/catalog-alias", .{root});
+    try std.testing.expectError(error.MetadataRootAlreadyOpen, runtime.lockMetadataRoot(a, io, alias, .raft));
+    for (hosts) |maybe_host| {
+        const host = maybe_host.?;
+        for (peers, servers) |peer, server| {
+            try host.resolver.upsert(group, peer.node_id, &.{.{ .protocol = .http, .address = server.?.peer_listener.base_uri }});
+        }
+    }
+    const leader_uri = try servers[0].?.baseUri(tmp);
+    const follower_uri = try servers[1].?.baseUri(tmp);
+    var transport = antfly.raft.transport.StdHttpExecutor.init(a, .{ .request_timeout_ms = 5000 });
+    defer transport.deinit();
+    {
+        const peer = &servers[0].?.peer_listener;
+        var socket = try @import("httpx").Socket.connect(peer.server.boundAddress().?, io);
+        defer socket.close();
+        try socket.setRecvTimeout(5000);
+        const maximum = hosts[0].?.voter.catalog.peer.config.max_frame_bytes;
+        const headers = try std.fmt.allocPrint(tmp, "POST /quepaxa/v1/peer HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{maximum + 1});
+        const before = peer.requestCount();
+        try socket.sendAll(headers);
+        const expected = "HTTP/1.1 413 ";
+        var prefix: [expected.len]u8 = undefined;
+        var received: usize = 0;
+        while (received < prefix.len) {
+            const count = try socket.recv(prefix[received..]);
+            if (count == 0) return error.UnexpectedEndOfResponse;
+            received += count;
+        }
+        try std.testing.expectEqualStrings(expected, &prefix);
+        try std.testing.expectEqual(before, peer.requestCount());
+    }
+    const ready_uri = try std.fmt.allocPrint(tmp, "{s}/readyz", .{leader_uri});
+    var starting = try transport.executor().execute(a, .{ .method = .GET, .uri = ready_uri });
+    defer starting.deinit(a);
+    try std.testing.expectEqual(503, starting.status);
+    try servers[0].?.activate();
+    var ready = try transport.executor().execute(a, .{ .method = .GET, .uri = ready_uri });
+    defer ready.deinit(a);
+    try std.testing.expectEqual(200, ready.status);
+    const ddl_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/tables/signed", .{leader_uri});
+    var unsigned = try transport.executor().execute(a, .{ .method = .POST, .uri = ddl_uri, .body = "{}", .content_type = "application/json" });
+    defer unsigned.deinit(a);
+    try std.testing.expectEqual(403, unsigned.status);
+    var client = antfly.metadata.http_client.MetadataHttpClient.init(a, transport.executor());
+    _ = client.withInternalServiceAuth(credentials.primary.secret, credentials.primary.issuer);
+    var absent = try client.fetchLinearizableTableRoutingSnapshot(leader_uri, "signed", null);
+    defer absent.deinit();
+    try std.testing.expectEqual(0, absent.value.tables.len);
+    try client.createTable(leader_uri, "signed", "{}");
+    servers[0].?.deinit(shutdown.afterMilliseconds(5000));
+    servers[0] = null;
+    hosts[0].?.deinit();
+    hosts[0] = null;
+    locks[0].?.close(io);
+    locks[0] = null;
+    try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, roots[0], .raft));
+    try std.testing.expectError(error.QuePaxaCatalogRoot, runtime.lockMetadataRoot(a, io, alias, .raft));
+    var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
+    defer projected.deinit();
+    try std.testing.expectEqual(1, projected.value.tables.len);
+    try client.dropTable(follower_uri, "signed");
+}
+
 // Match the document worker's persisted outer job and inner run record.
 // The billing principal stays fixed while successive attempts hold the lease.
 fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {

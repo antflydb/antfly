@@ -19,13 +19,22 @@ const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const Checkpoint = @import("../state_machine/quepaxa_checkpoint.zig").CheckpointedApply;
 const StateMachine = @import("raft_engine").runtime.storage_iface.StateMachine;
+const claim_prefix = "quepaxa-genesis-v1-";
+const ready_name = "quepaxa-serving.v1";
+
+/// Detect a claimed or serving QuePaxa directory without interpreting its WAL.
+pub fn hasEnrollment(io: std.Io, dir: std.Io.Dir) !bool {
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, claim_prefix) or std.mem.eql(u8, entry.name, ready_name)) return true;
+    }
+    return false;
+}
 
 pub fn Genesis(comptime Log: type) type {
     return struct {
         const Self = @This();
         const lock_name = "quepaxa-replica.lock";
-        const claim_prefix = "quepaxa-genesis-v1-";
-        const ready_name = "quepaxa-serving.v1";
 
         io: std.Io,
         dir: std.Io.Dir,

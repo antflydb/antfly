@@ -145,9 +145,12 @@ fn metadataWalReplicaStateConfig() antfly.raft.storage.WalReplicaStateConfig {
 
 const agent_voter = @import("agent_voter_host.zig");
 const AgentHost = agent_voter.Host(3);
+const catalog_runtime = @import("quepaxa_catalog_runtime.zig");
+const catalog_voter = @import("quepaxa_catalog_host.zig");
 
 const CliConfig = struct {
     agent_profile_path: ?[]const u8 = null,
+    catalog_profile_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     online_merge_enabled: bool = true,
     experimental: bool = false,
@@ -1050,6 +1053,7 @@ pub fn runFromIterator(
         printUsage(argv0);
         return;
     }
+    if (cli.agent_profile_path != null and cli.catalog_profile_path != null) return error.InvalidArguments;
     var supervisor = antfly.common.runtime_lifecycle.RuntimeSupervisor.init(30_000);
     defer supervisor.markStopped();
     var setup_io = std.Io.Threaded.init(alloc, .{ .stack_size = setup_io_thread_stack_size });
@@ -1109,6 +1113,8 @@ pub fn runFromIterator(
 
     const resolved = try resolvePaths(alloc, cli, if (loaded_config) |*cfg| cfg else null);
     defer resolved.deinit(alloc);
+    const metadata_root_lock = try catalog_runtime.lockMetadataRoot(alloc, setup_io.io(), resolved.replica_root_dir, if (cli.catalog_profile_path == null) .raft else .quepaxa);
+    defer metadata_root_lock.close(setup_io.io());
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
     const trusted_principal_secret = try resolveTrustedPrincipalSecret(
         alloc,
@@ -1180,6 +1186,10 @@ pub fn runFromIterator(
         return err;
     };
     if (internal_service_rollout_mode == .migration) {
+        if (cli.catalog_profile_path != null) {
+            std.log.err("the QuePaxa metadata catalog requires {s}=enforce", .{internal_service_rollout_mode_key});
+            return error.InvalidConfiguration;
+        }
         std.log.warn(
             "SECURITY: internal RPC legacy migration mode is active; unsigned old-peer requests are temporarily accepted. Upgrade every peer, verify X-Antfly-Internal-Auth=legacy-migration disappears, then set {s}=enforce",
             .{internal_service_rollout_mode_key},
@@ -1192,19 +1202,12 @@ pub fn runFromIterator(
         defer alloc.free(raw);
         const profile = try std.json.parseFromSlice(agent_voter.Profile, alloc, raw, .{});
         defer profile.deinit();
-        const encoded = try resolveMetadataRuntimeSecretValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key") orelse return error.MissingQuePaxaPeerKey;
-        defer {
-            @memset(encoded, 0);
-            alloc.free(encoded);
-        }
-        if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
-        var key: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
+        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
         break :blk .{ .io = setup_io.io(), .profile = profile.value, .key = key };
     } else null;
     // A new external namespace needs to publish its sealed source root
     // before a catalog or snapshot directory creates that root implicitly.
-    if (agent_cfg == null) {
+    if (agent_cfg == null and cli.catalog_profile_path == null) {
         try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
         try ensureParent(setup_io.io(), resolved.replica_catalog_path);
         try ensureDirPath(setup_io.io(), resolved.snapshot_root_dir);
@@ -1233,6 +1236,32 @@ pub fn runFromIterator(
             try storage_kernel_context.?.configureInferenceDefaults(cfg.inference.api_url, cfg.inference.api_key);
             try storage_kernel_context.?.configureInferenceConnections(&cfg.connections);
         }
+    }
+
+    if (cli.catalog_profile_path) |path| {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(setup_io.io(), path, alloc, .limited(16 * 1024));
+        defer alloc.free(raw);
+        const profile = try std.json.parseFromSlice(catalog_voter.Profile, alloc, raw, .{});
+        defer profile.deinit();
+        if (profile.value.group != group_ids.main_metadata_group_id) return error.InvalidConfiguration;
+        const key = try loadQuePaxaPeerKey(alloc, if (secret_store_initialized) &secret_store else null);
+        const cfg = if (loaded_config) |*loaded| loaded else null;
+        const node = cli.local_node_id orelse 1;
+        const peers = try resolveMetadataClusterPeers(alloc, cli.cluster_json, cfg);
+        defer freeMetadataClusterPeers(alloc, peers);
+        const peer = resolveRaftListener(cli, cfg);
+        const admin = resolveAdminListener(cli, cfg, node, peer.bind_host);
+        const host = try catalog_runtime.Server.Host.open(alloc, setup_io.io(), profile.value, node, peers, resolved.replica_root_dir, key, storageKernelContextHandle(storage_kernel_context));
+        defer host.deinit();
+        const server = try catalog_runtime.Server.start(alloc, setup_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
+            .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
+            .verification_secret = internal_service_verification_secret,
+        });
+        defer server.deinit(supervisor.deadline());
+        const admin_uri = try server.baseUri(alloc);
+        defer alloc.free(admin_uri);
+        std.debug.print("metadata QuePaxa peer listening on {s}\nmetadata admin api listening on {s}\n", .{ server.peer_listener.base_uri, admin_uri });
+        return runCatalog(server, setup_io.io(), &supervisor, &termination_signals);
     }
 
     var auth_backend: ?LegacyAuthBackend = null;
@@ -1477,6 +1506,37 @@ pub fn runFromIterator(
     server.server.drainSqlConnections(supervisor.deadline());
 }
 
+fn loadQuePaxaPeerKey(alloc: std.mem.Allocator, secret_store: ?*antfly.common.secrets.FileStore) ![32]u8 {
+    const encoded = try resolveMetadataRuntimeSecretValue(alloc, secret_store, "antfly.quepaxa.peer_key") orelse return error.MissingQuePaxaPeerKey;
+    defer {
+        @memset(encoded, 0);
+        alloc.free(encoded);
+    }
+    if (encoded.len != 64) return error.InvalidQuePaxaPeerKey;
+    var key: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&key, encoded) catch return error.InvalidQuePaxaPeerKey;
+    return key;
+}
+
+fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.common.runtime_lifecycle.RuntimeSupervisor, signals: *const antfly.common.runtime_lifecycle.ProcessSignalScope) !void {
+    var active = false;
+    while (!supervisor.shouldStop(signals.cancellationRequested())) {
+        if (server.runtimeFailure()) |err| return supervisor.fail("metadata", "quepaxa-catalog-http", err);
+        if (!active) {
+            server.activate() catch |err| switch (err) {
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => {
+                    try std.Io.sleep(io, .fromSeconds(1), .awake);
+                    continue;
+                },
+                else => return supervisor.fail("metadata", "quepaxa-catalog-activation", err),
+            };
+            try supervisor.publishReady();
+            active = true;
+        }
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+}
+
 const AgentActivation = struct {
     source: *antfly.metadata_service.MetadataHttpService,
     failure: std.atomic.Value(u16) = .init(0),
@@ -1535,6 +1595,11 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         if (std.mem.eql(u8, arg, "--quepaxa-agents")) {
             if (cfg.agent_profile_path != null) return error.InvalidArguments;
             cfg.agent_profile_path = args.next() orelse return error.InvalidArguments;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--quepaxa-catalog")) {
+            if (cfg.catalog_profile_path != null) return error.InvalidArguments;
+            cfg.catalog_profile_path = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--experimental")) {
@@ -2042,6 +2107,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --online-merge-enabled <bool>  Prefer online copying for eligible new merges (default: true; requires authenticated native storage)
         \\                                 False stops new admission, but completes in-flight online merges
         \\  --quepaxa-agents <file>        Co-locate a three-voter agent group using a placement profile
+        \\  --quepaxa-catalog <file>       Run a three-voter QuePaxa metadata catalog using a replica profile
         \\  --data-dir <path>              Local storage root for metadata data
         \\  --replica-root-dir <path>      Replica root directory
         \\  --replica-catalog-path <path>  Replica catalog file path

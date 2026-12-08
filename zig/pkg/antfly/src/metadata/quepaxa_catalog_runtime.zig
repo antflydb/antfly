@@ -1,0 +1,157 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Metadata process runtime for an explicitly provisioned QuePaxa catalog.
+const std = @import("std");
+const httpx = @import("httpx");
+const fs = @import("antfly_runtime_fs").fs_paths;
+const time = @import("antfly_platform").time;
+const transport = @import("../raft/transport/mod.zig");
+const auth = @import("../api/internal_service_auth.zig");
+const routes = @import("http_server.zig");
+const lifecycle = @import("../common/runtime_lifecycle.zig");
+const hosted = @import("quepaxa_catalog_host.zig");
+const catalog_http = @import("quepaxa_catalog_http.zig");
+const genesis = @import("../raft/storage/quepaxa_genesis.zig");
+
+/// Both metadata process modes hold the same lock for the configured root.
+/// Keep the lock beside the root so an empty QuePaxa directory can enroll.
+pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engine: enum { raft, quepaxa }) !std.Io.File {
+    const canonical = std.Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (canonical) |path| a.free(path);
+    const lock_root = canonical orelse root;
+    const parent_path = std.fs.path.dirname(lock_root) orelse ".";
+    try fs.createDirPathPortable(io, parent_path);
+    const parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+    defer parent.close(io);
+    const name = std.fs.path.basename(lock_root);
+    const lock_name = try std.fmt.allocPrint(a, "{s}.metadata-runtime.lock", .{name});
+    defer a.free(lock_name);
+    const lock = parent.createFile(io, lock_name, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => return error.MetadataRootAlreadyOpen,
+        else => return err,
+    };
+    errdefer lock.close(io);
+    if (engine == .raft) {
+        const replica_dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return lock,
+            else => return err,
+        };
+        defer replica_dir.close(io);
+        if (try genesis.hasEnrollment(io, replica_dir)) return error.QuePaxaCatalogRoot;
+    }
+    return lock;
+}
+
+pub const ServiceAuth = struct {
+    primary: auth.Config,
+    verification_secret: ?[]const u8 = null,
+
+    fn enforce(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
+        const path = ctx.request.uri.path;
+        if (ctx.request.method == .GET and (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz"))) return next.call(ctx);
+        var token: ?[]const u8 = null;
+        for (ctx.request.headers.iterator()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, auth.header_name)) continue;
+            if (token != null) return ctx.status(403).text("authenticated service required");
+            token = header.value;
+        }
+        const bytes = token orelse return ctx.status(403).text("authenticated service required");
+        const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
+        auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
+            const secondary = self.verification_secret orelse return ctx.status(403).text("authenticated service required");
+            var config = self.primary;
+            config.secret = secondary;
+            auth.verifyToken(ctx.allocator, bytes, config, now) catch return ctx.status(403).text("authenticated service required");
+        };
+        return next.call(ctx);
+    }
+};
+
+pub const Server = struct {
+    pub const Host = hosted.Host(3);
+    const Self = @This();
+    pub const Address = struct { host: []const u8, port: u16 };
+
+    alloc: std.mem.Allocator,
+    host: *Host,
+    admin: routes.MetadataHttpServer,
+    http_server: httpx.Server,
+    admin_listener: httpx.ListenerTask,
+    peer_listener: transport.HttpxRuntime,
+    service_auth: ServiceAuth,
+    ready: std.atomic.Value(bool) = .init(false),
+
+    pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
+        try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
+        const self = try a.create(Self);
+        errdefer a.destroy(self);
+        self.* = .{
+            .alloc = a,
+            .host = host,
+            .admin = routes.MetadataHttpServer.init(a, .{}, catalog_http.adminSource(&host.voter.catalog)),
+            .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
+            .admin_listener = undefined,
+            .peer_listener = undefined,
+            .service_auth = credentials,
+        };
+        errdefer self.http_server.deinit();
+        try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
+        try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
+        try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
+        try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
+        try self.admin.registerTableLifecycleMutations(&self.http_server);
+        self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
+        errdefer self.peer_listener.deinitWithTimeout(0) catch {};
+        self.admin_listener = httpx.ListenerTask.init(&self.http_server);
+        try self.admin_listener.start();
+        return self;
+    }
+
+    pub fn activate(self: *Self) !void {
+        try self.host.activate();
+        self.ready.store(true, .release);
+    }
+
+    pub fn baseUri(self: *Self, a: std.mem.Allocator) ![]u8 {
+        const address = self.http_server.boundAddress() orelse return error.AddressNotAvailable;
+        return std.fmt.allocPrint(a, "http://{f}", .{address});
+    }
+
+    pub fn runtimeFailure(self: *Self) ?anyerror {
+        return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
+    }
+
+    pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {
+        self.ready.store(false, .release);
+        self.admin_listener.shutdown(deadline.remainingMilliseconds());
+        self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
+        self.http_server.deinit();
+        self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
+        self.alloc.destroy(self);
+    }
+
+    fn health(_: *Self, ctx: *httpx.Context) !httpx.Response {
+        return ctx.text("ok");
+    }
+
+    fn readiness(self: *Self, ctx: *httpx.Context) !httpx.Response {
+        if (!self.ready.load(.acquire)) return ctx.status(503).text("catalog activation pending");
+        return ctx.text("ok");
+    }
+};
