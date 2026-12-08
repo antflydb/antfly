@@ -56,5 +56,37 @@
     "cpu_mapped_and_repacked_model_mib": 4260.65
   },
   "model_file_cache": "Read through the complete GGUF before each process.",
-  "procedure": "One screening process per arm in the listed order."
+  "procedure": "Two fixed-history pairs with alternating engine order, plus one pinned natural generation.",
+  "reverse_fixed_pair": [
+    {
+      "arm": "pinned-fixed",
+      "prefill_ms": 4361.03,
+      "decode_ms": 6859.44,
+      "fresh_s": 41.46118800000001,
+      "offload": "31/31",
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "arm": "native",
+      "prefill_ms": 1873.0,
+      "decode_ms": 20081.0,
+      "fresh_s": 23.108137207999995,
+      "offload": "streamed, 2048 MiB",
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    }
+  ],
+  "fixed_pair_medians": {
+    "native": {
+      "prefill_ms": 2581.0,
+      "decode_ms": 20164.5,
+      "fresh_s": 23.730608936999996
+    },
+    "pinned-fixed": {
+      "prefill_ms": 4585.285,
+      "decode_ms": 6953.924999999999,
+      "fresh_s": 46.182870396000006
+    }
+  }
 }
