@@ -5386,16 +5386,19 @@ fn restoreActionRequiresSourceGuard(action: @import("restore_staging.zig").Comma
     };
 }
 
+fn restoreReservationDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand, guards_replacement: bool) DecoderAdmissionError!u16 {
+    const required = try transitionRequiredCoordinatedDecoderVersion(a, command);
+    return if (guards_replacement) @max(required, metadata_topology_protocol.source_restore_guard_version) else required;
+}
+
 pub fn ensureRestoreStagingDecoderWithContext(service: anytype, action: @import("restore_staging.zig").Command.Action, command_json: []const u8, context: api_operation.RequestContext) !void {
     const guards_replacement = restoreActionRequiresSourceGuard(action);
     const command: metadata_storage.TransitionCommand = .{ .apply_restore_staging = command_json };
     if (@import("schema_reader_wire.zig").requiresRestoreReservationOutcome(command_json)) {
         try context.ensureActive();
         try metadata_storage.raft_apply_store.validateTransitionCommandSchemaReaderRequirements(command);
-        return ensureDurableDecoderActivation(service, context, if (guards_replacement)
-            metadata_topology_protocol.source_restore_guard_version
-        else
-            metadata_topology_protocol.restore_reservation_outcome_version);
+        const required = try restoreReservationDecoderVersion(service.alloc, command, guards_replacement);
+        return ensureDurableDecoderActivation(service, context, required);
     }
     if (guards_replacement) try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.source_restore_guard_version);
     return ensureCoordinatedDecoderWithContext(service, command, context);
@@ -27389,6 +27392,9 @@ test "metadata service restore audience bindings gate before reservation outcome
     try std.testing.expectEqual(floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = bound }));
     const legacy = "{\"record_reservation_outcome\":true,\"plan\":{}}";
     try std.testing.expectEqual(metadata_topology_protocol.restore_reservation_outcome_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = legacy }));
+    try std.testing.expectEqual(floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = bound }, true));
+    try std.testing.expectEqual(floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = bound }, false));
+    try std.testing.expectEqual(metadata_topology_protocol.source_restore_guard_version, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = legacy }, true));
 }
 
 test "SQL TRUNCATE preparation metadata177 precedes ordinary restore selectors" {
