@@ -633,8 +633,31 @@ Implemented:
 - `retrievers`: `text` (one or several lists, each with an optional index),
   `semantic` (one shared query text per request; per-index `k`), `graph_metric`, and
   `traverse`, which runs before fusion from another retriever's list, including another
-  traversal (shard-local, 1 / (1 + path distance)), and keeps the request's membership
-  filter.
+  traversal (1 / (1 + path distance)), and keeps the request's membership filter.
+- `traverse` retrievers on a multi-shard table: a dedicated coordinator path
+  (`api/distributed_graph_retrievers.zig`, gated by
+  `requiresDistributedGraphRetrieverCoordinator`, group count > 1 only; one group keeps
+  the shard-local executor unchanged) fetches every retrieval list globally -- one
+  single-list fanout per list, merged across shards by score, which is exact because a
+  single-list shard response is never locally fused -- runs each traversal across every
+  shard from that global list through
+  `distributed_graph.executeCrossRangeGraphRetriever` (reusing the cross-range traversal
+  engine `graph` operations already use, seeded with `.identities` instead of a
+  `result_ref`), and fuses every named set once, globally, with the same
+  `graph_exec.fuseNamedSets` the shard-local executor calls. This is also the first
+  general-purpose global fusion for a multi-list distributed request: every other
+  multi-list path still fuses per shard and merges the fused hits by score, which is only
+  exact when the shards' top-k lists for each component already agree (see "Remaining").
+  Request membership (`query`, `filter_query_json`/`exclusion_query_json`) is pushed down
+  as the traversal's node filter rather than the shard-local ordinal admission check,
+  since candidate ordinals are a shard-local concept; one consequence is that the filter
+  also prunes intermediate hops, not only the returned nodes, which is stricter than the
+  shard-local path for `max_depth` > 1 through an excluded document. This path does not
+  support combining `graph` operations with multi-shard `graph_retrievers` in the same
+  request, a structured text filter, highlighting, hit evaluation, or hierarchy children
+  (each fails closed); and each retrieval list and the traversal read is its own fanout
+  round rather than one, so a concurrent write can become visible to one list and not
+  another, which the single round trip shard-local path does not allow.
 - Per-retriever `filter` on text and semantic lists, resolved as the request filter AND
   the list filter; components with their own filter run unbatched.
 - `fusion`, `rerank` (graph metric, then model, then evaluate), `computed`, `post_filter`
@@ -656,7 +679,14 @@ Remaining:
   (`functions/expressions.zig`); executing them through `sql/decision_eval.zig`
   removes it. Inference nested inside another expression is rejected until then.
 - Rerank stage orders other than graph metric, then model, then evaluate.
-- Traversals that cross shards: each shard traverses from its own seeds.
+- Global fusion for multi-list distributed requests without `graph_retrievers`: each
+  shard still fuses its own top-k per list and the coordinator merges the fused hits by
+  score, which can rank a document too low (or drop it) when the shards disagree about
+  which candidates belong in their local top-k for one list. `traverse` retrievers forced
+  a correct general mechanism (per-list global fanout, `graph_exec.fuseNamedSets` once at
+  the coordinator); reusing it for every multi-list request is mostly a matter of running
+  it unconditionally and measuring that common hybrid queries are not slower, deferred
+  here to keep the single-shard/embedded fast path provably unchanged.
 - `reachable` membership predicates and `similar` thresholds in `query`.
 - The typed search plan of "Shared IR": filters still travel as JSON strings and the
   stage order is still per path; `$hits` on a single-group fast path is the fused,

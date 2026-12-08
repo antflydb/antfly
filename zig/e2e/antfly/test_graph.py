@@ -3252,3 +3252,122 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
             {"fusion": {"method": "rrf"}, "merge_config": {"strategy": "rrf"}},
         )
     assert mixed.value.response.status_code == 400, mixed.value.response.text
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
+    backup_api,
+):
+    """The coordinator path (docs/design/query-api.md "Implementation"):
+
+    a `traverse` retriever seeded from the global start list, reaching nodes
+    on any shard, and fused globally with the other lists. With a single
+    shard this is the same executor path as
+    `test_stateful_stage_shaped_query_fuses_traversal_retrievers`; here the
+    table has several shards, so the seed and most of the reached documents
+    are virtually certain to land on different shards.
+    """
+    table_name = f"graph_stages_xshard_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=3)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+
+    leaf_ids = [f"leaf-{i}" for i in range(18)]
+    inserts = {
+        "seed": {
+            "title": "alpha",
+            "_edges": {
+                "graph_idx": {
+                    "cites": [{"target": leaf} for leaf in leaf_ids]
+                    + [{"target": "blocked-leaf"}]
+                }
+            },
+        },
+        "blocked-leaf": {"title": "gamma", "blocked": True},
+    }
+    for leaf in leaf_ids:
+        inserts[leaf] = {"title": "gamma", "blocked": False}
+    batch = _batch_write_stateful(
+        backup_api, table_name, inserts=inserts, sync_level="full_index"
+    )
+    assert batch["inserted"] == len(inserts)
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    def traversal_payload(extra_query=None):
+        payload = {
+            "retrievers": {
+                "text": {
+                    "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+                },
+                "near": {
+                    "traverse": {
+                        "index": "graph_idx",
+                        "start": {"result_ref": "$retrievers.text", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    }
+                },
+            },
+            "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+            "execution": {"timeout_ms": 30000},
+            "limit": 50,
+        }
+        if extra_query is not None:
+            payload["query"] = extra_query
+        return payload
+
+    # Every leaf -- almost all on a different shard than the seed -- is
+    # reached and fused into one globally ranked result, alongside the
+    # blocked leaf which no filter excludes yet.
+    fused_payload = traversal_payload()
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"seed", "blocked-leaf", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    if fused is None:
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            "cross-shard traversal retriever never fused every reached "
+            f"document: {detail}"
+        )
+    assert hit_ids(fused)[0] == "seed", hit_ids(fused)
+
+    # A `query` filter excludes a reached document across shards exactly as
+    # it does within one shard: the blocked leaf never appears, while every
+    # other leaf -- reached through the same traversal -- still does.
+    filtered_payload = traversal_payload(
+        {"bool": {"must_not": [{"term": {"field": "blocked", "value": True}}]}}
+    )
+    filtered = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, filtered_payload))
+            is not None
+            and {"seed", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert filtered is not None
+    assert "blocked-leaf" not in hit_ids(filtered), hit_ids(filtered)
