@@ -127,6 +127,25 @@ extern "C" __global__ void antfly_linear_prepared_bf16_wmma_k16_f32(float* outpu
     }
 }
 
+static __device__ __forceinline__ void publish_prepared_bf16_wmma_f32(
+    float* output, unsigned rows, unsigned columns, unsigned row, unsigned col,
+    unsigned tid, unsigned warp,
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>& accum
+) {
+    using namespace nvcuda::wmma;
+    if (row >= rows || col >= columns) return;
+    if (row + 16 <= rows) {
+        store_matrix_sync(output + row * columns + col, accum, columns, mem_row_major);
+    } else {
+        __shared__ __align__(32) float tail[8][16 * 16];
+        store_matrix_sync(tail[warp], accum, 16, mem_row_major);
+        __syncwarp();
+        for (unsigned i = tid % 32; i < (rows - row) * 16; i += 32) {
+            output[(row + i / 16) * columns + col + i % 16] = tail[warp][i];
+        }
+    }
+}
+
 // A 32x64 tile shares its prepared input and weights across eight warps.
 // Two chronological K=16 updates retain the direct-load schedule's FP32 order.
 extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_f32(
@@ -167,16 +186,88 @@ extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_f32(
         }
         __syncthreads();
     }
-    if (row >= rows || col >= columns) return;
-    if (row + 16 <= rows) {
-        store_matrix_sync(output + row * columns + col, accum, columns, mem_row_major);
-    } else {
-        __shared__ __align__(32) float tail[8][16 * 16];
-        store_matrix_sync(tail[warp], accum, 16, mem_row_major);
-        __syncwarp();
-        for (unsigned i = tid % 32; i < (rows - row) * 16; i += 32) {
-            output[(row + i / 16) * columns + col + i % 16] = tail[warp][i];
-        }
+    publish_prepared_bf16_wmma_f32(output, rows, columns, row, col, tid, warp, accum);
+}
+
+// Read the two nibbles of every packed byte together and transpose a bounded
+// scratch tile into contiguous output columns for the BF16 projector.
+extern "C" __global__ void antfly_pack_q4_hmma_bf16_rows_transpose_n16(__nv_bfloat16* output, const unsigned char* packed,
+                                      unsigned width, unsigned columns) {
+    constexpr unsigned N = 16, threads = 256;
+    __shared__ __nv_bfloat16 tile[N][33];
+    const unsigned row_blocks = width / 32;
+    const unsigned first = blockIdx.x * N, k_base = blockIdx.y * 32;
+    const unsigned plane_size = columns * row_blocks * 2;
+    for (unsigned i = threadIdx.x; i < N * 16; i += threads) {
+        const unsigned local_col = i / 16, k = i % 16;
+        const unsigned col = first + local_col;
+        if (col >= columns) continue;
+        const unsigned index = col * row_blocks + blockIdx.y;
+        const float scale = __half2float(termite_half_from_le(packed + index * 2));
+        const unsigned packed_values = packed[plane_size + index * 16 + k];
+        tile[local_col][k] = __float2bfloat16_rn(float(int(packed_values & 15) - 8) * scale);
+        tile[local_col][k + 16] = __float2bfloat16_rn(float(int(packed_values >> 4) - 8) * scale);
     }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < N * 32; i += threads) {
+        const unsigned col = first + i % N, k = i / N;
+        if (col < columns)
+            output[(k_base + k) * columns + col] = tile[i % N][k];
+    }
+}
+
+// Fill the next shared operand tile while the warps consume the current one.
+// Commit and wait per thread, then publish across warps before switching tiles.
+extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f32(float* output, const __nv_bfloat16* input,
+    const __nv_bfloat16* weight, unsigned rows, unsigned width, unsigned columns) {
+    using namespace nvcuda::wmma;
+    constexpr unsigned M = 32, N = 64, K = 32, threads = 256, chunk = 8;
+    const unsigned tid = threadIdx.x, warp = tid / 32;
+    const unsigned mb = blockIdx.y * M, nb = blockIdx.x * N;
+    const unsigned row = mb + (warp % 2) * 16, col = nb + (warp / 2) * 16;
+    const unsigned padded_rows = (rows + 15) / 16 * 16;
+    __shared__ __align__(32) __nv_bfloat16 A[2][M * K], B[2][K * N];
+    auto copy_async = [](void* destination, const void* source, bool present) {
+        const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(destination));
+        const unsigned bytes = present ? 16u : 0u;
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+            :: "r"(addr), "l"(source), "r"(bytes) : "memory");
+    };
+    auto stage = [&](unsigned k, unsigned index) {
+        for (unsigned i = tid * chunk; i < M * K; i += threads * chunk) {
+            const unsigned token = mb + i / K, position = k + i % K;
+            const bool present = token < padded_rows && position < width;
+            copy_async(A[index] + i, present ? input + token * width + position : input, present);
+        }
+        for (unsigned i = tid * chunk; i < K * N; i += threads * chunk) {
+            const unsigned position = k + i / N, feature = nb + i % N;
+            const bool present = position < width && feature < columns;
+            copy_async(B[index] + i, present ? weight + position * columns + feature : weight, present);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fragment<accumulator,16,16,16,float> accum;
+    fill_fragment(accum, 0.0f);
+    stage(0,0);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+    unsigned index = 0;
+    for (unsigned k = 0; k < width; k += K) {
+        if (k + K < width) stage(k + K, 1 - index);
+        #pragma unroll
+        for (unsigned step = 0; step < K; step += 16) {
+            fragment<matrix_a,16,16,16,__nv_bfloat16,row_major> a;
+            fragment<matrix_b,16,16,16,__nv_bfloat16,row_major> b;
+            load_matrix_sync(a, A[index] + (row - mb) * K + step, K);
+            load_matrix_sync(b, B[index] + step * N + col - nb, N);
+            mma_sync(accum, a, b, accum);
+        }
+        if (k + K < width) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
+        index = 1 - index;
+    }
+    publish_prepared_bf16_wmma_f32(output, rows, columns, row, col, tid, warp, accum);
 }
 #endif

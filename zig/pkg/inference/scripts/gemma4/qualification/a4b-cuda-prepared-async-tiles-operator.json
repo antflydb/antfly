@@ -1,0 +1,308 @@
+{
+  "host": "Glowworm GB10",
+  "arm_definitions": [
+    "original packed Q4",
+    "prepared direct global loads",
+    "packaged prepared shared tile m32 n64 k32",
+    "asynchronous two-buffer k32",
+    "asynchronous two-buffer k64"
+  ],
+  "scope": "Synthetic FP32 activations and Q4_0 weights. Full output checked in 24 representative projection shapes, including an output-column tail. Prepared arms time both packing launches. Each shape has five rotated samples per arm.",
+  "checked_words_per_arm": 62139520,
+  "file_sha256": {
+    "replay.cu": "e914200fb4f41ab46f3e319445ba4fa6ac0d924e692f34a220b8c8822d2c1b5b",
+    "candidate.cuh": "8e793fb9e3060609dfaf3faa13fb5be7507c607a10717254c96b85acfe8f3a63",
+    "production.cuh": "bd2d112b31187f5b089ada04ade54a2891e50959871f1d0cfb4c876887f8dc3d",
+    "replay": "97478b525a126112c46abaadcf4054a918f1bdfe87deeafe6a246b5625234243"
+  },
+  "shapes": [
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 1024,
+      "median_gpu_ms": [
+        0.880384,
+        0.651488,
+        0.560096,
+        0.46368,
+        0.533248
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 1056,
+      "median_gpu_ms": [
+        0.84704,
+        0.669664,
+        0.583104,
+        0.47296,
+        0.54256
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 2048,
+      "median_gpu_ms": [
+        1.544224,
+        1.35168,
+        1.080128,
+        0.915264,
+        1.047456
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 2112,
+      "median_gpu_ms": [
+        1.62832,
+        1.424384,
+        1.139872,
+        0.9696,
+        1.108
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 4096,
+      "median_gpu_ms": [
+        3.041184,
+        2.602272,
+        2.165664,
+        1.830496,
+        2.091776
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 2816,
+      "columns": 8192,
+      "median_gpu_ms": [
+        5.969952,
+        6.214784,
+        4.871968,
+        4.339936,
+        5.258368
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 4096,
+      "columns": 2816,
+      "median_gpu_ms": [
+        4.57952,
+        2.580448,
+        2.167776,
+        1.828992,
+        2.100096
+      ]
+    },
+    {
+      "rows": 678,
+      "width": 8192,
+      "columns": 2816,
+      "median_gpu_ms": [
+        9.493216,
+        5.462112,
+        5.308192,
+        3.858432,
+        4.616288
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 1024,
+      "median_gpu_ms": [
+        0.993952,
+        0.804512,
+        0.666816,
+        0.554048,
+        0.639904
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 1056,
+      "median_gpu_ms": [
+        1.024064,
+        0.818176,
+        0.692544,
+        0.560192,
+        0.646944
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 2048,
+      "median_gpu_ms": [
+        1.95056,
+        1.653664,
+        1.28496,
+        1.079104,
+        1.24384
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 2112,
+      "median_gpu_ms": [
+        2.035904,
+        1.74064,
+        1.340384,
+        1.135648,
+        1.313568
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 4096,
+      "median_gpu_ms": [
+        3.825344,
+        3.110016,
+        2.57328,
+        2.137632,
+        2.470752
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 2816,
+      "columns": 8192,
+      "median_gpu_ms": [
+        7.571392,
+        6.697312,
+        5.826432,
+        4.788096,
+        5.827552
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 4096,
+      "columns": 2816,
+      "median_gpu_ms": [
+        5.63424,
+        3.140448,
+        2.564992,
+        2.117856,
+        2.448384
+      ]
+    },
+    {
+      "rows": 870,
+      "width": 8192,
+      "columns": 2816,
+      "median_gpu_ms": [
+        11.2696,
+        6.70608,
+        5.766976,
+        4.673696,
+        5.44352
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 1024,
+      "median_gpu_ms": [
+        1.138144,
+        0.905024,
+        0.740288,
+        0.601632,
+        0.695424
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 1056,
+      "median_gpu_ms": [
+        1.171456,
+        0.946272,
+        0.797664,
+        0.653024,
+        0.756544
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 2048,
+      "median_gpu_ms": [
+        2.249504,
+        1.895552,
+        1.44352,
+        1.206368,
+        1.400576
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 2112,
+      "median_gpu_ms": [
+        2.2896,
+        1.986592,
+        1.484608,
+        1.224768,
+        1.417952
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 4096,
+      "median_gpu_ms": [
+        4.359296,
+        3.531776,
+        2.839296,
+        2.335872,
+        2.709504
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 2816,
+      "columns": 8192,
+      "median_gpu_ms": [
+        8.73856,
+        7.82848,
+        7.136032,
+        5.407808,
+        6.69152
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 4096,
+      "columns": 2816,
+      "median_gpu_ms": [
+        6.512576,
+        3.6536,
+        2.86832,
+        2.345856,
+        2.724928
+      ]
+    },
+    {
+      "rows": 1024,
+      "width": 8192,
+      "columns": 2816,
+      "median_gpu_ms": [
+        13.383712,
+        7.39824,
+        6.125376,
+        5.12912,
+        6.156192
+      ]
+    }
+  ]
+}
