@@ -256,7 +256,8 @@ def test_context_asset_point_projection_requires_source_access(
                     "key": "out:1",
                     "names": ["brief"],
                 },
-            }
+            },
+            separators=(",", ":"),
         ),
     }
     unauthenticated = requests.get(audience_url, params=capture_params, timeout=5)
@@ -267,7 +268,7 @@ def test_context_asset_point_projection_requires_source_access(
         params=capture_params,
         timeout=5,
     )
-    capture.raise_for_status()
+    assert capture.status_code == 200, capture.text
     captured = capture.json()
     assert captured["complete"], captured
     assert captured["inherited_source_table_ids"] == [f"srv:{source_id}"], captured
