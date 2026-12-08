@@ -328,7 +328,11 @@ run_batch() {
         local id; for id in "$@"; do run_check "$id" "$workers"; done
     else
         printf '%s\n' "$@" | TLA_SESSION="$SESSION" TLA_JOBS="$JOBS" TLA_VERBOSE=0 TLA_ARTIFACTS="$ARTIFACTS" \
-            xargs -P "$JOBS" -I{} bash "${BASH_SOURCE[0]}" __one {} "$workers"
+            xargs -P "$JOBS" -I{} bash "${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")" __one {} "$workers"
+        # A worker that could not start writes no result, so count it here.
+        local id; for id in "$@"; do
+            [ -e "${SESSION}/results/${id}.json" ] || echo "${id}: no result (worker did not run)" >> "${SESSION}/failed"
+        done
     fi
     local after=0; [ -f "${SESSION}/failed" ] && after="$(wc -l < "${SESSION}/failed")"
     [ "$after" -eq "$before" ]
