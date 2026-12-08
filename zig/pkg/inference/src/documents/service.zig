@@ -2021,11 +2021,12 @@ test "document extraction keeps independent sources atomic and reuses retained r
         verifier_version: ?u32 = null,
         slides: bool = false,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
+            // The current PDF fixture must exhaust either budget on its first source.
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
-                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":512}}
             );
             if (std.mem.eql(u8, name, "limited-output-extractor")) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":512}}
             );
             if (operation != .extract) return null;
             if (std.mem.eql(u8, name, "nested-parent")) return try a.dupe(u8,
