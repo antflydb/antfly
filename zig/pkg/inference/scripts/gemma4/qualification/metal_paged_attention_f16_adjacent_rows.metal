@@ -177,12 +177,23 @@ kernel void replay_paged_f16_adjacent_rows(
     }
     partial[tid] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if defined(A4B_REPLAY_GATHER_DENOMINATOR)
+    if (subgroup == 0u) {
+        // Reproduce the 128, 64, and 32 lane-pairing steps without
+        // publishing their intermediate sums to the threadgroup.
+        const float4 even = (partial[lane] + partial[lane + 4u * lanes]) +
+            (partial[lane + 2u * lanes] + partial[lane + 6u * lanes]);
+        const float4 odd = (partial[lane + lanes] + partial[lane + 5u * lanes]) +
+            (partial[lane + 3u * lanes] + partial[lane + 7u * lanes]);
+        float4 s = even + odd;
+#else
     for (uint stride = width >> 1u; stride >= lanes; stride >>= 1u) {
         if (tid < stride) partial[tid] += partial[tid + stride];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (subgroup == 0u) {
         float4 s = partial[lane];
+#endif
         for (ushort stride = 16u; stride != 0u; stride >>= 1u)
             s += float4(simd_shuffle_down(s.x, stride), simd_shuffle_down(s.y, stride),
                         simd_shuffle_down(s.z, stride), simd_shuffle_down(s.w, stride));

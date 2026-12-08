@@ -1,0 +1,194 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "8536ceee5dbc082477dda9d01cedc842520c0591f8ddff10a2f28cb6eb261871",
+    "revision": "41c876246925aad786d796734f3bada188710c64",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "shaders": {
+    "frozen": "0dd967676a38fbe13099626063bda2946e8a1f187a4a86a963e9ba64623229e6",
+    "gather": "4f04ddda1719640ed05efe241f1d706b652b854cbe569943dec6ecb4e4491640",
+    "window": "e23d1307e747e3baf86b58844522e28ece87f011760499e2f50683619c4291c0",
+    "both": "390c0b48f788c3da167dd2f78c4e8676c57188e2bcb8ba6d38e078a79e540976"
+  },
+  "cases": [
+    {
+      "case": "medium",
+      "rows": 870,
+      "position": 0,
+      "prompt_sha256": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052",
+      "capture_hashes": {
+        "q.f32": "9167ef1a9ec0914b47387a8a4efa83d6ba44da2de2a4a54f37b91ea46b395541",
+        "k.f16": "3661ac78711481d5030a52c60b6366e806881893cdf4cf1d176e7fc492cb9456",
+        "v.f16": "39f2d0a4eada8d389365643398406a23d0fbbe996cab61a36d95d9900ad35c65",
+        "pages.u32": "a0e97e38ec446337ce71bb1e78fe84881c5b80fb162b64b76cd12e7725ba0fcb",
+        "params.bin": "cdf814af1afeb9e0c878a7c6290f0a2d8401b1b429dec34e067092b9f6300834",
+        "output.f32": "af79dcb69bc61387737296dae5fd096c9ee6b64b3ec5cb5c5694113fcb86db07",
+        "precise.metal": "33a728f88178c999f2842d364e26fc2a7b32d5cb58422a1d3caa6a9f7c541b4f"
+      },
+      "results": [
+        {
+          "arm": "frozen",
+          "gpu_ms": [
+            2.183208242058754,
+            2.181124873459339,
+            2.1789998281747103,
+            2.1750000305473804,
+            2.5663748383522034,
+            2.1814582869410515,
+            2.183999866247177
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "gather",
+          "gpu_ms": [
+            2.1980833262205124,
+            2.170958323404193,
+            2.196916611865163,
+            2.2514583542943,
+            2.321541542187333,
+            2.2327916231006384,
+            2.194624859839678
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "window",
+          "gpu_ms": [
+            1.9681667909026146,
+            2.002416644245386,
+            1.9687500316649675,
+            2.0063333213329315,
+            2.0000417716801167,
+            1.9684168510138988,
+            2.3804581724107265
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "both",
+          "gpu_ms": [
+            1.9882500637322664,
+            1.9891250412911177,
+            1.9915832672268152,
+            1.9906251691281796,
+            2.0839166827499866,
+            2.019125036895275,
+            2.4043750017881393
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "both",
+          "gpu_ms": [
+            1.96629180572927,
+            1.9654999487102032,
+            1.9628750160336494,
+            1.964750001206994,
+            1.9661250989884138,
+            1.9683334976434708,
+            1.9654168281704187
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "window",
+          "gpu_ms": [
+            1.9730834756046534,
+            1.9732082728296518,
+            1.9693749491125345,
+            1.9729584455490112,
+            1.972625032067299,
+            1.9709581974893808,
+            1.9715416710823774
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "gather",
+          "gpu_ms": [
+            2.1752917673438787,
+            2.1712917368859053,
+            2.5315831881016493,
+            2.1784165874123573,
+            2.1754582412540913,
+            2.1712915040552616,
+            2.174041699618101
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        },
+        {
+          "arm": "frozen",
+          "gpu_ms": [
+            2.173874992877245,
+            2.180416602641344,
+            2.1829584147781134,
+            2.182000083848834,
+            2.177499933168292,
+            2.176624955609441,
+            2.1793749183416367
+          ],
+          "total_words": 3563520,
+          "function": "replay_paged_f16_adjacent_rows",
+          "max_absolute": 0,
+          "relative_l2": 0,
+          "scratch": 21504,
+          "exact_words": 3563520
+        }
+      ],
+      "capture": {
+        "physical_rows": 870,
+        "scratch": 12496,
+        "function": "paged_attention_f16_gqa2_fp32_ordered_value4",
+        "rows": 870,
+        "position": 0,
+        "kv_rows": 870
+      },
+      "median_gpu_ms": {
+        "frozen": 2.1807707380503416,
+        "gather": 2.1865207236260176,
+        "window": 1.972791738808155,
+        "both": 1.9782917806878686
+      },
+      "advance_operator": []
+    }
+  ],
+  "scope": "Width-256 paged F16 attention replay on the resident 870-token fixture from Wolfspider. Two reversed rotations compare the packaged adjacent-row control, a direct gather of the unchanged denominator reduction tree, the existing masked-window and staged-value optimization, and both changes together. GPU elapsed time includes the entire attention launch. The operator gate requires exact FP32 words and a 12% latency cut from control before capturing long prompts."
+}
