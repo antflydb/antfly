@@ -22342,8 +22342,19 @@ pub const ApiHttpServer = struct {
         fn addManifest(self: *ArtifactLineage, a: std.mem.Allocator, version: std.json.Value) !void {
             if (version != .object) return error.InvalidDependencyState;
             const format = version.object.get("format") orelse return error.InvalidDependencyState;
-            const expected = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.manifest_format;
-            if (format != .integer or format.integer != expected) return error.InvalidDependencyState;
+            const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+            if (format != .integer or (format.integer != store.manifest_format and format.integer != store.manifest_format_with_inherited_audience))
+                return error.InvalidDependencyState;
+            const inherited = version.object.get("inherited_source_table_ids");
+            if (format.integer == store.manifest_format_with_inherited_audience) {
+                const identities = inherited orelse return error.InvalidDependencyState;
+                if (identities != .array or identities.array.items.len == 0) return error.InvalidDependencyState;
+                for (identities.array.items) |identity| {
+                    if (identity != .string) return error.InvalidDependencyState;
+                    if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
+                    try self.add(a, identity.string, "");
+                }
+            } else if (inherited != null) return error.InvalidDependencyState;
             try self.addEntries(a, version.object, "inputs", true);
             try self.addEntries(a, version.object, "absent", true);
             try self.addEntries(a, version.object, "queries", false);
