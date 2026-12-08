@@ -24,6 +24,7 @@
 #include "metal_workspace_geometry.h"
 #include "metal_gdn_source.h"
 #include "metal_paged_gqa2_ordered_source.h"
+#include "metal_paged_flash_f16_pair_source.h"
 #include "../ops/gpu/depthwise_program.h"
 #include "../ops/gpu/masked_pool_program.h"
 #include "../ops/metal/generated/tile_whisper_logits_partials.msl.h"
@@ -1926,6 +1927,7 @@ typedef struct termite_metal_decode_runtime {
     // Low-memory generated flash-prefill route for Gemma4's 512-d global heads.
     // Capability-gated at dispatch and independently kill-switchable.
     id<MTLComputePipelineState> attention_flash_hd512_generated_pipeline;
+    id<MTLComputePipelineState> attention_flash_paired_heads[2];
     // Split-K f16 paged GQA candidate. Stage 1 shares each KV head across
     // Gemma4's four query heads; stage 2 stably merges up to 32 context splits.
     id<MTLComputePipelineState> attention_decode_gqa_split_stage_pipeline;
@@ -10440,6 +10442,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 512u + dslice + dt * 8u, q_stride); return; }\n"
            "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 8u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 256u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 512u + owner * 64u + d] = so[i]; } }\n"
            "}\n"
+           ANTFLY_METAL_PAGED_FLASH_F16_PAIR_SOURCE
            "kernel void paged_attention_f16kv_hd256_q8_k64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
            "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
@@ -32486,6 +32489,37 @@ static bool termite_metal_a4b_flash_prefill_hd256_shape(
         head_dim == 256u && sliding_window == 1024u;
 }
 
+// Keep the paired-head schedule on the measured paged, causal flash shapes.
+static id<MTLComputePipelineState> antfly_metal_flash_prefill_pair_pipeline(
+    termite_metal_decode_runtime *runtime,
+    const termite_metal_paged_attention_params *p,
+    size_t *scratch_bytes
+) {
+    if (!runtime->precise_library_safe || ![runtime->device.name isEqualToString:@"Apple M4 Max"] ||
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FLASH_PREFILL_PAIR_HEADS")) ||
+        (p->q_len != 896u && p->q_len != 166u) || p->num_heads != 16u ||
+        p->page_size != 16u || p->format != 3u || p->v_element_bytes != 2u ||
+        p->has_sinks || p->has_explicit_positions || p->contiguous_blocks ||
+        p->softcap != 0.0f || p->kv_position_offset != 0u || p->kv_tokens > 3750u ||
+        p->kv_tokens != (size_t)p->query_position_offset + p->q_len) return nil;
+    const bool global = p->head_dim == 512u && p->num_kv_heads == 2u && p->sliding_window == 0u;
+    if (!global && !termite_metal_a4b_flash_prefill_hd256_shape(
+            p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window)) return nil;
+    const size_t bytes = global ? 23040u : 11648u;
+    const NSUInteger threads = global ? TERMITE_METAL_GENERATED_FLASH_HD512_THREADS : TERMITE_METAL_GENERATED_FLASH_THREADS;
+    const size_t variant = global ? 1u : 0u;
+    id<MTLComputePipelineState> pipeline = runtime->attention_flash_paired_heads[variant];
+    if (pipeline == nil) {
+        NSString *name = global ? @"paged_flash_f16_q8_pair_heads_hd512" : @"paged_flash_f16_q8_pair_heads_hd256";
+        pipeline = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
+        if (pipeline.threadExecutionWidth != 32u || pipeline.maxTotalThreadsPerThreadgroup < threads ||
+            bytes + pipeline.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength) return nil;
+        runtime->attention_flash_paired_heads[variant] = pipeline;
+    }
+    *scratch_bytes = bytes;
+    return pipeline;
+}
+
 // These schedules replace scalar paged attention. The caller selects flash
 // and explicit-position attention before considering either schedule.
 static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
@@ -33794,13 +33828,19 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params, &ordered_gqa2_scratch_bytes);
         if (ordered != nil) decode_1x_pipeline = ordered;
     }
+    size_t paired_flash_memory = 0;
+    id<MTLComputePipelineState> paired_flash_pipeline = nil;
+    if (!use_lightonocr3_prefill && !use_decode_gqa_split &&
+        (use_prefill_hd512 || (generated_prefill_sg && prefill_sg_pipeline == runtime->attention_flash_generated_pipeline))) {
+        paired_flash_pipeline = antfly_metal_flash_prefill_pair_pipeline(runtime, &params, &paired_flash_memory);
+    }
     // When the generated decode-1x candidate is built (opt-in kill switch), route
     // the decode-1x path through it instead of the hand-written kernel. Same
     // buffer bindings, grid and threadgroup memory below, so this is a pure A/B
     // of the kernel body — the model-token acceptance gate for the generated route.
     // Prefer generated flash only when its model-shape and device gates pass;
     // otherwise preserve the independently eligible hand-written flash route.
-    antfly_metal_set_compute_pipeline(encoder, (use_lightonocr3_prefill ? termite_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? (split_launch.lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
+    antfly_metal_set_compute_pipeline(encoder, paired_flash_pipeline ?: (use_lightonocr3_prefill ? termite_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? (split_launch.lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
     termite_metal_bind_three_buffers_only(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
     if (block_table_bytes <= 4096u) {
         [encoder setBytes:block_table length:block_table_bytes atIndex:3];
@@ -33840,16 +33880,22 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
     } else if (use_prefill_hd512) {
         runtime->generated_attention_flash_prefill_hd512_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
-        [encoder setThreadgroupMemoryLength:TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
+        const size_t scratch = paired_flash_pipeline ? paired_flash_memory : TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
+        [encoder setThreadgroupMemoryLength:scratch atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder,
+            MTLSizeMake((q_len + 7u) / 8u, paired_flash_pipeline ? num_heads / 2u : num_heads, 1),
+            MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
             ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
-        [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
+        const size_t scratch = paired_flash_pipeline ? paired_flash_memory : prefill_sg_memory_bytes;
+        [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(scratch) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder,
+            MTLSizeMake((q_len + 7u) / 8u, paired_flash_pipeline ? num_heads / 2u : num_heads, 1),
+            MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
     } else if (use_decode_1x) {
         runtime->paged_attention_1x_calls += 1;
         if (runtime->attention_1x_generated_pipeline != nil) runtime->generated_attention_decode_1x_calls += 1;
@@ -37745,6 +37791,8 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->paged_attention_ordered_gqa2_pipeline = nil;
     runtime->flash_prefill_hd256_variant = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
+    runtime->attention_flash_paired_heads[0] = nil;
+    runtime->attention_flash_paired_heads[1] = nil;
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_batch_stage_pipeline = nil;
@@ -71516,13 +71564,19 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params, &ordered_gqa2_scratch_bytes);
         if (ordered != nil) decode_1x_pipeline = ordered;
     }
+    size_t paired_flash_memory = 0;
+    id<MTLComputePipelineState> paired_flash_pipeline = nil;
+    if (!use_lightonocr3_prefill && !use_decode_gqa_split &&
+        (use_prefill_hd512 || (generated_prefill_sg && prefill_sg_pipeline == runtime->attention_flash_generated_pipeline))) {
+        paired_flash_pipeline = antfly_metal_flash_prefill_pair_pipeline(runtime, &params, &paired_flash_memory);
+    }
     // When the generated decode-1x candidate is built (opt-in kill switch), route
     // the decode-1x path through it instead of the hand-written kernel. Same
     // buffer bindings, grid and threadgroup memory below, so this is a pure A/B
     // of the kernel body — the model-token acceptance gate for the generated route.
     // Prefer generated flash only when its model-shape and device gates pass;
     // otherwise preserve the independently eligible hand-written flash route.
-    antfly_metal_set_compute_pipeline(encoder, (use_lightonocr3_prefill ? termite_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? (split_launch.lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
+    antfly_metal_set_compute_pipeline(encoder, paired_flash_pipeline ?: (use_lightonocr3_prefill ? termite_metal_lightonocr3_prefill_attention_pipeline(runtime, q_len, page_size) : (use_decode_gqa_split ? (split_launch.lightonocr3 ? runtime->lightonocr3_gqa_split_stage_pipeline : runtime->attention_decode_gqa_split_stage_pipeline) : (use_prefill_hd512 ? prefill_hd512_pipeline : (use_prefill_sg ? prefill_sg_pipeline : (use_decode_1x ? decode_1x_pipeline : runtime->attention_paged_pipeline))))));
     termite_metal_bind_three_buffers_only(encoder, q_buffer, q_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
     if (block_table_buffer != nil) {
         [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
@@ -71560,16 +71614,22 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     } else if (use_prefill_hd512) {
         runtime->generated_attention_flash_prefill_hd512_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
-        [encoder setThreadgroupMemoryLength:TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
+        const size_t scratch = paired_flash_pipeline ? paired_flash_memory : TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
+        [encoder setThreadgroupMemoryLength:scratch atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder,
+            MTLSizeMake((q_len + 7u) / 8u, paired_flash_pipeline ? num_heads / 2u : num_heads, 1),
+            MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_HD512_THREADS, 1, 1));
     } else if (use_prefill_sg) {
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
             ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
-        [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
+        const size_t scratch = paired_flash_pipeline ? paired_flash_memory : prefill_sg_memory_bytes;
+        [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(scratch) atIndex:0];
+        antfly_metal_dispatch_threadgroups(encoder,
+            MTLSizeMake((q_len + 7u) / 8u, paired_flash_pipeline ? num_heads / 2u : num_heads, 1),
+            MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
     } else if (use_decode_1x) {
         runtime->paged_attention_1x_calls += 1;
         if (runtime->attention_1x_generated_pipeline != nil) runtime->generated_attention_decode_1x_calls += 1;
