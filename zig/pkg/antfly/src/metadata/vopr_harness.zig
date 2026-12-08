@@ -6909,6 +6909,7 @@ pub const MetadataAdminVoprSource = struct {
                 .routing_snapshot = routingSnapshot,
                 .linearizable_routing_snapshot = linearizableRoutingSnapshot,
                 .free_routing_snapshot = freeRoutingSnapshot,
+                .privacy_policy_binding = privacyPolicyBinding,
                 .validate_publication = validatePublication,
                 .validate_table_publication = validateTablePublication,
                 .free_admin_snapshot = freeAdminSnapshot,
@@ -6938,6 +6939,35 @@ pub const MetadataAdminVoprSource = struct {
         return .{
             .metadata_group_id = self.node.cluster.metadata_group_id,
             .metadata_incarnation = (try self.node.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
+        };
+    }
+
+    /// Public lookups fence on the table's privacy policy version. Production
+    /// serves this from the catalog projection reader
+    /// (`CatalogProjectionReader.privacyPolicyBinding`); derive the same
+    /// binding from the authoritative replica's catalog projection. Without
+    /// it the metadata route answers 503 and every DataServer lookup fails.
+    fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
+        try request.ensureActive();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const target = try authoritativePublicApiRoutingNode(self.node, .{ .deadline_ns = request.deadline_ns, .io = request.deadline_io }, null);
+        var snapshot = try target.catalogRoutingSnapshotWithClock(request.deadline_ns, request.deadline_io);
+        defer target.freeCatalogRoutingSnapshot(&snapshot);
+        var version: [64]u8 = @splat(0);
+        for (snapshot.tables) |table| {
+            if (!std.mem.eql(u8, table.name, table_name)) continue;
+            version = @import("antfly_local_sources").privacy_catalog.policyBinding(self.node.cluster.alloc, table.indexes_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidPrivacyCatalog,
+            };
+            break;
+        }
+        try request.ensureActive();
+        return .{
+            .metadata_group_id = snapshot.metadata_group_id,
+            .metadata_incarnation = snapshot.metadata_incarnation,
+            .catalog_revision = snapshot.catalog_revision,
+            .policy_version = version,
         };
     }
 
