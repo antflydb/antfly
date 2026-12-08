@@ -884,6 +884,51 @@ pub fn stageDiscardAborted(txn: anytype, request: Request) !bool {
     return true;
 }
 
+/// Observe the format already bound to this exact publication. A producer
+/// choosing a format after an upgrade must also honor retained acknowledgements.
+pub const UploadLookup = struct {
+    namespace: Namespace,
+    publication_digest: Digest,
+    command_digest: Digest,
+    legacy_root: Digest,
+    journal_root: Digest,
+
+    pub const mode = "artifact_upload_format";
+
+    pub fn fromBegin(begin: Request) UploadLookup {
+        var manifest = begin.proposedManifest();
+        manifest.standby_journal = false;
+        const legacy = manifest.root();
+        manifest.standby_journal = true;
+        return .{
+            .namespace = begin.namespace,
+            .publication_digest = begin.publication_digest,
+            .command_digest = begin.command_digest,
+            .legacy_root = legacy,
+            .journal_root = manifest.root(),
+        };
+    }
+
+    fn matchRoot(self: UploadLookup, root: Digest, command_digest: Digest) !bool {
+        if (!std.mem.eql(u8, &self.command_digest, &command_digest)) return error.ArtifactPublicationUploadChanged;
+        if (std.mem.eql(u8, &root, &self.legacy_root)) return false;
+        if (std.mem.eql(u8, &root, &self.journal_root)) return true;
+        return error.ArtifactPublicationUploadChanged;
+    }
+
+    pub fn observe(self: UploadLookup, txn: anytype) !?bool {
+        if (try terminal(txn, self.namespace, self.publication_digest)) |receipt|
+            return try self.matchRoot(receipt.root, receipt.command_digest);
+        const raw = (try optionalGet(txn, &manifestKey(self.namespace, self.publication_digest))) orelse return null;
+        const manifest = try decodeManifest(raw);
+        if (!std.mem.eql(u8, &manifest.namespace, &self.namespace) or
+            !std.mem.eql(u8, &manifest.publication_digest, &self.publication_digest)) return error.ArtifactCatalogCorrupt;
+        const selected = try self.matchRoot(manifest.root(), manifest.command_digest);
+        if (selected != manifest.standby_journal) return error.ArtifactCatalogCorrupt;
+        return selected;
+    }
+};
+
 /// Called inside the ordered stage-entry write transaction. The first stage
 /// reserves quota; an exact replay is inert, and a changed upload for the
 /// same publication is never permitted to replace already replicated bytes.
@@ -1133,7 +1178,31 @@ test "artifact publication upload stages exact retries and atomically retires qu
     const hash = chunkDigest(0, "bytes");
     const hashes = [_]Digest{hash};
     const proposal: Manifest = .{ .namespace = @splat(1), .publication_digest = @splat(2), .command_digest = @splat(3), .encoded_len = 5, .created_index = 0, .chunk_hashes = &hashes };
+    var begin: Request = .{
+        .action = .begin,
+        .namespace = proposal.namespace,
+        .publication_digest = proposal.publication_digest,
+        .command_digest = proposal.command_digest,
+        .encoded_len = proposal.encoded_len,
+        .chunk_hashes = proposal.chunk_hashes,
+    };
+    const lookup = UploadLookup.fromBegin(begin);
+    try std.testing.expectEqual(@as(?bool, null), try lookup.observe(&txn));
+    var journal_txn: Fake = .{ .alloc = alloc };
+    defer journal_txn.deinit();
+    begin.publication_digest = @splat(111);
+    begin.standby_journal = true;
+    const journal = UploadLookup.fromBegin(begin);
+    try stageBegin(alloc, &journal_txn, begin.proposedManifest(), 5);
+    try std.testing.expectEqual(@as(?bool, true), try journal.observe(&journal_txn));
+    try stageChunkWithJournal(&journal_txn, begin.namespace, begin.publication_digest, journal.journal_root, 0, "bytes", true);
+    try stageCompletion(&journal_txn, begin.namespace, begin.publication_digest, journal.journal_root, 5, 6);
+    try std.testing.expectEqual(@as(?bool, true), try journal.observe(&journal_txn));
+    var wrong = journal;
+    wrong.journal_root = @splat(23);
+    try std.testing.expectError(error.ArtifactPublicationUploadChanged, wrong.observe(&journal_txn));
     try stageBegin(alloc, &txn, proposal, 7);
+    try std.testing.expectEqual(@as(?bool, false), try lookup.observe(&txn));
     try stageBegin(alloc, &txn, proposal, 8); // lost first reply
     try std.testing.expect((try nextRecovery(&txn, proposal.namespace, 0)) == null);
     const stored_key = manifestKey(proposal.namespace, proposal.publication_digest);

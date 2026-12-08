@@ -10610,6 +10610,8 @@ pub const DataServer = struct {
         owns_proposal: bool = true,
         observed: artifact_publication_dispatch.Receipt.Observation = .{ .state = .abandoned },
         upload_root: ?[32]u8 = null,
+        upload_term: ?u64 = null,
+        upload_standby_journal: bool = false,
         publication_digest: [32]u8 = @splat(0),
         next_chunk: usize = 0,
         graph_publication: bool = false,
@@ -10696,6 +10698,45 @@ pub const DataServer = struct {
         return antfly.metadata.table_manager.tableRoutingHasDag(self.alloc, table);
     }
 
+    fn selectArtifactUploadFormat(
+        self: *DataServer,
+        group: u64,
+        table: []const u8,
+        begin: *@import("antfly_local_sources").storage_db_artifact_publication_transport.Request,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !?u64 {
+        if (comptime !linked_storage) return null;
+        const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const prefer_journal = if (platform.env.getenvSlice("ANTFLY_ARTIFACT_UPLOAD_JOURNAL")) |value| std.mem.eql(u8, value, "1") else false;
+        if (!prefer_journal) {
+            const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
+                error.UnsupportedOperation => return null,
+                else => return err,
+            };
+            if (durable < protocol.batch_artifact_standby_journal_protocol_version) return null;
+        }
+
+        const term = leader: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const raft = self.data_raft orelse return error.NotLeader;
+            const host = &raft.host.http_host.host;
+            if (!host.isLocalLeader(group)) return error.NotLeader;
+            const status = host.raftStatus(group) orelse return error.NotLeader;
+            break :leader status.hard.current_term;
+        };
+        const deadline = platform_time.monotonicNs() +| data_raft_batch_leader_wait_ns;
+        try self.waitDataReadSafeWithCancellation(group, "artifact-upload-format", null, cancellation);
+        const source = try self.ensureKernelOwnerSource();
+        const existing = try source.readArtifactUploadFormat(self.alloc, group, table, transport.UploadLookup.fromBegin(begin.*), .{
+            .deadline_ns = deadline,
+            .cancellation = cancellation,
+        });
+        begin.standby_journal = existing orelse prefer_journal;
+        return term;
+    }
+
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
@@ -10731,7 +10772,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
+            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag and !hint.standby_journal)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -10745,7 +10786,7 @@ pub const DataServer = struct {
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
             return;
         }
-        const local_route = artifactPublicationRoute(&cancellation, true);
+        var local_route = artifactPublicationRoute(&cancellation, true);
         const count = (job.proposal.command.len + codec.chunk_bytes - 1) / codec.chunk_bytes;
         // The queue already owns the compact bytes. Hash and send one bounded
         // chunk at a time; no whole-command JSON/base64 expansion is allocated.
@@ -10776,11 +10817,15 @@ pub const DataServer = struct {
                 const offset = ordinal * codec.chunk_bytes;
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
-            const begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
+            var begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
+            if (command.producer_kind != .graph) local_route.required_local_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, cancellation.token());
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
+            job.upload_term = local_route.required_local_term;
+            job.upload_standby_journal = begin.standby_journal;
             job.upload_root = begin.proposedManifest().root();
             job.publication_digest = command.publication_digest;
         }
+        local_route.required_local_term = job.upload_term;
         const root = job.upload_root.?;
         const base64 = try self.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(codec.chunk_bytes));
         defer self.alloc.free(base64);
@@ -10813,7 +10858,7 @@ pub const DataServer = struct {
                 // another proposal from this job.
                 job.observed.state = .upload;
             };
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .chunk, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, route);
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .chunk, .standby_journal = job.upload_standby_journal, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, route);
             job.next_chunk += 1;
             slice_chunks += 1;
         }
@@ -10822,7 +10867,7 @@ pub const DataServer = struct {
         if (job.graph_publication) return;
         var finalize_route = local_route;
         finalize_route.local_proposal = &job.observed;
-        try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
+        try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .standby_journal = job.upload_standby_journal, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
     }
 
     fn coordinateStagedDagPublication(
@@ -64914,6 +64959,8 @@ fn implementationTests() type {
             server.background_jobs_shutdown.store(false, .release);
 
             queued.upload_root = @splat(2);
+            queued.upload_term = 6;
+            queued.upload_standby_journal = true;
             queued.publication_digest = @splat(3);
             queued.next_chunk = 4;
             queued.table_name = try alloc.dupe(u8, "items");
@@ -64947,6 +64994,8 @@ fn implementationTests() type {
             try std.testing.expectEqual(proposal, successor.proposal);
             try std.testing.expectEqual(@as(usize, 4), successor.next_chunk);
             try std.testing.expectEqualDeep(queued.upload_root, successor.upload_root);
+            try std.testing.expectEqual(queued.upload_term, successor.upload_term);
+            try std.testing.expect(successor.upload_standby_journal);
             try std.testing.expectEqualDeep(queued.publication_digest, successor.publication_digest);
             previous.deinit(previous.ptr);
             try std.testing.expect(!receipt.abandoned());

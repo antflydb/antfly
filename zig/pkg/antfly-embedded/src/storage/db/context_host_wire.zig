@@ -117,6 +117,7 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     };
     defer header.deinit();
     const mode = header.value.mode orelse return false;
+    if (std.mem.eql(u8, mode, @import("artifact_publication_transport.zig").UploadLookup.mode)) return true;
     const context = header.value.context orelse return false;
     const op = context.op orelse return false;
     return std.mem.eql(u8, mode, "context_read") and

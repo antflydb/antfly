@@ -765,9 +765,18 @@ artifact journal format. A primary requires a fresh report for each
 replication slot on its current timeline that can still stream, and a
 fetch cannot return artifact journal records beyond the requesting
 reader’s decoder format. Forced promotion stops when the receive log
-contains an unapplied artifact journal record. Producers still need
-to select journaled uploads and enable resolver capture at the
-negotiated floor.
+contains an unapplied artifact journal record.
+
+Set `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1` on data Raft members after
+upgrading the group and its standby readers. The background producer
+selects the journal for newly staged uploads from non-graph producers.
+It checks the committed upload identity once per attempt before
+sending a begin record. The producer keeps that format through chunk
+sends and finalization. A retry of a legacy upload keeps its original
+format, and a restart with the option disabled can still resume a
+journaled upload on a group that has activated the required protocol.
+DAG custody and resolver capture at the negotiated floor still need
+activation.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

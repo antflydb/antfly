@@ -11111,6 +11111,34 @@ pub const ProvisionedKernelOwnerSource = struct {
         return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, null);
     }
 
+    pub fn readArtifactUploadFormat(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table: []const u8,
+        query: @import("antfly_local_sources").storage_db_artifact_publication_transport.UploadLookup,
+        context: request_operation.RequestContext,
+    ) !?bool {
+        const normalized = try platformDeadlineContext(context);
+        try normalized.ensureActive();
+        const control = try std.json.Stringify.valueAlloc(alloc, .{ .mode = @TypeOf(query).mode, .artifact_upload = query }, .{});
+        defer alloc.free(control);
+        const request = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{
+            .relational_topology_json = control,
+            .execution_deadline_ns = normalized.deadline_ns,
+            .cancellation = normalized.cancellation,
+        });
+        defer alloc.free(request);
+        var lease = try self.acquireControlWithControls(group, table, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
+        defer lease.deinit();
+        var reply = try lease.owner().lookupJson(table, request);
+        defer reply.deinit();
+        var parsed = try std.json.parseFromSlice(?bool, alloc, reply.bytes(), .{});
+        defer parsed.deinit();
+        try normalized.ensureActive();
+        return parsed.value;
+    }
+
     /// Whether the group's table maps document fields to artifact seeds.
     pub fn hasSeedMappings(self: *ProvisionedKernelOwnerSource, group_id: u64, table_name: []const u8) !bool {
         var lease = try self.acquire(group_id, table_name);

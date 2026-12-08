@@ -13530,6 +13530,14 @@ test "relational index system standby replays marked upload stages in order" {
     publisher.fail = false;
     try server_test_adapter.applyOrdered(&primary, begin_req, begin_entry);
     try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
+    const upload_lookup = transport.UploadLookup.fromBegin(begin);
+    const lookup_json = try std.json.Stringify.valueAlloc(alloc, .{ .mode = transport.UploadLookup.mode, .artifact_upload = upload_lookup }, .{});
+    defer alloc.free(lookup_json);
+    try std.testing.expect(try @import("../../context_host_wire.zig").isPrivateArtifactEvidenceRead(alloc, lookup_json));
+    var selected = (try primary.lookup(alloc, "", .{ .relational_topology_json = lookup_json })).?;
+    defer selected.deinit(alloc);
+    try std.testing.expectEqualStrings("true", selected.json);
+
     const begin_record: record_mod.RecordView = .{
         .kind = .batch_mutation,
         .payload_codec = .json,
