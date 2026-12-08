@@ -585,6 +585,26 @@ struct Bf16WeightStaging {
   }
 };
 
+// The canonical checkpoint profile was qualified on the M4 Max.
+extern "C" bool antfly_mps_bf16_matches_qualified_device() {
+  if (@available(macOS 15.0, *)) {
+    static const bool qualified = [] {
+      @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return [device.name isEqualToString:@"Apple M4 Max"] == YES;
+      }
+    }();
+    return qualified;
+  }
+  return false;
+}
+
+static thread_local bool native_bf16_defaults = false;
+
+extern "C" void antfly_mps_set_native_bf16_defaults(bool enabled) {
+  native_bf16_defaults = enabled;
+}
+
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset,
                             size_t inputOffset = 0, size_t outputOffset = 0,
@@ -657,10 +677,9 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         if (int status = readBf16Weight(b, fd, offset, n * k * sizeof(uint16_t)))
           return status;
       }
-      static const bool requestBoundResult = [] {
-        const char *value = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
-        return value && std::strcmp(value, "1") == 0;
-      }();
+      const char *bound_setting = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
+      const bool requestBoundResult = bound_setting ? std::strcmp(bound_setting, "1") == 0
+                                                   : native_bf16_defaults;
       const bool bound_result = pending != nil || requestBoundResult;
       MPSCommandBuffer *command = bound_result
           ? [MPSCommandBuffer commandBufferFromCommandQueue:queue] : nil;

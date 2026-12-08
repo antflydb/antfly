@@ -233,6 +233,9 @@ Both engines answered Paris and produced two committed blocks for the LSM prompt
 
 ### Bounded Metal expert reads
 
+On a qualified M4 Max, the canonical BF16 checkpoint selects the built-in MPS source profile for CLI and resident generation. The selected profile also drives image and video workspace estimates. Set `ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE=0` to disable source arithmetic, or supply a provider path to select it explicitly. The default profile uses the grouped expert path. The separate `ANTFLY_INFERENCE_METAL_PARALLEL_BF16_FILE_READS=1` switch enables four bounded reader workers for eligible batches. [Default Metal media numerics](diffusiongemma-metal-wolf-default-memory-video.json) · [Checkpoint-backed expert replay](diffusiongemma-metal-external-expert-read-replay.json)
+
+
 The 60 expert banks occupy 45,675,970,560 bytes in the BF16 GGUF. On Darwin the native path now reads the active projection from the open checkpoint descriptor into a request-local buffer. The remaining 4,864,865,536 bytes of the GGUF count toward mapped source residency. Dense device weights, upload staging, expert scratch and KV are accounted for separately.
 
 Three alternating pairs of checkpoint-backed complete-layer replays on M4 Max reduced median peak process RSS from 2.271 GiB to 0.654 GiB. Median wall time increased from 4.102 s to 4.237 s. Encoder and decoder relative errors for layers 0 and 5 agreed to six decimals in all six runs. This measures a two-layer fixture. [Paired memory, time and reference errors](diffusiongemma-metal-expert-read-memory.csv)

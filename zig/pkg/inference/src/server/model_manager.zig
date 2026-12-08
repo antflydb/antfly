@@ -7528,6 +7528,8 @@ const SessionLoadHost = struct {
         const manager: *ModelManager = @ptrCast(@alignCast(context));
         try attachSessionRunAdmission(manager.allocator, session, manager.admissionController(), backend_runtime, try manager.admissionLimitsForSession(backend_runtime, session.*), resident, man);
         if (session.run_admission) |*admission| {
+            admission.allow_automatic_scratch_floor = manager.admission_limit_overrides.scratch_limit_bytes == 0 and
+                (if (man) |manifest| manifest.isDiffusionGemmaGguf() else false);
             admission.denial_observer = .{ .context = manager, .record = ModelManager.observeSessionAdmissionDenied };
             admission.idle_reclaimer = .{ .context = manager, .reclaim = reclaimIdleForRun };
         }

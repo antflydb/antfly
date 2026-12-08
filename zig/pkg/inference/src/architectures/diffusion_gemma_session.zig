@@ -40,7 +40,8 @@ const MediaRequest = struct {
         self.rows.deinit(a);
     }
 
-    fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, kind: backends.BackendType, control: Control) !void {
+    fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, kind: backends.BackendType, use_mps: bool, control: Control) !void {
+        const profile: media.ProjectionProfile = if (kind == .cuda) .cuda else if (use_mps) .metal_mps else .metal;
         for (messages) |msg| {
             if (msg.hasAudio()) return error.UnsupportedDiffusionOption;
             const images = msg.image_bytes orelse &.{};
@@ -50,19 +51,19 @@ const MediaRequest = struct {
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
-                const plan = try media.videoPlan(source, kind == .cuda);
+                const plan = try media.videoPlan(source, profile);
                 self.workspace = plan.workspace;
                 self.host = bytes.len +| plan.host;
                 if (kind != .cuda) {
                     const reserved = try video_pipeline.reservationControlled(bytes, control);
-                    self.host +|= reserved.host_bytes;
+                    self.host +|= video_pipeline.portable_host_bytes +| reserved.host_bytes;
                     self.workspace +|= reserved.surface_bytes;
                 }
             }
             for (images) |bytes| {
                 try control.check();
                 if (self.video != null) return error.UnsupportedMixedVideoInput;
-                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, kind == .cuda);
+                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, profile);
                 try self.images.append(a, bytes);
                 try self.rows.append(a, plan.tokens);
                 self.host +|= plan.host;
@@ -79,13 +80,13 @@ test "DiffusionGemma resident video checks image attachments before projector ad
     const video: generation.Message = .{ .role = "user", .content = "Name the colors.", .video_bytes = "clip" };
     for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
         // A video reaches projector lookup even though its frames are visual.
-        try std.testing.expectError(error.MissingProjector, request.prepare(a, &.{video}, null, kind, .{}));
+        try std.testing.expectError(error.MissingProjector, request.prepare(a, &.{video}, null, kind, false, .{}));
         var mixed = video;
         mixed.image_bytes = &.{"image"};
-        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{mixed}, null, kind, .{}));
+        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{mixed}, null, kind, false, .{}));
         request.video = "earlier clip";
-        try std.testing.expectError(error.VideoLimitExceeded, request.prepare(a, &.{video}, null, kind, .{}));
-        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{.{ .role = "user", .content = "", .image_bytes = &.{"image"} }}, null, kind, .{}));
+        try std.testing.expectError(error.VideoLimitExceeded, request.prepare(a, &.{video}, null, kind, false, .{}));
+        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{.{ .role = "user", .content = "", .image_bytes = &.{"image"} }}, null, kind, false, .{}));
         request.video = null;
     }
 }
@@ -103,10 +104,18 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
     for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
         var prepared = MediaRequest{};
         defer prepared.deinit(a);
-        try prepared.prepare(a, &.{.{ .role = "user", .content = "Name the colors.", .video_bytes = bytes }}, source, kind, .{});
+        try prepared.prepare(a, &.{.{ .role = "user", .content = "Name the colors.", .video_bytes = bytes }}, source, kind, false, .{});
         try std.testing.expectEqualSlices(u8, bytes, prepared.video.?);
         try std.testing.expectEqual(@as(usize, 0), prepared.images.items.len);
         try std.testing.expect(prepared.allowance > 0 and prepared.workspace > 0 and prepared.host >= bytes.len);
+        if (kind == .metal) {
+            var source_prepared = MediaRequest{};
+            defer source_prepared.deinit(a);
+            try source_prepared.prepare(a, &.{.{ .role = "user", .content = "Name the colors.", .video_bytes = bytes }}, source, kind, true, .{});
+            const staging = try projector_mod.diffusionMpsAttentionStaging(source, null);
+            try std.testing.expectEqual(prepared.host + staging.host, source_prepared.host);
+            try std.testing.expectEqual(prepared.workspace + staging.device, source_prepared.workspace);
+        }
     }
 }
 
@@ -198,7 +207,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
             }
             errdefer if (self.projector) |source| source.close();
-            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a);
+            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
             errdefer if (self.source_provider) |*provider| provider.close();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
             return .{ .ptr = self, .vtable = &vtable };
@@ -222,7 +231,12 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             var waiter: Scheduler.Waiter = .{};
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);
-            var permit = try session.withAdmissionControl(control).admitRetainedStateWithWorkspace(estimate.host_metadata_bytes, estimate.kv_bytes, estimate.scratch_bytes);
+            var admitted_session = session.withAdmissionControl(control);
+            if (admitted_session.run_admission) |*admission| {
+                if (admission.allow_automatic_scratch_floor)
+                    admission.limits = try @import("../runtime/tier/memory.zig").withAutomaticScratchFloor(admission.limits, 0, estimate.host_metadata_bytes, estimate.scratch_bytes);
+            }
+            var permit = try admitted_session.admitRetainedStateWithWorkspace(estimate.host_metadata_bytes, estimate.kv_bytes, estimate.scratch_bytes);
             defer permit.deinit();
             try Scheduler.acquireSelected(&waiter, control);
             defer Scheduler.releaseGate(&waiter);
@@ -235,7 +249,17 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             var images = if (prepared.images.items.len > 0) try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic) else null;
             defer if (images) |*rows| rows.deinit();
             if (images) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, prepared.rows.items)) return error.ImagePlaceholderCountMismatch;
-            var clip = if (prepared.video) |bytes| try video_pipeline.encode(&cb, .{ .session = session.withAdmissionControl(control) }, a, self.projector, bytes) else null;
+            const explicit_scratch_limit = if (admitted_session.run_admission) |admission|
+                if (admission.allow_automatic_scratch_floor) 0 else admission.limits.scratch_limit_bytes
+            else
+                0;
+            var clip = if (prepared.video) |bytes| try video_pipeline.encode(
+                &cb,
+                .{ .session = admitted_session, .explicit_scratch_limit = explicit_scratch_limit },
+                a,
+                self.projector,
+                bytes,
+            ) else null;
             defer if (clip) |*v| v.deinit();
             const video_ids = if (clip) |v| ids: {
                 const expanded = try multimodal.expandDiffusionVideoPrompt(a, rendered, v.timestamps_us, v.images.tokens_per_image);
@@ -363,7 +387,7 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
             if (config.temperature != 0 or (config.top_p != 0 and config.top_p != 1) or config.min_p != 0 or config.top_k != 0 or config.repetition_penalty != 1 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.grammar != null or config.speculation_requested or config.cache_dtype != null or config.prompt_cache_enabled or config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or config.token_observer != null) return error.UnsupportedDiffusionOption;
             var prepared: MediaRequest = .{};
             defer prepared.deinit(a);
-            try prepared.prepare(a, messages, self.resident.projector, kind, control);
+            try prepared.prepare(a, messages, self.resident.projector, kind, self.resident.source_provider != null, control);
             const prompt = try self.template.applyWithOptions(a, messages, .{ .enable_thinking = config.enable_thinking, .video_text_separator = "" });
             defer a.free(prompt);
             const limit: usize = @intCast(@max(0, config.max_tokens));

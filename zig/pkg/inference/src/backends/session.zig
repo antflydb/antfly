@@ -484,6 +484,7 @@ pub const RunAdmission = struct {
     failure: ?*memory.AdmissionFailure = null,
     backend_class: memory.BackendClass,
     limits: memory.Limits,
+    allow_automatic_scratch_floor: bool = false,
     /// Preserve explicit caller envelopes unless the producer identifies a
     /// replaceable estimate (for example the model loader's weight-size guess).
     static_workspace_bytes: usize,
