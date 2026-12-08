@@ -5668,7 +5668,7 @@ test "vector block positional lookup reads mmap payload through admitted descrip
     defer opened.deinit();
     switch (opened.blocks[0].shared.payload) {
         .mapped => {},
-        .heap => return error.ExpectedMappedVectorBlock,
+        .heap, .protected => return error.ExpectedMappedVectorBlock,
     }
     var payload_scratch: [256]u8 = undefined;
     const located = (try opened.locateHashed(
