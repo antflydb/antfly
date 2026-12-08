@@ -287,10 +287,27 @@ python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly 
 ```
 
 Add `--inspect` to measure offline inventory and verify the document count.
+Add `--verify-all` to compare every restored document value against the
+seeded fixture in bounded pages outside the measured operations.
 Add `--encrypted-files` to benchmark an encrypted source and destination
 with independent file keys. The benchmark checks that the restored file
 requires its destination key. AFE restore and inspection receive a regular
 file as the staging path so they must succeed without scratch.
+
+Two macOS arm64 Debug runs used 1,024 documents with 32 KiB of seeded random
+input per document. Three alternating trials per format in each run verified
+the complete archive inventory and checked restored values at three row
+positions. The encrypted-file run used independent file keys and rejected
+opens without the destination key. Other builds shared the host. Peak RSS
+covers the whole CLI process, including index finalization during restore.
+
+| Lite files | Archive | Bytes | Median export | Median restore | Median inspect | Highest export RSS | Highest restore RSS | Highest inspect RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | AFB | 44,925,112 | 2.70 s | 41.55 s | 3.32 s | 601.0 MiB | 729.2 MiB | 104.7 MiB |
+| Plaintext | AFE | 44,929,080 | 2.29 s | 44.07 s | 7.12 s | 559.9 MiB | 901.4 MiB | 105.7 MiB |
+| Encrypted | AFB | 44,925,112 | 6.81 s | 60.18 s | 3.34 s | 600.8 MiB | 788.7 MiB | 104.7 MiB |
+| Encrypted | AFE | 44,929,082 | 6.52 s | 63.11 s | 7.09 s | 555.9 MiB | 862.6 MiB | 105.5 MiB |
+
 A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
 three trials per format per binary. The encrypted archive was 1,414,206 bytes.
 Median encrypted inspection took 0.39 s with the temporary decrypted file

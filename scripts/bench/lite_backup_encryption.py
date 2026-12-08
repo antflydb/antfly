@@ -18,6 +18,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import random
@@ -70,6 +71,7 @@ def benchmark(args, root):
     rng = random.Random(1977)
     probes = {0, args.rows // 2, args.rows - 1}
     expected = {}
+    expected_hashes = {}
     subprocess.run(
         [*lite, *source_credentials, "init", source],
         check=True,
@@ -83,6 +85,8 @@ def benchmark(args, root):
             rows[str(index)] = {"payload": value}
             if index in probes:
                 expected[index] = value
+            if args.verify_all:
+                expected_hashes[str(index)] = hashlib.sha256(value.encode()).digest()
         batch.write_text(json.dumps({"inserts": rows}))
         subprocess.run(
             [*lite, *source_credentials, "batch", source, "--file", batch],
@@ -110,7 +114,44 @@ def benchmark(args, root):
             )
         )
 
+    def verify_all_rows(database, file_credentials):
+        outstanding = expected_hashes.copy()
+        scan_file = root / "verify-scan.json"
+        start = ""
+        page_size = 32
+        while True:
+            scan_file.write_text(
+                json.dumps(
+                    {
+                        "from": start,
+                        "fields": ["payload"],
+                        "include_documents": True,
+                        "limit": page_size,
+                    }
+                )
+            )
+            page = json.loads(
+                subprocess.check_output(
+                    [*lite, *file_credentials, "scan", database, "--file", scan_file]
+                )
+            )["documents"]
+            for row in page:
+                key = row["_id"]
+                digest = hashlib.sha256(row["_source"]["payload"].encode()).digest()
+                if key <= start or outstanding.pop(key, None) != digest:
+                    raise ValueError(
+                        f"document {key} differs from the generated fixture"
+                    )
+                start = key
+            if len(page) < page_size:
+                break
+        if outstanding:
+            raise ValueError(f"restored database omitted {len(outstanding)} documents")
+
     def verify(database, file_credentials=()):
+        if args.verify_all:
+            verify_all_rows(database, file_credentials)
+            return
         for index, payload in expected.items():
             doc = lookup(database, index, file_credentials)
             if (
@@ -174,6 +215,7 @@ def benchmark(args, root):
         return {
             "rows": args.rows,
             "raw_value_bytes_per_row": args.value_bytes,
+            "verified_values_per_output": args.rows if args.verify_all else len(probes),
             "source_bytes": source.stat().st_size,
             "samples": samples,
         }
@@ -269,6 +311,7 @@ def benchmark(args, root):
         "rows": args.rows,
         "raw_value_bytes_per_row": args.value_bytes,
         "encrypted_source_and_destination": args.encrypted_files,
+        "verified_values_per_output": args.rows if args.verify_all else len(probes),
         "samples": samples,
         "median_encrypted_to_plain_time": ratios,
     }
@@ -297,6 +340,11 @@ def main():
         "--encrypted-files",
         action="store_true",
         help="Use independent file keys for the source and restored Lite files",
+    )
+    parser.add_argument(
+        "--verify-all",
+        action="store_true",
+        help="Check every generated document value in bounded pages outside the timing",
     )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)
