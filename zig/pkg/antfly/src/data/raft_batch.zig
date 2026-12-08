@@ -955,6 +955,31 @@ test "raft protocol barrier classifies inherited context publication intents" {
     try std.testing.expect(decoded.batch.req.context_dependency.?.carries_inherited_audience);
 }
 
+test "raft protocol barrier classifies journaled artifact upload stages" {
+    const alloc = std.testing.allocator;
+    const protocol = @import("../common/data_raft_protocol.zig");
+    var req: db_mod.types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .chunk,
+        .namespace = @splat(1),
+        .publication_digest = @splat(2),
+        .manifest_root = @splat(3),
+        .chunk_base64 = "YQ==",
+    } };
+    try std.testing.expectEqual(@as(?u16, null), protocol.contextArtifactProtocolVersion(req));
+    req.artifact_publication_transport.?.standby_journal = true;
+    const required = protocol.batch_artifact_standby_journal_protocol_version;
+    try std.testing.expectEqual(@as(?u16, required), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < required) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(alloc, "rows", req));
+        return;
+    }
+    const raw = try encode(alloc, "rows", req);
+    defer alloc.free(raw);
+    var decoded = try decode(alloc, raw);
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualDeep(req.artifact_publication_transport, decoded.batch.req.artifact_publication_transport);
+}
+
 test "raft protocol barrier external transaction admission expires only new votes and stamps at the leader" {
     const owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 200 };
     const types = @import("antfly_local_sources").storage_db_types;

@@ -723,10 +723,16 @@ receipt, then advances its replay cursor in the same transaction.
 Formats 38 and 39 identify a successful publication or upload
 finalization that consumed an inherited intent. A standby receiving
 one of these records requires the matching intent and publication
-inputs before advancing its replay cursor. Cluster activation still
-requires support checks for standby readers and promotion, routing
-all publication and upload stages through the ordered journal, and
-resolver opt-in at the negotiated floor.
+inputs before advancing its replay cursor. Data Raft protocol 88 and
+standby format 40 support journaled uploads. The begin record binds
+that choice into the manifest root, and recovery retains the choice
+when it submits finalization or abandonment. A standby refuses a
+journaled chunk unless its begin record is present. A quota refusal on
+the primary creates no standby obligation. Legacy uploads retain
+their original root and recovery behavior. Cluster activation still
+requires checking standby reader and promotion capabilities before a
+producer chooses journaled uploads, and enabling resolver capture at
+the negotiated floor.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

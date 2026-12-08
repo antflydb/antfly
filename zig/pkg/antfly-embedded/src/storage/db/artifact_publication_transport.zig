@@ -54,6 +54,9 @@ pub const max_manifest_len: usize = manifest_header_len + codec.max_chunks * 32;
 /// The value is still authenticated by the signed internal Raft proposal and
 /// by the durable manifest's per-chunk digest at deterministic apply.
 pub const Request = struct {
+    /// Selected before Begin and retained for every stage of this upload.
+    /// False is omitted so legacy Raft batch bytes keep their original shape.
+    standby_journal: bool = false,
     action: enum { begin, chunk, finalize, prune, abandon, discard },
     namespace: Namespace = @splat(0),
     publication_digest: Digest = @splat(0),
@@ -68,6 +71,24 @@ pub const Request = struct {
     created_index: u64 = 0,
     observed_progress: Digest = @splat(0),
     aborted_owner: ?@import("../transaction_decision_owner.zig").External = null,
+
+    pub fn jsonStringify(self: Request, writer: *std.json.Stringify) std.json.Stringify.Error!void {
+        try writer.beginObject();
+        inline for (comptime std.meta.fieldNames(Request)) |name| {
+            const value = @field(self, name);
+            const emit = if (comptime std.mem.eql(u8, name, "standby_journal"))
+                value
+            else if (comptime @typeInfo(@TypeOf(value)) == .optional)
+                value != null or writer.options.emit_null_optional_fields
+            else
+                true;
+            if (emit) {
+                try writer.objectField(name);
+                try writer.write(value);
+            }
+        }
+        try writer.endObject();
+    }
 
     pub fn validate(self: Request) !void {
         if (self.action != .begin and self.control) return error.InvalidBatchRequest;
@@ -115,7 +136,7 @@ pub const Request = struct {
     }
 
     pub fn proposedManifest(self: Request) Manifest {
-        return .{ .namespace = self.namespace, .publication_digest = self.publication_digest, .command_digest = self.command_digest, .encoded_len = self.encoded_len, .created_index = 0, .chunk_hashes = self.chunk_hashes, .control = self.control };
+        return .{ .namespace = self.namespace, .publication_digest = self.publication_digest, .command_digest = self.command_digest, .encoded_len = self.encoded_len, .created_index = 0, .chunk_hashes = self.chunk_hashes, .control = self.control, .standby_journal = self.standby_journal };
     }
 
     pub fn decodedChunkAlloc(self: Request, alloc: Allocator) ![]u8 {
@@ -161,6 +182,7 @@ pub const Manifest = struct {
     created_index: u64,
     chunk_hashes: []const Digest,
     control: bool = false,
+    standby_journal: bool = false,
 
     pub fn validate(self: Manifest) !void {
         if (self.control and reservedBytes(self.encoded_len) > control_staged_bytes / control_upload_slots) return error.InvalidBatchRequest;
@@ -184,7 +206,7 @@ pub const Manifest = struct {
         hash.update(&self.namespace);
         hash.update(&self.publication_digest);
         hash.update(&self.command_digest);
-        hash.update(&.{@intFromBool(self.control)});
+        hash.update(&.{manifestFlags(self)});
         var num: [8]u8 = undefined;
         std.mem.writeInt(u64, &num, self.encoded_len, .little);
         hash.update(&num);
@@ -343,6 +365,10 @@ fn stageTerminal(txn: anytype, namespace: Namespace, publication_digest: Digest,
     try txn.put(terminal_ring_head_key, &head);
 }
 
+fn manifestFlags(manifest: Manifest) u8 {
+    return @as(u8, @intFromBool(manifest.control)) | (@as(u8, @intFromBool(manifest.standby_journal)) << 1);
+}
+
 pub fn encodeManifestAlloc(alloc: Allocator, manifest: Manifest) ![]u8 {
     try manifest.validate();
     const len = manifest_header_len + manifest.chunk_hashes.len * 32;
@@ -356,14 +382,14 @@ pub fn encodeManifestAlloc(alloc: Allocator, manifest: Manifest) ![]u8 {
     std.mem.writeInt(u64, out[98..106], manifest.created_index, .little);
     const root = manifest.root();
     @memcpy(out[106..138], &root);
-    out[138] = @intFromBool(manifest.control);
+    out[138] = manifestFlags(manifest);
     for (manifest.chunk_hashes, 0..) |chunk_hash, i| @memcpy(out[manifest_header_len + i * 32 ..][0..32], &chunk_hash);
     return out;
 }
 
 /// The returned chunk hashes borrow `bytes`, which must outlive the Manifest.
 pub fn decodeManifest(bytes: []const u8) !Manifest {
-    if (bytes.len < manifest_header_len or bytes.len > max_manifest_len or !std.mem.eql(u8, bytes[0..4], manifest_magic) or bytes[138] > 1) return error.ArtifactCatalogCorrupt;
+    if (bytes.len < manifest_header_len or bytes.len > max_manifest_len or !std.mem.eql(u8, bytes[0..4], manifest_magic) or bytes[138] > 3) return error.ArtifactCatalogCorrupt;
     const count = std.mem.readInt(u16, bytes[96..98], .little);
     if (count == 0 or count > codec.max_chunks or bytes.len != manifest_header_len + @as(usize, count) * 32) return error.ArtifactCatalogCorrupt;
     const hash_ptr: [*]const Digest = @ptrCast(bytes[manifest_header_len..].ptr);
@@ -375,7 +401,8 @@ pub fn decodeManifest(bytes: []const u8) !Manifest {
         .encoded_len = std.mem.readInt(u32, bytes[92..96], .little),
         .created_index = std.mem.readInt(u64, bytes[98..106], .little),
         .chunk_hashes = hashes,
-        .control = bytes[138] == 1,
+        .control = bytes[138] & 1 != 0,
+        .standby_journal = bytes[138] & 2 != 0,
     };
     manifest.validate() catch return error.ArtifactCatalogCorrupt;
     if (manifest.created_index == 0) return error.ArtifactCatalogCorrupt;
@@ -610,6 +637,8 @@ pub const RecoveryHint = struct {
     created_index: u64,
     action: enum { finalize, abandon, resume_dag } = .finalize,
     observed_progress: Digest = @splat(0),
+    standby_journal: bool = false,
+    const standby_journal_flag: u8 = 0x80;
     pub const encoded_len = 133;
 
     pub fn custody(self: RecoveryHint) DagCustody {
@@ -623,7 +652,7 @@ pub const RecoveryHint = struct {
         @memcpy(raw[28..60], &self.publication_digest);
         @memcpy(raw[60..92], &self.root);
         std.mem.writeInt(u64, raw[92..100], self.created_index, .little);
-        raw[100] = @backingInt(self.action);
+        raw[100] = @backingInt(self.action) | (if (self.standby_journal) standby_journal_flag else 0);
         @memcpy(raw[101..133], &self.observed_progress);
         return raw;
     }
@@ -631,14 +660,14 @@ pub const RecoveryHint = struct {
     pub fn decode(raw: []const u8) !?RecoveryHint {
         if (raw.len < 4 or !std.mem.eql(u8, raw[0..4], "APR1")) return null;
         if (raw.len != encoded_len) return error.InvalidBatchRequest;
-        const hint: RecoveryHint = .{ .namespace = raw[4..28].*, .publication_digest = raw[28..60].*, .root = raw[60..92].*, .created_index = std.mem.readInt(u64, raw[92..100], .little), .action = std.enums.fromInt(@FieldType(RecoveryHint, "action"), raw[100]) orelse return error.InvalidBatchRequest, .observed_progress = raw[101..133].* };
+        const hint: RecoveryHint = .{ .namespace = raw[4..28].*, .publication_digest = raw[28..60].*, .root = raw[60..92].*, .created_index = std.mem.readInt(u64, raw[92..100], .little), .action = std.enums.fromInt(@FieldType(RecoveryHint, "action"), raw[100] & ~standby_journal_flag) orelse return error.InvalidBatchRequest, .observed_progress = raw[101..133].*, .standby_journal = raw[100] & standby_journal_flag != 0 };
         if (hint.created_index == 0) return error.InvalidBatchRequest;
         try hint.request().validate();
         return hint;
     }
 
     pub fn request(self: RecoveryHint) Request {
-        return .{ .action = if (self.action == .abandon) .abandon else .finalize, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress };
+        return .{ .action = if (self.action == .abandon) .abandon else .finalize, .namespace = self.namespace, .publication_digest = self.publication_digest, .manifest_root = self.root, .created_index = self.created_index, .observed_progress = self.observed_progress, .standby_journal = self.standby_journal };
     }
 };
 
@@ -798,7 +827,7 @@ pub fn recoveryInventory(txn: anytype, namespace: Namespace) !RecoveryInventory 
             !std.mem.eql(u8, &manifest.namespace, &entry.namespace) or !std.mem.eql(u8, &manifest.publication_digest, &entry.publication_digest) or
             !std.mem.eql(u8, &manifest.root(), &entry.root)) return error.ArtifactCatalogCorrupt;
         const progress = try Progress.load(txn, manifest);
-        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index };
+        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index, .standby_journal = manifest.standby_journal };
         const complete = progress.received == Progress.mask(manifest);
         if (complete) {
             const expected = hint.custody();
@@ -824,6 +853,7 @@ pub fn stageAbandon(txn: anytype, request: Request) !bool {
     const raw = (try optionalGet(txn, &manifestKey(request.namespace, request.publication_digest))) orelse return false;
     const manifest = try decodeManifest(raw);
     if (manifest.created_index != request.created_index or !std.mem.eql(u8, &manifest.root(), &request.manifest_root)) return false;
+    if (manifest.standby_journal != request.standby_journal) return error.ArtifactPublicationUploadChanged;
     const progress = try Progress.load(txn, manifest);
     const encoded = progress.encode(manifest);
     if (progress.received == Progress.mask(manifest) or !std.mem.eql(u8, &encoded.checksum(), &request.observed_progress)) return false;
@@ -849,6 +879,7 @@ pub fn stageDiscardAborted(txn: anytype, request: Request) !bool {
     };
     if (try DagCustody.holdsUpload(txn, request.namespace, request.publication_digest)) return false;
     const manifest = try decodeManifest(try txn.get(&manifestKey(request.namespace, request.publication_digest)));
+    if (manifest.standby_journal != request.standby_journal) return error.ArtifactPublicationUploadChanged;
     try retireUpload(txn, manifest, request.manifest_root);
     return true;
 }
@@ -889,6 +920,10 @@ pub fn stageBegin(alloc: Allocator, txn: anytype, proposed: Manifest, applied_in
 /// Each chunk is one bounded ordered entry. A duplicate must contain exactly
 /// the same authenticated bytes; a lost reply cannot allocate extra quota.
 pub fn stageChunk(txn: anytype, namespace: Namespace, publication_digest: Digest, root: Digest, ordinal: usize, bytes: []const u8) !void {
+    return stageChunkWithJournal(txn, namespace, publication_digest, root, ordinal, bytes, false);
+}
+
+pub fn stageChunkWithJournal(txn: anytype, namespace: Namespace, publication_digest: Digest, root: Digest, ordinal: usize, bytes: []const u8, standby_journal: bool) !void {
     if (try terminal(txn, namespace, publication_digest)) |decided| {
         if (!std.mem.eql(u8, &decided.root, &root)) return error.ArtifactPublicationUploadChanged;
         return;
@@ -896,7 +931,7 @@ pub fn stageChunk(txn: anytype, namespace: Namespace, publication_digest: Digest
     const manifest_key = manifestKey(namespace, publication_digest);
     const manifest = try decodeManifest((try optionalGet(txn, &manifest_key)) orelse return error.ArtifactPublicationUploadMissing);
     const actual_root = manifest.root();
-    if (!std.mem.eql(u8, &actual_root, &root)) return error.ArtifactPublicationUploadChanged;
+    if (manifest.standby_journal != standby_journal or !std.mem.eql(u8, &actual_root, &root)) return error.ArtifactPublicationUploadChanged;
     try manifest.verifyChunk(ordinal, bytes);
     var progress = try Progress.load(txn, manifest);
     const bit = @as(u512, 1) << @as(u9, @intCast(ordinal));
@@ -985,6 +1020,10 @@ fn retireUpload(txn: anytype, manifest: Manifest, root: Digest) !void {
 /// upload. Its age is measured exclusively in applied-entry indexes; clocks
 /// and process restarts cannot affect replicated application.
 pub fn pruneOneExpired(txn: anytype, applied_index: u64) !bool {
+    return pruneExpiredForJournal(txn, applied_index, false);
+}
+
+pub fn pruneExpiredForJournal(txn: anytype, applied_index: u64, standby_journal: bool) !bool {
     if (applied_index == 0) return error.InvalidBatchRequest;
     var quota = try decodeQuota(try optionalGet(txn, quota_key));
     for (quota.entries[0..quota.count]) |entry| {
@@ -992,6 +1031,7 @@ pub fn pruneOneExpired(txn: anytype, applied_index: u64) !bool {
         if (try DagCustody.holdsUpload(txn, entry.namespace, entry.publication_digest)) continue;
         const key = manifestKey(entry.namespace, entry.publication_digest);
         const manifest = try decodeManifest((try optionalGet(txn, &key)) orelse return error.ArtifactCatalogCorrupt);
+        if (manifest.standby_journal != standby_journal) continue;
         const actual_root = manifest.root();
         if (!std.mem.eql(u8, &entry.root, &actual_root) or entry.created_index != manifest.created_index) return error.ArtifactCatalogCorrupt;
         // The manifest borrows transaction bytes. Consume its hashes before

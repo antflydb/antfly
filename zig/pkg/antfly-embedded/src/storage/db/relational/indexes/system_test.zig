@@ -13462,3 +13462,103 @@ test "relational index system standby preserves committed context dependency eff
     defer alloc.free(received);
     try std.testing.expectEqualStrings("{\"inherited_source_table_ids\":[\"srv:10\"]}", received);
 }
+
+test "relational index system standby replays marked upload stages in order" {
+    const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
+    const transport = @import("../../artifact_publication_transport.zig");
+    const effects = @import("../../replication_effects.zig");
+    const record_mod = @import("../../replication_record.zig");
+    const options: db_mod.OpenOptions = .{
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .primary_backend = .{ .lsm = .{} },
+        .identity_namespace = .{ .table_id = 101, .shard_id = 11, .range_id = 12 },
+        .online_source_authority = .raft,
+    };
+    var primary_dir = try TestDirectory.init("journal-upload-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("journal-upload-standby");
+    defer standby_dir.cleanup();
+    var standby = try db_mod.DB.open(alloc, standby_dir.path(), options);
+    defer standby.close();
+    var primary = try db_mod.DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    var barrier: TestNativeIndexPublisher.Barrier = .{};
+    var publisher: TestNativeIndexPublisher = .{ .barrier = &barrier };
+    defer if (publisher.payload) |bytes| alloc.free(bytes);
+    primary.local_execution.replication_async_batch_mirror = publisher.asMirror();
+    defer primary.local_execution.replication_async_batch_mirror = null;
+    const namespace = @import("../../online_source_contract.zig").namespaceBytes(options.identity_namespace.?);
+    const chunk_bytes = "bytes staged by the primary";
+    const begin: transport.Request = .{
+        .action = .begin,
+        .standby_journal = true,
+        .namespace = namespace,
+        .publication_digest = @splat(9),
+        .command_digest = @splat(9),
+        .encoded_len = chunk_bytes.len,
+        .chunk_hashes = &.{transport.chunkDigest(0, chunk_bytes)},
+    };
+    const root = begin.proposedManifest().root();
+    var legacy = begin;
+    legacy.standby_journal = false;
+    try std.testing.expect(!std.mem.eql(u8, &root, &legacy.proposedManifest().root()));
+    const begin_req: db_mod.types.BatchRequest = .{ .artifact_publication_transport = begin };
+    const begin_entry: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+
+    try std.testing.expectError(error.TestPublicationUnavailable, server_test_adapter.applyOrdered(&primary, begin_req, begin_entry));
+    try std.testing.expectEqual(begin_entry, (try primary.orderedApplyReceipt()).?);
+    publisher.fail = false;
+    try server_test_adapter.applyOrdered(&primary, begin_req, begin_entry);
+    try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
+    const begin_record: record_mod.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 2,
+        .previous_lsn = 1,
+        .payload = publisher.payload.?,
+    };
+    defer alloc.free(begin_record.payload);
+    publisher.payload = null;
+    publisher.lsn = 3;
+
+    var text: [std.base64.standard.Encoder.calcSize(chunk_bytes.len)]u8 = undefined;
+    const chunk: transport.Request = .{
+        .action = .chunk,
+        .standby_journal = true,
+        .namespace = namespace,
+        .publication_digest = begin.publication_digest,
+        .manifest_root = root,
+        .chunk_base64 = std.base64.standard.Encoder.encode(&text, chunk_bytes),
+    };
+    const chunk_entry: db_mod.OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    try server_test_adapter.applyOrdered(&primary, .{ .artifact_publication_transport = chunk }, chunk_entry);
+    var chunk_record = begin_record;
+    chunk_record.lsn = 3;
+    chunk_record.previous_lsn = 2;
+    chunk_record.payload = publisher.payload.?;
+    var decoded = try effects.decodeBatchMutationRequest(alloc, chunk_record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(effects.artifact_upload_journal_version, decoded.value.schema_version);
+    try std.testing.expectEqualDeep(chunk, decoded.value.request.artifact_publication_transport.?);
+
+    try std.testing.expectError(error.ArtifactPublicationUploadMissing, replication_ingress.applyRecord(&standby, chunk_record));
+    try std.testing.expectEqual(@as(u64, 0), try standby.replicationAppliedSequence());
+    try replication_ingress.applyRecord(&standby, begin_record);
+    try replication_ingress.applyRecord(&standby, chunk_record);
+    try replication_ingress.applyRecord(&standby, chunk_record);
+    try std.testing.expectEqual(chunk_entry, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 3), try standby.replicationAppliedSequence());
+    var read = try standby.core.store.beginReadTxn();
+    defer read.abort();
+    const inventory = try transport.recoveryInventory(&read, namespace);
+    try std.testing.expectEqual(@as(usize, 1), inventory.count);
+    try std.testing.expect(inventory.entries[0].complete);
+    const hint = (try transport.RecoveryHint.decode(&inventory.entries[0].hint.encode())).?;
+    try std.testing.expect(hint.request().standby_journal);
+    try std.testing.expectEqualDeep(root, hint.root);
+    try std.testing.expectEqualStrings(chunk_bytes, try read.get(&try transport.chunkKey(namespace, begin.publication_digest, 0)));
+}

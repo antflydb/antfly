@@ -103,6 +103,7 @@ pub const BatchMutationPayload = struct {
 pub const committed_context_dependency_version: u32 = 37;
 const accepted_inherited_publication_version = 38;
 const accepted_inherited_finalize_version = 39;
+pub const artifact_upload_journal_version = 40;
 
 const ContextDependencyEnvelope = struct {
     schema_version: u32,
@@ -131,6 +132,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != restore_missing_audience_version and
         payload.schema_version != inherited_context_audience_intent_version and
         payload.accepted_inherited_publication == null and
+        payload.schema_version != artifact_upload_journal_version and
         db_types.requiresGraphRelationshipProtocol(payload.request))
     {
         payload.apply_schema_version = payload.schema_version;
@@ -181,7 +183,8 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (request.resolver_review != null) return 22;
     if (request.graph_endpoint_cleanup) return 18;
     if (request.merge_proof_adoption != null) return 17;
-    if (request.artifact_publication_transport != null) {
+    if (request.artifact_publication_transport) |upload| {
+        if (upload.standby_journal) return artifact_upload_journal_version;
         if (request.record_context_artifact_audience) return audience_artifact_finalize_version;
         return if (request.bind_context_artifact_output) bound_artifact_finalize_version else 16;
     }
@@ -858,6 +861,32 @@ test "storage.hot_standby ordered artifact inventory standby finalization carrie
     try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
 }
 
+test "storage.hot_standby marked artifact uploads reject a downgraded envelope" {
+    const alloc = std.testing.allocator;
+    const request: db_types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .chunk,
+        .namespace = @splat(1),
+        .publication_digest = @splat(2),
+        .manifest_root = @splat(3),
+        .chunk_base64 = "YQ==",
+        .standby_journal = true,
+    } };
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 4, .index = 5 };
+    const wire = try encodeArtifactPublicationTransportMutationRequestAlloc(alloc, request, entry);
+    defer alloc.free(wire);
+    var record: replication_record.RecordView = .{ .kind = .batch_mutation, .payload_codec = .json, .cluster_id = 1, .timeline_id = 1, .epoch = 1, .lsn = 1, .previous_lsn = 0, .payload = wire };
+    var decoded = try decodeBatchMutationRequest(alloc, record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(artifact_upload_journal_version, decoded.value.schema_version);
+    try std.testing.expectEqualDeep(request, decoded.value.request);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+    const legacy = try encodeBatchPayloadAlloc(alloc, .{ .schema_version = 16, .request = request, .artifact_publication_transport_raft_entry = entry });
+    defer alloc.free(legacy);
+    record.payload = legacy;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
+}
+
 test "storage.hot_standby context artifact finalization preserves the binding across replay" {
     const alloc = std.testing.allocator;
     const request: db_types.BatchRequest = .{
@@ -1104,7 +1133,10 @@ pub fn decodeBatchMutationRequest(
     try db_types.validateGraphEndpointCleanupCommand(parsed.value.request);
     const version: u32 = if (accepted) switch (batchMutationVersion(parsed.value.request)) {
         audience_artifact_publication_version => accepted_inherited_publication_version,
-        audience_artifact_finalize_version => accepted_inherited_finalize_version,
+        audience_artifact_finalize_version, artifact_upload_journal_version => blk: {
+            if (!parsed.value.request.record_context_artifact_audience) return error.InvalidBatchRequest;
+            break :blk accepted_inherited_finalize_version;
+        },
         else => return error.InvalidBatchRequest,
     } else batchMutationVersion(parsed.value.request);
     if (parsed.value.schema_version != version) return error.UnsupportedBatchMutationPayloadVersion;
@@ -1113,7 +1145,7 @@ pub fn decodeBatchMutationRequest(
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("merge_proof_adoption.zig").validateRequest(parsed.value.request);
     }
-    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version;
+    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version or parsed.value.schema_version == artifact_upload_journal_version;
     if (finalize_envelope != (parsed.value.artifact_publication_transport_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.artifact_publication_transport_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
@@ -1204,7 +1236,7 @@ pub fn decodeRestoreFinishForReplay(
         online_source_applied_index: ?u64 = null,
         request: struct {
             artifact_publication: ?struct {} = null,
-            artifact_publication_transport: ?struct {} = null,
+            artifact_publication_transport: ?struct { standby_journal: bool = false } = null,
             context_dependency: ?struct { carries_inherited_audience: bool = false } = null,
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
@@ -1227,6 +1259,12 @@ pub fn decodeRestoreFinishForReplay(
         return null;
     }
     if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
+    const journal_upload = if (parsed.value.request.artifact_publication_transport) |upload| upload.standby_journal else false;
+    if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

@@ -37646,6 +37646,7 @@ pub const DB = struct {
                     else => return err,
                 };
                 const manifest = try transport.decodeManifest(raw);
+                if (manifest.standby_journal != control.standby_journal) return error.ArtifactPublicationUploadChanged;
                 // A recovered hint is tied to one durable upload incarnation.
                 // Prune/recreate makes the hint an inert ordered entry, not
                 // authority to consume a different upload with the same root.
@@ -37677,12 +37678,15 @@ pub const DB = struct {
             if (try self.replicationMutationAlreadyApplied(opts.replication_applied_lsn_marker.?)) return;
             return error.InheritedPublicationReplayMismatch;
         }
-        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
         if (!opts.bypass_replication_write_gate) {
             try self.enforceReplicationWriteGate();
             try self.ensureDurableReplicationStartupBarrier();
             try self.flushDurableReplicationOutboxes();
+        }
+        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer releaseReplicationMutationShared(&replication_mutation);
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforceReplicationWriteGate();
             try self.preflightReplicationBatchSyncCommit();
         }
         const replication_payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
@@ -37706,39 +37710,45 @@ pub const DB = struct {
         defer if (apply_held) self.core.unlockApply();
         if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
         var txn = try self.core.store.beginWriteTxn();
-        errdefer txn.abort();
+        var txn_open = true;
+        defer if (txn_open) txn.abort();
         _ = try @import("../source_authority.zig").require(&txn, .raft, namespace);
-        switch (control.action) {
-            .begin => {
-                _ = try transport.pruneOneExpired(&txn, entry.index);
-                // Upload backpressure must not wedge an already committed
-                // Raft entry. A refused begin creates no receipt or artifact;
-                // the durable producer obligation remains pending for retry.
+        // Successful marked stages are replay prerequisites. A primary may
+        // defer an upload because of quota or a missing Begin, but it cannot
+        // advance a standby past a stage the primary actually selected.
+        const strict_replay = control.standby_journal and opts.replication_applied_lsn_marker != null;
+        const selected = switch (control.action) {
+            .begin => staged: {
+                if (!control.standby_journal) _ = try transport.pruneOneExpired(&txn, entry.index);
                 transport.stageBegin(self.alloc, &txn, control.proposedManifest(), entry.index) catch |err| switch (err) {
-                    error.ResourceLimitExceeded => {},
+                    error.ResourceLimitExceeded => if (strict_replay) return err else break :staged false,
                     else => return err,
                 };
+                break :staged true;
             },
-            .chunk => transport.stageChunk(&txn, namespace, control.publication_digest, control.manifest_root, control.ordinal, chunk.?) catch |err| switch (err) {
-                error.ArtifactPublicationUploadMissing => {},
-                else => return err,
+            .chunk => staged: {
+                transport.stageChunkWithJournal(&txn, namespace, control.publication_digest, control.manifest_root, control.ordinal, chunk.?, control.standby_journal) catch |err| switch (err) {
+                    error.ArtifactPublicationUploadMissing => if (strict_replay) return err else break :staged false,
+                    else => return err,
+                };
+                break :staged true;
             },
-            .finalize => {
+            .finalize => staged: {
                 if (try transport.terminal(&txn, namespace, control.publication_digest)) |decided| {
                     if (!std.mem.eql(u8, &decided.root, &control.manifest_root)) return error.ArtifactPublicationUploadChanged;
                 }
-                // Missing/incomplete staging is a pending upload, never a
-                // semantic success. Only the common publication writer can
-                // create a terminal record and producer receipt.
+                if (strict_replay) return error.ArtifactPublicationUploadIncomplete;
+                break :staged false;
             },
-            .prune => _ = try transport.pruneOneExpired(&txn, entry.index),
-            .abandon => _ = try transport.stageAbandon(&txn, control),
-            .discard => {
+            .prune => try transport.pruneExpiredForJournal(&txn, entry.index, control.standby_journal),
+            .abandon => try transport.stageAbandon(&txn, control),
+            .discard => staged: {
                 const upload: transport.DagCustody = .{ .namespace = namespace, .digest = control.publication_digest, .root = control.manifest_root, .created_index = control.created_index };
                 try transactions_mod.requireCollectedExternalParticipant(&txn, upload.transactionId(), control.aborted_owner.?, .aborted, 0);
-                _ = try transport.stageDiscardAborted(&txn, control);
+                break :staged try transport.stageDiscardAborted(&txn, control);
             },
-        }
+        };
+        if (strict_replay and !selected) return error.ArtifactPublicationUploadChanged;
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_buf);
         try txn.put(marker.key, marker.value);
@@ -37750,14 +37760,17 @@ pub const DB = struct {
         for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
         for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
         for (opts.extra_store_deletes) |key| try txn.delete(key);
-        try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
+        const journal_payload = if (control.standby_journal and !selected) null else replication_payload;
+        try self.stageRestoreStagingReplicationOutbox(&txn, journal_payload);
         try txn.commit();
+        txn_open = false;
         self.core.unlockApply();
         apply_held = false;
-        if (replication_payload != null) try self.flushDurableReplicationOutboxes();
+        releaseReplicationMutationShared(&replication_mutation);
+        if (journal_payload != null) try self.flushDurableReplicationOutboxes();
     }
 
-    fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool) !void {
+    fn rejectArtifactPublicationAssumeApply(self: *DB, command: @import("artifact_publication.zig").Command, opts: BatchExecutionOptions, replication_payload: ?[]const u8, reason: @import("artifact_publication.zig").Rejection, apply_held: *bool, replication_mutation: *?MutationBarrier.SharedLease) !void {
         if (opts.require_inherited_publication) return error.InheritedPublicationReplayMismatch;
         if (opts.dag_publication_resolution != null) return error.GraphConstraintNotReady;
         // A source/catalog race is an ordered outcome, not an apply failure.
@@ -37767,7 +37780,8 @@ pub const DB = struct {
         if (command.mode == .publish) std.log.debug("producer publication deferred producer={s} kind={s} reason={s}", .{ command.producer_name, @tagName(command.producer_kind), @tagName(reason) });
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
         var txn = try self.core.store.beginWriteTxn();
-        errdefer txn.abort();
+        var txn_open = true;
+        defer if (txn_open) txn.abort();
         const publication = @import("artifact_publication.zig");
         try publication.stageRejection(&txn, command, entry.index, reason);
         if (reason == .graph_cycle) try publication.stageGraphCycleCoverage(self.alloc, &txn, command);
@@ -37787,8 +37801,10 @@ pub const DB = struct {
         for (opts.extra_store_deletes) |key| try txn.delete(key);
         try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
         try txn.commit();
+        txn_open = false;
         self.core.unlockApply();
         apply_held.* = false;
+        releaseReplicationMutationShared(replication_mutation);
         if (replication_payload != null) try self.flushDurableReplicationOutboxes();
     }
 
@@ -37805,12 +37821,15 @@ pub const DB = struct {
             command.producer_kind != .graph or self.local_execution.replication_async_batch_mirror != null))
             return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
         if (!opts.bypass_replication_write_gate) {
             try self.enforceReplicationWriteGate();
             try self.ensureDurableReplicationStartupBarrier();
             try self.flushDurableReplicationOutboxes();
+        }
+        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer releaseReplicationMutationShared(&replication_mutation);
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforceReplicationWriteGate();
             try self.preflightReplicationBatchSyncCommit();
         }
         const replication_request: types.BatchRequest = if (opts.artifact_upload_finalize) |upload| .{
@@ -38057,7 +38076,7 @@ pub const DB = struct {
                 defer read.abort();
                 break :blk try transport.DagCustody.holdsUpload(&read, namespace, command.publication_digest);
             };
-            if (held) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held);
+            if (held) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation);
         }
         var ordered = blk: {
             var read = try self.core.store.beginReadTxn();
@@ -38067,11 +38086,11 @@ pub const DB = struct {
             break :blk try inventory.load(self.alloc, &read);
         };
         defer if (ordered) |*value| value.deinit();
-        const ordered_value = if (ordered) |*value| value else return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held);
+        const ordered_value = if (ordered) |*value| value else return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
         if (ordered_value.value.command.binding.epoch != command.authority_epoch or
             !std.mem.eql(u8, &ordered_value.value.command.binding.digest, &command.catalog_digest) or
-            !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held);
-        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held);
+            !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation);
+        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation);
         if (command.mode != .publish) {
             var txn = try self.core.store.beginWriteTxn();
             var txn_open = true;
@@ -38092,7 +38111,7 @@ pub const DB = struct {
                     };
                     txn.abort();
                     txn_open = false;
-                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held);
+                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held, &replication_mutation);
                 }
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
             } else if (command.mode == .census or command.mode == .complete_streams or command.mode == .reconcile_units) {
@@ -38119,7 +38138,7 @@ pub const DB = struct {
                     };
                     txn.abort();
                     txn_open = false;
-                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held);
+                    return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, reason, &apply_held, &replication_mutation);
                 }
                 try completeArtifactUpload(&txn, opts.artifact_upload_finalize, entry);
             } else if (command.mode == .validate_inputs) {
@@ -38127,7 +38146,7 @@ pub const DB = struct {
                     error.ArtifactCatalogDrift, error.InvalidBatchRequest => {
                         txn.abort();
                         txn_open = false;
-                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held);
+                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
                     },
                     else => return err,
                 };
@@ -38137,7 +38156,7 @@ pub const DB = struct {
                     error.ArtifactCatalogDrift, error.InvalidBatchRequest => {
                         txn.abort();
                         txn_open = false;
-                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held);
+                        return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (err == error.ArtifactCatalogDrift) .stale_catalog else .invalid_output, &apply_held, &replication_mutation);
                     },
                     else => return err,
                 };
@@ -38174,6 +38193,7 @@ pub const DB = struct {
             if (command.mode == .activate) self.local_execution.producer_catalog_generation.store(0, .release);
             self.core.unlockApply();
             apply_held = false;
+            releaseReplicationMutationShared(&replication_mutation);
             if (replication_payload != null) try self.flushDurableReplicationOutboxes();
             return;
         }
@@ -38181,26 +38201,26 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             const producer = publication.requireCommandAuthority(&read, command) catch |err| switch (err) {
-                error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held),
+                error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
                 else => return err,
             };
             if (try @import("artifact_producer_obligations.zig").loadMetadata(&read)) |obligations| {
                 try obligations.requireAuthority(producer);
-                if (obligations.sealed_attempt != null) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .sealed_source, &apply_held);
+                if (obligations.sealed_attempt != null) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .sealed_source, &apply_held, &replication_mutation);
             }
             // Reject known stale work before allocating a local replay
             // reservation. The final writer guard repeats this against the
             // exact write snapshot; provider input never grants write access.
             publication.validateSources(self.alloc, &read, command.namespace, command.sources) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             publication.validateArtifactSources(self.alloc, &read, command.namespace, command.sources, command.artifact_sources) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             const duplicate = publication.ReceiptSet.init(command).alreadyPublished(&read) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
             if (duplicate) {
@@ -38228,17 +38248,17 @@ pub const DB = struct {
             }
         }
         if (preparation_error) |err| switch (err) {
-            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (input_preparation_error) .stale_source else .stale_catalog, &apply_held),
-            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held),
-            error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held),
-            error.InvalidBatchRequest, error.OnlineMergeArtifactTailsUnsupported => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held),
+            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, if (input_preparation_error) .stale_source else .stale_catalog, &apply_held, &replication_mutation),
+            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
+            error.ArtifactCatalogDrift => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held, &replication_mutation),
+            error.InvalidBatchRequest, error.OnlineMergeArtifactTailsUnsupported => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held, &replication_mutation),
             else => return err,
         };
         {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             publication.validateArtifactSources(self.alloc, &read, command.namespace, command.sources, command.mutation_preconditions) catch |err| switch (err) {
-                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
+                error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
                 else => return err,
             };
         }
@@ -38359,20 +38379,21 @@ pub const DB = struct {
             if (!result.outcome.applied or result.outcome.replay_sequence != sequence) return error.GraphConstraintAttemptConflict;
             self.core.store.observeExternalReplayCommit(sequence);
         } else _ = self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(batch_ctx.io, writes.items, deletes.items, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &guard, .validate = Guard.validate }) catch |err| switch (err) {
-            error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_cycle, &apply_held),
-            error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_capacity, &apply_held),
+            error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_cycle, &apply_held, &replication_mutation),
+            error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_capacity, &apply_held, &replication_mutation),
             error.GraphConstraintBusy,
             error.GraphConstraintNotReady,
             error.GraphConstraintOwnerChanged,
             error.GraphConstraintRevisionChanged,
-            => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held),
-            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
-            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held),
+            => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held, &replication_mutation),
+            error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held, &replication_mutation),
+            error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held, &replication_mutation),
             else => return err,
         };
         self.executor.commitBacklogAdmission(sequence, &backlog);
         self.core.unlockApply();
         apply_held = false;
+        releaseReplicationMutationShared(&replication_mutation);
         // Ordered publications append source-change replay just like local
         // producer commits. Wake every downstream stage at the durable local
         // boundary, including when outbox delivery must retry. These are work

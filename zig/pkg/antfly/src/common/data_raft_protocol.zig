@@ -93,9 +93,12 @@ pub const batch_restore_owner_audience_protocol_version: u16 = 85;
 pub const batch_restore_missing_audience_protocol_version: u16 = 86;
 /// Version 87 carries publication intents that recorded inherited audiences.
 pub const batch_inherited_context_audience_protocol_version: u16 = 87;
-pub const batch_protocol_version: u16 = batch_inherited_context_audience_protocol_version;
+/// Version 88 carries versioned artifact upload journal controls.
+pub const batch_artifact_standby_journal_protocol_version: u16 = 88;
+pub const batch_protocol_version: u16 = batch_artifact_standby_journal_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
+    if (req.artifact_publication_transport) |upload| if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;
     if (req.context_dependency) |command| if (command.carries_inherited_audience) return batch_inherited_context_audience_protocol_version;
     if (req.restore_staging) |command| {
         if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;
