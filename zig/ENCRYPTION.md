@@ -1580,9 +1580,9 @@ packet type emitted by Antfly for Unicode text and for binary values.
 The pgwire test also verifies PostgreSQL's optional CRLF conversion.
 Antfly accepts ZIP and ZLIB payloads only after verifying the OpenPGP
 integrity check. Compression and decompression use the SQL work budget,
-and the expanded value is subject to the SQL output limit. The codec
-exchanged compressed text and binary values with PostgreSQL 18 in both
-directions.
+and the expanded value is subject to the SQL output limit. The pgwire
+test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7
+in both directions, including 32 KiB binary values.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
