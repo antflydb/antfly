@@ -1920,6 +1920,7 @@ typedef struct termite_metal_decode_runtime {
     // TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED remains the global switch.
     id<MTLComputePipelineState> attention_flash_generated_pipeline;
     id<MTLComputePipelineState> paged_attention_ordered_gqa2_pipeline;
+    id<MTLComputePipelineState> paged_attention_adjacent_gqa2_pipeline;
     bool paged_attention_ordered_gqa2_reported;
     id<MTLComputePipelineState> flash_prefill_hd256_variant;
     uint32_t flash_prefill_variant_keys;
@@ -2047,6 +2048,8 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> rms_norm_generated_pipeline;
     ANTFLY_METAL_PIPELINE_GROUP_17(ANTFLY_METAL_DECLARE_PIPELINE)
     id<MTLComputePipelineState> linear_f32_simd2_unroll_pipeline;
+    bool linear_f32_simd2_unroll_pending;
+    bool linear_f32_simd2_unroll_resident_only;
     id<MTLComputePipelineState> linear_bf16_mm_pipeline;
     id<MTLComputePipelineState> linear_bf16_mm_vec4_pipeline;
     id<MTLComputePipelineState> bf16_gate_up_mm_pipeline;
@@ -21655,6 +21658,7 @@ static NSString *termite_metal_shader_source(void) {
            "kernel void termite_selection_score_reduce(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uint *query_positions [[buffer(2)]], device const uint *key_positions [[buffer(3)]], device const float2 *norm [[buffer(4)]], device float *out [[buffer(5)]], constant termite_selection_score_params &s [[buffer(6)]], uint k [[thread_position_in_grid]]) {if(k>=s.p.kv_tokens)return;float total=0.0f;for(uint qi=0;qi<s.p.q_len;qi++){if(key_positions[k]>query_positions[qi])continue;for(uint h=0;h<s.p.num_heads;h++){uint kvh=h/(s.p.num_heads/s.p.num_kv_heads);uint qb=(qi*s.p.num_heads+h)*s.p.head_dim;thread float rp[32];for(uint x=0;x<32;x++){float a=0.0f;if(s.p.format==1u)for(uint d=0;d<s.p.head_dim;d++){ulong z=(ulong(kvh+1u)*0x9e3779b97f4a7c15UL)^(ulong(x+1u)*0xbf58476d1ce4e5b9UL)^(ulong(d+1u)*0x94d049bb133111ebUL);z^=z>>30;z*=0xbf58476d1ce4e5b9UL;z^=z>>27;z*=0x94d049bb133111ebUL;z^=z>>31;a+=((z&1UL)==0UL?1.0f:-1.0f)*q[qb+d];}rp[x]=a;}float v=termite_paged_attention_score(q,encoded_key,s.p,qb,k,kvh,rp)*(s.score_scale*sqrt(float(s.p.head_dim)));if(s.p.softcap>0.0f)v=tanh(v/s.p.softcap)*s.p.softcap;float2 n=norm[qi*s.p.num_heads+h];if(isfinite(v)&&n.y>0.0f)total+=exp(v-n.x)/n.y;}}out[k]=total/float(s.p.q_len*s.p.num_heads);}\n"
            // tile-codegen:end selection.direct.4 family
            ANTFLY_METAL_PAGED_GQA2_VALUE4_SHUFFLE_SOURCE
+           ANTFLY_METAL_PAGED_GQA2_ADJACENT_ROWS_SOURCE
            // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)
            "kernel void termite_paged_attention_kv_1x(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    antfly_paged_decode_body<termite_metal_paged_attention_params, 256u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n"
@@ -32508,8 +32512,9 @@ static id<MTLComputePipelineState> antfly_metal_flash_prefill_pair_pipeline(
     // Sliding-window prefill can drop leading pages before choosing the
     // shader. Compare absolute endpoints so the trimmed span stays eligible.
     const size_t kv_end = (size_t)p->kv_position_offset + p->kv_tokens;
-    if (!runtime->precise_library_safe || ![runtime->device.name isEqualToString:@"Apple M4 Max"] ||
-        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FLASH_PREFILL_PAIR_HEADS")) ||
+    const char *override = getenv("ANTFLY_INFERENCE_METAL_FLASH_PREFILL_PAIR_HEADS");
+    const bool enabled = override != NULL ? termite_metal_env_flag_enabled(override) : runtime->grouped_flash_prefill;
+    if (!runtime->precise_library_safe || ![runtime->device.name isEqualToString:@"Apple M4 Max"] || !enabled ||
         (p->q_len != 896u && p->q_len != 166u) || p->num_heads != 16u ||
         p->page_size != 16u || p->format != 3u || p->v_element_bytes != 2u ||
         p->has_sinks || p->has_explicit_positions || p->contiguous_blocks ||
@@ -32538,7 +32543,7 @@ static id<MTLComputePipelineState> antfly_metal_flash_prefill_pair_pipeline(
 // and explicit-position attention before considering either schedule.
 static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
     termite_metal_decode_runtime *runtime, const termite_metal_paged_attention_params *p,
-    size_t *scratch_bytes
+    size_t *scratch_bytes, size_t *query_rows_per_group
 ) {
     if (p->page_size != 16u || p->v_element_bytes != 2u ||
         !termite_metal_a4b_flash_prefill_hd256_shape(p->num_heads, p->num_kv_heads, p->head_dim, p->sliding_window)) return nil;
@@ -32554,6 +32559,30 @@ static id<MTLComputePipelineState> antfly_metal_ordered_gqa2_prefill_pipeline(
         !p->contiguous_blocks && [runtime->device.name isEqualToString:@"Apple M4 Max"];
     if (!enabled) return nil;
     const size_t scratch_keys = MIN(p->kv_tokens, (size_t)p->sliding_window + TERMITE_METAL_GENERATED_DECODE_THREADS - 1u);
+    if (medium && !p->contiguous_blocks && runtime->precise_library_safe &&
+        antfly_metal_resident_decode_request && [runtime->device.name isEqualToString:@"Apple M4 Max"] &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ADJACENT_ROWS_PREFILL"))) {
+        // Each key stores four ordered weights and one value offset.
+        const size_t bytes = termite_metal_threadgroup_memory_16(
+            (5u * scratch_keys + 4u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
+        if (runtime->device.maxThreadgroupMemoryLength >= bytes) {
+            id<MTLComputePipelineState> adjacent = runtime->paged_attention_adjacent_gqa2_pipeline;
+            if (adjacent == nil) {
+                adjacent = termite_metal_make_pipeline(runtime->device, runtime->precise_library,
+                    @"paged_attention_f16_gqa2_fp32_ordered_adjacent_rows");
+                if (adjacent.threadExecutionWidth != 32u ||
+                    adjacent.maxTotalThreadsPerThreadgroup < TERMITE_METAL_GENERATED_DECODE_THREADS ||
+                    adjacent.staticThreadgroupMemoryLength > runtime->device.maxThreadgroupMemoryLength - bytes)
+                    adjacent = nil;
+                runtime->paged_attention_adjacent_gqa2_pipeline = adjacent;
+            }
+            if (adjacent != nil) {
+                *scratch_bytes = bytes;
+                *query_rows_per_group = 2u;
+                return adjacent;
+            }
+        }
+    }
     const size_t required = termite_metal_threadgroup_memory_16(
         (3u * scratch_keys + 2u * TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
     if (runtime->device.maxThreadgroupMemoryLength < required) return nil;
@@ -33838,8 +33867,10 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         termite_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
     size_t ordered_gqa2_scratch_bytes = 0;
+    size_t query_rows_per_group = 1u;
     if (use_decode_1x) {
-        id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params, &ordered_gqa2_scratch_bytes);
+        id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params,
+            &ordered_gqa2_scratch_bytes, &query_rows_per_group);
         if (ordered != nil) decode_1x_pipeline = ordered;
     }
     size_t paired_flash_memory = 0;
@@ -33917,7 +33948,8 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         const size_t scratch = ordered_gqa2 ? ordered_gqa2_scratch_bytes : termite_metal_threadgroup_memory_16(
             (kv_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
         [encoder setThreadgroupMemoryLength:scratch atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(q_len, ordered_gqa2 ? num_kv_heads : num_heads, 1),
+        const size_t query_groups = (q_len + query_rows_per_group - 1u) / query_rows_per_group;
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(query_groups, ordered_gqa2 ? num_kv_heads : num_heads, 1),
             MTLSizeMake(TERMITE_METAL_GENERATED_DECODE_THREADS, 1, 1));
     } else {
         const size_t total = q_len * num_heads;
@@ -37034,13 +37066,13 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->precise_library = precise_library;
         runtime->precise_library_safe = precise_library_safe;
         runtime->apple_gpu_family = termite_metal_device_apple_gpu_family(device);
-        if (precise_library_safe && runtime->apple_gpu_family >= 9 &&
-            termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_LINEAR_F32_SIMD2_UNROLL"))) {
-            id<MTLComputePipelineState> pipeline = termite_metal_make_pipeline(
-                device, precise_library, @"linear_f32_simd2_unroll4_2816x128");
-            if (pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= 64u)
-                runtime->linear_f32_simd2_unroll_pipeline = pipeline;
-        }
+        const char *linear_f32_simd2_override = getenv("ANTFLY_INFERENCE_METAL_LINEAR_F32_SIMD2_UNROLL");
+        runtime->linear_f32_simd2_unroll_resident_only = linear_f32_simd2_override == NULL;
+        const bool linear_f32_simd2_enabled = linear_f32_simd2_override != NULL
+            ? termite_metal_env_flag_enabled(linear_f32_simd2_override)
+            : [device.name isEqualToString:@"Apple M4 Max"];
+        runtime->linear_f32_simd2_unroll_pending =
+            precise_library_safe && runtime->apple_gpu_family >= 9 && linear_f32_simd2_enabled;
         runtime->apple_simdgroup_device = termite_metal_apple_simdgroup_device(device);
         runtime->prefill_direct_kv_enabled = termite_metal_prefill_direct_kv_enabled_for_device(
             device,
@@ -37803,6 +37835,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->attention_1x_generated_pipeline = nil;
     runtime->attention_flash_generated_pipeline = nil;
     runtime->paged_attention_ordered_gqa2_pipeline = nil;
+    runtime->paged_attention_adjacent_gqa2_pipeline = nil;
     runtime->flash_prefill_hd256_variant = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
     runtime->attention_flash_paired_heads[0] = nil;
@@ -53967,8 +54000,16 @@ static int termite_metal_encode_dense_linear_on_encoder(
     size_t lighton_rows = 1;
     id<MTLComputePipelineState> lighton_pipeline = use_bf16
         ? termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in_dim, out_dim, &lighton_rows) : nil;
-    const bool use_f32_simd2_unroll = !use_bf16 && !use_f16 && in_dim == 2816u && out_dim == 128u &&
-        runtime->linear_f32_simd2_unroll_pipeline != nil;
+    const bool f32_simd2_shape = !use_bf16 && !use_f16 && in_dim == 2816u && out_dim == 128u &&
+        (!runtime->linear_f32_simd2_unroll_resident_only || antfly_metal_resident_decode_request);
+    if (f32_simd2_shape && runtime->linear_f32_simd2_unroll_pending) {
+        runtime->linear_f32_simd2_unroll_pending = false;
+        id<MTLComputePipelineState> unrolled = termite_metal_make_pipeline(
+            runtime->device, runtime->precise_library, @"linear_f32_simd2_unroll4_2816x128");
+        if (unrolled.threadExecutionWidth == 32u && unrolled.maxTotalThreadsPerThreadgroup >= 64u)
+            runtime->linear_f32_simd2_unroll_pipeline = unrolled;
+    }
+    const bool use_f32_simd2_unroll = f32_simd2_shape && runtime->linear_f32_simd2_unroll_pipeline != nil;
     if (lighton_pipeline != nil) pipeline = lighton_pipeline;
     if (use_f32_simd2_unroll) pipeline = runtime->linear_f32_simd2_unroll_pipeline;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
@@ -71607,8 +71648,10 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         termite_metal_paged_attention_1x_enabled() &&
         decode_1x_pipeline != nil;
     size_t ordered_gqa2_scratch_bytes = 0;
+    size_t query_rows_per_group = 1u;
     if (use_decode_1x) {
-        id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params, &ordered_gqa2_scratch_bytes);
+        id<MTLComputePipelineState> ordered = antfly_metal_ordered_gqa2_prefill_pipeline(runtime, &params,
+            &ordered_gqa2_scratch_bytes, &query_rows_per_group);
         if (ordered != nil) decode_1x_pipeline = ordered;
     }
     size_t paired_flash_memory = 0;
@@ -71684,7 +71727,8 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         const size_t scratch = ordered_gqa2 ? ordered_gqa2_scratch_bytes : termite_metal_threadgroup_memory_16(
             (kv_tokens * 2u + TERMITE_METAL_GENERATED_DECODE_THREADS) * sizeof(float));
         [encoder setThreadgroupMemoryLength:scratch atIndex:0];
-        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(q_len, ordered_gqa2 ? num_kv_heads : num_heads, 1),
+        const size_t query_groups = (q_len + query_rows_per_group - 1u) / query_rows_per_group;
+        antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(query_groups, ordered_gqa2 ? num_kv_heads : num_heads, 1),
             MTLSizeMake(TERMITE_METAL_GENERATED_DECODE_THREADS, 1, 1));
     } else {
         const size_t total = q_len * num_heads;

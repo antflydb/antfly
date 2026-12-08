@@ -195,3 +195,134 @@
 #define ANTFLY_METAL_PAGED_GQA2_VALUE4_SHUFFLE_SOURCE \
     ANTFLY_MSL_PAGED_GQA2_ORDERED("paged_attention_f16_gqa2_fp32_ordered_value4", \
         ANTFLY_MSL_PAGED_GQA2_SHUFFLE, ANTFLY_MSL_PAGED_GQA2_VALUE4)
+
+#define ANTFLY_METAL_PAGED_GQA2_ADJACENT_ROWS_SOURCE \
+    "// Two neighboring query rows share input K and V loads. Float4 components\n" \
+    "// represent independent attention streams, one for each (row, head) pair.\n" \
+    "kernel void paged_attention_f16_gqa2_fp32_ordered_adjacent_rows(\n" \
+    "    device const float *query [[buffer(0)]],\n" \
+    "    device const uchar *encoded_key [[buffer(1)]],\n" \
+    "    device const uchar *value_bytes [[buffer(2)]],\n" \
+    "    device const uint *page_table [[buffer(3)]],\n" \
+    "    device float *output [[buffer(5)]],\n" \
+    "    constant antfly_paged_attention_1x_params &p [[buffer(6)]],\n" \
+    "    threadgroup float4 *workspace [[threadgroup(0)]],\n" \
+    "    uint tid [[thread_index_in_threadgroup]],\n" \
+    "    ushort lane [[thread_index_in_simdgroup]],\n" \
+    "    ushort subgroup [[simdgroup_index_in_threadgroup]],\n" \
+    "    uint2 group [[threadgroup_position_in_grid]]) {\n" \
+    "    constexpr uint width = 256u;\n" \
+    "    constexpr uint lanes = 32u;\n" \
+    "    constexpr uint groups = width / lanes;\n" \
+    "    constexpr float invalid = -3.402823466e+38f;\n" \
+    "    const uint row = 2u * group.x;\n" \
+    "    const uint next = min(row + 1u, p.q_len - 1u);\n" \
+    "    const uint2 position = p.query_position_offset + uint2(row, next);\n" \
+    "    const uint2 delta = position - p.kv_position_offset;\n" \
+    "    const uint2 end = select(uint2(0), uint2(min(ulong2(p.kv_tokens), ulong2(delta) + 1ul)),\n" \
+    "                             position >= p.kv_position_offset);\n" \
+    "    const uint2 begin = select(uint2(0), min(end, delta - p.sliding_window + 1u),\n" \
+    "                               delta >= p.sliding_window);\n" \
+    "    // The control aligns each row to 256 positions for its denominator tree.\n" \
+    "    // Aligning the union inserts only whole strides of zeros for either row.\n" \
+    "    const uint aligned = (begin.x / width) * width;\n" \
+    "    const uint span = end.y - aligned;\n" \
+    "    threadgroup float4 *weights = workspace;\n" \
+    "    threadgroup float4 *partial = weights + span;\n" \
+    "    threadgroup uint *physical = reinterpret_cast<threadgroup uint *>(partial + width);\n" \
+    "    const uint kv_head = group.y * width;\n" \
+    "    const uint q0 = (row * p.num_heads + 2u * group.y) * width;\n" \
+    "    const uint q1 = (next * p.num_heads + 2u * group.y) * width;\n" \
+    "    const float scale = rsqrt(float(width));\n" \
+    "    float4 q[8];\n" \
+    "    for (uint part = 0; part < 8u; ++part) {\n" \
+    "        const uint d = uint(lane) + part * lanes;\n" \
+    "        q[part] = float4(query[q0 + d], query[q0 + width + d],\n" \
+    "                         query[q1 + d], query[q1 + width + d]);\n" \
+    "    }\n" \
+    "    // Initialize the aligned prefix for the unchanged denominator tree.\n" \
+    "    // None of these groups can contribute a K dot for either query row.\n" \
+    "    const uint score_begin = (begin.x / groups) * groups;\n" \
+    "    if (aligned + tid < score_begin) weights[tid] = float4(invalid);\n" \
+    "    for (uint base = score_begin; base < end.y; base += groups) {\n" \
+    "        const uint key = base + subgroup;\n" \
+    "        const bool2 visible = (key >= begin) & (key < end);\n" \
+    "        const uint token = any(visible) ? antfly_paged_attention_1x_page_token(page_table, p, key) : 0xffffffffu;\n" \
+    "        float4 sum = 0.0f;\n" \
+    "        if (token != 0xffffffffu) {\n" \
+    "            const device half *k = reinterpret_cast<const device half *>(\n" \
+    "                encoded_key + token * p.key_row_bytes) + kv_head;\n" \
+    "            for (uint part = 0; part < 8u; ++part)\n" \
+    "                sum += q[part] * float(k[uint(lane) + part * lanes]);\n" \
+    "        }\n" \
+    "        const float4 scores = float4(simd_sum(sum.x), simd_sum(sum.y), simd_sum(sum.z), simd_sum(sum.w)) * scale;\n" \
+    "        if (lane == 0u && key < end.y) {\n" \
+    "            const bool4 valid = visible.xxyy & isfinite(scores) & (token != 0xffffffffu);\n" \
+    "            weights[key - aligned] = select(float4(invalid), scores, valid);\n" \
+    "            const uint mapped = token == 0xffffffffu ? 0u : token;\n" \
+    "            physical[key - aligned] = mapped * p.v_row_stride;\n" \
+    "        }\n" \
+    "    }\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    float4 largest = invalid;\n" \
+    "    for (uint key = tid; key < span; key += width)\n" \
+    "        largest = max(largest, weights[key]);\n" \
+    "    largest = float4(simd_max(largest.x), simd_max(largest.y), simd_max(largest.z), simd_max(largest.w));\n" \
+    "    if (lane == 0u) partial[subgroup] = largest;\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    const float4 local = uint(lane) < groups ? partial[lane] : float4(invalid);\n" \
+    "    const float4 best = float4(simd_max(local.x), simd_max(local.y), simd_max(local.z), simd_max(local.w));\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    float4 sum = 0.0f;\n" \
+    "    for (uint key = tid; key < span; key += width) {\n" \
+    "        const float4 scores = weights[key];\n" \
+    "        // Substitute a finite input before exp to avoid NaNs on wholly masked rows.\n" \
+    "        const bool4 valid = (best > -3.0e+38f) & (scores > -3.0e+38f);\n" \
+    "        const float4 probability = exp(select(float4(0.0f), scores - best, valid));\n" \
+    "        const float4 w = select(float4(0.0f), probability, valid & isfinite(probability));\n" \
+    "        weights[key] = w;\n" \
+    "        sum += w;\n" \
+    "    }\n" \
+    "    partial[tid] = sum;\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    for (uint stride = width >> 1u; stride >= lanes; stride >>= 1u) {\n" \
+    "        if (tid < stride) partial[tid] += partial[tid + stride];\n" \
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    }\n" \
+    "    if (subgroup == 0u) {\n" \
+    "        float4 s = partial[lane];\n" \
+    "        for (ushort stride = 16u; stride != 0u; stride >>= 1u)\n" \
+    "            s += float4(simd_shuffle_down(s.x, stride), simd_shuffle_down(s.y, stride),\n" \
+    "                        simd_shuffle_down(s.z, stride), simd_shuffle_down(s.w, stride));\n" \
+    "        if (lane == 0u) partial[0] = s;\n" \
+    "    }\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    const float4 denominator = partial[0];\n" \
+    "    const float4 reciprocal = select(float4(0.0f), 1.0f / denominator, denominator > 0.0f);\n" \
+    "    for (uint key = tid; key < span; key += width) weights[key] *= reciprocal;\n" \
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
+    "    const device half *v = reinterpret_cast<const device half *>(value_bytes) + kv_head + tid;\n" \
+    "    float4 result = 0.0f;\n" \
+    "    uint key = begin.x - aligned;\n" \
+    "    const uint stride = 1u;\n" \
+    "    constexpr uint value_batch = 8u;\n" \
+    "    for (; key + value_batch <= span; key += value_batch) {\n" \
+    "        float values[value_batch];\n" \
+    "        for (uint j = 0; j < value_batch; ++j) values[j] = float(v[physical[key + j] * stride]);\n" \
+    "        for (uint j = 0; j < value_batch; ++j) {\n" \
+    "            const float4 w = weights[key + j];\n" \
+    "            result += w * select(float4(values[j]), float4(0.0f), w == 0.0f);\n" \
+    "        }\n" \
+    "    }\n" \
+    "    for (; key < span; ++key) {\n" \
+    "        const float4 w = weights[key];\n" \
+    "        const float value = float(v[physical[key] * stride]);\n" \
+    "        result += w * select(float4(value), float4(0.0f), w == 0.0f);\n" \
+    "    }\n" \
+    "    output[q0 + tid] = result.x;\n" \
+    "    output[q0 + width + tid] = result.y;\n" \
+    "    if (next != row) {\n" \
+    "        output[q1 + tid] = result.z;\n" \
+    "        output[q1 + width + tid] = result.w;\n" \
+    "    }\n" \
+    "}\n"

@@ -1,0 +1,242 @@
+{
+  "host": "Wolfspider",
+  "source_sha256": "0e6b2d4c678900c5a04170e9e509e2813ae506c0d4051bdb5d852ac2755df271",
+  "replay_sha256": "b365ec5fca77f521b5bb54b39388d3597b3b5367d0d6df97b1b741ff3db132f7",
+  "scope": "Two separately dispatched gate/up projections with real Q4_0 weights and frozen activations and expert IDs. The 64-row schedule keeps chronological SIMD accumulation and stages one dequantized weight tile for both halves. The candidate retains the 32-row program on experts with at most 32 rows, and both arms omit the existing one- to eight-row path. Timings include extra candidate encoder work.",
+  "cases": [
+    {
+      "prompt_rows": 896,
+      "checked_words": 9995392,
+      "route_sha256": "efcb7c27b6a0cf1c6acce524bf391373013ee0ac3bed8ff302d67645c973a0c8",
+      "hidden_sha256": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef",
+      "tiles": "control_tiles=258 narrow_tiles=24 wide_tiles=129",
+      "arms": {
+        "shared_tail": {
+          "pairs_ms": [
+            [
+              6.215333,
+              7.09125
+            ],
+            [
+              6.124625,
+              7.037125
+            ],
+            [
+              6.55975,
+              7.0395
+            ],
+            [
+              6.102625,
+              7.045708
+            ],
+            [
+              6.104875,
+              7.48625
+            ],
+            [
+              6.103625,
+              7.033458
+            ],
+            [
+              6.1035,
+              7.45025
+            ],
+            [
+              6.101458,
+              7.0495
+            ],
+            [
+              6.104125,
+              7.033917
+            ],
+            [
+              6.100125,
+              7.538583
+            ],
+            [
+              6.102333,
+              7.032375
+            ],
+            [
+              6.551333,
+              7.035292
+            ]
+          ],
+          "control_ms": 6.103875,
+          "candidate_ms": 7.042604000000001
+        },
+        "register_tail": {
+          "pairs_ms": [
+            [
+              6.103833,
+              6.992583
+            ],
+            [
+              6.54725,
+              6.995458
+            ],
+            [
+              6.101333,
+              7.000292
+            ],
+            [
+              6.101,
+              6.994667
+            ],
+            [
+              6.476375,
+              6.999083
+            ],
+            [
+              6.10175,
+              7.010459
+            ],
+            [
+              6.102208,
+              7.24375
+            ],
+            [
+              6.104542,
+              7.0
+            ],
+            [
+              6.09975,
+              7.024167
+            ],
+            [
+              6.100917,
+              7.10225
+            ],
+            [
+              6.102833,
+              6.994875
+            ],
+            [
+              6.120042,
+              7.133958
+            ]
+          ],
+          "control_ms": 6.102520500000001,
+          "candidate_ms": 7.000146
+        }
+      }
+    },
+    {
+      "prompt_rows": 166,
+      "checked_words": 1712128,
+      "route_sha256": "b69df6d1ddb32a6d0673094546daa99b3a00a103ec5bf30844da2bf04383b4cc",
+      "hidden_sha256": "0d5a7d8da577a31c159f59ce19acc6d4413b6215841cadda7fb07ded6e1e1c12",
+      "tiles": "control_tiles=58 narrow_tiles=23 wide_tiles=19",
+      "arms": {
+        "shared_tail": {
+          "pairs_ms": [
+            [
+              1.460042,
+              1.701416
+            ],
+            [
+              1.465,
+              1.704667
+            ],
+            [
+              1.461084,
+              1.993875
+            ],
+            [
+              1.463875,
+              1.70775
+            ],
+            [
+              1.462833,
+              1.708625
+            ],
+            [
+              1.462917,
+              1.711792
+            ],
+            [
+              1.431125,
+              1.697417
+            ],
+            [
+              1.4305,
+              1.709333
+            ],
+            [
+              1.464833,
+              1.710667
+            ],
+            [
+              1.431125,
+              1.7085
+            ],
+            [
+              1.463,
+              1.709167
+            ],
+            [
+              1.718625,
+              1.703542
+            ]
+          ],
+          "control_ms": 1.462875,
+          "candidate_ms": 1.7085625
+        },
+        "register_tail": {
+          "pairs_ms": [
+            [
+              1.430042,
+              1.697125
+            ],
+            [
+              1.463125,
+              1.702375
+            ],
+            [
+              1.4315,
+              1.698375
+            ],
+            [
+              1.436625,
+              1.703875
+            ],
+            [
+              1.465625,
+              1.700708
+            ],
+            [
+              1.43125,
+              1.709
+            ],
+            [
+              1.432333,
+              1.703833
+            ],
+            [
+              1.465333,
+              1.701625
+            ],
+            [
+              1.43025,
+              1.983917
+            ],
+            [
+              1.433292,
+              1.707125
+            ],
+            [
+              1.463625,
+              1.705292
+            ],
+            [
+              1.463625,
+              1.70275
+            ]
+          ],
+          "control_ms": 1.4349585,
+          "candidate_ms": 1.7032915
+        }
+      }
+    }
+  ]
+}

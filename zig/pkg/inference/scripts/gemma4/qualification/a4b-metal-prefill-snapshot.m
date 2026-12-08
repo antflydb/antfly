@@ -331,7 +331,9 @@ __attribute__((constructor)) static void install(void) {
     SEL make_lib = @selector(newLibraryWithSource:options:error:);
     IMP library = class_getMethodImplementation(c, make_lib);
     replace(c, make_lib, ^void *(id self, NSString *source, MTLCompileOptions *opts, NSError *__autoreleasing *error) {
-      const BOOL main_safe = opts.mathMode == MTLMathModeSafe && [source containsString:@"kernel void paged_attention_f16_compact_window"];
+      const BOOL main_safe = opts.mathMode == MTLMathModeSafe &&
+          ([source containsString:@"kernel void paged_attention_f16_gqa2_fp32_ordered_value4"] ||
+           [source containsString:@"kernel void paged_attention_f16_compact_window"]);
       if (directory && main_safe) {
         write_data([source dataUsingEncoding:NSUTF8StringEncoding], @"precise.metal");
         write_data([NSJSONSerialization dataWithJSONObject:opts.preprocessorMacros ?: @{} options:0 error:nil], @"macros.json");

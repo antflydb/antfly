@@ -1,0 +1,828 @@
+{
+  "host": "wolfspider",
+  "scope": "Existing Metal paired-head control versus direct KV address lookup, with optional uniform no-op rescale detection. All arms use actual captured pages, safe Metal math and independent captured FP32 outputs. Twelve alternating dispatch pairs per case.",
+  "captures": [
+    {
+      "width": 256,
+      "case": "896-0",
+      "capture": {
+        "physical_rows": 896,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 896,
+        "position": 0,
+        "kv_rows": 896
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              1.301708,
+              1.276958
+            ],
+            [
+              1.201791,
+              1.277375
+            ],
+            [
+              1.250375,
+              1.267167
+            ],
+            [
+              1.133917,
+              1.275875
+            ],
+            [
+              1.13275,
+              1.261875
+            ],
+            [
+              1.203625,
+              1.243292
+            ],
+            [
+              1.204625,
+              1.518333
+            ],
+            [
+              1.203375,
+              1.28625
+            ],
+            [
+              1.271,
+              1.277917
+            ],
+            [
+              1.214708,
+              1.271375
+            ],
+            [
+              1.176125,
+              1.27675
+            ],
+            [
+              1.203625,
+              1.279083
+            ]
+          ],
+          "control_ms": 1.203625,
+          "candidate_ms": 1.2768540000000002
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              1.323625,
+              1.426583
+            ],
+            [
+              1.400833,
+              1.43
+            ],
+            [
+              1.399375,
+              1.540792
+            ],
+            [
+              1.50675,
+              1.661875
+            ],
+            [
+              1.4005,
+              1.527333
+            ],
+            [
+              1.340667,
+              1.507042
+            ],
+            [
+              1.460167,
+              1.5
+            ],
+            [
+              1.399708,
+              1.500917
+            ],
+            [
+              1.461208,
+              1.557292
+            ],
+            [
+              1.473042,
+              1.57
+            ],
+            [
+              1.3985,
+              1.1415
+            ],
+            [
+              1.2755,
+              1.1345
+            ]
+          ],
+          "control_ms": 1.400104,
+          "candidate_ms": 1.5039795
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+        "capture.log": "a508a13be5f460a44aab20dd9bf8d0493a21691cdf557ec54742d67e95672f48",
+        "capture.json": "bc779c1ddd33e99d643fe4a4730934c87c987c477e78c1bc968f49facf713bc0",
+        "params.bin": "a9bc50c2a4c56136defd5d66f63a7ff681820cb10477de9c1bf515285feb6b5b",
+        "k.f16": "58b57b198daa0c8cd165d9311f0841bb5c0ef26ff77905b1a935bc1cc89a6fae",
+        "v.f16": "f365c9a1af4f12527e4cc08d6fcb10284d3cd0375bac08d8cb425e0a47e76339",
+        "output.f32": "533caba3c124e1f73fd108596533206be49d26051a8d4d28649f726c5a6c1af0",
+        "q.f32": "46d375949e54fcd51b4fd804dc8e4e90163833b83a2ab81961e125efa9fd9f3b"
+      }
+    },
+    {
+      "width": 256,
+      "case": "896-2688",
+      "capture": {
+        "physical_rows": 3584,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 896,
+        "position": 2688,
+        "kv_rows": 1920
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              3.471583,
+              3.990083
+            ],
+            [
+              3.915667,
+              4.114333
+            ],
+            [
+              3.452208,
+              2.702667
+            ],
+            [
+              2.402,
+              2.576375
+            ],
+            [
+              2.273083,
+              2.415583
+            ],
+            [
+              2.272458,
+              2.416042
+            ],
+            [
+              2.273125,
+              2.4175
+            ],
+            [
+              2.270125,
+              2.414291
+            ],
+            [
+              2.271125,
+              2.417125
+            ],
+            [
+              2.42275,
+              2.415375
+            ],
+            [
+              2.411833,
+              2.419042
+            ],
+            [
+              2.27275,
+              2.416042
+            ]
+          ],
+          "control_ms": 2.3375624999999998,
+          "candidate_ms": 2.4173125
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              3.058875,
+              3.24225
+            ],
+            [
+              3.369375,
+              3.386625
+            ],
+            [
+              3.241125,
+              3.239458
+            ],
+            [
+              2.62825,
+              3.239875
+            ],
+            [
+              2.4265,
+              2.517375
+            ],
+            [
+              2.269375,
+              2.44075
+            ],
+            [
+              2.270417,
+              2.437917
+            ],
+            [
+              2.271333,
+              2.438375
+            ],
+            [
+              2.271333,
+              2.43975
+            ],
+            [
+              2.269583,
+              2.43775
+            ],
+            [
+              2.270708,
+              2.4905
+            ],
+            [
+              2.27725,
+              2.664
+            ]
+          ],
+          "control_ms": 2.2742915,
+          "candidate_ms": 2.5039375
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "cf162815d0e30fd3d4105f3237bc0a53a8fda6f21ce72134ca18583c42bb238c",
+        "capture.log": "52b9788df7b33cdd00fa34a31ec558c03950090bc9356bdadd6f1f6abcf1dfa6",
+        "capture.json": "e9e484fe274e2d2ebe82f93a020426c0b780aad2d9042e2b71629f0e72919bd5",
+        "params.bin": "c9bf5322f30488e4aa603a73fd3531bddf16eeb548f94586bef58a2222eefc08",
+        "k.f16": "cb17be7f2ddd3be204d6ada0ff8d323ac51c294adb0446033a595ffc24bcd9b1",
+        "v.f16": "ea740160a911b82dd36fd1f7af29f77d8a06906e9d89c495e4cfcad0f1f3a427",
+        "output.f32": "404e1bd4149e072388f9a7c701ed3f8d91685d5ab217235f1198f78c9a95fcb0",
+        "q.f32": "7c76e60600a1056f7691bd4fbab589236603894be850d0ed70cc8e33b7b22333"
+      }
+    },
+    {
+      "width": 256,
+      "case": "166-3584",
+      "capture": {
+        "physical_rows": 3750,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 166,
+        "position": 3584,
+        "kv_rows": 1190
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 679936,
+          "exact": 679936,
+          "pairs_ms": [
+            [
+              0.647083,
+              0.683417
+            ],
+            [
+              0.638375,
+              0.682292
+            ],
+            [
+              0.639208,
+              0.7155
+            ],
+            [
+              0.669875,
+              0.714125
+            ],
+            [
+              0.669834,
+              0.727875
+            ],
+            [
+              0.640083,
+              0.765417
+            ],
+            [
+              0.639583,
+              0.692542
+            ],
+            [
+              0.639084,
+              0.683
+            ],
+            [
+              0.638625,
+              0.685
+            ],
+            [
+              0.636792,
+              0.680042
+            ],
+            [
+              0.637542,
+              0.68175
+            ],
+            [
+              0.5615,
+              0.680958
+            ]
+          ],
+          "control_ms": 0.639146,
+          "candidate_ms": 0.6842085
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 679936,
+          "exact": 679936,
+          "pairs_ms": [
+            [
+              0.57,
+              0.605208
+            ],
+            [
+              0.563,
+              0.606125
+            ],
+            [
+              0.565417,
+              0.604125
+            ],
+            [
+              0.563,
+              0.604625
+            ],
+            [
+              0.561167,
+              0.645208
+            ],
+            [
+              0.564334,
+              0.647583
+            ],
+            [
+              0.561,
+              0.60375
+            ],
+            [
+              0.56125,
+              0.604
+            ],
+            [
+              0.561,
+              0.604625
+            ],
+            [
+              0.560375,
+              0.60375
+            ],
+            [
+              0.560542,
+              0.60375
+            ],
+            [
+              0.562417,
+              0.603958
+            ]
+          ],
+          "control_ms": 0.5618335,
+          "candidate_ms": 0.604375
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "c630d6630c20208e2674ac0b1c028ac7c59dccae9397d1225346dd44bbbf54ff",
+        "capture.log": "5d7f06dc58fbc8c1f5bbdf43c74a2e5b024a9b427a8f6cc0c5228d3e4492f900",
+        "capture.json": "adf8bb95140d72e1bcfc13867e9332b0d780f3db287ad40ca156e4ed730d6443",
+        "params.bin": "b46e1b5be7521b811aed74a2010327bcce4572cc8c3ebeb6d7677bea61cadacb",
+        "k.f16": "cf1cabaa98e1ba0cc4d0790fd0cfbfd13bbc489773c4fb89beaa30ddcf86eb47",
+        "v.f16": "1995e0e67563890c8141853c004e49d115611f3a6a706ad48a1824ef01bd09c9",
+        "output.f32": "fea641bf928e9bb7453be0c99ebcd1ed59763a0919847ac1f5132c1236d10274",
+        "q.f32": "5939adad3a3c6bc3a8ac4ff44eccc908334bdce4278e3d52c6bb05bf2fd31edb"
+      }
+    },
+    {
+      "width": 512,
+      "case": "896-0",
+      "capture": {
+        "physical_rows": 896,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 896,
+        "position": 0,
+        "kv_rows": 896
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              2.153583,
+              2.299875
+            ],
+            [
+              2.202333,
+              2.28575
+            ],
+            [
+              2.153625,
+              2.300625
+            ],
+            [
+              2.139375,
+              2.298458
+            ],
+            [
+              2.1535,
+              2.199
+            ],
+            [
+              2.4295,
+              2.154583
+            ],
+            [
+              2.178375,
+              2.300833
+            ],
+            [
+              2.015917,
+              2.271625
+            ],
+            [
+              2.01325,
+              2.15525
+            ],
+            [
+              2.094458,
+              2.293834
+            ],
+            [
+              2.1755,
+              2.281875
+            ],
+            [
+              2.235208,
+              2.152292
+            ]
+          ],
+          "control_ms": 2.1536039999999996,
+          "candidate_ms": 2.2838125
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              2.158125,
+              2.490042
+            ],
+            [
+              2.468958,
+              2.497292
+            ],
+            [
+              2.219333,
+              2.4425
+            ],
+            [
+              2.107542,
+              2.355042
+            ],
+            [
+              2.013875,
+              2.161375
+            ],
+            [
+              2.150417,
+              2.298709
+            ],
+            [
+              2.163708,
+              2.30225
+            ],
+            [
+              2.540833,
+              2.162708
+            ],
+            [
+              2.01325,
+              2.161917
+            ],
+            [
+              2.019667,
+              2.162958
+            ],
+            [
+              2.016625,
+              2.159875
+            ],
+            [
+              2.022583,
+              2.161875
+            ]
+          ],
+          "control_ms": 2.1289795,
+          "candidate_ms": 2.2308335
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+        "capture.log": "13dcede9b349a4e466c6ed1950d9b48dfcfe46d7f88e7513f210aec3c3ab8f98",
+        "capture.json": "4436840d27333ab28e881a1bc713cdc30f3ab4ed5467587c59ee059a00873d24",
+        "params.bin": "2f91979f1eafb1431a328081485e2673635afd0301aa9d0bc2c12715a845153f",
+        "k.f16": "f24e7bd95789fa27173de4015919dc1c4a6fff767026f733b66c96ebcf51a12d",
+        "v.f16": "9d408be5ac5b44615346d842152dd0333ac6a0db6b068992b3942f1005f9c98f",
+        "output.f32": "0e8fb2a2bcc1591faec322fc0229899685a6be39bb05acb6f2f039f009d4aa82",
+        "q.f32": "e9c6095d8afbed88a778b39bc74ebdcc459e8ddf6d74f6831dad4c7e3b1caa69"
+      }
+    },
+    {
+      "width": 512,
+      "case": "896-2688",
+      "capture": {
+        "physical_rows": 3584,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 896,
+        "position": 2688,
+        "kv_rows": 3584
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              14.448375,
+              14.938917
+            ],
+            [
+              13.18925,
+              13.624125
+            ],
+            [
+              12.752583,
+              13.627292
+            ],
+            [
+              12.752292,
+              14.739375
+            ],
+            [
+              13.244375,
+              13.636875
+            ],
+            [
+              13.702125,
+              13.621792
+            ],
+            [
+              12.754,
+              14.410458
+            ],
+            [
+              12.959833,
+              13.615417
+            ],
+            [
+              12.774875,
+              13.623583
+            ],
+            [
+              12.744792,
+              14.629833
+            ],
+            [
+              13.173208,
+              13.638708
+            ],
+            [
+              13.31575,
+              13.62225
+            ]
+          ],
+          "control_ms": 13.0665205,
+          "candidate_ms": 13.6320835
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              12.875375,
+              13.682125
+            ],
+            [
+              12.74025,
+              15.0495
+            ],
+            [
+              13.237958,
+              13.6915
+            ],
+            [
+              13.054042,
+              13.701875
+            ],
+            [
+              12.745084,
+              14.549125
+            ],
+            [
+              13.169125,
+              13.680625
+            ],
+            [
+              12.76475,
+              13.692458
+            ],
+            [
+              12.73725,
+              14.721833
+            ],
+            [
+              13.258875,
+              13.70575
+            ],
+            [
+              13.832875,
+              13.677125
+            ],
+            [
+              12.745083,
+              14.154625
+            ],
+            [
+              12.742375,
+              13.691417
+            ]
+          ],
+          "control_ms": 12.820062499999999,
+          "candidate_ms": 13.6971665
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "e308463aaef2514696cd3c966e106e6841daee1a336a8f8997ff18af5a18cdaa",
+        "capture.log": "cd29e057bdd6c1367c7b97af4c35a10d536f357aa19a3c765240eeade5978f28",
+        "capture.json": "a8c78162aba5463518e3c88a60ae9aa6dbfafff8bd90f811baa3a4cf41123e0d",
+        "params.bin": "080667722f30f189eda36e495227cf62f4c61cf7fa739f0cf6d6b074ae981881",
+        "k.f16": "86f450c4d3aeddd4aed10aa2cb95c4d2b6e9014def89c3aa8b7ee2451ab60aa9",
+        "v.f16": "ed5bd595f4452de600331569ae67f62935344fa672450e7f3a9765b5a3e6066b",
+        "output.f32": "684661657c72fe418e36f4ddbfa2e45a0658e97d44abab55f4652c023f4c25e0",
+        "q.f32": "c59819d9993dc9dfab2c7d7e716ae6d0c24935cf9aeda9e6843a3744a1df732f"
+      }
+    },
+    {
+      "width": 512,
+      "case": "166-3584",
+      "capture": {
+        "physical_rows": 3750,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 166,
+        "position": 3584,
+        "kv_rows": 3750
+      },
+      "arms": {
+        "direct_page_addresses": {
+          "words": 1359872,
+          "exact": 1359872,
+          "pairs_ms": [
+            [
+              4.182042,
+              3.784125
+            ],
+            [
+              3.43725,
+              3.673667
+            ],
+            [
+              3.432333,
+              3.722625
+            ],
+            [
+              3.424542,
+              3.725167
+            ],
+            [
+              3.760833,
+              3.681958
+            ],
+            [
+              3.437375,
+              3.666125
+            ],
+            [
+              3.4345,
+              3.661
+            ],
+            [
+              3.425333,
+              3.659167
+            ],
+            [
+              3.426875,
+              4.412625
+            ],
+            [
+              3.42825,
+              3.662875
+            ],
+            [
+              3.427542,
+              3.6595
+            ],
+            [
+              3.428125,
+              3.661333
+            ]
+          ],
+          "control_ms": 3.4302915,
+          "candidate_ms": 3.669896
+        },
+        "direct_page_addresses_skip_rescale": {
+          "words": 1359872,
+          "exact": 1359872,
+          "pairs_ms": [
+            [
+              3.559125,
+              3.683875
+            ],
+            [
+              3.561792,
+              3.67025
+            ],
+            [
+              3.526625,
+              3.68525
+            ],
+            [
+              3.431,
+              3.67725
+            ],
+            [
+              3.432,
+              3.674792
+            ],
+            [
+              3.4275,
+              3.675625
+            ],
+            [
+              3.690875,
+              3.700375
+            ],
+            [
+              3.433125,
+              3.677625
+            ],
+            [
+              3.436125,
+              3.674625
+            ],
+            [
+              3.4265,
+              3.6735
+            ],
+            [
+              3.426375,
+              3.84875
+            ],
+            [
+              3.436542,
+              3.701375
+            ]
+          ],
+          "control_ms": 3.434625,
+          "candidate_ms": 3.6774375
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "366bfc59146f94617ad0ac0090b088d34ef15d90eabfee176a5163b4aaa548f0",
+        "capture.log": "aafd75cb3a34b3849e46cffe8c109db80ce1f6627dbf01236b67271c5bb13823",
+        "capture.json": "3e1eadef673c885aac46484dc125a352d985e87da0b806d737f9fcc7971fabc1",
+        "params.bin": "8b7454a494e8ee7a7d939bfb334345aca62f8491d3ed73fd5d32198850bc4be0",
+        "k.f16": "77aa10ae34abaf6c80cc1dc1da8fff0dcb8580f7ba8604d8590d7bf58e5bc21c",
+        "v.f16": "c9b4b1d302c89c32ea854fb63dd3bbb2754d402eab4dd9d4d5b09a5808e46145",
+        "output.f32": "a3a64fabe6b53f946964484d49f9b88d9fde40c7b6d06bbf15ed17c2b1af5f51",
+        "q.f32": "83f8245f60adb8973bb881581bb1a9c386b4e2dc85ac334cd4da0ff41399c63f"
+      }
+    }
+  ],
+  "source_sha256": {
+    "256/direct_page_addresses": "6323e19209dc22073adb376ebe4cc201c211535bdcd99cde62b257341b5045d9",
+    "256/direct_page_addresses_skip_rescale": "a3c8573069a7749a51a883dda8143825b9e57b150b65eb2cb3a7043acd61fa27",
+    "512/direct_page_addresses": "9b04fbc12603b16216b37a3ce3cf6dbb6778df9ed7e229df0cfd3cbc25dbe4c0",
+    "512/direct_page_addresses_skip_rescale": "9da768bdaf594357adfbb1259d42812f3c56b15818eeccb30fae999914500694"
+  }
+}
