@@ -32,6 +32,8 @@ const terminal = .{
     error.InvalidDocumentCheckpoint,
     error.InvalidDocumentSource,
     error.UnsupportedDocumentFormat,
+    error.ReadRequestFailed,
+    error.ReaderRequestTooLarge,
     error.DocumentSourceLimitExceeded,
     error.ImageTooLarge,
     error.ImageBatchTooLarge,

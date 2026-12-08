@@ -1370,9 +1370,8 @@ fn validateRemoteDocumentImageReader(cfg: readers_api.Config) !void {
     const model = @import("../registry/install_layout.zig").ModelRef.parse(cfg.model orelse return error.InvalidReaderConfig) catch return error.InvalidReaderConfig;
     const variant = @import("../registry/download.zig").parseVariantRevision(model.variant) catch return error.InvalidReaderConfig;
     const revision = variant.revision orelse return error.InvalidReaderConfig;
-    if ((revision.len != 40 and revision.len != 64) or variant.variant.len == 0 or std.mem.eql(u8, variant.variant, "auto"))
+    if (!registry_mod.immutableHubRevision(revision) or variant.variant.len == 0 or std.mem.eql(u8, variant.variant, "auto"))
         return error.InvalidReaderConfig;
-    for (revision) |byte| if (!std.ascii.isHex(byte)) return error.InvalidReaderConfig;
 }
 
 const hosted_inference_timeout_ms: u64 = 120_000;
@@ -52729,6 +52728,9 @@ test "composed OCR remote reader requires a concrete immutable model and token c
     var unpinned = config;
     unpinned.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0";
     try std.testing.expectError(error.InvalidReaderConfig, validateRemoteDocumentImageReader(unpinned));
+    var unsupported_revision = config;
+    unsupported_revision.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try std.testing.expectError(error.InvalidReaderConfig, validateRemoteDocumentImageReader(unsupported_revision));
     var node = try Node.init(a, .{ .image_readers = &.{.{ .name = "document/ocr-slow", .config = config }} });
     defer node.deinit();
     var binding: document_contract.Binding = .{ .name = "fallback", .model = "readers/document/ocr-slow", .operation = .read };
@@ -57522,7 +57524,7 @@ test "audio read HTTP leaf shares request admission and releases work on decode 
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\"}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model_manifest.json", .data = "{\"type\":\"generator\",\"inputs\":[\"text\",\"audio\"]}" });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(path);
     var node = try Node.init(a, .{ .max_concurrent_requests = 1, .max_work_units = 256 });
