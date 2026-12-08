@@ -2771,6 +2771,7 @@ pub const KernelModule = struct {
     paged_values_f16_q8_c128_f32: driver_mod.CUfunction = null,
     paged_values_f16_q4_c256_f32: driver_mod.CUfunction = null,
     paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
+    paged_value_f16_warp_prefix_pair_columns: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
     paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3120,7 +3121,8 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "paged_weights_f16_hd256_page16_q4_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32") or
             std.mem.eql(u8, field, "paged_values_f16_q4_c256_f32") or
-            std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
+            std.mem.eql(u8, field, "paged_value_f16_warp_prefix") or
+            std.mem.eql(u8, field, "paged_value_f16_warp_prefix_pair_columns")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -4156,6 +4158,8 @@ pub const KernelModule = struct {
         loaded.q16_flash_prefill = Q16FlashPrefill.configured();
         if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PREFILL_PAGE16_QUERY_TILE4", true))
             loaded.paged_weights_f16_hd256_page16_q4_f32 = null;
+        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PAGED_VALUE_PAIR_COLUMNS", true))
+            loaded.paged_value_f16_warp_prefix_pair_columns = null;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and ctx.info.driver_version >= 13000 and
             !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_TILED_CAUSAL_PREFILL"))
             loaded.paged_prefill_state = .cold;
@@ -11104,12 +11108,16 @@ pub const KernelModule = struct {
         const score_tiles: usize = if (warp_score != null) (selection.score_capacity + 7) / 8 else plan.lowering.kv_splits;
         const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, score_tiles));
         const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
-        const warp_value = if (warp_score != null and consumer == .serial and r.value_format == 2)
-            self.paged_value_f16_warp_prefix
+        const use_warp_value = warp_score != null and consumer == .serial and r.value_format == 2;
+        const paired_value = if (use_warp_value and r.kv_seq_len >= 256 and
+            r.value_row_bytes % 4 == 0 and r.v.ptr % 4 == 0)
+            self.paged_value_f16_warp_prefix_pair_columns
         else
             null;
-        const consume_threads: u32 = if (warp_value != null) 128 else consume_launch.threads_per_block;
-        const column_tiles = if (warp_value != null) r.head_dim / consume_threads else 1;
+        const warp_value = paired_value orelse if (use_warp_value) self.paged_value_f16_warp_prefix else null;
+        const consume_threads: u32 = if (paired_value != null) 32 else if (warp_value != null) 128 else consume_launch.threads_per_block;
+        const columns_per_thread: u32 = if (paired_value != null) 2 else 1;
+        const column_tiles = if (warp_value != null) r.head_dim / (consume_threads * columns_per_thread) else 1;
         const consume_grid_x = try toU32(try checkedTensorElements(r.num_heads, column_tiles));
         const consume_grid_y: u32 = switch (consumer) {
             .serial => 1,

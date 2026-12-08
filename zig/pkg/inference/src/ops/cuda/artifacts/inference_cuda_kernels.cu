@@ -5182,14 +5182,15 @@ extern "C" __global__ void antfly_paged_score_f16_hd512_warp_per_key(ANTFLY_GQA_
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+template<unsigned ColumnsPerLane, unsigned LoadRows>
+__device__ __forceinline__ void antfly_paged_value_f16_warp_prefix_program(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     if (decode_scalars) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
     }
-    const unsigned columns = blockDim.x;
+    const unsigned columns = blockDim.x * ColumnsPerLane;
     const unsigned tiles = head_dim / columns;
     const unsigned head = blockIdx.x / tiles;
-    const unsigned column = blockIdx.x % tiles * columns + threadIdx.x;
+    const unsigned column = blockIdx.x % tiles * columns + threadIdx.x * ColumnsPerLane;
     const unsigned kv_head = head / (num_heads / num_kv_heads);
     const unsigned lane = threadIdx.x % 32;
     unsigned begin = 0, end = 0;
@@ -5199,10 +5200,11 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
     }
     if (end - begin > score_capacity) return;
 
-    // Each warp owns 32 output columns. Compute coefficients for 32 keys in
+    // Each warp owns a contiguous output tile. Compute coefficients for 32 keys in
     // parallel, then apply them in key order to preserve the online F32 sum.
     const float floor = -3.402823466e38f;
-    float maximum = floor, denominator = 0, sum = 0;
+    float maximum = floor, denominator = 0;
+    float sum[ColumnsPerLane] = {};
     for (unsigned base = begin; base < end; base += 32) {
         const unsigned key = base + lane;
         const unsigned physical = key < end ? termite_tq_physical_token(key,
@@ -5215,27 +5217,51 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
         const float beta = valid ? expf(score - peak) : 0.0f;
         maximum = __shfl_sync(0xffffffffu, peak, 31);
         const unsigned count = min(32u, end - base);
-        for (unsigned group = 0; group < count; group += 8) {
-            float values[8], alphas[8], betas[8];
+        for (unsigned group = 0; group < count; group += LoadRows) {
+            float values[LoadRows][ColumnsPerLane], alphas[LoadRows], betas[LoadRows];
             #pragma unroll
-            for (unsigned j = 0; j < 8; ++j) {
+            for (unsigned j = 0; j < LoadRows; ++j) {
                 const unsigned source = group + j;
                 const unsigned row = __shfl_sync(0xffffffffu, physical, source);
                 alphas[j] = __shfl_sync(0xffffffffu, alpha, source);
                 betas[j] = __shfl_sync(0xffffffffu, beta, source);
-                values[j] = row == 0xffffffffu ? 0.0f :
-                    __half2float(((const half*)(v + (size_t)row * value_row_bytes))[kv_head * head_dim + column]);
+                if constexpr (ColumnsPerLane == 2) {
+                    float2 values_pair = make_float2(0.0f, 0.0f);
+                    if (row != 0xffffffffu) {
+                        const half2* value_row = reinterpret_cast<const half2*>(v + (size_t)row * value_row_bytes);
+                        values_pair = __half22float2(value_row[(kv_head * head_dim + column) / 2]);
+                    }
+                    values[j][0] = values_pair.x;
+                    values[j][1] = values_pair.y;
+                } else {
+                    values[j][0] = row == 0xffffffffu ? 0.0f :
+                        __half2float(reinterpret_cast<const half*>(v + (size_t)row * value_row_bytes)[kv_head * head_dim + column]);
+                }
             }
             #pragma unroll
-            for (unsigned j = 0; j < 8; ++j) {
+            for (unsigned j = 0; j < LoadRows; ++j) {
                 if (group + j < count) {
-                    sum = __fmaf_rn(betas[j], values[j], __fmul_rn(sum, alphas[j]));
+                    #pragma unroll
+                    for (unsigned col = 0; col < ColumnsPerLane; ++col) {
+                        sum[col] = __fmaf_rn(betas[j], values[j][col], __fmul_rn(sum[col], alphas[j]));
+                    }
                     denominator = __fmaf_rn(denominator, alphas[j], betas[j]);
                 }
             }
         }
     }
-    dst[head * head_dim + column] = denominator > 0 ? sum / denominator : 0;
+    #pragma unroll
+    for (unsigned col = 0; col < ColumnsPerLane; ++col) {
+        dst[head * head_dim + column + col] = denominator > 0 ? sum[col] / denominator : 0;
+    }
+}
+
+extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_paged_value_f16_warp_prefix_program<1, 8>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+
+extern "C" __global__ void antfly_paged_value_f16_warp_prefix_pair_columns(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_paged_value_f16_warp_prefix_program<2, 32>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif
 // The long-prefix SM121 schedule shares the paged score and serial value
