@@ -2162,7 +2162,7 @@ pub const MetadataHttpServer = struct {
     /// routes. Unknown paths are rejected by httpx and never enter the
     /// metadata operation layer.
     pub fn registerRoutes(self: *MetadataHttpServer, server: *httpx.Server) !void {
-        try server.post(snapshot_transfer.path, httpx.Handler.bind(self, metadataSnapshotPage));
+        try self.registerCatalogSnapshotTransfer(server);
         try server.post(snapshot_transfer.peer_path, httpx.Handler.bind(self, metadataPeerSnapshotPage));
         try server.post(snapshot_transfer.planning_path, httpx.Handler.bind(self, metadataPlanningSnapshotPage));
         try server.get(routes.Routes.health, httpx.Handler.bind(self, metadataHealth));
@@ -2204,13 +2204,10 @@ pub const MetadataHttpServer = struct {
         try self.registerNodeRegistration(server);
         const node_path = routes.Routes.internal_nodes_prefix ++ ":node_id";
         try server.delete(node_path, httpx.Handler.bind(self, metadataFinalizeNodeShutdown));
-        try server.post(node_path ++ routes.Routes.internal_node_status_suffix, httpx.Handler.bind(self, metadataReportNodeStatus));
-        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/heartbeat", httpx.Handler.bind(self, metadataReportNodeHeartbeat));
-        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/baseline", httpx.Handler.bind(self, metadataReportNodeBaseline));
-        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/update", httpx.Handler.bind(self, metadataReportNodeUpdate));
+        try self.registerStoreReporting(server);
         try server.postWithBodyLimit(@import("secret_store.zig").publication_path, @import("secret_store.zig").max_forward_bytes, httpx.Handler.bind(self, metadataSecretPublish));
         try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
-        try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
+        try self.registerSystemCatalog(server);
         try server.post(routes.Routes.internal_schema_validation, httpx.Handler.bind(self, metadataSchemaValidation));
         try server.postWithBodyLimit(routes.Routes.internal_table_retirement, @import("retirement/table/ledger.zig").max_command_bytes, httpx.Handler.bind(self, metadataTableRetirement));
         try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
@@ -2810,6 +2807,18 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_linearizable_head, httpx.Handler.bind(self, metadataLinearizableHead));
     }
 
+    pub fn registerSystemCatalog(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
+    }
+
+    pub fn registerStoreReporting(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        const node_path = routes.Routes.internal_nodes_prefix ++ ":node_id";
+        try server.post(node_path ++ routes.Routes.internal_node_status_suffix, httpx.Handler.bind(self, metadataReportNodeStatus));
+        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/heartbeat", httpx.Handler.bind(self, metadataReportNodeHeartbeat));
+        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/baseline", httpx.Handler.bind(self, metadataReportNodeBaseline));
+        try server.post(node_path ++ routes.Routes.internal_node_status_suffix ++ "/update", httpx.Handler.bind(self, metadataReportNodeUpdate));
+    }
+
     pub fn registerStoreReadiness(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post(routes.Routes.internal_store_root_readiness, httpx.Handler.bind(self, metadataStoreRootReadiness));
         try server.post(routes.Routes.internal_store_root_signing_readiness, httpx.Handler.bind(self, metadataStoreRootSigningReadiness));
@@ -2822,6 +2831,10 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerNodeRegistrationBackend(server: *httpx.Server, backend: *node_operations.RegistrationBackend) !void {
         try server.post(routes.Routes.internal_nodes, httpx.Handler.bind(backend, metadataRegisterNodeWithBackend));
+    }
+
+    pub fn registerCatalogSnapshotTransfer(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.post(snapshot_transfer.path, httpx.Handler.bind(self, metadataSnapshotPage));
     }
 
     pub fn registerLinearizableAdminSnapshot(self: *MetadataHttpServer, server: *httpx.Server) !void {
@@ -3740,6 +3753,8 @@ pub const MetadataHttpServer = struct {
             error.StoreReportBaseMismatch => ctx.status(409).text("store report generation changed; send a full report"),
             error.ResourceTemporarilyUnavailable => ctx.status(503).text("report admission capacity exhausted"),
             error.RuntimeStatusProtocolUnavailable => ctx.status(503).text("runtime status protocol is not ready"),
+            error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown => ctx.status(503).text("store report outcome unavailable"),
+            error.CatalogCommandTooLarge, error.MetadataTopologyCommandTooLarge => ctx.status(413).text("report command exceeds budget"),
             error.ActiveNodeFinalizeRejected => ctx.status(409).text("node is not ready to finalize"),
             error.RelationalTopologyProtocolUpgradeRequired => ctx.status(409).text("upgrade every table-serving data runtime to the current relational topology protocol before registration or constrained split/merge"),
             error.SchemaReaderUpgradeRequired => ctx.status(409).text("upgrade the table-serving schema reader to the activated semantic and ASCH decoder floor before registration"),

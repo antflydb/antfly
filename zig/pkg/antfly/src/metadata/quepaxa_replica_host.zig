@@ -89,7 +89,7 @@ pub fn Host(comptime voters: usize, comptime Application: type) type {
             try self.voter.init(a, &self.genesis, &self.log, &self.store, self.http.executor(), .{
                 .key = key,
                 .peer_resolver = self.resolver.resolver(),
-                .max_frame_bytes = 1 << 20,
+                .max_frame_bytes = if (@hasDecl(Application, "max_frame_bytes")) Application.max_frame_bytes else 1 << 20,
                 .request_timeout_ms = 2000,
             });
             self.owns_router = shared == null;

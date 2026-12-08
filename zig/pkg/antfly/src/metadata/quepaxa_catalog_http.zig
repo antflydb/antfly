@@ -30,6 +30,9 @@ const manager = @import("table_manager.zig");
 const storage = @import("storage/mod.zig");
 const service = @import("service.zig");
 const node_operations = @import("node_operations.zig");
+const report_baseline = @import("store_report_baseline.zig");
+const report_update = @import("store_report_update.zig");
+const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
@@ -252,6 +255,134 @@ fn AdapterFor(comptime Group: type) type {
             }
         };
 
+        const StoreReportMutation = struct {
+            mutation: CatalogMutation,
+            alloc: std.mem.Allocator,
+            metadata_group_id: u64,
+
+            fn init(group: *Group, a: std.mem.Allocator, request: operation.RequestContext) @This() {
+                return .{
+                    .mutation = .{ .group = group, .request = request },
+                    .alloc = a,
+                    .metadata_group_id = group.peer.log.config.group,
+                };
+            }
+
+            pub fn projectedStore(self: *@This()) ?*storage.ApplyStore {
+                return self.mutation.group.store;
+            }
+
+            pub fn storeReportGroup(self: *@This()) u64 {
+                return self.metadata_group_id;
+            }
+
+            pub fn storeReportIo(self: *@This()) std.Io {
+                return self.mutation.group.peer.io;
+            }
+
+            pub fn storeReportLane(self: *@This(), store_id: u64) *std.Io.Mutex {
+                const lanes = &self.mutation.group.store_report_lanes;
+                return &lanes[store_id % lanes.len];
+            }
+
+            pub fn reportFragmentMutex(self: *@This()) *std.atomic.Mutex {
+                return &self.mutation.group.report_fragment_mutex;
+            }
+
+            // Every proposal compares the complete catalog prefix used to
+            // prepare it, including changes committed by another proposer.
+            pub fn lockReportProjection(_: *@This()) void {}
+            pub fn unlockReportProjection(_: *@This()) void {}
+            pub fn lockCatalogMutation(_: *@This()) void {}
+            pub fn unlockCatalogMutation(_: *@This()) void {}
+
+            pub fn ensureLinearizableReadWithContext(self: *@This(), request: operation.RequestContext) !void {
+                try self.mutation.ensureLinearizableReadWithContext(request);
+            }
+
+            pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), request: operation.RequestContext, required: u16) !u16 {
+                return self.mutation.ensureTableTopologyProtocolReadyWithContext(request, required);
+            }
+
+            pub fn validateTableTopologyProtocolReadinessWithContext(self: *@This(), request: operation.RequestContext, ready: u16) !void {
+                return self.mutation.validateTableTopologyProtocolReadinessWithContext(request, ready);
+            }
+
+            pub fn runtimeStatusProtocolReady(_: *@This(), version: u16) bool {
+                return runtime_status_protocol.isSupported(version);
+            }
+
+            pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
+                return self.mutation.proposeTransitionCommandWithReceipt(command);
+            }
+
+            pub fn waitForTransitionAppliedWithContext(self: *@This(), receipt: Catalog.CommittedReceipt, request: operation.RequestContext) !void {
+                try self.mutation.waitForTransitionAppliedWithContext(receipt, request);
+            }
+
+            pub fn proposeTransitionCommand(self: *@This(), command: storage.TransitionCommand) !void {
+                _ = try transition_commit.apply(self, self.mutation.request, command);
+            }
+
+            pub fn upsertStore(self: *@This(), record: manager.StoreRecord) !void {
+                var source: RegistrationSource = .{
+                    .store = self.projectedStore().?,
+                    .alloc = self.alloc,
+                    .metadata_group_id = self.metadata_group_id,
+                };
+                try service.validateObservedStoreAdmission(&source, record);
+                try self.proposeTransitionCommand(.{ .upsert_store = record });
+            }
+
+            pub fn ensureStoreTelemetryAuthority(_: *@This()) !void {
+                return error.UnsupportedOperation;
+            }
+
+            pub fn observeSparseReportActivity(_: *@This(), _: std.mem.Allocator, _: report_update.Update) !void {}
+        };
+
+        fn reportStoreStatus(raw: *anyopaque, a: std.mem.Allocator, report: manager.StoreStatusReport) !void {
+            defer node_operations.freeStoreStatusReport(a, report);
+            var session = StoreReportMutation.init(@ptrCast(@alignCast(raw)), a, .{});
+            const lane = session.storeReportLane(report.store_id);
+            lane.lockUncancelable(session.storeReportIo());
+            defer lane.unlock(session.storeReportIo());
+            try session.ensureLinearizableReadWithContext(.{});
+            if (report.runtime_reference) return service.reportReferencedStoreStatus(&session, report);
+            const store = session.projectedStore().?;
+            const stores = try store.listStores(a, session.metadata_group_id);
+            defer store.freeStores(a, stores);
+            _ = try service.reportStoreStatusesWithProjected(&session, stores, &.{report});
+        }
+
+        fn reportStoreBaseline(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, bytes: []const u8) !report_baseline.Progress {
+            var session = StoreReportMutation.init(@ptrCast(@alignCast(raw)), a, request);
+            return service.applyStoreReportBaseline(&session, a, request, bytes);
+        }
+
+        fn reportStoreUpdate(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, bytes: []const u8) !report_update.Cursor {
+            var session = StoreReportMutation.init(@ptrCast(@alignCast(raw)), a, request);
+            return service.applyStoreReportUpdate(&session, a, request, bytes);
+        }
+
+        fn catalogIdentity(raw: *anyopaque) !api.CatalogIdentity {
+            const self: *Group = @ptrCast(@alignCast(raw));
+            const cfg = self.peer.log.config;
+            return .{ .metadata_group_id = cfg.group, .metadata_incarnation = cfg.incarnation orelse return error.MetadataSnapshotUnavailable };
+        }
+
+        fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (input != .store_report_basis) return error.UnsupportedOperation;
+            if (!request.setting_admin) return error.Forbidden;
+            const store_id = input.store_report_basis;
+            if (store_id == 0) return error.InvalidStoreReporterFence;
+            const self: *Group = @ptrCast(@alignCast(raw));
+            try read(self, request);
+            const basis = try self.store.storeReportBasis(a, self.peer.log.config.group, store_id);
+            try request.ensureActive();
+            return std.json.Stringify.valueAlloc(a, basis, .{});
+        }
+
         fn createTable(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, name: []const u8, definition: tables.CreateTableRequest) !void {
             var session: CatalogMutation = .{ .group = @ptrCast(@alignCast(raw)), .request = request };
             return topology.create(&session, a, request, name, definition);
@@ -365,6 +496,7 @@ fn AdapterFor(comptime Group: type) type {
                     .metadata_incarnation = cfg.incarnation,
                     .metadata_epoch = index,
                     .table_topology_protocol_version = Catalog.table_topology_version,
+                    .runtime_status_protocol_ready_version = runtime_status_protocol.current_record_version,
                     .metrics = .{},
                 },
             };
@@ -422,7 +554,13 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .head = Adapter.head,
             .linearizable_head = Adapter.linearizableHead,
             .status = Adapter.status,
+            .report_store_status = Adapter.reportStoreStatus,
+            .report_store_update = Adapter.reportStoreUpdate,
+            .report_store_baseline = Adapter.reportStoreBaseline,
+            .catalog_identity = Adapter.catalogIdentity,
+            .system_catalog = Adapter.systemCatalog,
             .admin_snapshot = Adapter.adminSnapshot,
+            .control_snapshot = Adapter.adminSnapshot,
             .linearizable_snapshot = Adapter.linearizableAdminSnapshot,
             .ensure_store_root_readiness = Adapter.storeDecoderReadiness(topology_protocol.privacy_version),
             .ensure_store_root_signing_readiness = Adapter.storeDecoderReadiness(topology_protocol.store_root_signing_decoder_version),

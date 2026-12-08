@@ -26,6 +26,8 @@ pub const Profile = struct {
 
 const CatalogProfile = Profile;
 const Application = struct {
+    // Baseline batches need the chunk budget plus command and peer framing.
+    pub const max_frame_bytes = 2 * @import("store_report_baseline.zig").max_chunk_bytes;
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;

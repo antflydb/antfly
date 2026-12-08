@@ -1256,6 +1256,8 @@ pub fn runFromIterator(
         const server = try catalog_runtime.Server.start(alloc, setup_io.io(), host, .{ .host = peer.bind_host, .port = peer.bind_port }, .{ .host = admin.bind_host, .port = admin.bind_port }, .{
             .primary = .{ .secret = internal_service_secret.?, .issuer = internal_service_issuer.? },
             .verification_secret = internal_service_verification_secret,
+            .setting_authority_secret = setting_authority_secret,
+            .setting_authority_issuer = setting_authority_issuer,
         });
         defer server.deinit(supervisor.deadline());
         const admin_uri = try server.baseUri(alloc);

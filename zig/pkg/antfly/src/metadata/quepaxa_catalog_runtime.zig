@@ -61,6 +61,8 @@ pub fn lockMetadataRoot(a: std.mem.Allocator, io: std.Io, root: []const u8, engi
 pub const ServiceAuth = struct {
     primary: auth.Config,
     verification_secret: ?[]const u8 = null,
+    setting_authority_secret: ?[]const u8 = null,
+    setting_authority_issuer: ?[]const u8 = null,
 
     fn enforce(self: *ServiceAuth, ctx: *httpx.Context, next: *httpx.Next) !httpx.Response {
         const path = ctx.request.uri.path;
@@ -100,26 +102,35 @@ pub const Server = struct {
 
     pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
         try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
+        try auth.validateCredentialIsolation(credentials.primary.secret, credentials.setting_authority_secret);
+        try auth.validateCredentialIsolation(credentials.verification_secret, credentials.setting_authority_secret);
         const self = try a.create(Self);
         errdefer a.destroy(self);
         self.* = .{
             .alloc = a,
             .host = host,
-            .admin = routes.MetadataHttpServer.init(a, .{}, catalog_http.adminSource(&host.voter.catalog)),
+            .admin = routes.MetadataHttpServer.init(a, .{
+                .setting_authority_secret = credentials.setting_authority_secret,
+                .setting_authority_issuer = credentials.setting_authority_issuer,
+            }, catalog_http.adminSource(&host.voter.catalog)),
             .registration = catalog_http.nodeRegistrationBackend(&host.voter.catalog),
             .http_server = httpx.Server.initWithConfig(a, io, .{ .host = admin.host, .port = admin.port }),
             .admin_listener = undefined,
             .peer_listener = undefined,
             .service_auth = credentials,
         };
+        errdefer self.admin.deinit();
         errdefer self.http_server.deinit();
         try self.http_server.use(httpx.Middleware.bind("catalog-internal-service-auth", &self.service_auth, ServiceAuth.enforce));
         try self.http_server.get("/healthz", httpx.Handler.bind(self, health));
         try self.http_server.get("/readyz", httpx.Handler.bind(self, readiness));
         try self.admin.registerAuthoritativeRoutingReads(&self.http_server);
         try self.admin.registerLinearizableAdminSnapshot(&self.http_server);
+        try self.admin.registerCatalogSnapshotTransfer(&self.http_server);
         try routes.MetadataHttpServer.registerNodeRegistrationBackend(&self.http_server, &self.registration);
         try self.admin.registerStoreReadiness(&self.http_server);
+        try self.admin.registerStoreReporting(&self.http_server);
+        try self.admin.registerSystemCatalog(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);
         try self.admin.registerTableLifecycleMutations(&self.http_server);
         self.peer_listener = try transport.HttpxRuntime.startQuePaxa(a, io, host.router.executor(), peer.host, peer.port, host.voter.catalog.peer.config.max_frame_bytes);
@@ -148,6 +159,7 @@ pub const Server = struct {
         self.admin_listener.shutdown(deadline.remainingMilliseconds());
         self.admin_listener.join() catch |err| std.log.err("QuePaxa catalog admin listener shutdown err={s}", .{@errorName(err)});
         self.http_server.deinit();
+        self.admin.deinit();
         self.peer_listener.deinitWithTimeout(deadline.remainingMilliseconds()) catch |err| std.log.err("QuePaxa catalog peer listener shutdown err={s}", .{@errorName(err)});
         self.alloc.destroy(self);
     }

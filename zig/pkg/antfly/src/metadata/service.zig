@@ -3432,6 +3432,14 @@ pub fn validateStoreRegistrationAdmission(service: anytype, stores: []const meta
     try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
 }
 
+pub fn validateObservedStoreAdmission(self: anytype, record: metadata_table_manager.StoreRecord) !void {
+    const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
+    try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
+    const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
+    try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
+    try requireIndexAliasStoreAdmission(self, record);
+}
+
 fn requirePrivacyStoreAdmission(service: anytype, record: metadata_table_manager.StoreRecord) !void {
     if (!metadata_table_manager.storeServesTableData(record.role) or metadata_table_manager.privacyProtocolSupported(record.reporter_incarnation, record.artifact_sources_protocol_version)) return;
     const tables = try service.listProjectedTables(service.alloc);
@@ -8304,11 +8312,7 @@ pub const MetadataService = struct {
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
-        const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
-        try requireIndexAliasStoreAdmission(self, record);
+        try validateObservedStoreAdmission(self, record);
         try self.proposeTransitionCommand(.{ .upsert_store = record });
     }
 
@@ -11209,11 +11213,7 @@ pub const MetadataHttpService = struct {
         self.lockCatalogMutation();
         defer self.unlockCatalogMutation();
         if (readiness) |token| try self.validateTableTopologyProtocolReadinessWithContext(.{}, token);
-        const floor = if (self.projectedStore()) |store| try store.getRelationalTopologyProtocolActivationVersion(self.metadata_group_id) else 0;
-        try @import("relational_topology_admission.zig").requireStoreAtFloor(floor, record);
-        const reader_floor = if (self.projectedStore()) |store| try store.getSchemaReaderFloor(self.metadata_group_id) else metadata_table_manager.SchemaReaderFloor{};
-        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, record);
-        try requireIndexAliasStoreAdmission(self, record);
+        try validateObservedStoreAdmission(self, record);
         try self.proposeTransitionCommand(.{ .upsert_store = record });
     }
 
@@ -11597,178 +11597,40 @@ pub const MetadataHttpService = struct {
         try ensureDurableDecoderActivation(self, context, metadata_topology_protocol.sql_sequence_catalog_version);
     }
 
-    /// A response acknowledges the exact applied cursor. Lost responses can
-    /// retry the same command; stale bases never turn into partial overwrites.
     pub fn reportStoreBaseline(self: *MetadataHttpService, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
-        if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-        var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
-        defer parsed.deinit();
-        const envelope = parsed.value;
-        try envelope.validate(alloc);
-        const materializes_fragment = if (envelope.fragment) |fragment| try fragment.final() else false;
-        // A large group may need more memory than one transport frame. Admit
-        // at most one reconstruction per service, without queuing control work.
-        if (materializes_fragment and !self.baseline_fragment_materialization_mutex.tryLock()) return error.ResourceTemporarilyUnavailable;
-        defer if (materializes_fragment) self.baseline_fragment_materialization_mutex.unlock();
-        const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (envelope.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_baseline_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
-            else => return err,
-        };
-        const lane = &self.store_report_lanes[envelope.report.store_id % self.store_report_lanes.len];
-        lane.lockUncancelable(std.Options.debug_io);
-        defer lane.unlock(std.Options.debug_io);
-        try self.ensureLinearizableReadWithContext(context);
-        self.catalog_mutation_mutex.lockSharedUncancelable(std.Options.debug_io);
-        var catalog_locked = true;
-        defer if (catalog_locked) self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const last_request = if (envelope.action == .batch) envelope.batch[envelope.batch.len - 1] else envelope;
-        const reader_floor = try store.getSchemaReaderFloor(self.metadata_group_id);
-        const last_admission = try last_request.admissionFacts();
-        const last_facts = last_request.progressQueryWithDigest(last_admission.digest);
-        // Check the end of the batch first: an acknowledged retry never rewrites
-        // a prefix. The Raft entry applies all chunks in one storage transaction.
-        const existing = store.reportBaselineProgressForKey(self.metadata_group_id, last_facts) catch |err| switch (err) {
-            error.StoreReportBaseMismatch => null,
-            else => return err,
-        };
-        if (existing) |value| {
-            if (value.activated or ((last_request.action == .chunk or last_request.action == .fragment) and value.next_chunk > last_request.chunk_index)) return value;
-        }
-        var commands: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer {
-            for (commands.items) |command| alloc.free(command);
-            commands.deinit(alloc);
-        }
-        const requests = if (envelope.action == .batch) envelope.batch else &.{envelope};
-        for (requests, 0..) |request, i| {
-            const facts = if (i + 1 == requests.len) last_admission else try request.admissionFacts();
-            const cursor = try store.reportCursor(self.metadata_group_id, request.report.store_id);
-            if (cursor) |active| {
-                if (std.meta.eql(active, request.cursor)) return .{ .cursor = active, .next_chunk = request.chunk_count, .activated = true };
-                if (active.reporter_incarnation == request.cursor.reporter_incarnation and active.sequence >= request.cursor.sequence) return error.StoreReportBaseMismatch;
-            }
-            const fragment_final = if (request.fragment) |fragment| try fragment.final() else false;
-            if (fragment_final and !runtimeStatusProtocolVersionReady(self, try store.admitBaselineFragment(self.metadata_group_id, request))) return error.RuntimeStatusProtocolUnavailable;
-            const report = request.report;
-            // Admission checks only this chunk's complete group replacements.
-            // Root activation independently compares the original header and cursor.
-            const prior = (try store.readStoreReportTargets(alloc, self.metadata_group_id, .{
-                .sequence = request.cursor.sequence,
-                .base = .{ .reporter_incarnation = request.cursor.reporter_incarnation, .sequence = 0, .digest = @splat(0) },
-                .report = report,
-            })) orelse return error.UnknownStore;
-            defer metadata_table_manager.freeStore(alloc, prior);
-            if (prior.reporter_incarnation != request.report.reporter_incarnation or request.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
-            try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, metadata_store_observer.applyObservation(prior, report));
-            if (request.action == .chunk) {
-                if (try metadata_store_observer.admitObservation(alloc, prior, report, true)) |admitted| {
-                    defer metadata_table_manager.freeStore(alloc, admitted);
-                    if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
-                } else if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), report)) return error.StoreReportBaseMismatch;
-            }
-            try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const command = try metadata_storage.raft_apply_store.encodeAdmittedStoreReportBaseline(alloc, store_report_baseline.Command{
-                .request = request,
-                .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior),
-                .admission_cursor = cursor,
-                .report_digest = facts.digest,
-                .report_bytes = facts.bytes,
-            });
-            commands.append(alloc, command) catch |err| {
-                alloc.free(command);
-                return err;
-            };
-            if (command.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
-        }
-        const combined = if (commands.items.len > 1) try metadata_storage.raft_apply_store.encodeStoreReportBaselineBatch(alloc, commands.items) else null;
-        defer if (combined) |bytes_owned| alloc.free(bytes_owned);
-        const command = combined orelse commands.items[0];
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_baseline = command });
-        self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        catalog_locked = false;
-        try self.waitForTransitionAppliedWithContext(receipt, context);
-        const observed = try store.reportBaselineProgressForKey(self.metadata_group_id, last_facts);
-        if ((last_request.action == .chunk or last_request.action == .fragment) and observed.next_chunk != last_request.chunk_index + 1) return error.StoreReportBaseMismatch;
-        if (last_request.action == .activate and !observed.activated) return error.StoreReportBaseMismatch;
-        return observed;
+        return applyStoreReportBaseline(self, alloc, context, bytes);
     }
 
     pub fn reportStoreUpdate(self: *MetadataHttpService, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
-        var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
-        defer parsed.deinit();
-        const update = parsed.value;
-        try update.validate(alloc);
-        if (update.telemetry_only) {
-            // Volatile observations need committed identities, not a new Raft
-            // read barrier or a durable cursor CAS. An old leader's cache is
-            // harmless and never promotes an observation to durable state.
-            try context.ensureActive();
-            if (self.localMetadataLeadershipTerm() == null) return error.NotLeader;
-            try self.observeSparseReportActivity(alloc, update);
-            return update.base.?;
-        }
-        const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (update.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_update_version) catch |err| switch (err) {
-            error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
-            else => return err,
-        };
-        const lane = &self.store_report_lanes[update.report.store_id % self.store_report_lanes.len];
-        lane.lockUncancelable(std.Options.debug_io);
-        defer lane.unlock(std.Options.debug_io);
-        try self.ensureLinearizableReadWithContext(context);
+        return applyStoreReportUpdate(self, alloc, context, bytes);
+    }
+
+    fn storeReportGroup(self: *MetadataHttpService) u64 {
+        return self.metadata_group_id;
+    }
+
+    fn storeReportIo(_: *MetadataHttpService) std.Io {
+        return std.Options.debug_io;
+    }
+
+    fn storeReportLane(self: *MetadataHttpService, store_id: u64) *std.Io.Mutex {
+        return &self.store_report_lanes[store_id % self.store_report_lanes.len];
+    }
+
+    fn reportFragmentMutex(self: *MetadataHttpService) *std.atomic.Mutex {
+        return &self.baseline_fragment_materialization_mutex;
+    }
+
+    fn lockReportProjection(self: *MetadataHttpService) void {
         self.catalog_mutation_mutex.lockSharedUncancelable(std.Options.debug_io);
-        var catalog_locked = true;
-        defer if (catalog_locked) self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        var expected: store_report_update.Cursor = .{ .reporter_incarnation = update.report.reporter_incarnation, .sequence = update.sequence, .digest = undefined };
-        std.crypto.hash.sha2.Sha256.hash(bytes, &expected.digest, .{});
-        const admission_cursor = try store.reportCursor(self.metadata_group_id, update.report.store_id);
-        if (admission_cursor) |cursor| {
-            if (std.meta.eql(cursor, expected)) return cursor;
-            if (update.base) |base| {
-                if (!std.meta.eql(cursor, base)) return error.StoreReportBaseMismatch;
-            } else if (cursor.reporter_incarnation == expected.reporter_incarnation and cursor.sequence >= expected.sequence) return error.StoreReportBaseMismatch;
-        } else if (update.base != null) return error.StoreReportBaseMismatch;
-        const prior = (try store.readStoreReportTargets(alloc, self.metadata_group_id, update)) orelse return error.UnknownStore;
-        defer metadata_table_manager.freeStore(alloc, prior);
-        if (prior.reporter_incarnation != update.report.reporter_incarnation or update.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
-        try metadata_table_manager.requireSchemaReaderAtFloor(try store.getSchemaReaderFloor(self.metadata_group_id), metadata_store_observer.applyObservation(prior, update.report));
-        // Reuse admission's repair-identity and reporter-generation safety
-        // rules, but compare only complete replacement/removal groups.
-        if (try metadata_store_observer.admitObservation(alloc, prior, update.report, true)) |admitted| {
-            defer metadata_table_manager.freeStore(alloc, admitted);
-            if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
-        } else {
-            if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), update.report)) return error.StoreReportBaseMismatch;
-            if (update.base != null and update.report.group_statuses.len == 0 and update.report.runtime_statuses.len == 0 and update.removed_groups.len == 0) {
-                // No durable change: retain the applied base, including for
-                // telemetry-only requests. Do not create a Raft entry merely
-                // to acknowledge a new transport sequence.
-                self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-                catalog_locked = false;
-                self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
-                return update.base.?;
-            }
-        }
-        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-        var durable = update;
-        durable.activity = &.{};
-        for (durable.report.runtime_statuses) |*runtime| for (runtime.indexes) |*index| {
-            index.embedding_activity_observed = false;
-            index.embedding_activity = .{};
-        };
-        const command_bytes = try metadata_storage.raft_apply_store.encodeStoreReportUpdate(alloc, .{ .update = durable, .request_digest = expected.digest, .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior), .admission_cursor = admission_cursor });
-        defer alloc.free(command_bytes);
-        const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_update = command_bytes });
+    }
+
+    fn unlockReportProjection(self: *MetadataHttpService) void {
         self.catalog_mutation_mutex.unlockShared(std.Options.debug_io);
-        catalog_locked = false;
-        try self.waitForTransitionAppliedWithContext(receipt, context);
-        const observed = (try store.reportCursor(self.metadata_group_id, update.report.store_id)) orelse return error.StoreReportBaseMismatch;
-        if (!std.meta.eql(observed, expected)) return error.StoreReportBaseMismatch;
-        // Activity is sequenced HTTP telemetry, independent of the replicated
-        // projection. Verify its identities against the now-committed groups.
-        self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
-        return observed;
+    }
+
+    fn ensureStoreTelemetryAuthority(self: *MetadataHttpService) !void {
+        if (self.localMetadataLeadershipTerm() == null) return error.NotLeader;
     }
 
     fn observeSparseReportActivity(self: *MetadataHttpService, alloc: std.mem.Allocator, update: store_report_update.Update) !void {
@@ -18803,7 +18665,181 @@ fn syncLocalStoreStatus(
     try maybeRequestStoreStatusBackfillMarkerRescan(service, status_io, replica_root_dir, scanned_backfill_markers, backfill_markers);
 }
 
-fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.StoreStatusReport) !void {
+/// A response acknowledges the exact applied cursor. Lost responses can
+/// retry the same command; stale bases never turn into partial overwrites.
+pub fn applyStoreReportBaseline(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_baseline.Progress {
+    if (bytes.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
+    var parsed = try std.json.parseFromSlice(store_report_baseline.Request, alloc, bytes, .{});
+    defer parsed.deinit();
+    const envelope = parsed.value;
+    try envelope.validate(alloc);
+    const materializes_fragment = if (envelope.fragment) |fragment| try fragment.final() else false;
+    // A large group may need more memory than one transport frame. Admit
+    // at most one reconstruction per service, without queuing control work.
+    if (materializes_fragment and !self.reportFragmentMutex().*.tryLock()) return error.ResourceTemporarilyUnavailable;
+    defer if (materializes_fragment) self.reportFragmentMutex().*.unlock();
+    const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (envelope.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_baseline_version) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
+        else => return err,
+    };
+    const lane = self.storeReportLane(envelope.report.store_id);
+    lane.lockUncancelable(self.storeReportIo());
+    defer lane.unlock(self.storeReportIo());
+    try self.ensureLinearizableReadWithContext(context);
+    self.lockReportProjection();
+    var catalog_locked = true;
+    defer if (catalog_locked) self.unlockReportProjection();
+    const store = self.projectedStore() orelse return error.MissingMetadataStore;
+    const last_request = if (envelope.action == .batch) envelope.batch[envelope.batch.len - 1] else envelope;
+    const reader_floor = try store.getSchemaReaderFloor(self.storeReportGroup());
+    const last_admission = try last_request.admissionFacts();
+    const last_facts = last_request.progressQueryWithDigest(last_admission.digest);
+    // Check the end of the batch first: an acknowledged retry never rewrites
+    // a prefix. The Raft entry applies all chunks in one storage transaction.
+    const existing = store.reportBaselineProgressForKey(self.storeReportGroup(), last_facts) catch |err| switch (err) {
+        error.StoreReportBaseMismatch => null,
+        else => return err,
+    };
+    if (existing) |value| {
+        if (value.activated or ((last_request.action == .chunk or last_request.action == .fragment) and value.next_chunk > last_request.chunk_index)) return value;
+    }
+    var commands: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (commands.items) |command| alloc.free(command);
+        commands.deinit(alloc);
+    }
+    const requests = if (envelope.action == .batch) envelope.batch else &.{envelope};
+    for (requests, 0..) |request, i| {
+        const facts = if (i + 1 == requests.len) last_admission else try request.admissionFacts();
+        const cursor = try store.reportCursor(self.storeReportGroup(), request.report.store_id);
+        if (cursor) |active| {
+            if (std.meta.eql(active, request.cursor)) return .{ .cursor = active, .next_chunk = request.chunk_count, .activated = true };
+            if (active.reporter_incarnation == request.cursor.reporter_incarnation and active.sequence >= request.cursor.sequence) return error.StoreReportBaseMismatch;
+        }
+        const fragment_final = if (request.fragment) |fragment| try fragment.final() else false;
+        if (fragment_final and !runtimeStatusProtocolVersionReady(self, try store.admitBaselineFragment(self.storeReportGroup(), request))) return error.RuntimeStatusProtocolUnavailable;
+        const report = request.report;
+        // Admission checks only this chunk's complete group replacements.
+        // Root activation independently compares the original header and cursor.
+        const prior = (try store.readStoreReportTargets(alloc, self.storeReportGroup(), .{
+            .sequence = request.cursor.sequence,
+            .base = .{ .reporter_incarnation = request.cursor.reporter_incarnation, .sequence = 0, .digest = @splat(0) },
+            .report = report,
+        })) orelse return error.UnknownStore;
+        defer metadata_table_manager.freeStore(alloc, prior);
+        if (prior.reporter_incarnation != request.report.reporter_incarnation or request.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
+        try metadata_table_manager.requireSchemaReaderAtFloor(reader_floor, metadata_store_observer.applyObservation(prior, report));
+        if (request.action == .chunk) {
+            if (try metadata_store_observer.admitObservation(alloc, prior, report, true)) |admitted| {
+                defer metadata_table_manager.freeStore(alloc, admitted);
+                if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
+            } else if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), report)) return error.StoreReportBaseMismatch;
+        }
+        try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+        const command = try metadata_storage.raft_apply_store.encodeAdmittedStoreReportBaseline(alloc, store_report_baseline.Command{
+            .request = request,
+            .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior),
+            .admission_cursor = cursor,
+            .report_digest = facts.digest,
+            .report_bytes = facts.bytes,
+        });
+        commands.append(alloc, command) catch |err| {
+            alloc.free(command);
+            return err;
+        };
+        if (command.len > store_report_baseline.max_chunk_bytes) return error.CatalogCommandTooLarge;
+    }
+    const combined = if (commands.items.len > 1) try metadata_storage.raft_apply_store.encodeStoreReportBaselineBatch(alloc, commands.items) else null;
+    defer if (combined) |bytes_owned| alloc.free(bytes_owned);
+    const command = combined orelse commands.items[0];
+    const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_baseline = command });
+    self.unlockReportProjection();
+    catalog_locked = false;
+    try self.waitForTransitionAppliedWithContext(receipt, context);
+    const observed = try store.reportBaselineProgressForKey(self.storeReportGroup(), last_facts);
+    if ((last_request.action == .chunk or last_request.action == .fragment) and observed.next_chunk != last_request.chunk_index + 1) return error.StoreReportBaseMismatch;
+    if (last_request.action == .activate and !observed.activated) return error.StoreReportBaseMismatch;
+    return observed;
+}
+
+pub fn applyStoreReportUpdate(self: anytype, alloc: std.mem.Allocator, context: api_operation.RequestContext, bytes: []const u8) !store_report_update.Cursor {
+    var parsed = try std.json.parseFromSlice(store_report_update.Update, alloc, bytes, .{});
+    defer parsed.deinit();
+    const update = parsed.value;
+    try update.validate(alloc);
+    if (update.telemetry_only) {
+        // Volatile observations need committed identities, not a new Raft
+        // read barrier or a durable cursor CAS. An old leader's cache is
+        // harmless and never promotes an observation to durable state.
+        try context.ensureActive();
+        try self.ensureStoreTelemetryAuthority();
+        try self.observeSparseReportActivity(alloc, update);
+        return update.base.?;
+    }
+    const readiness = self.ensureTableTopologyProtocolReadyWithContext(context, if (update.report.schema_reader.known()) metadata_topology_protocol.clock_defaults_reader_version else metadata_topology_protocol.store_report_update_version) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => return error.UnsupportedOperation,
+        else => return err,
+    };
+    const lane = self.storeReportLane(update.report.store_id);
+    lane.lockUncancelable(self.storeReportIo());
+    defer lane.unlock(self.storeReportIo());
+    try self.ensureLinearizableReadWithContext(context);
+    self.lockReportProjection();
+    var catalog_locked = true;
+    defer if (catalog_locked) self.unlockReportProjection();
+    const store = self.projectedStore() orelse return error.MissingMetadataStore;
+    var expected: store_report_update.Cursor = .{ .reporter_incarnation = update.report.reporter_incarnation, .sequence = update.sequence, .digest = undefined };
+    std.crypto.hash.sha2.Sha256.hash(bytes, &expected.digest, .{});
+    const admission_cursor = try store.reportCursor(self.storeReportGroup(), update.report.store_id);
+    if (admission_cursor) |cursor| {
+        if (std.meta.eql(cursor, expected)) return cursor;
+        if (update.base) |base| {
+            if (!std.meta.eql(cursor, base)) return error.StoreReportBaseMismatch;
+        } else if (cursor.reporter_incarnation == expected.reporter_incarnation and cursor.sequence >= expected.sequence) return error.StoreReportBaseMismatch;
+    } else if (update.base != null) return error.StoreReportBaseMismatch;
+    const prior = (try store.readStoreReportTargets(alloc, self.storeReportGroup(), update)) orelse return error.UnknownStore;
+    defer metadata_table_manager.freeStore(alloc, prior);
+    if (prior.reporter_incarnation != update.report.reporter_incarnation or update.report.status_generation < prior.status_generation) return error.StoreReportBaseMismatch;
+    try metadata_table_manager.requireSchemaReaderAtFloor(try store.getSchemaReaderFloor(self.storeReportGroup()), metadata_store_observer.applyObservation(prior, update.report));
+    // Reuse admission's repair-identity and reporter-generation safety
+    // rules, but compare only complete replacement/removal groups.
+    if (try metadata_store_observer.admitObservation(alloc, prior, update.report, true)) |admitted| {
+        defer metadata_table_manager.freeStore(alloc, admitted);
+        if (!runtimeStatusProtocolVersionReady(self, runtimeStatusRequiredRecordVersion(admitted))) return error.RuntimeStatusProtocolUnavailable;
+    } else {
+        if (!metadata_store_observer.reportsDurablyEqual(store_report_update.asReport(prior), update.report)) return error.StoreReportBaseMismatch;
+        if (update.base != null and update.report.group_statuses.len == 0 and update.report.runtime_statuses.len == 0 and update.removed_groups.len == 0) {
+            // No durable change: retain the applied base, including for
+            // telemetry-only requests. Do not create a Raft entry merely
+            // to acknowledge a new transport sequence.
+            self.unlockReportProjection();
+            catalog_locked = false;
+            self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
+            return update.base.?;
+        }
+    }
+    try self.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+    var durable = update;
+    durable.activity = &.{};
+    for (durable.report.runtime_statuses) |*runtime| for (runtime.indexes) |*index| {
+        index.embedding_activity_observed = false;
+        index.embedding_activity = .{};
+    };
+    const command_bytes = try metadata_storage.raft_apply_store.encodeStoreReportUpdate(alloc, .{ .update = durable, .request_digest = expected.digest, .expected_header = try metadata_storage.raft_apply_store.RaftApplyStore.reportHeaderDigest(alloc, prior), .admission_cursor = admission_cursor });
+    defer alloc.free(command_bytes);
+    const receipt = try self.proposeTransitionCommandWithReceipt(.{ .apply_store_report_update = command_bytes });
+    self.unlockReportProjection();
+    catalog_locked = false;
+    try self.waitForTransitionAppliedWithContext(receipt, context);
+    const observed = (try store.reportCursor(self.storeReportGroup(), update.report.store_id)) orelse return error.StoreReportBaseMismatch;
+    if (!std.meta.eql(observed, expected)) return error.StoreReportBaseMismatch;
+    // Activity is sequenced HTTP telemetry, independent of the replicated
+    // projection. Verify its identities against the now-committed groups.
+    self.observeSparseReportActivity(alloc, update) catch |err| std.log.warn("store report activity update skipped err={s}", .{@errorName(err)});
+    return observed;
+}
+
+pub fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.StoreStatusReport) !void {
     if (report.reporter_incarnation == 0 or report.runtime_statuses.len != 0) return error.StoreReportBaseMismatch;
     if (!report.schema_reader.validForReporter(report.reporter_incarnation)) return error.InvalidStoreReporterFence;
     // All metadata voters must understand the distinct reference command.
@@ -18829,7 +18865,7 @@ fn reportReferencedStoreStatus(service: anytype, report: metadata_table_manager.
     try service.proposeTransitionCommand(.{ .upsert_store_heartbeat = replacement });
 }
 
-fn reportStoreStatusesWithProjected(
+pub fn reportStoreStatusesWithProjected(
     service: anytype,
     projected: []metadata_table_manager.StoreRecord,
     reports: []const metadata_table_manager.StoreStatusReport,

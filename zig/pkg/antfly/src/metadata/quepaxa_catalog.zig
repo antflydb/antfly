@@ -70,6 +70,8 @@ pub fn Group(comptime Peer: type) type {
         max_entries: usize = 128,
         max_rounds: usize = 128,
         table_mutation_lanes: [32]std.Io.Mutex = @splat(.init),
+        store_report_lanes: [64]std.Io.Mutex = @splat(.init),
+        report_fragment_mutex: std.atomic.Mutex = .unlocked,
 
         /// Enrollment claims an empty projection. Recovery verifies the
         /// checkpoint already on disk against the local committed history.

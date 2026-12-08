@@ -363,7 +363,11 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         .{ .node_id = 12, .raft_url = "http://127.0.0.1:1" },
         .{ .node_id = 13, .raft_url = "http://127.0.0.1:1" },
     };
-    const credentials: runtime.ServiceAuth = .{ .primary = .{ .secret = "catalog-test-signing-secret-32-bytes", .issuer = "metadata-node" } };
+    const credentials: runtime.ServiceAuth = .{
+        .primary = .{ .secret = "catalog-test-signing-secret-32-bytes", .issuer = "metadata-node" },
+        .setting_authority_secret = "catalog-test-separate-setting-secret",
+        .setting_authority_issuer = "metadata-setting-authority",
+    };
     const key: [32]u8 = @splat(89);
     const profile: host_module.Profile = .{ .group = group, .incarnation = @splat('3'), .mode = .provision };
     var roots: [3][]const u8 = undefined;
@@ -460,6 +464,85 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     _ = try catalog.waitForApplied(shutdown_node);
     registration.reporter_incarnation += 1;
     try client.upsertNode(leader_uri, try std.json.Stringify.valueAlloc(tmp, registration, .{}));
+    var group_facts = [_]antfly.metadata.table_manager.GroupStatusReport{.{ .group_id = 700, .raft_term = 1 }};
+    var report: antfly.metadata.table_manager.StoreStatusReport = .{
+        .store_id = registration.store_id,
+        .reporter_incarnation = registration.reporter_incarnation,
+        .status_generation = 1,
+        .health_class = "healthy",
+        .group_statuses = &group_facts,
+    };
+    const full = try std.json.Stringify.valueAlloc(tmp, .{ .sequence = 1, .report = report }, .{});
+    const base = try client.reportNodeUpdate(leader_uri, registration.store_id, full);
+    const full_cut = try catalog.readCut();
+    try std.testing.expectEqualDeep(base, try client.reportNodeUpdate(follower_uri, registration.store_id, full));
+    try std.testing.expectEqual(full_cut.index, (try catalog.readCut()).index);
+
+    group_facts[0].raft_term = 2;
+    report.status_generation = 2;
+    const patch = try std.json.Stringify.valueAlloc(tmp, .{ .sequence = 2, .base = base, .report = report }, .{});
+    const patched = try client.reportNodeUpdate(follower_uri, registration.store_id, patch);
+    const patch_cut = try catalog.readCut();
+    try std.testing.expectError(error.StoreReportBaseMismatch, client.reportNodeUpdate(leader_uri, registration.store_id, full));
+    var old = report;
+    old.reporter_incarnation -= 1;
+    const stale = try std.json.Stringify.valueAlloc(tmp, .{ .sequence = 3, .report = old }, .{});
+    try std.testing.expectError(error.StoreReportBaseMismatch, client.reportNodeUpdate(leader_uri, registration.store_id, stale));
+    try std.testing.expectEqual(patch_cut.index, (try catalog.readCut()).index);
+    _ = client.withSettingAuthority(credentials.setting_authority_secret, credentials.setting_authority_issuer);
+    var basis = try client.readSystemCatalog(follower_uri, .{ .store_report_basis = registration.store_id }, 5000, null);
+    defer basis.deinit(a);
+    var parsed_basis = try std.json.parseFromSlice(struct { cursor: @TypeOf(patched) }, tmp, basis.body, .{ .ignore_unknown_fields = true });
+    defer parsed_basis.deinit();
+    try std.testing.expectEqualDeep(patched, parsed_basis.value.cursor);
+
+    group_facts[0].raft_term = 3;
+    report.status_generation = 3;
+    const chunk_bytes = try std.json.Stringify.valueAlloc(tmp, report, .{});
+    var chunk_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(chunk_bytes, &chunk_digest, .{});
+    var chain = std.crypto.hash.sha2.Sha256.init(.{});
+    chain.update(&@as([32]u8, @splat(0)));
+    chain.update(&chunk_digest);
+    var replacement = patched;
+    replacement.sequence = 3;
+    replacement.digest = chain.finalResult();
+    var baseline: struct {
+        action: []const u8,
+        cursor: @TypeOf(replacement),
+        chunk_count: u32,
+        total_bytes: usize,
+        report: @TypeOf(report),
+    } = .{
+        .action = "prepare",
+        .cursor = replacement,
+        .chunk_count = 1,
+        .total_bytes = chunk_bytes.len,
+        .report = report,
+    };
+    baseline.report.group_statuses = &.{};
+    var progress = try client.reportNodeBaseline(leader_uri, registration.store_id, try std.json.Stringify.valueAlloc(tmp, baseline, .{}));
+    try std.testing.expect(!progress.activated);
+    baseline.action = "chunk";
+    baseline.report = report;
+    progress = try client.reportNodeBaseline(follower_uri, registration.store_id, try std.json.Stringify.valueAlloc(tmp, baseline, .{}));
+    try std.testing.expectEqual(1, progress.next_chunk);
+    baseline.action = "activate";
+    baseline.report.group_statuses = &.{};
+    progress = try client.reportNodeBaseline(leader_uri, registration.store_id, try std.json.Stringify.valueAlloc(tmp, baseline, .{}));
+    try std.testing.expect(progress.activated);
+    try std.testing.expectEqualDeep(replacement, progress.cursor);
+    // Closing the serving process must free a retained transfer even if its
+    // client disappeared before releasing the token.
+    var retained = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/snapshots/read", .{leader_uri}),
+        .body = "{\"control\":true}",
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer retained.deinit(a);
+    try std.testing.expectEqual(200, retained.status);
+    try std.testing.expect(retained.header("X-Antfly-Snapshot-Token") != null);
     const registration_cut = try catalog.readCut();
     servers[0].?.deinit(shutdown.afterMilliseconds(5000));
     servers[0] = null;
@@ -472,7 +555,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     var projected = try client.fetchLinearizableTableRoutingSnapshot(follower_uri, "signed", null);
     defer projected.deinit();
     try std.testing.expectEqual(1, projected.value.tables.len);
-    var admin = try client.fetchLinearizableSnapshot(follower_uri, null);
+    var admin = try client.fetchPagedSnapshot(follower_uri, true, false, null);
     defer admin.deinit();
     try std.testing.expectEqual(1, admin.value.tables.len);
     try std.testing.expectEqual(1, admin.value.ranges.len);
@@ -489,6 +572,13 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqualStrings("draining", admin.value.nodes[0].lifecycle);
     try std.testing.expect(admin.value.stores[0].drain_requested);
     try std.testing.expect(antfly.metadata.table_manager.storeRegistrationVisible(admin.value.stores, registration));
+    try std.testing.expectEqual(3, admin.value.stores[0].group_statuses[0].raft_term);
+    try std.testing.expectEqualDeep(@as(?@TypeOf(replacement), replacement), try hosts[1].?.voter.catalog.store.reportCursor(group, registration.store_id));
+    group_facts[0].raft_term = 4;
+    try client.reportNodeHeartbeat(follower_uri, try std.json.Stringify.valueAlloc(tmp, report, .{}));
+    const refreshed = (try hosts[1].?.voter.catalog.store.readStoreGroupFacts(a, group, registration.store_id)).?;
+    defer antfly.metadata.table_manager.freeStore(a, refreshed);
+    try std.testing.expectEqual(4, refreshed.group_statuses[0].raft_term);
     const readiness_cut = try hosts[1].?.voter.catalog.readCut();
     try std.testing.expectEqual(wire.privacy_version, try client.storeRootActivatedVersion(follower_uri));
     try std.testing.expectEqual(readiness_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
