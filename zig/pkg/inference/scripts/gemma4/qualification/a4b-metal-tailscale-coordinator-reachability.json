@@ -1,0 +1,511 @@
+{
+  "scope": "Tailscale reachability and one capped coordinator-placement pilot. ICMP samples cover network RTT.",
+  "icmp": {
+    "protocol": "Five OS ICMP probes per directed peer at 0.5-second intervals over Tailscale.",
+    "links": [
+      {
+        "source": "local",
+        "target": "wolfspider",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 32.791,
+        "samples": [
+          32.791,
+          122.792,
+          32.822,
+          14.804,
+          14.713
+        ]
+      },
+      {
+        "source": "local",
+        "target": "stinkbug",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 7.757,
+        "samples": [
+          33.541,
+          44.772,
+          5.232,
+          7.757,
+          5.76
+        ]
+      },
+      {
+        "source": "local",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 21.227,
+        "samples": [
+          21.227,
+          45.337,
+          47.958,
+          7.044,
+          5.924
+        ]
+      },
+      {
+        "source": "spiderbeetle",
+        "target": "local",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 8.779,
+        "samples": [
+          5.737,
+          8.919,
+          8.779,
+          9.477,
+          7.618
+        ]
+      },
+      {
+        "source": "spiderbeetle",
+        "target": "wolfspider",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 19.48,
+        "samples": [
+          34.5,
+          104.579,
+          14.926,
+          14.847,
+          19.48
+        ]
+      },
+      {
+        "source": "spiderbeetle",
+        "target": "stinkbug",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 11.457,
+        "samples": [
+          9.587,
+          11.457,
+          53.929,
+          22.46,
+          5.262
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "local",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 7.1,
+        "samples": [
+          4.616,
+          7.859,
+          16.531,
+          6.462,
+          7.1
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "wolfspider",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 20.403,
+        "samples": [
+          32.19,
+          62.566,
+          20.137,
+          20.403,
+          15.656
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 7.004,
+        "samples": [
+          5.779,
+          7.899,
+          16.384,
+          4.721,
+          7.004
+        ]
+      },
+      {
+        "source": "wolfspider",
+        "target": "local",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 14.985,
+        "samples": [
+          16.938,
+          17.907,
+          14.685,
+          14.985,
+          14.29
+        ]
+      },
+      {
+        "source": "wolfspider",
+        "target": "stinkbug",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 18.625,
+        "samples": [
+          14.964,
+          17.851,
+          21.122,
+          92.159,
+          18.625
+        ]
+      },
+      {
+        "source": "wolfspider",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 15.816,
+        "samples": [
+          14.91,
+          15.816,
+          21.245,
+          15.626,
+          18.474
+        ]
+      }
+    ]
+  },
+  "discovery": {
+    "protocol": "Five Tailscale discovery probes per directed peer from each listed source. Spiderbeetle\u2019s CLI reported a stopped daemon. Its ICMP samples are available above.",
+    "links": [
+      {
+        "source": "wolfspider",
+        "target": "local",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 19,
+        "samples": [
+          {
+            "ms": 16,
+            "route": "direct"
+          },
+          {
+            "ms": 19,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          },
+          {
+            "ms": 15,
+            "route": "direct"
+          },
+          {
+            "ms": 19,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "wolfspider",
+        "target": "stinkbug",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 18,
+        "samples": [
+          {
+            "ms": 27,
+            "route": "relay"
+          },
+          {
+            "ms": 17,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          },
+          {
+            "ms": 18,
+            "route": "direct"
+          },
+          {
+            "ms": 18,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "wolfspider",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 21,
+        "samples": [
+          {
+            "ms": 78,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          },
+          {
+            "ms": 119,
+            "route": "direct"
+          },
+          {
+            "ms": 17,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "local",
+        "target": "wolfspider",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 15,
+        "samples": [
+          {
+            "ms": 91,
+            "route": "direct"
+          },
+          {
+            "ms": 15,
+            "route": "direct"
+          },
+          {
+            "ms": 15,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          },
+          {
+            "ms": 14,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "local",
+        "target": "stinkbug",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 7,
+        "samples": [
+          {
+            "ms": 7,
+            "route": "direct"
+          },
+          {
+            "ms": 25,
+            "route": "direct"
+          },
+          {
+            "ms": 4,
+            "route": "direct"
+          },
+          {
+            "ms": 43,
+            "route": "direct"
+          },
+          {
+            "ms": 6,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "local",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 6,
+        "samples": [
+          {
+            "ms": 105,
+            "route": "direct"
+          },
+          {
+            "ms": 21,
+            "route": "direct"
+          },
+          {
+            "ms": 6,
+            "route": "direct"
+          },
+          {
+            "ms": 4,
+            "route": "direct"
+          },
+          {
+            "ms": 6,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "local",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 5,
+        "samples": [
+          {
+            "ms": 6,
+            "route": "direct"
+          },
+          {
+            "ms": 10,
+            "route": "direct"
+          },
+          {
+            "ms": 5,
+            "route": "direct"
+          },
+          {
+            "ms": 4,
+            "route": "direct"
+          },
+          {
+            "ms": 5,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "wolfspider",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 25,
+        "samples": [
+          {
+            "ms": 25,
+            "route": "direct"
+          },
+          {
+            "ms": 17,
+            "route": "direct"
+          },
+          {
+            "ms": 94,
+            "route": "direct"
+          },
+          {
+            "ms": 16,
+            "route": "direct"
+          },
+          {
+            "ms": 102,
+            "route": "direct"
+          }
+        ]
+      },
+      {
+        "source": "stinkbug",
+        "target": "spiderbeetle",
+        "sent": 5,
+        "received": 5,
+        "median_ms": 12,
+        "samples": [
+          {
+            "ms": 33,
+            "route": "relay"
+          },
+          {
+            "ms": 12,
+            "route": "direct"
+          },
+          {
+            "ms": 10,
+            "route": "direct"
+          },
+          {
+            "ms": 8,
+            "route": "direct"
+          },
+          {
+            "ms": 88,
+            "route": "direct"
+          }
+        ]
+      }
+    ]
+  },
+  "generation": {
+    "model": "Gemma 4 26B-A4B Q4_0",
+    "workers": [
+      "Spiderbeetle",
+      "Stinkbug"
+    ],
+    "layers": [
+      1,
+      29
+    ],
+    "worker_binaries_sha256": [
+      "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+      "2d128b1865e9c493c6ee837f77d1d94e7e5682a40e066c99c00ac269d5a46e9b"
+    ],
+    "output_cap": 16,
+    "prompt_tokens": 3750,
+    "prompt_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+    "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+    "timings": {
+      "ready_to_last_token_seconds": 19.2435385,
+      "verify_through_worker_exit_seconds": 26.925812375000003,
+      "delegated_request_seconds": 27.312865,
+      "prefill_seconds": 17.439436833000002,
+      "decode_seconds": 1.8041016669999976,
+      "decode_stage_and_transport_seconds": [
+        0.2819346649999943,
+        1.5221670020000033
+      ],
+      "shard_worker_timings": [
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 0,
+            "compute_readback_ns": 2541612000,
+            "write_ns": 7057787000
+          },
+          "decode": {
+            "frames": 15,
+            "input_wait_ns": 8618578000,
+            "compute_readback_ns": 276480000,
+            "write_ns": 353000
+          }
+        },
+        {
+          "prefill": {
+            "frames": 2,
+            "input_wait_ns": 3340421000,
+            "compute_readback_ns": 13951845000,
+            "write_ns": 10000
+          },
+          "decode": {
+            "frames": 15,
+            "input_wait_ns": 888831000,
+            "compute_readback_ns": 912892000,
+            "write_ns": 179000
+          }
+        }
+      ]
+    },
+    "coordinator": "Spiderbeetle",
+    "frozen_output_ids_matched": 16,
+    "blocked_coordinator": {
+      "host": "Stinkbug",
+      "target": "Spiderbeetle",
+      "stage": "checkpoint verification",
+      "reason": "Tailnet policy rejected SSH from coordinator to worker.",
+      "benchmark_runs": 0
+    }
+  }
+}
