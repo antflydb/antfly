@@ -32,3 +32,118 @@ kernel void q4_0_routed_short_projection(device const float *input [[buffer(0)]]
     const uint2 pair = short_rows[tg.y];
     project_q4_indexed_row(input, weight, output, p, pair.x, p.reserved ? routes[pair.x] / p.reserved : pair.x, pair.y, lane, sgitg, tg);
 }
+
+// For a run of one expert, reuse its packed weights across two input rows.
+// The explicit FMA fixes the block accumulation rounding of the indexed control.
+inline void load_q4_input_pair(device const float *input, uint in_dim, uint2 rows,
+                               uint block, uint il, thread float (&yl)[2][16],
+                               thread float (&sumy)[2]) {
+    #pragma unroll
+    for (uint r=0;r<2;r++) {
+        sumy[r]=0.0f;
+        const uint start=rows[r]*in_dim+block*32u+il;
+        #pragma unroll
+        for (uint i=0;i<8;i+=2) {
+            const float x0=input[start+i], x1=input[start+i+1], x16=input[start+i+16], x17=input[start+i+17];
+            sumy[r]+=x0+x1+x16+x17;
+            yl[r][i]=x0;
+            yl[r][i+1]=x1/256.0f;
+            yl[r][i+8]=x16/16.0f;
+            yl[r][i+9]=x17/4096.0f;
+        }
+    }
+}
+
+template<bool Sequential>
+inline float2 indexed_q4_two_row_block(device const uchar *packed, uint il,
+                                       thread const float (&yl)[2][16], thread const float (&sumy)[2], float2 accum) {
+    const ushort bits=(ushort(packed[1])<<8)|ushort(packed[0]);
+    const float d=float(as_type<half>(bits));
+    const device ushort *qs=reinterpret_cast<const device ushort*>(packed+2)+(il>>1);
+    float2 total=0.0f;
+    if (Sequential) {
+        #pragma unroll
+        for (uint i=0;i<8;i+=2) {
+            const uint q=uint(qs[i>>1]);
+            total+=float2(yl[0][i],yl[1][i])*float(q&0xfu);
+            total+=float2(yl[0][i+1],yl[1][i+1])*float(q&0xf00u);
+            total+=float2(yl[0][i+8],yl[1][i+8])*float(q&0xf0u);
+            total+=float2(yl[0][i+9],yl[1][i+9])*float(q&0xf000u);
+        }
+    } else {
+        float2 qacc[4]={0.0f,0.0f,0.0f,0.0f};
+        #pragma unroll
+        for (uint i=0;i<8;i+=2) {
+            const uint q=uint(qs[i>>1]);
+            qacc[0]+=float2(yl[0][i],yl[1][i])*float(q&0xfu);
+            qacc[1]+=float2(yl[0][i+1],yl[1][i+1])*float(q&0xf00u);
+            qacc[2]+=float2(yl[0][i+8],yl[1][i+8])*float(q&0xf0u);
+            qacc[3]+=float2(yl[0][i+9],yl[1][i+9])*float(q&0xf000u);
+        }
+        total=qacc[0]+qacc[1]+qacc[2]+qacc[3];
+    }
+    return fma(float2(d),total-8.0f*float2(sumy[0],sumy[1]),accum);
+}
+
+template<bool Pair>
+inline void indexed_q4_two_rows(device const float *input, device const uchar *a, device const uchar *b,
+                               device float *first, device float *second,
+                               constant termite_metal_linear_id_params &p,
+                               constant termite_metal_linear_id_params &up,
+                               ushort lane, ushort sg, uint3 tg) {
+    constexpr uint Outputs = 4u;
+    const uint row=tg.y*2u;
+    if (row>=p.rows) return;
+    const uint2 rows=uint2(row,min(row+1u,p.rows-1u));
+    const uint col0=(tg.x*2u+uint(sg))*Outputs;
+    const uint il=(uint(lane)%2u)*8u;
+    float2 acc_a[Outputs]={}, acc_b[Outputs]={};
+    for (uint k=uint(lane)/2u;k<p.row_blocks;k+=16u) {
+        float yl[2][16], sumy[2];
+        load_q4_input_pair(input,p.in_dim,rows,k,il,yl,sumy);
+        #pragma unroll
+        for (uint c=0;c<Outputs;c++) {
+            uint output_col=col0+c;
+            if (output_col>=p.out_dim) continue;
+            const uint offset=((p.row_offset+output_col)*p.row_blocks+k)*18u;
+            acc_a[c]=indexed_q4_two_row_block<Pair>(a+offset,il,yl,sumy,acc_a[c]);
+            if (Pair) {
+                const uint up_offset=((up.row_offset+output_col)*up.row_blocks+k)*18u;
+                acc_b[c]=indexed_q4_two_row_block<true>(b+up_offset,il,yl,sumy,acc_b[c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c=0;c<Outputs;c++) {
+        const float2 ta=float2(simd_sum(acc_a[c].x),simd_sum(acc_a[c].y));
+        const float2 tb=Pair?float2(simd_sum(acc_b[c].x),simd_sum(acc_b[c].y)):float2(0.0f);
+        const uint col=col0+c;
+        if (lane==0u && col<p.out_dim) {
+            first[row*p.out_dim+col]=ta.x;
+            if (Pair) second[row*p.out_dim+col]=tb.x;
+            if (rows.y!=row) {
+                first[rows.y*p.out_dim+col]=ta.y;
+                if (Pair) second[rows.y*p.out_dim+col]=tb.y;
+            }
+        }
+    }
+}
+#define TWO_ROW_SINGLE(NAME) \
+kernel void NAME(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], \
+                 device float *out [[buffer(2)]], constant termite_metal_linear_id_params &p [[buffer(4)]], \
+                 ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], \
+                 uint3 tg [[threadgroup_position_in_grid]]) { \
+    indexed_q4_two_rows<false>(input,weight,weight,out,out,p,p,lane,sg,tg); \
+}
+#define TWO_ROW_PAIR(NAME) \
+kernel void NAME(device const float *input [[buffer(0)]], device const uchar *a [[buffer(1)]], \
+                 device const uchar *b [[buffer(2)]], device float *first [[buffer(3)]], \
+                 device float *second [[buffer(4)]], constant termite_metal_linear_pair_id_params &p [[buffer(6)]], \
+                 ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], \
+                 uint3 tg [[threadgroup_position_in_grid]]) { \
+    indexed_q4_two_rows<true>(input,a,b,first,second,p.first,p.second,lane,sg,tg); \
+}
+TWO_ROW_SINGLE(indexed_q4_f32_two_rows)
+TWO_ROW_PAIR(paired_indexed_q4_f32_two_rows)
+#undef TWO_ROW_SINGLE
+#undef TWO_ROW_PAIR

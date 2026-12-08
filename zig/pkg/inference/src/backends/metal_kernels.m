@@ -2052,6 +2052,8 @@ typedef struct termite_metal_decode_runtime {
     bool linear_f32_simd2_unroll_resident_only;
     id<MTLComputePipelineState> linear_bf16_mm_pipeline;
     id<MTLComputePipelineState> linear_bf16_mm_vec4_pipeline;
+    id<MTLComputePipelineState> indexed_q4_f32_two_rows_pipeline;
+    id<MTLComputePipelineState> paired_indexed_q4_f32_two_rows_pipeline;
     id<MTLComputePipelineState> bf16_gate_up_mm_pipeline;
     id<MTLComputePipelineState> bf16_gate_up_mm_vec4_pipeline;
     ANTFLY_METAL_PIPELINE_GROUP_18(ANTFLY_METAL_DECLARE_PIPELINE)
@@ -8791,6 +8793,121 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint2 pair = short_rows[tg.y];\n"
            "    project_q4_indexed_row(input, weight, output, p, pair.x, p.reserved ? routes[pair.x] / p.reserved : pair.x, pair.y, lane, sgitg, tg);\n"
            "}\n"
+           "\n"
+           "// For a run of one expert, reuse its packed weights across two input rows.\n"
+           "// The explicit FMA fixes the block accumulation rounding of the indexed control.\n"
+           "inline void load_q4_input_pair(device const float *input, uint in_dim, uint2 rows,\n"
+           "                               uint block, uint il, thread float (&yl)[2][16],\n"
+           "                               thread float (&sumy)[2]) {\n"
+           "    #pragma unroll\n"
+           "    for (uint r=0;r<2;r++) {\n"
+           "        sumy[r]=0.0f;\n"
+           "        const uint start=rows[r]*in_dim+block*32u+il;\n"
+           "        #pragma unroll\n"
+           "        for (uint i=0;i<8;i+=2) {\n"
+           "            const float x0=input[start+i], x1=input[start+i+1], x16=input[start+i+16], x17=input[start+i+17];\n"
+           "            sumy[r]+=x0+x1+x16+x17;\n"
+           "            yl[r][i]=x0;\n"
+           "            yl[r][i+1]=x1/256.0f;\n"
+           "            yl[r][i+8]=x16/16.0f;\n"
+           "            yl[r][i+9]=x17/4096.0f;\n"
+           "        }\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "template<bool Sequential>\n"
+           "inline float2 indexed_q4_two_row_block(device const uchar *packed, uint il,\n"
+           "                                       thread const float (&yl)[2][16], thread const float (&sumy)[2], float2 accum) {\n"
+           "    const ushort bits=(ushort(packed[1])<<8)|ushort(packed[0]);\n"
+           "    const float d=float(as_type<half>(bits));\n"
+           "    const device ushort *qs=reinterpret_cast<const device ushort*>(packed+2)+(il>>1);\n"
+           "    float2 total=0.0f;\n"
+           "    if (Sequential) {\n"
+           "        #pragma unroll\n"
+           "        for (uint i=0;i<8;i+=2) {\n"
+           "            const uint q=uint(qs[i>>1]);\n"
+           "            total+=float2(yl[0][i],yl[1][i])*float(q&0xfu);\n"
+           "            total+=float2(yl[0][i+1],yl[1][i+1])*float(q&0xf00u);\n"
+           "            total+=float2(yl[0][i+8],yl[1][i+8])*float(q&0xf0u);\n"
+           "            total+=float2(yl[0][i+9],yl[1][i+9])*float(q&0xf000u);\n"
+           "        }\n"
+           "    } else {\n"
+           "        float2 qacc[4]={0.0f,0.0f,0.0f,0.0f};\n"
+           "        #pragma unroll\n"
+           "        for (uint i=0;i<8;i+=2) {\n"
+           "            const uint q=uint(qs[i>>1]);\n"
+           "            qacc[0]+=float2(yl[0][i],yl[1][i])*float(q&0xfu);\n"
+           "            qacc[1]+=float2(yl[0][i+1],yl[1][i+1])*float(q&0xf00u);\n"
+           "            qacc[2]+=float2(yl[0][i+8],yl[1][i+8])*float(q&0xf0u);\n"
+           "            qacc[3]+=float2(yl[0][i+9],yl[1][i+9])*float(q&0xf000u);\n"
+           "        }\n"
+           "        total=qacc[0]+qacc[1]+qacc[2]+qacc[3];\n"
+           "    }\n"
+           "    return fma(float2(d),total-8.0f*float2(sumy[0],sumy[1]),accum);\n"
+           "}\n"
+           "\n"
+           "template<bool Pair>\n"
+           "inline void indexed_q4_two_rows(device const float *input, device const uchar *a, device const uchar *b,\n"
+           "                               device float *first, device float *second,\n"
+           "                               constant termite_metal_linear_id_params &p,\n"
+           "                               constant termite_metal_linear_id_params &up,\n"
+           "                               ushort lane, ushort sg, uint3 tg) {\n"
+           "    constexpr uint Outputs = 4u;\n"
+           "    const uint row=tg.y*2u;\n"
+           "    if (row>=p.rows) return;\n"
+           "    const uint2 rows=uint2(row,min(row+1u,p.rows-1u));\n"
+           "    const uint col0=(tg.x*2u+uint(sg))*Outputs;\n"
+           "    const uint il=(uint(lane)%2u)*8u;\n"
+           "    float2 acc_a[Outputs]={}, acc_b[Outputs]={};\n"
+           "    for (uint k=uint(lane)/2u;k<p.row_blocks;k+=16u) {\n"
+           "        float yl[2][16], sumy[2];\n"
+           "        load_q4_input_pair(input,p.in_dim,rows,k,il,yl,sumy);\n"
+           "        #pragma unroll\n"
+           "        for (uint c=0;c<Outputs;c++) {\n"
+           "            uint output_col=col0+c;\n"
+           "            if (output_col>=p.out_dim) continue;\n"
+           "            const uint offset=((p.row_offset+output_col)*p.row_blocks+k)*18u;\n"
+           "            acc_a[c]=indexed_q4_two_row_block<Pair>(a+offset,il,yl,sumy,acc_a[c]);\n"
+           "            if (Pair) {\n"
+           "                const uint up_offset=((up.row_offset+output_col)*up.row_blocks+k)*18u;\n"
+           "                acc_b[c]=indexed_q4_two_row_block<true>(b+up_offset,il,yl,sumy,acc_b[c]);\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "    #pragma unroll\n"
+           "    for (uint c=0;c<Outputs;c++) {\n"
+           "        const float2 ta=float2(simd_sum(acc_a[c].x),simd_sum(acc_a[c].y));\n"
+           "        const float2 tb=Pair?float2(simd_sum(acc_b[c].x),simd_sum(acc_b[c].y)):float2(0.0f);\n"
+           "        const uint col=col0+c;\n"
+           "        if (lane==0u && col<p.out_dim) {\n"
+           "            first[row*p.out_dim+col]=ta.x;\n"
+           "            if (Pair) second[row*p.out_dim+col]=tb.x;\n"
+           "            if (rows.y!=row) {\n"
+           "                first[rows.y*p.out_dim+col]=ta.y;\n"
+           "                if (Pair) second[rows.y*p.out_dim+col]=tb.y;\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "}\n"
+           "#define TWO_ROW_SINGLE(NAME) \\\n"
+           "kernel void NAME(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], \\\n"
+           "                 device float *out [[buffer(2)]], constant termite_metal_linear_id_params &p [[buffer(4)]], \\\n"
+           "                 ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], \\\n"
+           "                 uint3 tg [[threadgroup_position_in_grid]]) { \\\n"
+           "    indexed_q4_two_rows<false>(input,weight,weight,out,out,p,p,lane,sg,tg); \\\n"
+           "}\n"
+           "#define TWO_ROW_PAIR(NAME) \\\n"
+           "kernel void NAME(device const float *input [[buffer(0)]], device const uchar *a [[buffer(1)]], \\\n"
+           "                 device const uchar *b [[buffer(2)]], device float *first [[buffer(3)]], \\\n"
+           "                 device float *second [[buffer(4)]], constant termite_metal_linear_pair_id_params &p [[buffer(6)]], \\\n"
+           "                 ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], \\\n"
+           "                 uint3 tg [[threadgroup_position_in_grid]]) { \\\n"
+           "    indexed_q4_two_rows<true>(input,a,b,first,second,p.first,p.second,lane,sg,tg); \\\n"
+           "}\n"
+           "TWO_ROW_SINGLE(indexed_q4_f32_two_rows)\n"
+           "TWO_ROW_PAIR(paired_indexed_q4_f32_two_rows)\n"
+           "#undef TWO_ROW_SINGLE\n"
+           "#undef TWO_ROW_PAIR\n"
            // tile-codegen:end quant_metal.gemv_q1_0.0 family
            // Exact Gemma4 26B-A4B decode shapes. Keeping the route count,
            // dimensions, row strides, and shared-input rule compile-time
@@ -37669,6 +37786,12 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             }
         }
         termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q4_0_reduce_small_pipeline, antfly_metal_index_antfly_q8_0_small_batch_relu_pipeline - antfly_metal_index_q4_0_reduce_small_pipeline + 1u);
+        if (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_VIDEO_INDEXED_TWO_ROWS")) &&
+            [device.name isEqualToString:@"Apple M4 Max"] && runtime->q4_0_id_pipeline != nil &&
+            runtime->q4_0_pair_id_pipeline != nil) {
+            runtime->indexed_q4_f32_two_rows_pipeline = termite_metal_make_pipeline(device, library, @"indexed_q4_f32_two_rows");
+            runtime->paired_indexed_q4_f32_two_rows_pipeline = termite_metal_make_pipeline(device, library, @"paired_indexed_q4_f32_two_rows");
+        }
         const bool disable_runtime_q8_mm = getenv("TERMITE_METAL_DISABLE_Q8_MM") != NULL;
         const bool disable_runtime_q8_mm_sg = disable_runtime_q8_mm || getenv("TERMITE_METAL_DISABLE_Q8_MM_SG") != NULL;
         const bool disable_runtime_q8_mm_sg_v2 = disable_runtime_q8_mm_sg || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_Q8_0_SG_V2"));
@@ -38026,6 +38149,8 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_rms_norm_add_scale_sumsq_pipeline, antfly_metal_clear_index_linear_bf16_multi_row_tiled32_m16_pipeline - antfly_metal_clear_index_rms_norm_add_scale_sumsq_pipeline + 1u);
     runtime->linear_bf16_mm_pipeline = nil;
     runtime->linear_bf16_mm_vec4_pipeline = nil;
+    runtime->indexed_q4_f32_two_rows_pipeline = nil;
+    runtime->paired_indexed_q4_f32_two_rows_pipeline = nil;
     runtime->linear_f32_simd2_unroll_pipeline = nil;
     runtime->bf16_gate_up_mm_pipeline = nil;
     runtime->bf16_gate_up_mm_vec4_pipeline = nil;
@@ -50245,6 +50370,12 @@ int termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
     }
 }
 
+// The resident video policy admits full prefixes above one local window.
+static bool termite_metal_indexed_two_rows_available(id<MTLComputePipelineState> pipeline, size_t routes) {
+    return antfly_metal_resident_high_memory_request && routes > 1024u * 8u && routes <= 2048u * 8u &&
+        pipeline != nil && pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= 64u;
+}
+
 // A short prefill routes only a few inputs to each expert. A resident model
 // can dispatch all those inputs together without publishing per-expert views.
 static bool termite_metal_batch_resident_experts(
@@ -50548,7 +50679,10 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                     run_start = run_end;
                     continue;
                 }
-                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
+                const bool two_rows = span == 1 && run_rows >= 2u && in_dim == 704u && out_dim == 2816u &&
+                    termite_metal_indexed_two_rows_available(runtime->indexed_q4_f32_two_rows_pipeline, rows);
+                antfly_metal_set_compute_pipeline(encoder,
+                    two_rows ? runtime->indexed_q4_f32_two_rows_pipeline : runtime->q4_0_id_pipeline);
                 termite_metal_planned_encoder_range accesses[4];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
                     termite_metal_planned_range_make(expert_buffer, expert_buffer_offset, expert_bytes * span, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
@@ -50556,7 +50690,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                     termite_metal_planned_range_make(output_buffer, run_output_offset, run_rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], -15) != 0 ||
                     termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -15) != 0) return -15;
                 termite_metal_bind_four_buffers(encoder, input_buffer, run_input_offset, expert_buffer, expert_buffer_offset, output_buffer, run_output_offset, run_id_buffer, id_offset, &run_params, sizeof(run_params));
-                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, run_rows, 1), MTLSizeMake(64, 1, 1));
+                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, two_rows ? (run_rows + 1u) / 2u : run_rows, 1), MTLSizeMake(64, 1, 1));
                 run_start = run_end;
             }
             if (!planned_encoder) [encoder endEncoding];
@@ -50762,7 +50896,10 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                     run_start = run_end;
                     continue;
                 }
-                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_pair_id_pipeline));
+                const bool two_rows = span == 1 && run_rows >= 2u && in_dim == 2816u && out_dim == 704u &&
+                    termite_metal_indexed_two_rows_available(runtime->paired_indexed_q4_f32_two_rows_pipeline, rows);
+                antfly_metal_set_compute_pipeline(encoder,
+                    two_rows ? runtime->paired_indexed_q4_f32_two_rows_pipeline : runtime->q4_0_pair_id_pipeline);
                 termite_metal_planned_encoder_range accesses[6];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
                     termite_metal_planned_range_make(expert_buffer_a, expert_offset_a, expert_bytes_a * span, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
@@ -50773,7 +50910,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                     termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 6, -15) != 0) return -15;
                 termite_metal_bind_six_buffers_only(encoder, input_buffer, run_input_offset, expert_buffer_a, expert_offset_a, expert_buffer_b, expert_offset_b, output_a_buffer, run_output_a_offset, output_b_buffer, run_output_b_offset, run_id_buffer, id_offset);
                 [encoder setBytes:&run_params length:sizeof(run_params) atIndex:6];
-                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, run_rows, 1), MTLSizeMake(64, 1, 1));
+                antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, two_rows ? (run_rows + 1u) / 2u : run_rows, 1), MTLSizeMake(64, 1, 1));
                 run_start = run_end;
             }
             if (!planned_encoder) [encoder endEncoding];
