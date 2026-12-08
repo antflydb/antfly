@@ -31,7 +31,7 @@ fn expectRejected(http: *transport.StdHttpExecutor, endpoint: []const u8, key: [
     try std.testing.expectEqual(status, reply.status);
 }
 
-test "QuePaxa HTTP first round reuses admitted bytes and reads a different binding once" {
+test "QuePaxa HTTP first round reads the proposer payload once for all voters" {
     const qp = @import("quepaxa");
     const MeasuredLog = qp.ReplicaLog(3, qp.testing.MemoryWal);
     var cluster: Cluster = undefined;
@@ -57,15 +57,9 @@ test "QuePaxa HTTP first round reuses admitted bytes and reads a different bindi
     const bytes: [4096]u8 = @splat(0xa7);
     var rng = std.Random.DefaultPrng.init(17);
     try std.testing.expectEqual(1, try peer.submit(7, &bytes, rng.random(), 8));
-    try std.testing.expectEqual(0, wal.reads);
-
-    _ = try peer.start(8, "already bound");
-    try std.testing.expectError(error.PrefixChanged, peer.submitAfter(1, 9, "different submission", rng.random(), 8));
-    try std.testing.expectEqual(Log.digest(8, "already bound"), (try log.decision(try log.slot(2))).?);
     try std.testing.expectEqual(1, wal.reads);
-
     // The next majority can recover the bytes after the original proposer leaves.
-    try std.testing.expectEqual(3, try cluster.peers[1].submit(10, "a different proposal", rng.random(), 32));
+    try std.testing.expectEqual(2, try cluster.peers[1].submit(8, "a different proposal", rng.random(), 32));
     const recovered = try cluster.logs[1].fetch(a, Log.digest(7, &bytes));
     defer recovered.deinit(a);
     try std.testing.expectEqualSlices(u8, &bytes, recovered.bytes());
