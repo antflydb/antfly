@@ -1859,6 +1859,8 @@ pub const ScanOptions = struct {
     /// Collect durable logical range guards only for explicitly guarded SQL.
     include_range_proofs: bool = false,
     relational_query: ?RelationalRowQuery = null,
+    /// Internal storage owner constraint. Never populated by query wire decoders.
+    relational_allowed_indexes: ?[]const []const u8 = null,
     /// Schema-bound typed row query carried by the routed scan transport. It
     /// is never interpreted as a search DSL or permitted to replace RLS filters.
     relational_query_json: []const u8 = "",

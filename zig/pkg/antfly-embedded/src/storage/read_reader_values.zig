@@ -63,6 +63,8 @@ pub const Request = struct {
     /// Bounded planner hint for equality prefixes, range suffixes and proven partial indexes.
     /// Callers requiring primary-key order must leave this disabled.
     auto_index: bool = false,
+    /// A null list leaves the ordinary index planner unrestricted.
+    allowed_indexes: ?[]const []const u8 = null,
     after: ?[]const u8 = null,
     lower: ?Bound = null,
     upper: ?Bound = null,
@@ -74,6 +76,13 @@ pub const Request = struct {
     fields: []const []const u8 = &.{},
     /// Conjunction of typed comparisons; SQL UNKNOWN does not match WHERE.
     conditions: []const Condition = &.{},
+
+    pub fn allowsIndex(self: Request, name: []const u8) bool {
+        const allowed = self.allowed_indexes orelse return true;
+        return for (allowed) |candidate| {
+            if (std.mem.eql(u8, candidate, name)) break true;
+        } else false;
+    }
 };
 
 /// Read-side work only, never authenticated schema-publication authority.

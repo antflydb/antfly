@@ -21,6 +21,11 @@ const contract = @import("../../common/secret_contract.zig");
 const columns = @import("protected_column_schema.zig");
 const keys = @import("../../common/primary_key_policy.zig");
 
+pub const IndexReadRole = struct {
+    index: []const u8,
+    role: []const u8,
+};
+
 /// Immutable enrollment; changing its meaning requires an explicit migration.
 pub const Policy = struct {
     id: [16]u8,
@@ -40,6 +45,7 @@ pub const Policy = struct {
     fields: []const []const u8 = &.{},
     /// When present, each role covers the field at the same position.
     decrypt_roles: []const []const u8 = &.{},
+    index_read_roles: []const IndexReadRole = &.{},
 
     pub fn jsonStringify(self: Policy, writer: anytype) !void {
         try writer.beginObject();
@@ -50,6 +56,8 @@ pub const Policy = struct {
                 self.fields.len != 0
             else if (comptime std.mem.eql(u8, name, "decrypt_roles"))
                 self.decrypt_roles.len != 0
+            else if (comptime std.mem.eql(u8, name, "index_read_roles"))
+                self.index_read_roles.len != 0
             else if (comptime std.mem.eql(u8, name, "decrypt_role"))
                 self.decrypt_roles.len == 0 or self.decrypt_role.len != 0
             else if (comptime std.mem.eql(u8, name, "field"))
@@ -73,6 +81,7 @@ pub const Policy = struct {
         if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
         try validateFields(p.field, p.fields, relational);
         try validateDecryptRoles(p.read_role, p.decrypt_role, p.decrypt_roles, p.fields.len);
+        try validateIndexReadRoles(p.index_read_roles, relational);
     }
 
     pub fn paths(p: *const Policy) []const []const u8 {
@@ -135,6 +144,18 @@ fn validateDecryptRoles(reader: []const u8, shared: []const u8, individual: []co
     }
 }
 
+fn validateIndexReadRoles(grants: []const IndexReadRole, relational: bool) !void {
+    if (grants.len == 0) return;
+    if (!relational or grants.len > columns.max_indexes) return error.InvalidProtectedColumnPolicy;
+    for (grants, 0..) |grant, i| {
+        if (!validField(grant.index)) return error.InvalidProtectedColumnPolicy;
+        try validateSqlRole(grant.role);
+        for (grants[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.index, grant.index)) return error.InvalidProtectedColumnPolicy;
+        }
+    }
+}
+
 pub fn validPath(path: []const u8, nested: bool) bool {
     if (!nested) return validField(path);
     if (path.len > roles.maximum_name_bytes) return false;
@@ -155,6 +176,7 @@ pub const Grants = struct {
     fields: []const []const u8 = &.{},
     /// When present, each role covers the field at the same position.
     decrypt_roles: []const []const u8 = &.{},
+    index_read_roles: []const IndexReadRole = &.{},
 };
 
 pub const Declaration = struct {
@@ -189,6 +211,7 @@ pub const Input = struct {
         const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
         try validateFields(grants.field, grants.fields, self.relational);
         try validateDecryptRoles(grants.read_role, grants.decrypt_role, grants.decrypt_roles, grants.fields.len);
+        try validateIndexReadRoles(grants.index_read_roles, self.relational);
         self.value.object.getPtr("storage_mode").?.* = .{ .string = if (self.relational) "relational" else "document" };
         return .{ .grants = grants, .relational_schema = if (self.relational) try std.json.Stringify.valueAlloc(a, self.value, .{}) else null };
     }
@@ -210,7 +233,19 @@ pub const Definition = struct {
         if (self.policy.decrypt_roles.len == 0) {
             try validateSqlRole(self.policy.decrypt_role);
         } else for (self.policy.decrypt_roles) |role| try validateSqlRole(role);
-        return try columns.parseColumns(a, schema, self.policy.paths());
+        var parsed = try columns.parseColumns(a, schema, self.policy.paths());
+        if (self.policy.index_read_roles.len != 0) {
+            const indexes = try a.dupe(columns.Index, parsed.indexes);
+            for (self.policy.index_read_roles) |grant| {
+                for (indexes) |*index| {
+                    if (!std.mem.eql(u8, index.name, grant.index)) continue;
+                    index.read_role = try a.dupe(u8, grant.role);
+                    break;
+                } else return error.InvalidProtectedColumnPolicy;
+            }
+            parsed.indexes = indexes;
+        }
+        return parsed;
     }
 
     pub fn digest(self: Definition, a: A) ![32]u8 {

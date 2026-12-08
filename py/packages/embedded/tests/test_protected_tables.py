@@ -351,6 +351,97 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
         assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
 
 
+def test_named_relational_index_roles_survive_archive_and_restore(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    archive = tmp_path / "report.afe"
+    archive_keys = write_ring(tmp_path / "archive.keys")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor, index_reader = (digit * 32 for digit in "1234")
+    index_grants = [{"index": "by_visits", "role": index_reader}]
+    schema = {
+        "storage_mode": "protected_relational",
+        "version": 1,
+        "default_type": "row",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": reader,
+            "write_role": writer,
+            "decrypt_role": decryptor,
+            "index_read_roles": index_grants,
+        },
+        "relational_indexes": [{"name": "by_visits", "keys": [{"column": "visits"}]}],
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"visits": {"type": "integer"}, "notes": {"type": "blob"}},
+                    "required": ["visits", "notes"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+    source = tmp_path / "source"
+    with af.open(source, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        assert policy["index_read_roles"] == index_grants
+        read = _proof(secret, policy, [reader], "read", relational=True)
+        indexed_read = _proof(secret, policy, [reader, index_reader], "read", relational=True)
+        write = _proof(secret, policy, [writer], "write", relational=True)
+        table.put(write, "one", {"visits": 3}, private_bytes=b"private")
+        query = "SELECT visits FROM reports WHERE visits = $1"
+        for proof in (read, indexed_read):
+            assert table.select(proof, query, [3])["rows"] == [["3"]]
+        db.backup_to_file(archive, keyring=archive_keys)
+
+    if legacy := os.environ.get("ANTFLY_PRE_INDEX_ROLES_LIBRARY"):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """import json, sys
+import antfly_embedded as af
+
+path, options, secret, proof = json.load(sys.stdin)
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        db.protected_table("reports").select(proof, "SELECT visits FROM reports WHERE visits = 3")
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("previous owner opened a protected index without its role policy")
+""",
+            ],
+            input=json.dumps([str(source), options, secret.hex(), read.decode()]),
+            text=True,
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(legacy).resolve())},
+            check=True,
+            timeout=60,
+        )
+
+    shutil.rmtree(source)
+    with af.open(tmp_path / "restored", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.import_encrypted_file(archive, keyring=archive_keys)
+        table = db.protected_table("reports")
+        assert table.policy()["policy"]["index_read_roles"] == index_grants
+        for proof in (read, indexed_read):
+            assert table.select(proof, query, [3])["rows"] == [["3"]]
+
+
 def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):
     from test_file_encryption import write_ring
 

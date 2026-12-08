@@ -53596,6 +53596,7 @@ pub const DB = struct {
         session.reader = try self.beginRelationalRowsAtSnapshot(alloc, .{
             .index = parsed.value.index,
             .auto_index = parsed.value.auto_index,
+            .allowed_indexes = opts.relational_allowed_indexes,
             .reverse = parsed.value.reverse,
             .include_primary_digest = opts.include_content_hashes,
             .include_cursor = parsed.value.index != null or parsed.value.auto_index,

@@ -151,6 +151,6 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
     var policy_id: [16]u8 = undefined;
     try authority.io.io().randomSecure(&policy_id);
     const generation = authority.epoch.load(.acquire);
-    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = generation, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles };
+    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = generation, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .index_read_roles = decl.grants.index_read_roles };
     return .{ .issuer = authority.options.issuer, .policy = policy, .relational_schema = decl.relational_schema };
 }

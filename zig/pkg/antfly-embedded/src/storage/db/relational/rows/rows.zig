@@ -207,6 +207,7 @@ pub const Reader = struct {
             if (std.mem.order(u8, requested, upper) == .lt) upper = requested;
         }
         if (request.index) |name| {
+            if (!request.allowsIndex(name)) return error.Forbidden;
             const pinned = indexes orelse return error.IndexNotFound;
             if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
             const raw_head = try read.get(catalog.head_key);
@@ -257,7 +258,8 @@ pub const Reader = struct {
         // predicates remain residual checks against the selected snapshot.
         var planner_candidates: usize = 0;
         var planner_records: usize = 0;
-        if (request.auto_index and request.primary_lower == null and request.primary_upper == null) {
+        const has_allowed_candidates = if (request.allowed_indexes) |allowed| allowed.len != 0 else true;
+        if (request.auto_index and has_allowed_candidates and request.primary_lower == null and request.primary_upper == null) {
             if (indexes) |pinned| {
                 if (pinned.plan.schemaView().epoch != active_view.epoch) return error.PreparedGenerationChanged;
                 const raw_head = try read.get(catalog.head_key);
@@ -290,6 +292,7 @@ pub const Reader = struct {
                     }
                 }
                 for (pinned.plan.boundIndexes()) |candidate| {
+                    if (!request.allowsIndex(candidate.name)) continue;
                     // A resumed automatic scan keeps its exact index identity
                     // while reapplying predicate bounds to the remaining range.
                     if (request.index) |name| if (!std.mem.eql(u8, candidate.name, name)) continue;

@@ -17,7 +17,12 @@
 const std = @import("std");
 
 const Kind = enum { keyword, integer, boolean, blob };
-pub const Index = struct { name: []const u8, column: []const u8 };
+pub const Index = struct {
+    name: []const u8,
+    column: []const u8,
+    read_role: ?[]const u8 = null,
+};
+pub const max_indexes = 64;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 pub const max_columns = 64;
@@ -104,7 +109,7 @@ pub fn parseColumns(a: std.mem.Allocator, bytes: []const u8, private: []const []
     if (private_count != private.len) return error.InvalidProtectedColumnPolicy;
     var indexes: std.ArrayList(Index) = .empty;
     if (declared) |list| {
-        if (list != .array or list.array.items.len > 64) return error.InvalidProtectedColumnPolicy;
+        if (list != .array or list.array.items.len > max_indexes) return error.InvalidProtectedColumnPolicy;
         for (list.array.items) |item| {
             const index = try object(item, 2);
             const name = try text(index, "name");

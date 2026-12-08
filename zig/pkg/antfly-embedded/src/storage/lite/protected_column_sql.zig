@@ -163,7 +163,15 @@ fn Adapter(comptime StatePtr: type) type {
             }
             const from_key = req.primary_key orelse "";
             const to_key = if (req.primary_key) |key| try std.mem.concat(temp, u8, &.{ key, "\x00" }) else "";
+            var allowed: [@import("protected_column_schema.zig").max_indexes][]const u8 = undefined;
+            const permitted: ?[]const []const u8 = if (self.state.config.policy.index_read_roles.len == 0) null else names: {
+                var i: usize = 0;
+                var indexes = self.grant.readable_indexes.iterator(.{});
+                while (indexes.next()) |ordinal| : (i += 1) allowed[i] = schema.indexes[ordinal].name;
+                break :names allowed[0..i];
+            };
             const opts: types.ScanOptions = .{
+                .relational_allowed_indexes = permitted,
                 .fields = fields[0..count],
                 .include_all_fields = false,
                 .include_documents = true,

@@ -336,6 +336,7 @@ const State = struct {
     pub const Grant = struct {
         access: roles.Access,
         decrypted_fields: FieldMask = .empty,
+        readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty,
         revision: u64,
         epoch: u64,
         expires: i64,
@@ -380,9 +381,16 @@ const State = struct {
             }
             if (fields.count() == 0) return error.Forbidden;
         }
+        var readable_indexes: std.StaticBitSet(ColumnSchema.max_indexes) = .empty;
+        if (access == .read) if (self.column_schema) |schema| {
+            for (schema.indexes, 0..) |index, i| {
+                if (index.read_role == null or hasRole(grants, index.read_role.?)) readable_indexes.set(i);
+            }
+        };
         const grant: Grant = .{
             .access = access,
             .decrypted_fields = fields,
+            .readable_indexes = readable_indexes,
             .revision = user.auth_revision,
             .epoch = user.catalog_epoch,
             .expires = user.expires,
@@ -2011,7 +2019,11 @@ pub const ColumnTable = opaque {
     /// A snapshot over one enrolled public equality index. Close before the
     /// parent table. Each page requires a current read proof for the table.
     pub const IndexCursor = opaque {
-        const Cursor = struct { state: *State, reader: RelationalRows.Reader };
+        const Cursor = struct {
+            state: *State,
+            reader: RelationalRows.Reader,
+            index_ordinal: usize,
+        };
 
         fn inner(self: *IndexCursor) *Cursor {
             return @ptrCast(@alignCast(self));
@@ -2036,25 +2048,28 @@ pub const ColumnTable = opaque {
 
         pub fn next(self: *IndexCursor, a: A, token: []const u8, limit: usize) !Page {
             const c = self.inner();
-            try c.state.authorized(token, .read, false);
+            const grant = try c.state.admit(token, .read, false);
+            if (!grant.readable_indexes.isSet(c.index_ordinal)) return error.Forbidden;
             var native = try c.reader.nextPage(a, c.state.io, .{ .rows = limit });
             defer native.deinit();
             var arena = std.heap.ArenaAllocator.init(a);
             errdefer arena.deinit();
             const keys = try arena.allocator().alloc([]const u8, native.rows.len);
             for (native.rows, keys) |row, *key| key.* = try arena.allocator().dupe(u8, row.key);
-            try c.state.authorized(token, .read, false);
+            try grant.check(c.state);
             return .{ .arena = arena, .keys = keys, .more = native.more };
         }
     };
 
     pub fn publicEqual(self: *ColumnTable, token: []const u8, name: []const u8, value: IndexValue) !*IndexCursor {
         const s = self.table().state();
-        try s.authorized(token, .read, false);
+        const grant = try s.admit(token, .read, false);
         const schema = s.column_schema.?;
-        const index = for (schema.indexes) |index| {
-            if (std.mem.eql(u8, name, index.name)) break index;
+        const ordinal = for (schema.indexes, 0..) |index, i| {
+            if (std.mem.eql(u8, name, index.name)) break i;
         } else return error.IndexNotFound;
+        if (!grant.readable_indexes.isSet(ordinal)) return error.Forbidden;
+        const index = schema.indexes[ordinal];
         const bound: RelationalRows.Value = switch (schema.columns.get(index.column).?) {
             .keyword => if (value == .keyword) .{ .string = value.keyword } else return error.InvalidProtectedIndexValue,
             .integer => if (value == .integer) .{ .integer = value.integer } else return error.InvalidProtectedIndexValue,
@@ -2063,7 +2078,7 @@ pub const ColumnTable = opaque {
         };
         const c = try s.alloc.create(IndexCursor.Cursor);
         errdefer s.alloc.destroy(c);
-        c.* = .{ .state = s, .reader = try s.connection.db.beginRelationalRows(s.alloc, .{
+        c.* = .{ .state = s, .index_ordinal = ordinal, .reader = try s.connection.db.beginRelationalRows(s.alloc, .{
             .index = index.name,
             .fields = &.{},
             .lower = .{ .values = &.{bound} },
@@ -2790,6 +2805,64 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         defer full.deinit(a);
         try std.testing.expectEqualStrings("{\"visits\":4}", full.public_json);
         try std.testing.expectEqualSlices(u8, payload, full.private_value.?.bytes);
+    }
+    {
+        const index_role = "44444444444444444444444444444444";
+        var guarded = cfg;
+        guarded.policy.id = @splat(13);
+        guarded.policy.index_read_roles = &.{.{ .index = "by_visits", .role = index_role }};
+        const index_reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
+            .principal = "bob",
+            .roles = &.{ alias ++ rdr, alias ++ index_role },
+            .sql_roles = &.{ rdr, index_role },
+            .auth_revision = 7,
+        }, guarded.policy.principalScope(.read), now);
+        const guarded_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "guarded-index.aflite" });
+        {
+            const owner = try ColumnTable.create(a, io, guarded_path, guarded, schema);
+            defer owner.close();
+            try owner.insert(author, "one", "{\"visits\":3}", "private");
+        }
+        const owner = try ColumnTable.open(a, io, guarded_path, guarded, schema, true);
+        defer owner.close();
+        try std.testing.expectError(error.Forbidden, owner.publicEqual(reader, "by_visits", .{ .integer = 3 }));
+        try std.testing.expectError(error.Forbidden, owner.publicEqual(doctor, "by_visits", .{ .integer = 3 }));
+        const matches = try owner.publicEqual(index_reader, "by_visits", .{ .integer = 3 });
+        defer matches.close();
+        try std.testing.expectError(error.Forbidden, matches.next(a, reader, 1));
+        var page = try matches.next(a, index_reader, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+        try std.testing.expectEqualStrings("one", page.keys[0]);
+
+        for ([_][]const u8{ reader, index_reader }) |token| {
+            var result = try owner.queryPublic(a, token, "SELECT visits FROM vitals WHERE visits = 3", &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+            try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
+        }
+        if (comptime @hasField(ColumnTable.RelationalRows.Reader, "index")) {
+            const underlying = &owner.table().state().connection.db;
+            var request: ColumnTable.RelationalRows.Request = .{
+                .auto_index = true,
+                .fields = &.{"visits"},
+                .conditions = &.{.{ .column = "visits", .op = .eq, .value = .{ .integer = 3 } }},
+                .allowed_indexes = &.{},
+            };
+            var restricted = try underlying.beginRelationalRows(a, request);
+            defer restricted.deinit();
+            try std.testing.expect(restricted.index == null);
+            request.allowed_indexes = &.{"by_visits"};
+            var allowed = try underlying.beginRelationalRows(a, request);
+            defer allowed.deinit();
+            try std.testing.expectEqualStrings("by_visits", allowed.index.?.name);
+            request.index = "by_visits";
+            request.allowed_indexes = &.{};
+            try std.testing.expectError(error.Forbidden, underlying.beginRelationalRows(a, request));
+        }
+        revision.store(8, .release);
+        defer revision.store(7, .release);
+        try std.testing.expectError(error.Forbidden, matches.next(a, index_reader, 1));
     }
     const marker = "private-binary-value\x00\xff\x01";
     const pubrow = "{\"visits\":3}";
