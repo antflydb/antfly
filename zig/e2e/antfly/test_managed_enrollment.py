@@ -630,6 +630,34 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         }
     }
 
+    previous_package = (
+        os.environ.get("ANTFLY_PRE_DOCUMENT_PATHS_BIN") if multiple_fields else None
+    )
+    if previous_package:
+        previous = Path(previous_package).resolve(strict=True)
+        assert previous.is_file() and not previous.samefile(cluster.binary)
+        prior_follower = next(index for index in range(3) if index != origin - 1)
+        process = cluster.metadata_procs[prior_follower]
+        process.kill()
+        process.wait(timeout=10)
+        current_binary = cluster.binary
+        try:
+            cluster.binary = str(previous)
+            cluster.restart_crashed_node(metadata=True, index=prior_follower)
+        finally:
+            cluster.binary = current_binary
+        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
+        with connect(origin) as conn, pytest.raises(psycopg.Error) as blocked:
+            conn.execute(sql)
+        assert blocked.value.sqlstate == "53300", str(blocked.value)
+        assert "coordinated catalog publication" in str(blocked.value)
+        assert cluster.catalog_read(enrollment_read) is None
+
+        cluster.metadata_procs[prior_follower].kill()
+        cluster.metadata_procs[prior_follower].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=prior_follower)
+        assert cluster.metadata_stable_leader_id(timeout_s=30) == origin
+
     with connect(origin) as conn, pytest.raises(psycopg.Error) as pending:
         conn.execute(sql)
     assert pending.value.sqlstate == "55000", str(pending.value)
