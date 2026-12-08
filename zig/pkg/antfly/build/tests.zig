@@ -7462,6 +7462,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("antfly_vectorindex", vectorindex_mod);
     native_vector_store_test_mod.addImport("antfly-json", json_mod);
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
+    const checkpoint_bench = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{"source checkpoint foreground write latency benchmark"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, checkpoint_bench, "install-source-vector-checkpoint-bench", "Install Linux source checkpoint latency benchmark", "source-vector-checkpoint-bench");
     const native_vector_store_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
