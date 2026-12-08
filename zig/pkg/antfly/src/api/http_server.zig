@@ -17042,6 +17042,8 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
+        if (request.batch_identity) |identity|
+            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
         const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
         return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
@@ -17108,6 +17110,7 @@ pub const ApiHttpServer = struct {
             break;
         };
         const coordinated = selected.coordinated;
+        if (coordinated and request.batch_identity != null) return error.IdentifiedBatchUnsupported;
         if (request.relational_recovery != .none) {
             if (tables.len != 1) return error.InvalidBatchRequest;
             const table = for (snapshot.tables) |table| {
@@ -17280,6 +17283,12 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyReferenced => return error.ForeignKeyReferenced,
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
+            error.RequestConflict => return error.RequestConflict,
+            error.IdentifiedBatchUnsupported, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
+                if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
+                public_table_http.setLastBatchFailureName(err);
+                return error.InternalFailure;
+            },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return error.Forbidden,
             error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => return error.Conflict,
             error.InvalidBatchRequest,
@@ -27370,6 +27379,7 @@ pub const ApiHttpServer = struct {
             if (hint.storage.engine != .object or hint.table_id != expected.table_id or hint.object_storage_generation != expected.generation) return error.TableGenerationChanged;
         }
         if (hint.storage.engine != .object) return null;
+        if (context.batch_identity != null) return try contextual_operations.textAlloc(self.alloc, 400, "Idempotency-Key requires a QuePaxa document shard");
         // Public controls must be rejected before a trusted alias envelope is
         // produced or an object runtime can consume it. Native requests retain
         // their normal parser admission and never bind during this engine probe.

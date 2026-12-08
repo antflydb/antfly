@@ -11703,6 +11703,32 @@ pub const AntflyApiHandler = struct {
         return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
     }
 
+    fn parseBatchIdentity(raw: []const u8, identity: ?AuthenticatedIdentity) !operation_contract.ShardWriteIdentity {
+        const split = std.mem.indexOfScalar(u8, raw, ':') orelse return error.InvalidRequestIdentity;
+        if (split == 0 or split > 20) return error.InvalidRequestIdentity;
+        const group = std.fmt.parseUnsigned(u64, raw[0..split], 10) catch return error.InvalidRequestIdentity;
+        const key = raw[split + 1 ..];
+        if (group == 0 or key.len == 0 or key.len > 128) return error.InvalidRequestIdentity;
+        for (key) |byte| {
+            if (byte < 0x21 or byte > 0x7e) return error.InvalidRequestIdentity;
+        }
+
+        const principal = if (identity) |user| if (user.credential_principal.len != 0) user.credential_principal else user.username else "";
+        var stamp: [17]u8 = undefined;
+        stamp[0] = @intFromBool(identity != null);
+        std.mem.writeInt(u64, stamp[1..9], group, .little);
+        std.mem.writeInt(u64, stamp[9..17], @intCast(principal.len), .little);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("Antfly HTTP shard batch idempotency v1");
+        hash.update(&stamp);
+        hash.update(principal);
+        hash.update(key);
+        const digest = hash.finalResult();
+        const id = std.mem.readInt(u128, digest[0..16], .little);
+        if (id == 0) return error.InvalidRequestIdentity;
+        return .{ .group = group, .id = id };
+    }
+
     pub fn batchWrite(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
@@ -11715,7 +11741,14 @@ pub const AntflyApiHandler = struct {
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
-        if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
+        var request = tableMutationContext(ctx, &authenticated_identity);
+        if (ctx.header("Idempotency-Key")) |raw| {
+            request.batch_identity = parseBatchIdentity(raw, authenticated_identity) catch
+                return jsonErrorResponse(ctx, 400, "Idempotency-Key must contain a shard group and a client key, separated by a colon");
+        }
+        var object_request = operationContext(ctx, authenticated_identity);
+        object_request.batch_identity = request.batch_identity;
+        if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, object_request) catch |err| switch (err) {
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
             else => return err,
         }) |value| {
@@ -11725,6 +11758,7 @@ pub const AntflyApiHandler = struct {
         // Validation-only artifact seed planning: plan every seeded item on
         // its owning shard and report outcomes; nothing is written.
         if (try @import("seed_planning.zig").requested(ctx.allocator, body_data)) {
+            if (request.batch_identity != null) return jsonErrorResponse(ctx, 400, "Idempotency-Key requires a mutation");
             const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
             const planned = @import("seed_planning.zig").planTableBatch(ctx.allocator, source, decoded_table_name, body_data) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -11743,7 +11777,7 @@ pub const AntflyApiHandler = struct {
             http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg),
             decoded_table_name,
             body_data,
-            self.api_server.tableApi(tableMutationContext(ctx, &authenticated_identity)),
+            self.api_server.tableApi(request),
             public_table_http.handleTableBatch,
         );
     }

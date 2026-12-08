@@ -13503,6 +13503,7 @@ pub const DataServer = struct {
                 .batch_group = localRaftBatchGroup,
                 .batch_group_with_cancellation = localRaftBatchGroupWithCancellation,
                 .batch_group_routed_with_cancellation = localRaftBatchGroupRoutedWithCancellation,
+                .batch_group_identified = localRaftBatchGroupIdentified,
                 .batch_group_local = localRaftBatchGroupLocal,
                 .batch_group_local_with_cancellation = localRaftBatchGroupLocalWithCancellation,
                 .batch_group_local_with_pre_decision_context = localRaftBatchGroupLocalWithPreDecisionContext,
@@ -17862,6 +17863,25 @@ pub const DataServer = struct {
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
         });
+    }
+
+    fn localRaftBatchGroupIdentified(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        id: u128,
+    ) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
+        if (fence.route.execution != .raft) return error.IdentifiedBatchUnsupported;
+        return switch (shards.route(fence.route.group_id)) {
+            .mounted => |table_host| table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
+            .unavailable => error.PreDispatchDecisionAdmissionUnavailable,
+            .raft => error.IdentifiedBatchUnsupported,
+        };
     }
 
     fn localRaftBatchGroupLocal(

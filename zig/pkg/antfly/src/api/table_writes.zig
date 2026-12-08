@@ -6181,6 +6181,15 @@ pub const RaftBatcher = struct {
             txn_id: db_mod.types.TxnId,
             deadline_ns: u64,
         ) anyerror!db_mod.types.TxnStatus = null,
+        batch_group_identified: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            metadata_api.CatalogRouteFence,
+            []const u8,
+            db_mod.types.BatchRequest,
+            db_mod.types.CancellationToken,
+            u128,
+        ) anyerror!void = null,
     };
 
     pub fn batchGroup(
@@ -6218,6 +6227,22 @@ pub const RaftBatcher = struct {
             return error.CatalogRouteFenceUnsupported;
         try fence.validate();
         return BoundaryAbi.call("batch_group_routed_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, fence, table_name, req, cancellation });
+    }
+
+    pub fn batchGroupIdentified(
+        self: RaftBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+        id: u128,
+    ) !void {
+        const fn_ptr = self.vtable.batch_group_identified orelse return error.IdentifiedBatchUnsupported;
+        try fence.validate();
+        return BoundaryAbi.call("batch_group_identified", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, fence, table_name, req, cancellation, id,
+        });
     }
 
     pub fn batchGroupLocal(
@@ -20644,6 +20669,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
                 .commit_batch = commitBatch,
                 .commit_batch_with_cancellation = commitBatchWithCancellation,
+                .commit_identified_batch = commitIdentifiedBatch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .commit_transaction_with_id_with_cancellation = commitTransactionWithIdAndCancellation,
                 .commit_transaction_with_fresh_id = commitTransactionWithFreshId,
@@ -23121,6 +23147,34 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        return self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, null);
+    }
+
+    fn commitIdentifiedBatch(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: @import("antfly_local_sources").api_operation.ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (sync_level != .write or tables.len != 1 or
+            (tables[0].writes.len == 0 and tables[0].deletes.len == 0 and tables[0].transforms.len == 0))
+            return error.IdentifiedBatchUnsupported;
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        return (try self.commitRoutedSingleGroupBatch(alloc, tables, sync_level, cancellation, identity)) orelse
+            error.IdentifiedBatchUnsupported;
+    }
+
+    fn commitRoutedSingleGroupBatch(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: ?@import("antfly_local_sources").api_operation.ShardWriteIdentity,
+    ) !?distributed_txn.CommitOutcome {
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
         if (tables.len != 1) return null;
         const table_req = tables[0];
@@ -23178,7 +23232,12 @@ pub const ProvisionedTableWriteSource = struct {
             .transforms = table_req.transforms,
             .sync_level = sync_level,
         };
-        batcher.batchGroupRoutedWithCancellation(alloc, routing.fenceForRoute(route), table_req.table_name, req, cancellation) catch |err| switch (err) {
+        const fence = routing.fenceForRoute(route);
+        const result = if (identity) |identified| blk: {
+            if (identified.group != route.group_id) return error.TopologyChanged;
+            break :blk batcher.batchGroupIdentified(alloc, fence, table_req.table_name, req, cancellation, identified.id);
+        } else batcher.batchGroupRoutedWithCancellation(alloc, fence, table_req.table_name, req, cancellation);
+        result catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             else => return err,
         };

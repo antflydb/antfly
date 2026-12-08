@@ -137,6 +137,10 @@ pub const SQLCompletionOwner = struct {
     publication_id: ?[16]u8 = null,
 };
 
+/// A public batch retry is bound to the selected shard and the authenticated
+/// credential. The HTTP adapter derives the opaque ID before dispatch.
+pub const ShardWriteIdentity = struct { group: u64, id: u128 };
+
 pub const RequestContext = struct {
     pub fn checkCatalogIncarnation(self: RequestContext, epoch: ?@import("../system_catalog/relation_reconciliation.zig").Epoch) !void {
         const expected = self.bound_catalog_incarnation orelse return;
@@ -157,6 +161,7 @@ pub const RequestContext = struct {
     }
     /// Incarnation attested when a pgwire portal bound its physical targets.
     bound_catalog_incarnation: ?[16]u8 = null,
+    batch_identity: ?ShardWriteIdentity = null,
 
     /// Borrowed native admission observer; never decoded from request JSON.
     /// Set only at the first possible durable submission (or existing job).

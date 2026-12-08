@@ -34,6 +34,7 @@ pub const changefeed_projection = @import("../common/changefeed_projection.zig")
 const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
+const ShardWriteIdentity = @import("operation.zig").ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -701,6 +702,14 @@ pub const TableWriteSource = struct {
             sync_level: db_mod.types.SyncLevel,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?distributed_txn.CommitOutcome = null,
+        commit_identified_batch: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: db_mod.types.CancellationToken,
+            identity: ShardWriteIdentity,
+        ) anyerror!distributed_txn.CommitOutcome = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -1086,6 +1095,22 @@ pub const TableWriteSource = struct {
         const fn_ptr = self.vtable.commit_batch_with_cancellation orelse
             return try self.commitBatch(alloc, tables, sync_level);
         return producerOutcome(producer, try BoundaryAbi.call("commit_batch_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitIdentifiedBatch(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
+        if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
+        const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
+        return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, tables, sync_level, cancellation, identity,
+        });
     }
 
     pub fn commitTransactionWithId(

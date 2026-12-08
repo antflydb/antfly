@@ -661,32 +661,31 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(u16, 201), inserted.status);
         }
         {
-            const increment: app.db.types.BatchRequest = .{
-                .transforms = &.{.{ .key = "abc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
-            };
-            var identity_routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, "docs", null)) orelse return error.TableNotFound;
-            defer identity_routing.deinit(a);
-            const fence = identity_routing.fenceForRoute(identity_routing.resolveRouteForKey("abc").?);
-            const Identified = struct {
-                fn run(mounted_host: *mounted.TableHost, alloc: std.mem.Allocator, route: app.metadata_api.CatalogRouteFence, batch: app.db.types.BatchRequest) !void {
-                    try mounted_host.batchIdentified(alloc, route, "docs", batch, .none, 715);
-                }
-            };
-            // Exercise the linked storage apply path on a native worker stack.
-            var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
-            defer worker.deinit();
-            const io = worker.io();
+            const increment = "{\"transforms\":[{\"key\":\"abc\",\"operations\":[{\"op\":\"$inc\",\"path\":\"count\",\"value\":1}]}],\"sync_level\":\"write\"}";
+            const key = try std.fmt.allocPrint(a, "{d}:counter-715", .{cfg.group});
+            defer a.free(key);
+            const headers = &[_]app.raft.transport.RequestHeader{.{ .name = "Idempotency-Key", .value = key }};
             const before = log.committed;
             if (pass == 0) {
-                var first = try io.concurrent(Identified.run, .{ &table_host, a, fence, increment });
-                try first.await(io);
+                const wrong_key = try std.fmt.allocPrint(a, "{d}:counter-715", .{second_cfg.group});
+                defer a.free(wrong_key);
+                var wrong_scope = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = &.{.{ .name = "Idempotency-Key", .value = wrong_key }}, .body = increment });
+                defer wrong_scope.deinit(a);
+                try std.testing.expectEqual(@as(u16, 409), wrong_scope.status);
+                try std.testing.expectEqual(before, log.committed);
+
+                var first = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment });
+                defer first.deinit(a);
+                try std.testing.expectEqual(@as(u16, 201), first.status);
             }
             const after = before + if (pass == 0) @as(u64, 1) else 0;
-            var replay = try io.concurrent(Identified.run, .{ &table_host, a, fence, increment });
-            try replay.await(io);
-            const changed: app.db.types.BatchRequest = .{ .deletes = &.{"abc"} };
-            var conflict = try io.concurrent(Identified.run, .{ &table_host, a, fence, changed });
-            try std.testing.expectError(error.RequestConflict, conflict.await(io));
+            var replay = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment });
+            defer replay.deinit(a);
+            try std.testing.expectEqual(@as(u16, 201), replay.status);
+            var conflict = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = "{\"deletes\":[\"abc\"],\"sync_level\":\"write\"}" });
+            defer conflict.deinit(a);
+            try std.testing.expectEqual(@as(u16, 409), conflict.status);
+            try std.testing.expectEqualStrings("Idempotency-Key was already used for a different batch", conflict.body);
             try std.testing.expectEqual(after, log.committed);
         }
         var fetched = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/abc?consistency=read_index" });

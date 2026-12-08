@@ -388,7 +388,17 @@ pub const TableHost = struct {
     }
 
     pub fn batcher(self: *TableHost) writes.RaftBatcher {
-        return .{ .ptr = self, .vtable = &.{ .batch_group = missingFence, .batch_group_local = missingFence, .batch_group_routed_with_cancellation = routed } };
+        return .{ .ptr = self, .vtable = &.{
+            .batch_group = missingFence,
+            .batch_group_local = missingFence,
+            .batch_group_routed_with_cancellation = routed,
+            .batch_group_identified = routedIdentified,
+        } };
+    }
+
+    fn routedIdentified(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, id: u128) anyerror!void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        return self.batchIdentified(alloc, fence, table, req, cancellation, id);
     }
 
     /// Receiver for Antfly's authenticated group batch transport. Any mounted
