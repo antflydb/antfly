@@ -470,6 +470,11 @@ standby readers before enabling protocol 81 on writers.
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
 table and requires reader version 10 when it contains audience records.
+The receiver adds those memberships through ordered merge pages after
+its data Raft group activates protocol 82. Standby readers need mutation
+format 30 to replay those pages. The receiving shard retains imported
+memberships conservatively if the merge rolls back. Publications made
+after the pinned cut still need coverage in retained-effect replay.
 An ordinary portable backup may be restored into a catalog with different
 table identities. Its restore requires independent source qualification.
 

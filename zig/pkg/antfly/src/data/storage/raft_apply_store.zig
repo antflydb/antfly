@@ -2759,7 +2759,7 @@ pub const RaftApplyStore = struct {
             if (!native_source_delegate) return error.StorageKernelOwnerUnavailable;
             try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
         }
-        if (protocol.contextArtifactPublicationProtocol(decoded.batch.req)) |required|
+        if (protocol.contextArtifactProtocolVersion(decoded.batch.req)) |required|
             try operations.append(alloc, .{ .require_raft_batch_protocol = .{ .version = required } });
         if (decoded.batch.req.graph_endpoint_cleanup) {
             // The delete keys name native graph cleanup records, not rows in

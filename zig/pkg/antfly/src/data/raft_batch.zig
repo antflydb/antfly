@@ -152,7 +152,7 @@ fn encodeWithStorageOwnerDescriptorOwned(
         return error.UnsupportedRaftBatchProtocolVersion;
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| if (protocol_version < required)
         return error.UnsupportedRaftBatchProtocolVersion;
-    if (@import("../common/data_raft_protocol.zig").contextArtifactPublicationProtocol(req)) |required| {
+    if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
     if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null) return error.InvalidBatchRequest;
@@ -310,7 +310,7 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
         try batch_api.parseInternalBatchValue(alloc, batch_value);
     errdefer batch.deinit(alloc);
     if (exact_prepare and !isFrozenPrepare(batch.req)) return error.InvalidReplicatedBatch;
-    if (@import("../common/data_raft_protocol.zig").contextArtifactPublicationProtocol(batch.req)) |required| {
+    if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(batch.req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, batch.req)) |required| if (protocol_version < required)

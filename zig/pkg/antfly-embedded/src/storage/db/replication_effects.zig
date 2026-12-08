@@ -83,7 +83,9 @@ const graph_apply_envelope_version: u32 = 21;
 
 fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 {
     var payload = input;
-    if (db_types.requiresGraphRelationshipProtocol(payload.request)) {
+    // Audience-only pages have a dedicated decoder and cannot carry graph
+    // effects. The graph wrapper accepts only its legacy inner versions.
+    if (payload.schema_version != merge_context_audience_version and db_types.requiresGraphRelationshipProtocol(payload.request)) {
         payload.apply_schema_version = payload.schema_version;
         payload.schema_version = graph_apply_envelope_version;
     }
@@ -119,6 +121,7 @@ const bound_artifact_publication_version = 26;
 const bound_artifact_finalize_version = 27;
 const audience_artifact_publication_version = 28;
 const audience_artifact_finalize_version = 29;
+const merge_context_audience_version = 30;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (hasSqlLocks(request)) return 24;
@@ -134,6 +137,7 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
         return if (request.bind_context_artifact_output) bound_artifact_publication_version else 14;
     }
     if (request.artifact_catalog != null) return 12;
+    if (request.merge_page) |page| if (page.context_audience_keys.len != 0) return merge_context_audience_version;
     if (request.restore_staging) |command| if (command == .import_page and command.import_page.source_generation_proof_page) return 11;
     if (request.restore_staging) |command| if (command == .install_generation_admissions) return 10;
     if (request.relational_topology) |command| switch (command.action) {
@@ -419,6 +423,26 @@ test "storage.hot_standby merge pages require version two and reject silent down
     defer decoded_bound.deinit();
     try std.testing.expectEqual(@as(u32, 7), decoded_bound.value.schema_version);
     try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+
+    const key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:7";
+    request.merge_page.?.phase = .artifacts;
+    request.merge_page.?.exhausted = false;
+    request.merge_page.?.next = key;
+    request.merge_page.?.next_snapshot_position = .{ .object = 3, .offset = 64, .remaining = 0 };
+    request.merge_page.?.context_audience_keys = &.{key};
+    request.merge_page.?.digest = pages.commandDigest(request);
+    const audience = try encodeBatchMutationRequestAlloc(alloc, request);
+    defer alloc.free(audience);
+    record.payload = audience;
+    var decoded_audience = try decodeBatchMutationRequest(alloc, record);
+    defer decoded_audience.deinit();
+    try std.testing.expectEqual(@as(u32, merge_context_audience_version), decoded_audience.value.schema_version);
+    try std.testing.expectEqualDeep(request.merge_page.?, decoded_audience.value.request.merge_page.?);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+    const downgraded_audience = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .schema_version = 7, .request = request }, .{});
+    defer alloc.free(downgraded_audience);
+    record.payload = downgraded_audience;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
 }
 
 test "storage.hot_standby merge pages chunk receipts require version four" {
@@ -1074,9 +1098,8 @@ pub fn decodeRestoreFinishForReplay(
     }
     if (parsed.value.merge_proof_adoption_raft_entry != null or parsed.value.request.merge_proof_adoption != null or
         parsed.value.artifact_publication_raft_entry != null or parsed.value.request.artifact_publication != null) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.schema_version == 13) {
-        // Native control envelopes are bounded control records, not row
-        // batches. Validate their full authority before accepting a duplicate.
+    if (parsed.value.schema_version == 13 or parsed.value.schema_version == merge_context_audience_version) {
+        // Validate these bounded control records before accepting a duplicate.
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

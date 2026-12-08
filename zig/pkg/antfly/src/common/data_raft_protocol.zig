@@ -81,9 +81,12 @@ pub const batch_document_reader_provenance_protocol_version: u16 = 79;
 pub const batch_context_artifact_output_binding_protocol_version: u16 = 80;
 /// Version 81 retains the historical source audience alongside the output.
 pub const batch_context_artifact_audience_protocol_version: u16 = 81;
-pub const batch_protocol_version: u16 = batch_context_artifact_audience_protocol_version;
+/// Version 82 carries certified source audience memberships to merge receivers.
+pub const batch_merge_context_audience_protocol_version: u16 = 82;
+pub const batch_protocol_version: u16 = batch_merge_context_audience_protocol_version;
 
-pub fn contextArtifactPublicationProtocol(req: anytype) ?u16 {
+pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
+    if (req.merge_page) |page| if (page.context_audience_keys.len != 0) return batch_merge_context_audience_protocol_version;
     if (req.record_context_artifact_audience) return batch_context_artifact_audience_protocol_version;
     if (req.bind_context_artifact_output) return batch_context_artifact_output_binding_protocol_version;
     return null;

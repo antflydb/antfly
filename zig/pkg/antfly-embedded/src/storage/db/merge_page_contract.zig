@@ -170,6 +170,8 @@ pub const Command = struct {
     /// Inert APF3 source evidence. Unlike artifact effects, these records
     /// never materialize an index or grant receiver-local acceptance.
     provenance_effects: []const IntegrityEffect = &.{},
+    /// Monotone audience memberships from a same-table certified snapshot.
+    context_audience_keys: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: @This(), stream: anytype) !void {
         try @import("merge_page_wire.zig").write(self, stream);
@@ -397,6 +399,11 @@ pub fn commandDigest(request: anytype) Digest {
             if (effect.value) |value| bytes(&hash, value);
         }
     }
+    if (command.context_audience_keys.len != 0) {
+        bytes(&hash, "context-audience-keys-v1");
+        hashCount(&hash, command.context_audience_keys.len);
+        for (command.context_audience_keys) |membership| bytes(&hash, membership);
+    }
     return hash.finalResult();
 }
 
@@ -456,7 +463,8 @@ pub fn RowChunks(comptime Request: type) type {
 }
 
 pub fn effectCount(request: anytype) usize {
-    return if (request.merge_page.?.chunk != null) 1 else request.writes.len + request.deletes.len + request.merge_artifacts.len + request.merge_page.?.integrity.len + request.merge_page.?.artifact_effects.len + request.merge_page.?.provenance_effects.len;
+    const command = request.merge_page.?;
+    return if (command.chunk != null) 1 else request.writes.len + request.deletes.len + request.merge_artifacts.len + command.integrity.len + command.artifact_effects.len + command.provenance_effects.len + command.context_audience_keys.len;
 }
 
 /// Shape validation happens before row preparation; memory/CPU cost is bounded
@@ -472,6 +480,10 @@ pub fn validateRequest(request: anytype) !void {
         request.relational_index_maintenance != null or request.relational_repair)
         return error.InvalidMergePage;
     try command.source.validate();
+    if (command.context_audience_keys.len != 0 and (command.phase != .artifacts or command.next_snapshot_position == null or
+        command.source.namespace.table_id != request.merge_replication.?.identity_namespace.table_id or command.chunk != null or
+        request.writes.len != 0 or request.deletes.len != 0 or request.merge_artifacts.len != 0 or
+        command.integrity.len != 0 or command.artifact_effects.len != 0 or command.provenance_effects.len != 0)) return error.InvalidMergePage;
     if (command.document_version_floor != 0 and command.phase != .rows and command.phase != .tail) return error.InvalidMergePage;
     if (command.artifact_effects.len != 0 and !@import("online_vector_artifacts.zig").isEnabled()) return error.InvalidMergePage;
     if (command.artifact_effects.len != 0 and (command.source.artifact_catalog == null or command.source.retention == null or
@@ -606,6 +618,11 @@ pub fn validateRequest(request: anytype) !void {
         const value = effect.value orelse return error.InvalidMergePage;
         if (value.len < 46 or value.len > @import("source_proof_batch.zig").max_bytes - 44) return error.InvalidMergePage;
         size +|= effect.key.len +| value.len;
+    }
+    for (command.context_audience_keys) |membership| {
+        try ordered(&previous, membership);
+        @import("enrichment/context_dependency_store.zig").validatePublicationAudienceEntry(membership, "") catch return error.InvalidMergePage;
+        size +|= membership.len;
     }
     if (count > 1 and size > max_bytes) return error.InvalidMergePage;
     if (command.phase == .tail) {

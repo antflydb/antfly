@@ -13618,6 +13618,16 @@ pub const DB = struct {
             }
             apply_opts.extra_store_writes = witness_writes;
         };
+        if (apply_req.merge_page) |page| if (page.context_audience_keys.len != 0) {
+            try @import("merge_page_contract.zig").validateRequest(apply_req);
+            const owned = proof_witness_arena.allocator();
+            const writes = try owned.alloc(docstore_mod.KVPair, apply_opts.extra_store_writes.len + page.context_audience_keys.len);
+            @memcpy(writes[0..apply_opts.extra_store_writes.len], apply_opts.extra_store_writes);
+            for (writes[apply_opts.extra_store_writes.len..], page.context_audience_keys) |*write, key| {
+                write.* = .{ .key = key, .value = "" };
+            }
+            apply_opts.extra_store_writes = writes;
+        };
         if (apply_req.merge_page) |page| if (page.phase == .rows or page.phase == .tail) {
             if (page.chunk) |chunk| {
                 if (apply_req.writes.len != 0) {

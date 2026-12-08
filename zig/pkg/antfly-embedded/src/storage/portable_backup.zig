@@ -1802,7 +1802,7 @@ fn exportSourceContextAudience(alloc: Allocator, scan: anytype, out: *PortableOu
     while (next) |entry| : (next = try cursor.next()) {
         if (!std.mem.startsWith(u8, entry.key, prefix)) break;
         try out.cancellation.check();
-        try context_dependency.validatePublicationAudienceEntry(alloc, entry.key, entry.value);
+        try context_dependency.validatePublicationAudienceEntry(entry.key, entry.value);
         {
             const key = try alloc.dupe(u8, entry.key);
             errdefer alloc.free(key);
@@ -5108,7 +5108,7 @@ fn validateMetadataEntries(
             if (!archive.saw_source_copy or proof.scope.fence.role != .merge_source or
                 archive.min_afb_reader < backup_bundle.context_audience_source_copy_reader_version)
                 return error.SourceCopyRestoreUnsupported;
-            try context_dependency.validatePublicationAudienceEntry(alloc, entry.key, entry.value);
+            try context_dependency.validatePublicationAudienceEntry(entry.key, entry.value);
             continue;
         }
         if (!isPortableMetadataKey(entry.key)) return error.InvalidMetadataBatch;

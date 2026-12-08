@@ -1803,11 +1803,17 @@ fn publicationAudiencePrefixAlloc(alloc: Allocator, artifact: []const u8) ![]u8 
     return key.toOwnedSlice(alloc);
 }
 
-pub fn validatePublicationAudienceEntry(alloc: Allocator, key: []const u8, value: []const u8) !void {
+pub fn validatePublicationAudienceEntry(key: []const u8, value: []const u8) !void {
     if (value.len != 0 or !std.mem.startsWith(u8, key, &publication_audience_prefix)) return error.InvalidDependencyState;
-    const artifact = (try decodeComponentAlloc(alloc, key, publication_audience_prefix.len)) orelse return error.InvalidDependencyState;
-    defer alloc.free(artifact.bytes);
-    if (artifact.bytes.len == 0) return error.InvalidDependencyState;
+    const start = publication_audience_prefix.len;
+    var i = start;
+    while (i + 1 < key.len) : (i += 1) {
+        if (key[i] != 0) continue;
+        if (key[i + 1] == 0 and i != start) return;
+        if (key[i + 1] != 0xff) break;
+        i += 1;
+    }
+    return error.InvalidDependencyState;
 }
 
 /// The frontier includes every declared source, even an empty result.

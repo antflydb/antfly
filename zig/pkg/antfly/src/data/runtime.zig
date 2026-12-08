@@ -2724,7 +2724,7 @@ const RaftTableApplyStateMachine = struct {
                     if (try raw.raftBatchProtocolVersionForRequest(group_id) < required)
                         return error.UnsupportedRaftBatchProtocolVersion;
                 }
-                if (@import("../common/data_raft_protocol.zig").contextArtifactPublicationProtocol(decoded.batch.req)) |required| {
+                if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(decoded.batch.req)) |required| {
                     const raw = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                     if (try raw.raftBatchProtocolVersionForRequest(group_id) < required)
                         return error.UnsupportedRaftBatchProtocolVersion;
@@ -19403,7 +19403,7 @@ pub const DataServer = struct {
             return error.Unavailable;
         var proposal = raftBatchRequestForProtocol(req, active_protocol_version >= data_raft_batch.timestamp_protocol_version, realtime_ns);
         const protocol = @import("../common/data_raft_protocol.zig");
-        if (protocol.contextArtifactPublicationProtocol(req)) |required| {
+        if (protocol.contextArtifactProtocolVersion(req)) |required| {
             if (active_protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
         }
         if (comptime linked_storage) {
@@ -19454,7 +19454,7 @@ pub const DataServer = struct {
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
-        if (@import("../common/data_raft_protocol.zig").contextArtifactPublicationProtocol(req)) |required| return required;
+        if (@import("../common/data_raft_protocol.zig").contextArtifactProtocolVersion(req)) |required| return required;
         if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
@@ -21648,7 +21648,7 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
-                            if (protocol.contextArtifactPublicationProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
+                            if (protocol.contextArtifactProtocolVersion(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
@@ -45473,6 +45473,34 @@ fn consumerTests() type {
             var decoded = try data_raft_batch.decode(alloc, raw);
             defer decoded.deinit(alloc);
             try std.testing.expect(decoded.batch.req.bind_context_artifact_output);
+
+            const key = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.publication_audience_prefix ++ "summary\x00\x00srv:7";
+            const ns: antfly.db.types.MergeReplicationContext = .{
+                .transition_id = 1,
+                .donor_group_id = 2,
+                .receiver_group_id = 3,
+                .identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 },
+                .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
+            };
+            var page: antfly.db.types.BatchRequest = .{ .merge_replication = ns, .merge_page = .{
+                .source = .{ .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .pin_digest = @splat(7), .applied_index = 5, .retention = .{ .epoch = 1, .after_sequence = 0 } },
+                .sequence = 1,
+                .phase = .artifacts,
+                .next = key,
+                .exhausted = false,
+                .digest = @splat(0),
+                .next_snapshot_position = .{ .object = 2, .offset = 24, .remaining = 0 },
+                .context_audience_keys = &.{key},
+            } };
+            page.merge_page.?.digest = @import("antfly_local_sources").storage_db_merge_page_contract.commandDigest(page);
+            const copy_floor = @import("../common/data_raft_protocol.zig").batch_merge_context_audience_protocol_version;
+            try std.testing.expectEqual(copy_floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, page));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(page, copy_floor - 1, 100));
+            const page_bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(page, copy_floor, 100));
+            defer alloc.free(page_bytes);
+            var decoded_page = try data_raft_batch.decode(alloc, page_bytes);
+            defer decoded_page.deinit(alloc);
+            try std.testing.expectEqualDeep(page.merge_page.?.context_audience_keys, decoded_page.batch.req.merge_page.?.context_audience_keys);
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {
