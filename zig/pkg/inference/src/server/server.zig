@@ -1369,8 +1369,11 @@ fn validateRemoteDocumentImageReader(cfg: readers_api.Config) !void {
         return error.InvalidReaderConfig;
     const model = @import("../registry/install_layout.zig").ModelRef.parse(cfg.model orelse return error.InvalidReaderConfig) catch return error.InvalidReaderConfig;
     const variant = @import("../registry/download.zig").parseVariantRevision(model.variant) catch return error.InvalidReaderConfig;
-    const revision = variant.revision orelse return error.InvalidReaderConfig;
-    if (!registry_mod.immutableHubRevision(revision) or variant.variant.len == 0 or std.mem.eql(u8, variant.variant, "auto"))
+    if (variant.revision) |revision| {
+        if (!registry_mod.immutableHubRevision(revision) or variant.variant.len == 0 or std.mem.eql(u8, variant.variant, "auto"))
+            return error.InvalidReaderConfig;
+    }
+    if (variant.variant.len == 0)
         return error.InvalidReaderConfig;
 }
 
@@ -12118,7 +12121,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return qwen3VlEncodedReadBatchResult(allocator, results, request.images);
+                return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, try qwen3VlEncodedReadBatchResult(allocator, results, request.images));
             }
         }
 
@@ -12135,7 +12138,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         // Direct batches acquire their full execution lease here. Singleton
         // native-batch candidates above are admitted once by the broker leader
@@ -12146,7 +12149,7 @@ pub const Node = struct {
         const image_datas = try allocator.alloc([]const u8, request.images.len);
         defer allocator.free(image_datas);
         for (request.images, 0..) |image, i| image_datas[i] = image.bytes;
-        return try self.runReadImageBatchReportedDirect(
+        const batch = try self.runReadImageBatchReportedDirect(
             allocator,
             model_path,
             image_datas,
@@ -12158,6 +12161,7 @@ pub const Node = struct {
             null,
             execution_control,
         );
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     fn tryReadEncodedImagesViaBroker(
@@ -12418,7 +12422,7 @@ pub const Node = struct {
             broker_deadline,
             cancellation,
             execution_control,
-        )) |broker_batch| return broker_batch;
+        )) |broker_batch| return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, broker_batch);
 
         try self.reserveAdmissionUnits(required_units);
         defer self.releaseSlotUnits(required_units);
@@ -12433,10 +12437,12 @@ pub const Node = struct {
             null,
             execution_control,
         );
-        errdefer batch.deinit(allocator);
-        if (cancellation.isCancelled()) return error.Canceled;
-        try ensureDirectEmbeddingDeadline(deadline_ns);
-        return batch;
+        {
+            errdefer batch.deinit(allocator);
+            if (cancellation.isCancelled()) return error.Canceled;
+            try ensureDirectEmbeddingDeadline(deadline_ns);
+        }
+        return self.attributeLinkedReadBatch(allocator, model_path_selection, execution_control, batch);
     }
 
     const BorrowedReadControl = struct {
@@ -24495,8 +24501,11 @@ pub const Node = struct {
             const durable = @import("../documents/durable.zig");
             const configured_model = cfg.model.?;
             const model = if (std.mem.startsWith(u8, configured_model, "hf:")) configured_model[3..] else configured_model;
-            // The named-reader registry has already validated the immutable pin.
-            const revision = std.mem.lastIndexOfScalar(u8, model, '@') orelse return error.InvalidReaderConfig;
+            // A rolling binding has a stable configuration identity. Only an
+            // explicit pin can supply attribution without an execution receipt.
+            const revision = std.mem.lastIndexOfScalar(u8, model, '@');
+            const selector = model[0 .. revision orelse model.len];
+            const family = selector[0 .. std.mem.indexOfScalar(u8, selector, ':') orelse selector.len];
             const model_identity = durable.hash(model);
             var policy = std.crypto.hash.sha2.Sha256.init(.{});
             policy.update("antfly document image reader v1");
@@ -24517,8 +24526,8 @@ pub const Node = struct {
                 .binding = binding,
                 .path = binding.model,
                 .identity = identity,
-                .independence_identity = model_identity,
-                .reader_attribution = .{ .model = model[0..revision], .revision = model[revision + 1 ..], .revision_source = .configured },
+                .independence_identity = durable.hash(family),
+                .reader_attribution = if (revision) |separator| .{ .model = selector, .revision = model[separator + 1 ..], .revision_source = .configured } else null,
                 .max_total_tokens = ceiling,
                 .token_usage = .unavailable,
             };
@@ -24580,26 +24589,90 @@ pub const Node = struct {
         return self.completeExtractionAttribution(a, result, .{ .path = pinned.path, .publication = pinned.managed_publication });
     }
 
-    fn completeExtractionAttribution(self: *Node, a: std.mem.Allocator, attribution: document_contract.ExtractionAttribution, selection: ResolvedModel) !document_contract.ExtractionAttribution {
-        const publication = selection.publication orelse return attribution;
-        var result = attribution;
+    const InstalledModelAttribution = struct {
+        model: []const u8,
+        revision: ?[]const u8,
+    };
+
+    fn installedModelAttribution(self: *Node, a: std.mem.Allocator, selection: ResolvedModel, supplied_io: ?std.Io) !?InstalledModelAttribution {
+        const publication = selection.publication orelse return null;
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*owned| owned.deinit();
-        const io = self.inferenceIo(a, null, &owned_io);
+        const io = self.inferenceIo(a, supplied_io, &owned_io);
         const receipts = @import("../registry/managed_receipt.zig");
-        const receipt = receipts.sourceForGeneration(a, io, selection.path, publication) catch |err| switch (err) {
+        const receipt = try receipts.sourceForGeneration(a, io, selection.path, publication);
+        defer receipt.deinit();
+        const source = receipt.value.source orelse return null;
+        const variant = source.variant[0 .. std.mem.indexOfScalar(u8, source.variant, '@') orelse source.variant.len];
+        return .{
+            .model = try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ source.owner, source.name, variant }),
+            .revision = if (source.resolved_revision) |revision| try a.dupe(u8, revision) else null,
+        };
+    }
+
+    fn completeExtractionAttribution(self: *Node, a: std.mem.Allocator, attribution: document_contract.ExtractionAttribution, selection: ResolvedModel) !document_contract.ExtractionAttribution {
+        const installed = (self.installedModelAttribution(a, selection, null) catch |err| switch (err) {
             error.ModelArtifactsChanging => return error.DocumentModelRevisionMismatch,
             else => return err,
-        };
-        defer receipt.deinit();
-        const source = receipt.value.source orelse return result;
-        const variant = source.variant[0 .. std.mem.indexOfScalar(u8, source.variant, '@') orelse source.variant.len];
-        result.model = try std.fmt.allocPrint(a, "{s}/{s}:{s}", .{ source.owner, source.name, variant });
-        if (source.resolved_revision) |revision| {
-            result.revision = try a.dupe(u8, revision);
+        }) orelse return attribution;
+        var result = attribution;
+        result.model = installed.model;
+        if (installed.revision) |revision| {
+            result.revision = revision;
             result.revision_source = .verified_installation;
         }
         return result;
+    }
+
+    fn installedReaderAttribution(self: *Node, a: std.mem.Allocator, io: ?std.Io, selection: ResolvedModel) !@FieldType(api.ReadObject, "reader_attribution") {
+        const installed = (try self.installedModelAttribution(a, selection, io)) orelse return .absent;
+        const revision = installed.revision orelse return .absent;
+        return .{ .value = .{ .model = installed.model, .revision = revision, .revision_source = "verified_installation" } };
+    }
+
+    fn attributeLinkedReadBatch(self: *Node, allocator: std.mem.Allocator, selection: ResolvedModel, control: InferenceExecutionControl, supplied: readers_api.BatchResult) !readers_api.BatchResult {
+        var batch = supplied;
+        errdefer batch.deinit(allocator);
+        try control.check();
+        if (selection.publication == null) return batch;
+        for (batch.items) |item| {
+            if (item.completion == .complete) break;
+        } else return batch;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const attribution = try self.installedReaderAttribution(a, control.io, selection);
+        if (attribution == .value) try attachLinkedReadAttribution(allocator, a, batch.items, attribution.value);
+        try control.check();
+        return batch;
+    }
+
+    fn attachLinkedReadAttribution(allocator: std.mem.Allocator, scratch: std.mem.Allocator, items: []readers_api.Result, attribution: api.ReaderAttribution) !void {
+        // The linked producers generate object JSON. Append the same receipt to
+        // each complete result without parsing or rebuilding its OCR structure.
+        if (items.len == 0) return;
+        const encoded = try std.json.Stringify.valueAlloc(scratch, attribution, .{});
+        const field = ",\"reader_attribution\":";
+        for (items) |*item| {
+            if (item.completion != .complete) continue;
+            if (item.document_json) |document| {
+                if (document.len < 3 or document[0] != '{' or document[document.len - 1] != '}')
+                    return error.InvalidDocumentModelResult;
+                const start = document.len - 1;
+                const size = try std.math.add(usize, document.len, field.len + encoded.len);
+                const owned = try allocator.realloc(@constCast(document), size);
+                @memcpy(owned[start..][0..field.len], field);
+                @memcpy(owned[start + field.len ..][0..encoded.len], encoded);
+                owned[size - 1] = '}';
+                item.document_json = owned;
+            } else {
+                item.document_json = try std.json.Stringify.valueAlloc(allocator, .{
+                    .text = item.text,
+                    .status = "complete",
+                    .reader_attribution = attribution,
+                }, .{});
+            }
+        }
     }
 
     fn annotateNativeExtraction(self: *Node, alloc: std.mem.Allocator, json: []u8, model: []const u8, selection: ResolvedModel, limit: usize) ![]u8 {
@@ -25857,6 +25930,11 @@ pub const Node = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
+        const reader_attribution = self.installedReaderAttribution(alloc, ctx.io, model_path_selection) catch |err| switch (err) {
+            error.ModelArtifactsChanging => return modelLoadFailureResponse(ctx, err),
+            else => return err,
+        };
+
         const results_out = try alloc.alloc(api.ReadObject, (body.images orelse @as([]const api.ImageURL, &.{})).len);
         var filled: usize = 0;
         defer {
@@ -26004,6 +26082,7 @@ pub const Node = struct {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
                 results_out[i] = try structuredGridRead(alloc, result, i);
+                if (!result.truncated) results_out[i].reader_attribution = reader_attribution;
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -26086,6 +26165,7 @@ pub const Node = struct {
         for (results, 0..) |result, i| {
             completion_tokens += estimateTextTokens(result.text);
             results_out[i] = try borrowApiReadObject(alloc, result, i);
+            if (result.completion == .complete) results_out[i].reader_attribution = reader_attribution;
             filled = i + 1;
         }
 
@@ -52723,14 +52803,14 @@ test "composed OCR uses the generation image capability across model families" {
     try std.testing.expect(isGenerativeReadModel(&manifest));
 }
 
-test "composed OCR remote reader requires a concrete immutable model and token ceiling" {
+test "composed OCR hosted reader allows rolling models and still requires a token ceiling" {
     const a = std.testing.allocator;
     const model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
     const config: readers_api.Config = .{ .provider = .antfly, .model = model, .url = "http://127.0.0.1:8090/ai/v1" };
     try validateRemoteDocumentImageReader(config);
     var unpinned = config;
     unpinned.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0";
-    try std.testing.expectError(error.InvalidReaderConfig, validateRemoteDocumentImageReader(unpinned));
+    try validateRemoteDocumentImageReader(unpinned);
     var unsupported_revision = config;
     unsupported_revision.model = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     try std.testing.expectError(error.InvalidReaderConfig, validateRemoteDocumentImageReader(unsupported_revision));
@@ -52743,7 +52823,7 @@ test "composed OCR remote reader requires a concrete immutable model and token c
     try std.testing.expect(snapshot.remote);
     try std.testing.expectEqual(@as(u64, 16384), snapshot.max_total_tokens);
     try std.testing.expectEqualStrings(binding.model, snapshot.path);
-    try std.testing.expectEqual(@import("../documents/durable.zig").hash(model), snapshot.independence_identity.?);
+    try std.testing.expectEqual(@import("../documents/durable.zig").hash("google/gemma-4-E4B-it-qat-q4_0-gguf"), snapshot.independence_identity.?);
     try std.testing.expectEqualStrings("google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0", snapshot.reader_attribution.?.model);
     try std.testing.expectEqualStrings("4b4a2c1d584be7264f87aac328a1bc739ce81b6c", snapshot.reader_attribution.?.revision);
     var changed = config;
@@ -52757,12 +52837,16 @@ test "composed OCR remote reader requires a concrete immutable model and token c
     const empty_prompt = try node.documentResolveBinding(a, binding);
     try std.testing.expect(!std.mem.eql(u8, &snapshot.identity, &empty_prompt.identity));
     try std.testing.expectEqual(snapshot.independence_identity, empty_prompt.independence_identity);
+    alias[0].config = unpinned;
+    const rolling = try node.documentResolveBinding(a, binding);
+    try std.testing.expect(rolling.reader_attribution == null);
+    try std.testing.expectEqual(snapshot.independence_identity, rolling.independence_identity);
 }
 
-test "composed OCR dispatches a pinned remote leaf with framed bytes" {
+test "composed OCR dispatches an unpinned remote leaf with framed bytes and preserves reported revision" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const pin = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0@4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
+        const selector = "google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0";
 
         fn inspect(request: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("Bearer fixture", request.header("Authorization").?);
@@ -52770,7 +52854,7 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
             defer envelope.deinit();
             var metadata = try std.json.parseFromSlice(api.ReadRequest, a, envelope.metadata, .{});
             defer metadata.deinit();
-            try std.testing.expectEqualStrings(pin, metadata.value.model);
+            try std.testing.expectEqualStrings(selector, metadata.value.model);
             try std.testing.expectEqualStrings("Transcribe the invoice totals and preserve the currency.", metadata.value.prompt.?);
             try std.testing.expectEqual(@as(?i64, 512), metadata.value.max_tokens);
             try std.testing.expectEqualStrings("attachment:0", metadata.value.images.?[0].url);
@@ -52790,7 +52874,7 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
             .assert_request = Fixture.inspect,
             .max_uses = 1,
             .respond = .{ .body =
-            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}
+            \\{"object":"list","model":"fixture","data":[{"object":"read_result","index":0,"text":"Searchable invoice text","status":"complete","reader_attribution":{"model":"google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0","revision":"4b4a2c1d584be7264f87aac328a1bc739ce81b6c","revision_source":"verified_installation"}}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}
             },
         },
         .{
@@ -52820,7 +52904,7 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
     defer a.free(endpoint);
     var node = try Node.init(a, .{ .models_dir = models, .image_readers = &.{.{
         .name = "document/leaf",
-        .config = .{ .provider = .antfly, .model = Fixture.pin, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt", .max_tokens = 512 },
+        .config = .{ .provider = .antfly, .model = Fixture.selector, .url = endpoint, .api_key = "fixture", .prompt = "Default prompt", .max_tokens = 512 },
     }} });
     defer node.deinit();
     const encoded: readers_api.EncodedRequest = .{
@@ -52837,6 +52921,10 @@ test "composed OCR dispatches a pinned remote leaf with framed bytes" {
     var batch = try node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control);
     defer batch.deinit(a);
     try std.testing.expectEqualStrings("Searchable invoice text", batch.items[0].text);
+    const reply = try std.json.parseFromSlice(api.ReadObject, a, batch.items[0].document_json.?, .{ .ignore_unknown_fields = true });
+    defer reply.deinit();
+    try std.testing.expectEqualStrings("verified_installation", reply.value.reader_attribution.value.revision_source);
+    try std.testing.expectEqualStrings("4b4a2c1d584be7264f87aac328a1bc739ce81b6c", reply.value.reader_attribution.value.revision);
     try std.testing.expectEqualStrings("document", batch.items[0].item_id);
     try std.testing.expectEqual(@as(?u32, 19), batch.items[0].page_number);
     try std.testing.expectError(error.DocumentTokenLimitExceeded, node.readEncodedImagesReportedDirectWithControl(a, "test/coordinator", encoded, control));
@@ -61009,6 +61097,41 @@ test "model selection cache reuses inventory and detects managed publications" {
     try std.testing.expect((try cache.resolve(a, io, root, "acme/demo:gguf:Q4_0@ffffffffffffffffffffffffffffffffffffffff", "generators")) == null);
 }
 
+test "linked reader attribution preserves structured results and excludes incomplete pages" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var items: [3]readers_api.Result = undefined;
+            var count: usize = 0;
+            defer for (items[0..count]) |*item| readers_api.deinitResult(a, item);
+            for (&items) |*item| {
+                item.* = .{ .text = try a.dupe(u8, "42.50") };
+                count += 1;
+            }
+            items[1].document_json = try a.dupe(u8,
+                \\{"text":"42.50","status":"complete","fields":{"total":"42.50"}}
+            );
+            items[2].completion = .length;
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const revision = "0123456789abcdef0123456789abcdef01234567";
+            try Node.attachLinkedReadAttribution(a, scratch.allocator(), &items, .{
+                .model = "acme/reader:safetensors",
+                .revision = revision,
+                .revision_source = "verified_installation",
+            });
+            for (items[0..2], 0..) |item, index| {
+                var json = try std.json.parseFromSlice(std.json.Value, a, item.document_json.?, .{});
+                defer json.deinit();
+                try std.testing.expectEqualStrings(item.text, json.value.object.get("text").?.string);
+                try std.testing.expectEqualStrings(revision, json.value.object.get("reader_attribution").?.object.get("revision").?.string);
+                if (index == 1) try std.testing.expectEqualStrings("42.50", json.value.object.get("fields").?.object.get("total").?.string);
+            }
+            try std.testing.expect(items[2].document_json == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "extractor attribution keeps a verified installation distinct from the request alias" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -61033,6 +61156,12 @@ test "extractor attribution keeps a verified installation distinct from the requ
     try std.testing.expect(unmanaged_json.object.get("model_attribution").?.object.get("identity") == null);
 
     const selected: ResolvedModel = .{ .path = path, .publication = installation.publication_generation };
+    const reader = (try node.installedReaderAttribution(a, io, selected)).value;
+    try std.testing.expectEqualStrings("acme/demo:gguf:Q4_0", reader.model);
+    try std.testing.expectEqualStrings(revision, reader.revision);
+    try std.testing.expectEqualStrings("verified_installation", reader.revision_source);
+    try std.testing.expectError(error.ModelArtifactsChanging, node.installedReaderAttribution(a, io, .{ .path = path, .publication = @splat(0) }));
+    try std.testing.expect((try node.installedReaderAttribution(a, io, .{ .path = path, .publication = null })) == .absent);
     try selected.requireConstraint(selected.binding());
     try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint(selected.withPath("/another-extractor").binding()));
     try std.testing.expectError(error.ModelArtifactsChanging, selected.requireConstraint((ResolvedModel{ .path = path, .publication = null }).binding()));

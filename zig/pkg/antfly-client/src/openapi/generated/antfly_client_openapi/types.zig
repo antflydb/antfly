@@ -36556,13 +36556,13 @@ pub const InferenceReadResult = struct {
     }
 };
 
-/// Configured immutable identity of the reader that supplied the attributed text or evidence.
+/// Immutable identity of the reader that supplied the attributed text or evidence.
 pub const InferenceReaderAttribution = struct {
     /// Concrete model identifier including its artifact variant when configured.
     model: []const u8,
-    /// Configured model revision.
+    /// Model revision captured from the binding or verified installation.
     revision: []const u8,
-    /// The coordinator resolved this revision from its immutable binding.
+    /// Evidence used to determine the executed revision.
     revision_source: []const u8,
 };
 

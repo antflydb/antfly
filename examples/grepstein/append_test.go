@@ -51,7 +51,7 @@ func writeAppendState(t *testing.T, state string, records []corpusRecord, config
 	}
 }
 
-const imageFixtureModel = "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a"
+const imageFixtureModel = "lightonai/LightOnOCR-3-4B:safetensors"
 const imageFixtureGrounding = "![text](0,0,1000,300)\nNative GCS extraction evidence. This sign contains ordinary readable evidence text.\n\n![image](0,300,1000,1000)\nA red vehicle parked outside a large building with windows and trees."
 
 func nativeAppendReaderFixture(t *testing.T, calls *atomic.Int64, images ...bool) *httptest.Server {
