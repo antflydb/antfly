@@ -754,3 +754,231 @@ test "QuePaxa routed rows survive a linked owner restart" {
         }
     }
 }
+
+test "QuePaxa shard work transfers between voters" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{dir.sub_path});
+    defer a.free(root);
+    var worker = std.Io.Threaded.init(a, .{ .stack_size = 32 * 1024 * 1024 });
+    defer worker.deinit();
+    const io = worker.io();
+    var scenario = try io.concurrent(QuePaxaWorkHandoff.run, .{ io, dir.dir, root });
+    try scenario.await(io);
+}
+
+const QuePaxaWorkHandoff = struct {
+    const app = @import("data/runtime_root.zig");
+    const mounted = @import("data/quepaxa_table.zig");
+    const replicas = @import("data/quepaxa_replica.zig");
+    const Replica = replicas.Replica(3);
+    const transport = app.raft.transport;
+    const CatalogSource = app.public_api.table_catalog.CatalogSource;
+    const Bound = @import("api/linked_owner_test_fixture.zig").Bound;
+    const ApplyStore = @import("raft/managed_host.zig").DataApplyStore;
+    const Member = @import("metadata/initial_placement.zig").Genesis.Member;
+    const a = std.testing.allocator;
+    const binding = mounted.Binding{ .table = "docs", .table_id = 7, .metadata_group = 9, .metadata_incarnation = "11111111111111111111111111111111".* };
+    const group = 77;
+    const members = [_]Member{
+        .{ .node_id = 1, .store_id = 11, .root_incarnation = 101, .root_public_key = @splat(51) },
+        .{ .node_id = 2, .store_id = 12, .root_incarnation = 102, .root_public_key = @splat(52) },
+        .{ .node_id = 3, .store_id = 13, .root_incarnation = 103, .root_public_key = @splat(53) },
+    };
+
+    const Network = struct {
+        router: replicas.Router,
+        isolated: std.atomic.Value(u64) = .init(0),
+
+        const Port = struct {
+            network: *Network,
+            node: u64,
+
+            fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: transport.HttpRequest) !transport.HttpResponse {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                const route = try @import("quepaxa").wire.routeHint(req.body);
+                const isolated = self.network.isolated.load(.acquire);
+                if (self.node == isolated or route.node == isolated) return error.ConnectionRefused;
+                return self.network.router.executor().execute(alloc, req);
+            }
+
+            fn concurrent(_: *const anyopaque) bool {
+                return true;
+            }
+
+            fn executor(self: *@This()) transport.RequestExecutor {
+                return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = concurrent } };
+            }
+        };
+    };
+
+    const Catalog = struct {
+        snapshot: app.metadata_api.AdminSnapshot,
+        const Routing = app.public_api.table_catalog.TestAdminRoutingAdapter(admin, free);
+
+        fn admin(ptr: *anyopaque) !app.metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.snapshot;
+        }
+
+        fn free(_: *anyopaque, _: *app.metadata_api.AdminSnapshot) void {}
+
+        fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
+            return Routing.routingSnapshot(ptr, deadline);
+        }
+
+        fn source(self: *@This()) CatalogSource {
+            return .{ .ptr = self, .vtable = &.{
+                .admin_snapshot = admin,
+                .free_admin_snapshot = free,
+                .routing_snapshot = Routing.routingSnapshot,
+                .linearizable_routing_snapshot = Routing.routingSnapshot,
+                .table_routing_snapshot = point,
+                .linearizable_table_routing_snapshot = point,
+                .free_routing_snapshot = Routing.freeRoutingSnapshot,
+            } };
+        }
+    };
+
+    const Voter = struct {
+        root: []const u8,
+        layout: app.raft.storage.ReplicaPathLayout,
+        apply: runtime.RaftTableApplyStateMachine,
+        bound: Bound,
+        projection: ApplyStore,
+        table_host: mounted.TableHost,
+        port: Network.Port,
+        replica: *Replica,
+
+        fn init(self: *@This(), io: std.Io, dir: std.Io.Dir, parent: []const u8, network: *Network, catalog: CatalogSource, index: usize) !void {
+            const member = members[index];
+            const relative = try std.fmt.allocPrint(a, "voter-{d}/group-{d}", .{ member.node_id, group });
+            defer a.free(relative);
+            try dir.createDirPath(io, relative);
+            self.root = try std.fs.path.join(a, &.{ parent, std.fs.path.dirname(relative).? });
+            errdefer a.free(self.root);
+            self.layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, self.root, group, member.node_id);
+            errdefer self.layout.deinit(a);
+            self.apply = try runtime.RaftTableApplyStateMachine.init(a, self.root, catalog, null);
+            errdefer self.apply.deinit();
+            self.bound = try Bound.init(&self.apply.write_source);
+            errdefer self.bound.deinitOwner();
+            try self.bound.owner.startApplyControl(io);
+            self.projection = try ApplyStore.init(a, .{ .root_dir = self.root, .native_source_delegate = true, .context = self.bound.context.handle });
+            errdefer self.projection.deinit();
+            self.apply.kernel_owner_source = self.bound.owner;
+            self.apply.topology_apply_store = &self.projection;
+            self.table_host = .{ .alloc = a, .io = io, .node = member.node_id, .metadata_group = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation };
+            errdefer self.table_host.deinit();
+            self.port = .{ .network = network, .node = member.node_id };
+            const options: Replica.Options = .{
+                .root = self.layout.root_dir,
+                .mode = .provision,
+                .admission_root = self.root,
+                .authority = .{
+                    .catalog = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation },
+                    .assignment = .{
+                        .genesis = .{ .table_id = binding.table_id, .group_id = group, .members = &members },
+                        .intent = .{
+                            .record = .{ .group_id = group, .replica_id = index + 1, .local_node_id = member.node_id, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 },
+                            .store_id = member.store_id,
+                            .peer_node_ids = &.{ 1, 2, 3 },
+                        },
+                    },
+                    .local_root = member,
+                },
+                .binding = binding,
+                .executor = self.port.executor(),
+                .peer = .{ .key = @splat(71), .endpoints = @splat(transport.Routes.quepaxa_peer), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
+                .apply = &self.apply,
+                .projection = &self.projection,
+            };
+            self.replica = try Replica.open(&self.table_host, &network.router, options);
+            _ = self.bound.owner.withReadSafetyBarrier(self.table_host.readSafetyBarrier());
+        }
+
+        fn deinit(self: *@This()) void {
+            self.replica.deinit();
+            self.table_host.deinit();
+            self.projection.deinit();
+            self.apply.deinit();
+            self.bound.deinitOwner();
+            self.layout.deinit(a);
+            a.free(self.root);
+        }
+
+        fn expectRow(self: *@This(), io: std.Io, expected: []const u8) !void {
+            const start = std.Io.Clock.now(.awake, io);
+            while (true) {
+                const result = self.bound.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index) catch |err| switch (err) {
+                    error.StorageReadTemporarilyUnavailable => {
+                        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() >= 5000) return err;
+                        try io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                var row = result orelse return error.MissingDocument;
+                defer row.deinit(a);
+                return std.testing.expectEqualStrings(expected, row.json);
+            }
+        }
+    };
+
+    fn batch(value: []const u8, write: *[1]app.db.types.BatchWrite) app.db.types.BatchRequest {
+        write[0] = .{ .key = "doc", .value = value };
+        return .{ .writes = write, .sync_level = .write, .source_producer = .ordinary };
+    }
+
+    fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
+        var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
+        var catalog_fixture = Catalog{ .snapshot = .{
+            .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
+            .tables = &tables,
+            .ranges = &ranges,
+            .stores = &.{},
+            .placement_intents = &.{},
+            .split_transitions = &.{},
+            .merge_transitions = &.{},
+        } };
+        const catalog = catalog_fixture.source();
+        var routing = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, binding.table, null)) orelse return error.TableNotFound;
+        defer routing.deinit(a);
+        const fence = routing.fenceForRoute(routing.resolveRouteForKey("doc").?);
+
+        var network = Network{ .router = .{ .alloc = a, .io = io } };
+        defer network.router.deinit();
+        var voters: [3]Voter = undefined;
+        var opened: usize = 0;
+        defer for (voters[0..opened]) |*voter| voter.deinit();
+        for (&voters, 0..) |*voter, index| {
+            try voter.init(io, dir, root, &network, catalog, index);
+            opened += 1;
+        }
+        const original = &voters[0].replica.mount;
+        const successor = &voters[1].replica.mount;
+        var write: [1]app.db.types.BatchWrite = undefined;
+        const suspended = try original.claimWork(0, .none);
+        try original.batchOwned(a, fence, binding.table, batch("{\"count\":1}", &write), .none, suspended);
+
+        network.isolated.store(members[0].node_id, .release);
+        const replacement = try successor.claimWork(suspended.generation, .none);
+        try std.testing.expectEqual(members[1].node_id, replacement.node);
+        try std.testing.expect(replacement.generation > suspended.generation);
+        var forged = replacement;
+        forged.decision ^= 1;
+        try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
+        try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
+        try voters[2].expectRow(io, "{\"count\":2}");
+
+        network.isolated.store(0, .release);
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
+        const applied = try voters[1].replica.appliedIndex();
+        for (&voters) |*voter| {
+            try voter.expectRow(io, "{\"count\":2}");
+            try std.testing.expectEqual(applied, try voter.replica.appliedIndex());
+        }
+    }
+};

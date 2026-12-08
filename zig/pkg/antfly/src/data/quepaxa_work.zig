@@ -23,6 +23,8 @@ pub const Token = struct {
     configuration: u64,
     node: u64,
     generation: u64,
+    /// The value chosen for the assignment, including its unique request ID.
+    decision: u256,
 
     pub fn equals(self: Token, other: Token) bool {
         return std.meta.eql(self, other);
@@ -83,7 +85,7 @@ pub const Assignment = struct {
         return result;
     }
 
-    pub fn token(self: Assignment, config: anytype) ?Token {
+    pub fn token(self: Assignment, config: anytype, decision: u256) ?Token {
         if (self.configuration != config.epoch or
             std.mem.indexOfScalar(u64, &config.members, self.claim.node) == null) return null;
         return .{
@@ -93,6 +95,7 @@ pub const Assignment = struct {
             .configuration = config.epoch,
             .node = self.claim.node,
             .generation = self.generation,
+            .decision = decision,
         };
     }
 };

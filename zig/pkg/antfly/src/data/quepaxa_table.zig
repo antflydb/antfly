@@ -390,12 +390,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         const WorkObservation = struct {
             mount: *Self,
             assignment: ?shard_work.Assignment = null,
+            decision: u256 = 0,
 
             pub fn open(capture: *WorkObservation, index: u64) !void {
                 const self = capture.mount;
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 const group = self.peer.log.config.group;
                 capture.assignment = null;
+                capture.decision = 0;
                 const assignment = (try projection.workAssignment(group)) orelse return;
                 if (assignment.generation > index) return error.InvalidShardWorkClaim;
                 const entry = (try self.peer.log.next(self.peer.alloc, assignment.generation - 1)) orelse return error.InvalidShardWorkClaim;
@@ -404,6 +406,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     !std.mem.eql(u8, entry.content.bytes(), &assignment.claim.encode()))
                     return error.InvalidShardWorkClaim;
                 capture.assignment = assignment;
+                capture.decision = entry.value;
             }
         };
 
@@ -414,14 +417,24 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn observeWork(self: *@This(), observation: *WorkObservation, random: std.Random) !u64 {
-            return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation);
+            while (true) {
+                // A returning voter may need its storage owner opened before
+                // it can apply the prefix that authorizes the assignment.
+                return self.peer.readSnapshot(self.sink, random, self.max_entries, self.max_rounds, observation) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
+                        try self.peer.io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
         }
 
         pub fn acquireWork(self: *@This(), cancellation: types.CancellationToken) !WorkToken {
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             var observation: WorkObservation = .{ .mount = self };
             _ = try self.workWait(cancellation).run(.admission, observeWork, .{ self, &observation, entropy.interface() });
-            return self.requireLocalWork(observation.assignment);
+            return self.requireLocalWork(observation);
         }
 
         /// The caller's scheduler chooses when to take over. Repeating a claim
@@ -446,7 +459,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const previous = if (observation.assignment) |assignment| assignment.generation else 0;
             if (observation.assignment) |assignment| {
                 if (assignment.claim.previous == expected_generation and assignment.claim.node == config.node)
-                    if (assignment.token(config)) |token| return token;
+                    if (assignment.token(config, observation.decision)) |token| return token;
             }
             if (expected_generation != previous) return error.ShardWorkChanged;
             const claim = shard_work.Claim{ .previous = previous, .node = config.node };
@@ -459,14 +472,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 else => return err,
             };
             _ = try quorum.run(.admission, observeWork, .{ self, &observation, random });
-            const token = try self.requireLocalWork(observation.assignment);
+            const token = try self.requireLocalWork(observation);
             if (token.generation != index) return error.ShardWorkChanged;
             return token;
         }
 
-        fn requireLocalWork(self: *@This(), assignment: ?shard_work.Assignment) !WorkToken {
-            const holder = assignment orelse return error.ShardWorkChanged;
-            const token = holder.token(self.peer.log.config) orelse return error.ShardWorkChanged;
+        fn requireLocalWork(self: *@This(), observation: WorkObservation) !WorkToken {
+            const holder = observation.assignment orelse return error.ShardWorkChanged;
+            const token = holder.token(self.peer.log.config, observation.decision) orelse return error.ShardWorkChanged;
             if (token.node != self.peer.log.config.node) return error.ShardWorkChanged;
             return token;
         }
@@ -474,7 +487,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn ownedPredecessor(self: *@This(), token: WorkToken, random: std.Random) !u64 {
             var observation: WorkObservation = .{ .mount = self };
             const index = try self.observeWork(&observation, random);
-            if (!token.equals(try self.requireLocalWork(observation.assignment))) return error.ShardWorkChanged;
+            if (!token.equals(try self.requireLocalWork(observation))) return error.ShardWorkChanged;
             return index;
         }
 
