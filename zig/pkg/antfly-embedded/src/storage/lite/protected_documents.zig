@@ -331,8 +331,11 @@ const State = struct {
         _ = try self.admit(token, access, decrypt);
     }
 
+    const FieldMask = std.StaticBitSet(definition.max_protected_fields);
+
     pub const Grant = struct {
         access: roles.Access,
+        decrypted_fields: FieldMask = .empty,
         revision: u64,
         epoch: u64,
         expires: i64,
@@ -366,9 +369,20 @@ const State = struct {
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
-        if (!hasRole(grants, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(grants, p.decrypt_role))) return error.Forbidden;
+        if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
+        var fields: FieldMask = .empty;
+        if (decrypt) {
+            if (access != .read) return error.Forbidden;
+            if (p.decrypt_roles.len != 0) {
+                for (p.decrypt_roles, 0..) |role, i| if (hasRole(grants, role)) fields.set(i);
+            } else if (hasRole(grants, p.decrypt_role)) {
+                for (0..p.paths().len) |i| fields.set(i);
+            }
+            if (fields.count() == 0) return error.Forbidden;
+        }
         const grant: Grant = .{
             .access = access,
+            .decrypted_fields = fields,
             .revision = user.auth_revision,
             .epoch = user.catalog_epoch,
             .expires = user.expires,
@@ -1232,36 +1246,36 @@ pub const Table = opaque {
 
     pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
         const s = self.state();
-        try s.authorized(token, .read, decrypt);
+        const grant = try s.admit(token, .read, decrypt);
         try checkRow(row);
         const stored = (try s.connection.db.get(a, row)) orelse return null;
         defer a.free(stored);
-        return try revealDocument(s, a, token, row, decrypt, stored);
+        return try revealDocument(s, a, grant, row, stored);
     }
 
     pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
         const s = self.state();
-        try s.authorized(token, .read, decrypt);
+        const grant = try s.admit(token, .read, decrypt);
         try checkRow(row);
         var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
         defer saved.deinit(a);
         const observed = saved.version orelse return error.CorruptInput;
-        const output = try revealDocument(s, a, token, row, decrypt, saved.json);
+        const output = try revealDocument(s, a, grant, row, saved.json);
         version.* = observed;
         return output;
     }
 
-    fn revealDocument(s: *State, a: A, token: []const u8, row: []const u8, decrypt: bool, stored: []const u8) !record.SecretBytes {
+    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8) !record.SecretBytes {
         var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
         defer parsed.deinit();
         var revealed: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
         defer for (revealed[0..count]) |*secret| secret.deinit(a);
-        for (s.config.policy.paths()) |path| {
+        for (s.config.policy.paths(), 0..) |path, i| {
             const located = locateField(&parsed.value, path) orelse return error.CorruptInput;
             const value = located.value;
             if (value.* != .string) return error.CorruptInput;
-            if (decrypt) {
+            if (grant.decrypted_fields.isSet(i)) {
                 revealed[count] = try s.unseal(a, row, s.fieldContext(path), value.string);
                 value.* = .{ .string = revealed[count].bytes };
                 count += 1;
@@ -1272,7 +1286,7 @@ pub const Table = opaque {
         }
         var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, parsed.value, .{}) };
         errdefer output.deinit(a);
-        try s.authorized(token, .read, decrypt);
+        try grant.check(s);
         return output;
     }
 
@@ -1927,7 +1941,7 @@ pub const ColumnTable = opaque {
 
     fn lookupRow(self: *ColumnTable, a: A, token: []const u8, row: []const u8, decrypt: bool, version: ?*u64) !?Row {
         const s = self.table().state();
-        try s.authorized(token, .read, decrypt);
+        const grant = try s.admit(token, .read, decrypt);
         try checkRow(row);
         const schema = s.column_schema.?;
         var public_names: [ColumnSchema.max_columns][]const u8 = undefined;
@@ -1950,32 +1964,38 @@ pub const ColumnTable = opaque {
 
         var parsed = try parseDocument(a, saved.json, 2 * max_document, false);
         defer parsed.deinit();
-        var private = if (decrypt) try revealPrivate(s, a, row, &parsed.value) else null;
+        var private = if (decrypt) try revealPrivate(s, a, grant.decrypted_fields, row, &parsed.value) else null;
         errdefer if (private) |*value| value.deinit(a);
         try schema.checkPublic(parsed.value);
-        try s.authorized(token, .read, decrypt);
+        try grant.check(s);
         const public = if (decrypt) try std.json.Stringify.valueAlloc(a, parsed.value, .{}) else saved.json;
         if (!decrypt) saved.json = &.{};
         if (version) |out| out.* = observed;
         return .{ .public_json = public, .private_value = private };
     }
 
-    fn revealPrivate(s: *State, a: A, row: []const u8, value: *std.json.Value) !record.SecretBytes {
+    fn revealPrivate(s: *State, a: A, selected: State.FieldMask, row: []const u8, value: *std.json.Value) !record.SecretBytes {
         const names = s.config.policy.paths();
         var decoded: [max_protected_fields]record.SecretBytes = undefined;
         var count: usize = 0;
         defer for (decoded[0..count]) |*secret| secret.deinit(a);
         var cells: [max_protected_fields][]const u8 = undefined;
-        for (names) |name| {
+        var revealed_names: [max_protected_fields][]const u8 = undefined;
+        for (names, 0..) |name, i| {
             const removed = value.object.fetchOrderedRemove(name) orelse return error.CorruptInput;
             if (removed.value != .string) return error.CorruptInput;
+            if (!selected.isSet(i)) {
+                _ = try s.plainSize(removed.value.string);
+                continue;
+            }
             const secret = try s.unseal(a, row, s.fieldContext(name), removed.value.string);
             if (s.config.policy.fields.len == 0) return secret;
             decoded[count] = secret;
             cells[count] = secret.bytes;
+            revealed_names[count] = name;
             count += 1;
         }
-        return .{ .bytes = try column_values.encode(a, names, cells[0..count]) };
+        return .{ .bytes = try column_values.encode(a, revealed_names[0..count], cells[0..count]) };
     }
 
     /// Query the public relational projection with the ordinary Antfly SQL

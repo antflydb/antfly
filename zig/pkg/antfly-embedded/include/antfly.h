@@ -719,9 +719,10 @@ antfly_error_code antfly_db_protected_table_policy(antfly_db *db, antfly_slice t
  * empty. For relational rows, JSON carries public values. A policy with
  * "field" uses raw column bytes. A relational policy with "fields" uses an
  * AFPC1 frame for private_bytes on put and get. After the five ASCII magic
- * bytes, append one entry per enrolled column in policy order. Each entry is
- * a one-byte name length, a big-endian uint16 value length, the ASCII column
- * name, and the value bytes. The entire frame is limited to 65536 bytes.
+ * bytes, a put supplies every enrolled column in policy order. A get with
+ * per-column decrypt roles returns only authorized entries in that order.
+ * Each entry is a one-byte name length, a big-endian uint16 value length,
+ * the ASCII column name, and the value bytes. The frame limit is 65536 bytes.
  * Release decrypted buffers with antfly_buffer_free_zero. */
 antfly_error_code antfly_db_protected_put(antfly_db *db, antfly_slice table_name, antfly_slice proof, antfly_slice row_key, antfly_slice json, antfly_slice private_bytes);
 /* Atomically insert/replace and delete distinct keys in a protected document table.

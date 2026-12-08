@@ -210,7 +210,8 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.put(renewed, "after-revision", {**public, "notes": value})
 
 
-def test_named_relational_columns_survive_archive_and_restore(require_native, tmp_path):
+@pytest.mark.parametrize("independent_roles", [False, True], ids=["shared-role", "separate-roles"])
+def test_named_relational_columns_survive_archive_and_restore(require_native, tmp_path, independent_roles):
     from test_file_encryption import write_ring
 
     source = tmp_path / "source"
@@ -225,15 +226,9 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
         "file_keyring": str(write_ring(tmp_path / "file.keys")),
         "field_keyring": str(write_ring(tmp_path / "field.keys")),
     }
-    reader, writer, decryptor = ("1" * 32, "2" * 32, "3" * 32)
-    grants = json.dumps(
-        {
-            "fields": ["attachment", "notes"],
-            "read_role": reader,
-            "write_role": writer,
-            "decrypt_role": decryptor,
-        }
-    )
+    reader, writer, decryptor, notes_role = (digit * 32 for digit in "1234")
+    grant_shape = {"decrypt_roles": [decryptor, notes_role]} if independent_roles else {"decrypt_role": decryptor}
+    grants = json.dumps({"fields": ["attachment", "notes"], "read_role": reader, "write_role": writer, **grant_shape})
     notes = b"private-note-\x00\xff" + secrets.token_bytes(32)
     private = {"notes": notes, "attachment": b""}
     public = {"visits": 4}
@@ -248,7 +243,10 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
         assert policy["fields"] == ["attachment", "notes"]
         write = _proof(secret, policy, [writer], "write", relational=True)
         read = _proof(secret, policy, [reader], "read", relational=True)
-        decrypt = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        full_roles = [reader, decryptor, notes_role] if independent_roles else [reader, decryptor]
+        decrypt = _proof(secret, policy, full_roles, "read", relational=True)
+        attachment_only = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        notes_only = _proof(secret, policy, [reader, notes_role], "read", relational=True)
         table.put_columns(write, "row", public, private_columns=private)
         with pytest.raises(ValueError, match="match the enrolled columns"):
             table.put_columns(write, "row", {"visits": 5}, private_columns={"notes": b"replacement"})
@@ -258,6 +256,9 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
             table.get_columns(read, "row", decrypt=True)
         assert table.get_columns(read, "row") == (public, None)
         assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        if independent_roles:
+            assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
+            assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
         selected = table.select(read, "SELECT * FROM reports")
         columns = [column["name"] for column in selected["columns"]]
         assert {"attachment", "notes"}.isdisjoint(columns)
@@ -266,7 +267,8 @@ def test_named_relational_columns_survive_archive_and_restore(require_native, tm
 
     encoded = archive.read_bytes()
     assert notes not in encoded and base64.b64encode(notes) not in encoded
-    if legacy := os.environ.get("ANTFLY_PRE_COLUMN_LIST_LIBRARY"):
+    legacy_env = "ANTFLY_PRE_FIELD_ROLES_LIBRARY" if independent_roles else "ANTFLY_PRE_COLUMN_LIST_LIBRARY"
+    if legacy := os.environ.get(legacy_env):
         subprocess.run(
             [
                 sys.executable,
@@ -282,7 +284,7 @@ try:
 except af.errors.AntflyError:
     pass
 else:
-    raise AssertionError("previous owner opened a multi-column protected row")
+    raise AssertionError("previous owner opened a newer protected row policy")
 """,
             ],
             input=json.dumps([str(source), options, secret.hex(), decrypt.decode()]),
@@ -298,6 +300,55 @@ else:
         table = db.protected_table("reports")
         assert table.get_columns(read, "row") == (public, None)
         assert table.get_columns(decrypt, "row", decrypt=True) == (public, private)
+        if independent_roles:
+            assert table.get_columns(attachment_only, "row", decrypt=True) == (public, {"attachment": b""})
+            assert table.get_columns(notes_only, "row", decrypt=True) == (public, {"notes": notes})
+
+
+def test_document_decryption_redacts_independently_protected_siblings(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table(
+            "reports",
+            {
+                "storage_mode": "protected_document",
+                "managed_encryption": {
+                    "fields": ["patient.notes", "patient.diagnosis"],
+                    "read_role": "reader",
+                    "write_role": "writer",
+                    "decrypt_roles": ["notes", "diagnosis"],
+                },
+            },
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        writer = _proof(secret, policy, ["writer"], "write", relational=False)
+        read = _proof(secret, policy, ["reader"], "read", relational=False)
+        notes = _proof(secret, policy, ["notes", "reader"], "read", relational=False)
+        both = _proof(secret, policy, ["diagnosis", "notes", "reader"], "read", relational=False)
+        row = {"patient": {"notes": "treatment", "diagnosis": "condition", "visits": 2}}
+        table.put(writer, "row", row)
+        assert table.get(read, "row") == ({"patient": {"visits": 2}}, None)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(read, "row", decrypt=True)
+        assert table.get(notes, "row", decrypt=True) == ({"patient": {"notes": "treatment", "visits": 2}}, None)
+        assert table.get(both, "row", decrypt=True) == (row, None)
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.get(both, "row", decrypt=True)
+        diagnosis = _proof(secret, policy, ["diagnosis", "reader"], "read", relational=False, auth_revision=8)
+        assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
 
 
 def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):

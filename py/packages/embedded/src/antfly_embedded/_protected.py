@@ -135,18 +135,27 @@ class ProtectedTable:
         values = {}
         offset = 5
         for name in policy["fields"]:
+            if offset == len(private):
+                break
             label = name.encode("ascii")
-            if offset + 3 > len(private) or private[offset] != len(label):
+            if offset + 3 > len(private):
                 raise ValueError("invalid private column payload")
+            label_end = offset + 3 + private[offset]
+            if label_end > len(private):
+                raise ValueError("invalid private column payload")
+            if private[offset + 3 : label_end] != label:
+                continue
             size = int.from_bytes(private[offset + 1 : offset + 3], "big")
-            offset += 3
-            data_start = offset + len(label)
-            end = data_start + size
-            if end > len(private) or private[offset:data_start] != label:
+            end = label_end + size
+            if end > len(private):
                 raise ValueError("invalid private column payload")
-            values[name] = private[data_start:end]
+            values[name] = private[label_end:end]
             offset = end
-        if offset != len(private):
+        if (
+            offset != len(private)
+            or not values
+            or ("decrypt_roles" not in policy and len(values) != len(policy["fields"]))
+        ):
             raise ValueError("invalid private column payload")
         return row, values
 

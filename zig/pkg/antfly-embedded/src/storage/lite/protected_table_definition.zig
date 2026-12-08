@@ -32,12 +32,14 @@ pub const Policy = struct {
     catalog_epoch: u64,
     read_role: []const u8,
     write_role: []const u8,
-    decrypt_role: []const u8,
+    decrypt_role: []const u8 = "",
     /// Older enrollments used ordinary logical table role proofs.
     proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
     /// A policy may protect several paths or binary columns with one grant.
     /// Preserve the single-field wire format for existing files.
     fields: []const []const u8 = &.{},
+    /// When present, each role covers the field at the same position.
+    decrypt_roles: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: Policy, writer: anytype) !void {
         try writer.beginObject();
@@ -46,6 +48,10 @@ pub const Policy = struct {
                 self.proof_binding != null
             else if (comptime std.mem.eql(u8, name, "fields"))
                 self.fields.len != 0
+            else if (comptime std.mem.eql(u8, name, "decrypt_roles"))
+                self.decrypt_roles.len != 0
+            else if (comptime std.mem.eql(u8, name, "decrypt_role"))
+                self.decrypt_roles.len == 0 or self.decrypt_role.len != 0
             else if (comptime std.mem.eql(u8, name, "field"))
                 self.fields.len == 0 or self.field.len != 0
             else
@@ -60,13 +66,13 @@ pub const Policy = struct {
 
     fn validate(p: Policy, relational: bool) !void {
         if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
-        inline for (.{ p.database, p.table, p.read_role, p.write_role, p.decrypt_role }) |name| {
+        inline for (.{ p.database, p.table, p.read_role, p.write_role }) |name| {
             if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
             try contract.validateName(name);
         }
         if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
-        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC")) return error.InvalidProtectedFieldPolicy;
         try validateFields(p.field, p.fields, relational);
+        try validateDecryptRoles(p.read_role, p.decrypt_role, p.decrypt_roles, p.fields.len);
     }
 
     pub fn paths(p: *const Policy) []const []const u8 {
@@ -117,6 +123,18 @@ fn validateFields(field: []const u8, fields: []const []const u8, relational: boo
     }
 }
 
+fn validateDecryptRoles(reader: []const u8, shared: []const u8, individual: []const []const u8, field_count: usize) !void {
+    if (individual.len != 0 and (shared.len != 0 or individual.len != field_count))
+        return error.InvalidProtectedFieldPolicy;
+    const roles_to_check = if (individual.len != 0) individual else &.{shared};
+    for (roles_to_check) |role| {
+        if (role.len == 0 or role.len > roles.maximum_name_bytes or
+            std.ascii.eqlIgnoreCase(reader, role) or std.ascii.eqlIgnoreCase(role, "PUBLIC"))
+            return error.InvalidProtectedFieldPolicy;
+        try contract.validateName(role);
+    }
+}
+
 pub fn validPath(path: []const u8, nested: bool) bool {
     if (!nested) return validField(path);
     if (path.len > roles.maximum_name_bytes) return false;
@@ -133,8 +151,10 @@ pub const Grants = struct {
     field: []const u8 = "",
     read_role: []const u8,
     write_role: []const u8,
-    decrypt_role: []const u8,
+    decrypt_role: []const u8 = "",
     fields: []const []const u8 = &.{},
+    /// When present, each role covers the field at the same position.
+    decrypt_roles: []const []const u8 = &.{},
 };
 
 pub const Declaration = struct {
@@ -168,6 +188,7 @@ pub const Input = struct {
         if (!self.relational and self.value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
         const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
         try validateFields(grants.field, grants.fields, self.relational);
+        try validateDecryptRoles(grants.read_role, grants.decrypt_role, grants.decrypt_roles, grants.fields.len);
         self.value.object.getPtr("storage_mode").?.* = .{ .string = if (self.relational) "relational" else "document" };
         return .{ .grants = grants, .relational_schema = if (self.relational) try std.json.Stringify.valueAlloc(a, self.value, .{}) else null };
     }
@@ -184,10 +205,11 @@ pub const Definition = struct {
         if (self.issuer.len == 0) return error.InvalidProtectedFieldPolicy;
         try self.policy.validate(self.relational_schema != null);
         const schema = self.relational_schema orelse return null;
-        inline for (.{ self.policy.read_role, self.policy.write_role, self.policy.decrypt_role }) |role| {
-            if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
-            for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
-        }
+        try validateSqlRole(self.policy.read_role);
+        try validateSqlRole(self.policy.write_role);
+        if (self.policy.decrypt_roles.len == 0) {
+            try validateSqlRole(self.policy.decrypt_role);
+        } else for (self.policy.decrypt_roles) |role| try validateSqlRole(role);
         return try columns.parseColumns(a, schema, self.policy.paths());
     }
 
@@ -197,3 +219,8 @@ pub const Definition = struct {
         return keys.managedTablePolicyDigest(description, self.issuer, self.relational_schema);
     }
 };
+
+fn validateSqlRole(role: []const u8) !void {
+    if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
+    for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
+}
