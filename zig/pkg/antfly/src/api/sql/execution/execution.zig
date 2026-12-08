@@ -5863,6 +5863,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         cte_case: bool = false,
         prepared_cte_insert_case: bool = false,
         prepared_cte_merge_case: bool = false,
+        single_update_cte: bool = false,
         prepared_cte_batches: usize = 0,
         archive_id: u64 = 5,
         target_guard: bool = false,
@@ -5906,11 +5907,35 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
             if (request.expected_revision) |revision| try std.testing.expectEqual(@as(u64, 2), revision);
             if (request.storage_names.len != 0) {
                 const logical = try alloc.alloc(?[]const u8, request.storage_names.len);
-                for (request.storage_names, logical) |physical, *out| {
-                    const name = if (std.mem.eql(u8, physical, "physical_usage")) "usage_records" else if (std.mem.eql(u8, physical, "physical_source")) "source_records" else if (std.mem.eql(u8, physical, "physical_archive")) "archived_records" else return error.TestUnexpectedTable;
-                    out.* = try (system_catalog.Target{ .table = name }).resourceNameAlloc(alloc);
+                const storage_tables: []?system_catalog.ResolvedTable = if (request.include_storage_bindings)
+                    try alloc.alloc(?system_catalog.ResolvedTable, request.storage_names.len)
+                else
+                    &.{};
+                for (request.storage_names, logical, 0..) |physical, *out, index| {
+                    const binding: struct { name: []const u8, id: u64 } = if (std.mem.eql(u8, physical, "physical_usage"))
+                        .{ .name = "usage_records", .id = 3 }
+                    else if (std.mem.eql(u8, physical, "physical_source"))
+                        .{ .name = "source_records", .id = 4 }
+                    else if (std.mem.eql(u8, physical, "physical_archive"))
+                        .{ .name = "archived_records", .id = self.archive_id }
+                    else
+                        return error.TestUnexpectedTable;
+                    out.* = try (system_catalog.Target{ .table = binding.name }).resourceNameAlloc(alloc);
+                    if (request.include_storage_bindings) storage_tables[index] = .{
+                        .table_id = binding.id,
+                        .name = physical,
+                        .query_definition = if (request.include_query_definitions)
+                            .{ .table_id = binding.id, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" }
+                        else
+                            null,
+                    };
                 }
-                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = logical }, .{});
+                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{
+                    .revision = 2,
+                    .tables = &.{},
+                    .logical_names = logical,
+                    .storage_tables = storage_tables,
+                }, .{});
             }
             const tables = try alloc.alloc(?system_catalog.ResolvedTable, request.targets.len);
             for (request.targets, tables) |target, *out| {
@@ -5929,7 +5954,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn freeSnapshot(_: *anyopaque, _: *metadata.AdminSnapshot) void {}
         fn open(ptr: *anyopaque, _: std.mem.Allocator, scans: []const reads.RelationalStatementScan, _: @import("../../../raft/read_gate.zig").ReadConsistency) !reads.RelationalStatementRead {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case) 1 else 2), scans.len);
+            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case or self.single_update_cte) 1 else 2), scans.len);
             self.captures += 1;
             for (scans, self.states[0..scans.len], self.views[0..scans.len]) |scan_request, *state, *view| {
                 try std.testing.expectEqual(!self.prepared_cte_insert_case, scan_request.opts.include_range_proofs);
@@ -6160,11 +6185,13 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
                 return self.store.beginRead();
             }
 
-            fn term(_: *anyopaque) ?u64 {
+            fn term(_: *anyopaque, context: operation.RequestContext) !?u64 {
+                try context.ensureActive();
                 return 1;
             }
 
-            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool) !bool {
+            fn propose(ptr: *anyopaque, bytes: []const u8, expected: u64, submitted: *bool, context: operation.RequestContext) !bool {
+                if ((try term(ptr, context)) != expected) return error.NotLeader;
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 submitted.* = true;
                 self.writes += 1;
@@ -6232,7 +6259,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         }
     }
     fake.fail_source_proof = true;
-    try std.testing.expectError(error.TestProofUnavailable, adapter.execute(std.testing.allocator, &compiled, &.{}, .{}, null));
+    try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &compiled, &.{}, .{}, null));
     try std.testing.expectEqual(@as(usize, 4), fake.captures);
     try std.testing.expectEqual(@as(usize, 3), fake.commit_attempts);
     try std.testing.expectEqual(@as(usize, 1), fake.commits);
@@ -6806,7 +6833,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     const attempts_before_proof_failure = fake.commit_attempts;
     var failed_proof = try compiler.compile(std.testing.allocator, original_cte_merge[merge_separator + " AS ".len ..], .{});
     defer failed_proof.deinit();
-    try std.testing.expectError(error.TestProofUnavailable, adapter.execute(std.testing.allocator, &failed_proof, &.{}, .{}, null));
+    try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &failed_proof, &.{}, .{}, null));
     try std.testing.expectEqual(attempts_before_proof_failure, fake.commit_attempts);
     // The unchanged original data-modifying WITH body executes through the
     // public adapter and durable SQL-session machinery. Its MERGE tries to
@@ -6866,6 +6893,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     try std.testing.expectEqual(graph_attempts, fake.commit_attempts);
     try std.testing.expectEqual(graph_commits, fake.commits);
     // A successful graph publishes once through that same guarded session.
+    fake.single_update_cte = true;
     var positive_graph = try compiler.compile(std.testing.allocator, "WITH changed AS (UPDATE usage_records SET status=status RETURNING id,status) SELECT id,status FROM changed", .{});
     defer positive_graph.deinit();
     var graph_result = try adapter.execute(std.testing.allocator, &positive_graph, &.{}, .{}, null);
