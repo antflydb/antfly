@@ -729,20 +729,24 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         http_sql_url = cluster.metadata_public_urls[origin - 1] + "/sql"
 
-        def managed_sql(action, statement, parameters, ticket=None, expected=200):
+        def managed_sql(
+            action, statement, parameters, ticket=None, expected=200, prepared_id=None
+        ):
             managed = {"action": action}
             if ticket is not None:
                 managed["ticket"] = ticket
+            request = {"parameters": parameters, "managed_write": managed}
+            if prepared_id is None:
+                url = http_sql_url
+                request["statement"] = statement
+            else:
+                url = http_sql_url + f"/prepared/{prepared_id}/execute"
 
             def call():
                 try:
                     response = requests.post(
-                        http_sql_url,
-                        json={
-                            "statement": statement,
-                            "parameters": parameters,
-                            "managed_write": managed,
-                        },
+                        url,
+                        json=request,
                         auth=(writer, password),
                         timeout=5,
                     )
@@ -886,6 +890,90 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).fetchall() == [(24, notes)]
 
             verify_http_retry()
+            prepared_key = "http-prepared-visit"
+
+            def create_http_prepared():
+                response = requests.post(
+                    http_sql_url + "/prepared",
+                    json={"statement": http_delete},
+                    auth=(writer, password),
+                    timeout=10,
+                )
+                response.raise_for_status()
+                return response.json()
+
+            resource = create_http_prepared()
+            assert resource["parameter_types"] == ["string"]
+            resource_id = resource["prepared_id"]
+            prepared_ticket = managed_sql(
+                "prepare", None, [prepared_key], prepared_id=resource_id
+            )["managed_write"]["ticket"]
+            assert (
+                managed_sql(
+                    "execute",
+                    None,
+                    [prepared_key],
+                    prepared_ticket,
+                    prepared_id=resource_id,
+                )["rows_affected"]
+                == 0
+            )
+            prepared_receipt = managed_sql(
+                "observe",
+                None,
+                [prepared_key],
+                prepared_ticket,
+                prepared_id=resource_id,
+            )["managed_write"]
+            assert prepared_receipt["state"] == "committed"
+            assert prepared_receipt["outcome"] == "no_match"
+            requests.delete(
+                http_sql_url + f"/prepared/{resource_id}",
+                auth=(writer, password),
+                timeout=10,
+            ).raise_for_status()
+            new_resource = create_http_prepared()
+            assert new_resource["prepared_id"] != resource_id
+            assert (
+                new_resource["parameter_descriptors"]
+                == resource["parameter_descriptors"]
+            )
+            assert (
+                writer_conn.execute(
+                    pg_insert, (prepared_key, 29, notes), prepare=True
+                ).statusmessage
+                == "INSERT 0 1"
+            )
+
+            def verify_http_prepared_retry():
+                new_id = new_resource["prepared_id"]
+                assert (
+                    managed_sql(
+                        "execute",
+                        None,
+                        [prepared_key],
+                        prepared_ticket,
+                        prepared_id=new_id,
+                    )["rows_affected"]
+                    == 0
+                )
+                assert (
+                    managed_sql(
+                        "observe",
+                        None,
+                        [prepared_key],
+                        prepared_ticket,
+                        prepared_id=new_id,
+                    )["managed_write"]
+                    == prepared_receipt
+                )
+                assert select(
+                    reader_conn,
+                    "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                    (prepared_key,),
+                ).fetchall() == [(29, notes)]
+
+            verify_http_prepared_retry()
             pg_managed_key = "pgwire-managed-retry"
             pg_managed_delete = "DELETE FROM enrolled_records WHERE _id = %s"
             pg_prepared = select(
@@ -1008,6 +1096,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             committed_writer.wait(timeout=10)
             verify_tracked_receipt()
             verify_http_retry()
+            verify_http_prepared_retry()
             verify_pgwire_retry()
             # The same prepared statement must serve the committed value from
             # another enrolled voter while the admitting process is offline.
@@ -1028,6 +1117,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             cluster.restart_crashed_node(metadata=False, index=data_writer)
             verify_tracked_receipt()
             verify_http_retry()
+            verify_http_prepared_retry()
             verify_pgwire_retry()
             assert (
                 admin_conn.execute(

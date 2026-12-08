@@ -1505,6 +1505,8 @@ components:
       properties:
         read_requirements:
           $ref: '#/components/schemas/ReadRequirements'
+        managed_write:
+          $ref: '#/components/schemas/SQLManagedWriteRequest'
         parameters:
           type: array
           maxItems: 1024
@@ -16161,7 +16163,9 @@ paths:
         Uses the stored statement, namespace and immutable binding identities.
         Resource admission linearizes when its durable record is loaded; a later
         close or expiry does not cancel that already admitted execution. Mutation
-        outcomes must be reconciled rather than replayed after ambiguous errors.
+        outcomes with a managed write ticket can be observed or retried using
+        the same ticket and bound parameters. Other ambiguous mutation outcomes
+        require reconciliation before another submission.
       x-antfly-client-request-policy:
         max_retries: 0
         follow_redirects: false

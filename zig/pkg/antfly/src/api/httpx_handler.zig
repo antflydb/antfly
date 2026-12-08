@@ -8796,9 +8796,20 @@ pub const AntflyApiHandler = struct {
             self.adapter.outcome_transaction_id = std.fmt.bytesToHex(txn_id, .lower);
         }
 
-        fn admitManagedWrite(self: *@This(), a: std.mem.Allocator, compiled: *const sql_compiler.Compiled, request: ManagedSQLWrite) !bool {
+        fn admitManagedWrite(self: *@This(), a: std.mem.Allocator, compiled: *const sql_compiler.Compiled, request: ManagedSQLWrite, descriptors: ?[]const @import("antfly_local_sources").sql_scalar.Type) !bool {
             const managed = @import("sql/execution/managed_relation.zig");
-            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, .{ .json = self.parameters });
+            const parameters: managed.TrackedParameters = if (descriptors) |types| .{ .prepared = .{
+                .values = self.parameters,
+                .descriptors = types,
+            } } else .{ .json = self.parameters };
+            const bound = try managed.bindTrackedWrite(&self.adapter, a, compiled, self.statement, parameters);
+            if (descriptors) |types| {
+                // Admission must accept the same bound values as execution.
+                // Reclaim the validation frame before requesting the Raft cut.
+                var frame = @import("antfly_local_sources").sql_parameter_frame.Frame.prepareJson(self.prepared_response_budget.allocator(), types, self.parameters, .{}) catch |err|
+                    return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
+                frame.deinit();
+            }
             switch (request.action) {
                 .prepare => {
                     const ticket = try bound.prepare(&self.adapter, a);
@@ -9058,6 +9069,8 @@ pub const AntflyApiHandler = struct {
             // COPY owns a wire streaming contract. Neither JSON execution nor
             // JSON prepared resources may silently expose its SELECT body.
             if ((compiled.statement == .copy_to or compiled.statement == .copy_from) and @import("sql/copy/server.zig").target(compiled.statement) == null) return error.UnsupportedSqlExecution;
+            if (self.prepared_mode != .statement and self.adapter.session_id == null and self.adapter.connection_id == null)
+                self.adapter.managed_point_write = @import("sql/execution/managed_relation.zig").pointWrite(compiled.statement);
             if (self.prepared_mode == .prepare) {
                 if (self.statement.len > prepared.max_statement_bytes) return error.SqlProgramLimitExceeded;
                 switch (compiled.statement) {
@@ -9127,13 +9140,13 @@ pub const AntflyApiHandler = struct {
             self.preparation.release();
             var parameter_region = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
             defer parameter_region.deinit();
+            var execution_backend = self.adapter.backend();
+            if (resource) |owned| execution_backend.parameter_descriptor_hints = @import("sql/catalog/type_schema.zig").parameterDescriptorsLeaky(self.adapter.server, parameter_region.allocator(), self.adapter.identity.*, self.adapter.context, owned.value.parameter_descriptors, &.{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
             if (self.managed_write) |request| {
-                if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request)) return;
+                if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request, if (resource != null) execution_backend.parameter_descriptor_hints else null)) return;
             }
             self.execution_entered = true;
             self.adapter.read_delivery = .{ .ptr = self, .deliver = deliverRead };
-            var execution_backend = self.adapter.backend();
-            if (resource) |owned| execution_backend.parameter_descriptor_hints = @import("sql/catalog/type_schema.zig").parameterDescriptorsLeaky(self.adapter.server, parameter_region.allocator(), self.adapter.identity.*, self.adapter.context, owned.value.parameter_descriptors, &.{}) catch |err| return if (self.prepared_response_budget.exhausted) error.SqlProgramLimitExceeded else err;
             var execution_limits = self.execution_limits;
             execution_limits.result_rows = self.limit;
             self.result = self.adapter.execute(std.heap.page_allocator, compiled, self.parameters, execution_limits, if (resource != null) execution_backend else null) catch |err| {
@@ -9846,7 +9859,7 @@ pub const AntflyApiHandler = struct {
         if (request.managed_write) |managed| {
             const Ticket = ApiHttpServer.ManagedOperationTicket;
             const valid_ticket = if (managed.ticket) |ticket| ticket.len == Ticket.encoded_len else false;
-            if (mode != .statement or request.session_id != null or request.connection_id != null or request.read_requirements != null or
+            if ((mode != .statement and mode != .execute) or request.session_id != null or request.connection_id != null or request.read_requirements != null or
                 (if (managed.action == .prepare) managed.ticket != null else !valid_ticket))
                 return ctx.status(400).json(sql_wire.SQLDiagnostic{ .code = "22023", .message = "invalid managed write request" });
             try ctx.setHeader("Cache-Control", "no-store");

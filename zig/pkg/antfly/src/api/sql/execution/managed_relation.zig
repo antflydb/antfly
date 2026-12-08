@@ -50,6 +50,10 @@ pub const TrackedExecution = struct {
 
 pub const TrackedParameters = union(enum) {
     json: []const std.json.Value,
+    prepared: struct {
+        values: []const std.json.Value,
+        descriptors: []const local.sql_scalar.Type,
+    },
     typed: struct {
         values: []const local.sql_scalar.Datum,
         types: []const @import("../../../pgwire/backend.zig").Type,
@@ -58,20 +62,21 @@ pub const TrackedParameters = union(enum) {
     fn len(self: TrackedParameters) usize {
         return switch (self) {
             .json => |values| values.len,
-            .typed => |frame| frame.values.len,
+            inline .prepared, .typed => |frame| frame.values.len,
         };
     }
 
     fn key(self: TrackedParameters, ordinal: usize) ![]const u8 {
         switch (self) {
-            .json => |values| {
-                const value = values[ordinal];
-                if (value == .string) return value.string;
-            },
             .typed => |frame| {
                 const value = try frame.values[ordinal].demand();
                 if (frame.types[ordinal] == .string and !value.sql_null and value.value == .string)
                     return value.value.string;
+            },
+            else => {
+                const values = if (self == .prepared) self.prepared.values else self.json;
+                const value = values[ordinal];
+                if (value == .string) return value.string;
             },
         }
         return error.InvalidSqlParameters;
@@ -173,10 +178,13 @@ pub const TrackedWrite = struct {
 /// key without fetching a row or evaluating its mutation expressions.
 pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: TrackedParameters) !TrackedWrite {
     if (root.session_id != null or root.active_transaction != null or root.staged != null or
+        (parameters == .prepared and root.connection_id != null) or
         (parameters == .json and (root.connection_id != null or root.ddl_search_path != null)))
         return error.UnsupportedSqlExecution;
     if (parameters.len() != compiled.parameter_count) return error.InvalidSqlParameters;
     if (parameters == .typed and parameters.typed.types.len != parameters.typed.values.len) return error.InvalidSqlParameters;
+    if (parameters == .prepared and parameters.prepared.descriptors.len != parameters.prepared.values.len)
+        return error.InvalidSqlParameters;
     const action = pointWrite(compiled.statement) orelse return error.UnsupportedSqlExecution;
     const name, const value = switch (compiled.statement) {
         .insert => |insert| blk: {
@@ -203,7 +211,8 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
         else => return error.UnsupportedSqlExecution,
     };
     const intent_digest = switch (parameters) {
-        .json => |values| try trackedJsonIntent(text, values),
+        .json => |values| try trackedJsonIntent(text, values, null),
+        .prepared => |frame| try trackedJsonIntent(text, frame.values, frame.descriptors),
         .typed => |frame| try trackedTypedIntent(text, frame),
     };
     const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
@@ -226,15 +235,19 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
     };
 }
 
-fn trackedJsonIntent(text: []const u8, parameters: []const std.json.Value) ![32]u8 {
+fn trackedJsonIntent(text: []const u8, parameters: []const std.json.Value, descriptors: ?[]const local.sql_scalar.Type) ![32]u8 {
     var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
     var size: [8]u8 = undefined;
     std.mem.writeInt(u64, &size, text.len, .big);
-    try writer.writer.writeAll("antfly/managed-sql-intent/json/v1\x00");
+    try writer.writer.writeAll(if (descriptors != null)
+        "antfly/managed-sql-intent/prepared-json/v1\x00"
+    else
+        "antfly/managed-sql-intent/json/v1\x00");
     try writer.writer.writeAll(&size);
     try writer.writer.writeAll(text);
     var json: std.json.Stringify = .{ .writer = &writer.writer };
     try json.beginArray();
+    if (descriptors) |types| try json.write(types);
     for (parameters) |value| {
         switch (value) {
             .array, .object => return error.InvalidSqlParameters,

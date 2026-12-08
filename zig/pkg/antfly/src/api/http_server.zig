@@ -43278,6 +43278,22 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     const typed_observed = try binary_binding.observe(&adapter, ra, &typed_ticket);
     try std.testing.expect(typed_observed.observation == .unknown);
     try std.testing.expectError(error.Forbidden, different_binding.observe(&adapter, ra, &typed_ticket));
+    const sql_type = @import("antfly_local_sources").sql_scalar.Type;
+    const json_parameters: []const std.json.Value = &.{ .{ .string = "row" }, .{ .string = "\\x6e6f74657300ff" } };
+    const parameter_descriptors: []const sql_type = &.{ .{ .kind = .string }, .{ .kind = .bytea } };
+    const prepared_binding = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .prepared = .{
+        .values = json_parameters,
+        .descriptors = parameter_descriptors,
+    } });
+    const prepared_ticket = try prepared_binding.prepare(&adapter, ra);
+    try std.testing.expect((try prepared_binding.observe(&adapter, ra, &prepared_ticket)).observation == .unknown);
+    try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &prepared_ticket));
+    const changed_descriptors: []const sql_type = &.{ .{ .kind = .string }, .{ .kind = .bytea, .nullable = false } };
+    const rebound = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled, sql_statement, .{ .prepared = .{
+        .values = json_parameters,
+        .descriptors = changed_descriptors,
+    } });
+    try std.testing.expectError(error.Forbidden, rebound.observe(&adapter, ra, &prepared_ticket));
     fixture.route.sql_authority.?.roles = &.{reader};
     try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &encoded));
 }

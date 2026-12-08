@@ -58696,6 +58696,7 @@ pub const SQLPrepareRequest = struct {
 
 pub const SQLPreparedExecutionRequest = struct {
     read_requirements: ?ReadRequirements = null,
+    managed_write: ?SQLManagedWriteRequest = null,
     parameters: ?[]const std.json.Value = null,
     limit: ?i64 = null,
     /// Optional durable transaction session. Required when the resource was prepared against a session; otherwise independent of the prepared resource lifetime.
@@ -58706,6 +58707,7 @@ pub const SQLPreparedExecutionRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "read_requirements", "read_requirements", true },
+        .{ "managed_write", "managed_write", true },
         .{ "parameters", "parameters", true },
         .{ "limit", "limit", true },
         .{ "session_id", "session_id", true },
@@ -58724,6 +58726,10 @@ pub const SQLPreparedExecutionRequest = struct {
         try jw.beginObject();
         if (self.read_requirements) |value| {
             try jw.objectField("read_requirements");
+            try jw.write(value);
+        }
+        if (self.managed_write) |value| {
+            try jw.objectField("managed_write");
             try jw.write(value);
         }
         if (self.parameters) |value| {

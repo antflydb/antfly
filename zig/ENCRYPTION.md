@@ -1005,8 +1005,17 @@ return a single JSON text column named `managed_write`. Execution returns
 the ordinary PostgreSQL completion tag with the original affected-row
 count. A ticket can be used after reconnecting with the same authenticated
 principal and relation binding. HTTP and pgwire tickets use separate
-input encodings. The durable HTTP prepared-resource endpoint still needs
-ticket support.
+input encodings.
+
+For an unattached durable HTTP prepared statement, create the resource
+with `POST /db/v1/sql/prepared`. Then send the positional values and
+`managed_write` to `POST /db/v1/sql/prepared/{prepared_id}/execute` for
+ticket preparation, execution and observation. The ticket checks the
+stored SQL, live binding and parameter descriptors. If the prepared
+resource expires or its owner becomes unavailable, prepare the same
+statement again with the same scope and descriptors. The new resource can
+resolve the existing ticket while the Raft receipt is retained. Prepared
+and one-shot HTTP tickets use separate input encodings.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are
