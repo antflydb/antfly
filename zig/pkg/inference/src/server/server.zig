@@ -15339,6 +15339,15 @@ pub const Node = struct {
     }
 
     fn resolveModelSelectionWithOrigin(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8, common_directory: ?*bool) !ResolvedModel {
+        if (name) |path| if (std.fs.path.isAbsolute(path)) {
+            // Nested execution passes the resolved installation path. Managed
+            // paths can contain a literal '@' and must retain their receipt.
+            const owned = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(owned);
+            const selected = try @import("../registry/model_selection.zig").fromDirectory(self.allocator, io, owned);
+            if (common_directory) |found| found.* = true;
+            return selected;
+        };
         if (task_type) |task| if (selection_mod.firstScopeWins(task)) {
             for (selection_mod.scopes(task)) |physical| {
                 if (self.resolveModelSelectionWithOrigin(io, name, physical, common_directory)) |selected| return selected else |err| switch (requestModelResolutionErrorKind(err)) {
@@ -15390,12 +15399,6 @@ pub const Node = struct {
             // Constrained Hub references have already returned above. The
             // remaining legacy identifier must retain its exact spelling.
             const name_without_variant = n;
-
-            // Absolute path
-            if (std.mem.startsWith(u8, name_without_variant, "/")) {
-                if (common_directory) |found| found.* = true;
-                return self.allocator.dupe(u8, name_without_variant);
-            }
 
             // Try exact match: models_dir/name
             const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.config.models_dir, name_without_variant });
@@ -60570,6 +60573,33 @@ test "model selection verifies immutable revisions and rejects variant fallback"
     // A legacy exact path must not bypass revision verification either.
     try installModelSelectionFixture(tmp.dir, "models/acme/demo", "auto", revision);
     try std.testing.expectError(error.ModelNotFound, node.resolveRequestModelPath(a, io, "acme/demo:gguf:Q8_0@" ++ revision, "generators"));
+}
+
+test "model selection nested dispatch preserves a pinned installation path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const revision = "0123456789abcdef0123456789abcdef01234567";
+    const relative_path = "models/acme/demo/gguf%3AQ4_0@" ++ revision;
+    try installModelSelectionFixture(tmp.dir, relative_path, "gguf:Q4_0@" ++ revision, revision);
+    const root = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(root);
+    var node: Node = undefined;
+    node.selector_cache = null;
+    node.allocator = a;
+    node.config = .{ .models_dir = root };
+
+    const pin = "acme/demo:gguf:Q4_0@" ++ revision;
+    const selected = try node.resolveRequestModelSelection(a, io, pin, "generators");
+    defer a.free(selected.path);
+    try std.testing.expect(std.mem.endsWith(u8, selected.path, relative_path));
+    try std.testing.expect(selected.publication != null);
+    const nested = try node.resolveModelSelection(io, selected.path, "generators");
+    defer a.free(nested.path);
+    try std.testing.expectEqualStrings(selected.path, nested.path);
+    try std.testing.expectEqual(selected.publication, nested.publication);
+    try std.testing.expectError(error.InvalidModelIdentifier, node.resolveRequestModelSelection(a, io, selected.path, "generators"));
 }
 
 test "model selection discovery advertises only executable unambiguous selectors" {
