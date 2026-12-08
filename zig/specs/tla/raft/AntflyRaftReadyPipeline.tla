@@ -134,7 +134,8 @@
     BadApplyUnstableEarly needs two Buggy flags: core gating of unstable
     committed entries and the host's retained Ready each mask the other.
 
-  Correspondence tier: test-backed. runtime_test.zig: "backpressure rejects
+  Correspondence tier: trace-backed for the paths the metadata VOPR campaign
+  reaches (see Trace conformance below); test-backed otherwise. runtime_test.zig: "backpressure rejects
   async ready before cloning messages", "drainReady continues async pipeline
   without starving peer", "does not retry a no-progress frontier", "reserves
   continuations for productive groups", "apply queue drains with per-round

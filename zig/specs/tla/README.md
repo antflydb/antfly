@@ -152,10 +152,11 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator histories (one model so far).** `make tla-conformance` records
+4. **Simulator histories.** `make tla-conformance` records
    VOPR histories of the `distributed-transaction-lifecycle` scenario, exports
    each one, and replays it through
-   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`; see
+   `storage/db/TraceAntflyDistributedTransactionRecovery.tla` (also the
+   metadata campaign through `raft/TraceAntflyRaftReadyPipeline.tla`); see
    [Trace conformance](#trace-conformance). Other `Trace*` modules (for
    example `metadata/TraceAntflyPlacementReadiness.tla`) define an event
    vocabulary but have no producer yet. No hand-written fixtures are checked
@@ -264,6 +265,15 @@ today. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
 <file.ndjson>...` checks existing exports without the simulator.
+
+`SCENARIO=metadata DOMAIN=raft-ready
+TRACE_MODEL_CONFORMANCE=TraceAntflyRaftReadyPipeline` checks the production
+MultiRaft Ready pipeline of one host (node 1; `raft-ready-n<K>` picks another)
+in the metadata VOPR campaign against `raft/AntflyRaftReadyPipeline.tla`
+(synchronous persistence, dynamic groups). The campaign is lightly loaded: it
+reaches the cadence lane's fair pass, inline persistence, apply, restarts and
+group registration, but not the request lane, continuation passes, admission
+denials, membership changes, quarantine, or the asynchronous WAL path.
 
 ```bash
 make tla-conformance HISTORIES=200
