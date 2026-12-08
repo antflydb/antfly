@@ -158,10 +158,14 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
         stage_timings["vision_encode_batch_total_ms"] = sum(batch_ms)
     if language := re.search(r"qualify language_sync_us=(\d+)", log):
         stage_timings["language_sync_us"] = int(language[1])
-    first_chunk = llama_timestamp_us(log, "chunk=0 ")
-    expanded_at = llama_timestamp_us(log, "expanded_positions=")
-    if first_chunk is not None and expanded_at is not None:
-        stage_timings["vision_prefill_us"] = expanded_at - first_chunk
+    prefill = re.search(r"qualify vision_prefill_us=(\d+)", log)
+    if prefill:
+        stage_timings["vision_prefill_us"] = int(prefill[1])
+    else:
+        first_chunk = llama_timestamp_us(log, "chunk=0 ")
+        expanded_at = llama_timestamp_us(log, "expanded_positions=")
+        if first_chunk is not None and expanded_at is not None:
+            stage_timings["vision_prefill_us"] = expanded_at - first_chunk
     return dict(
         tokens=len(generated),
         first_token_id=generated[0] if generated else None,
@@ -187,6 +191,8 @@ def command(args, engine, kind, n, timing):
             placement = ["--fit", "off", "-ngl", str(args.llama_gpu_layers)]
         elif args.residency == "streamed":
             placement = ["--fit", "on"]
+        elif getattr(args, "replay_video_token_file", None) is not None:
+            placement = ["--fit", "off", "-ngl", "999"]
         else:
             placement = ["-ngl", "999"]
         return [
@@ -227,11 +233,19 @@ def command(args, engine, kind, n, timing):
             "f16",
             "-ctv",
             "f16",
+            *(
+                ["--log-verbosity", "4"]
+                if getattr(args, "replay_video_token_file", None) is not None
+                else []
+            ),
             "--perf",
         ]
     mode = (
         ["--mode", "compiled", "--compiled-target", "whole-model"]
-        if args.backend == "metal"
+        if (
+            args.backend == "metal"
+            and not getattr(args, "metal_resident_video_decode", False)
+        )
         else ["--mode", "eager"]
     )
     entrypoint = getattr(args, "antfly_entrypoint", "auto")
@@ -239,7 +253,16 @@ def command(args, engine, kind, n, timing):
         entrypoint == "auto" and args.antfly.name == "antfly"
     )
     budget = []
-    if long_video:
+    budget_limits = []
+    if args.backend_mb is not None:
+        budget_limits += ["--backend-budget-mb", str(args.backend_mb)]
+    if args.combined_mb is not None:
+        budget_limits += ["--combined-budget-mb", str(args.combined_mb)]
+    if getattr(args, "metal_resident_video_decode", False):
+        budget = ["--a4b-kv-budget-mb", "64"]
+        if args.prefill_chunk_size is not None:
+            budget += ["--prefill-chunk-size", str(args.prefill_chunk_size)]
+    elif long_video:
         budget = [
             "--kv-budget-mb",
             "5120",
@@ -269,10 +292,7 @@ def command(args, engine, kind, n, timing):
         args.residency,
         "--a4b-memory-budget-mb",
         str(args.memory_mb),
-        "--backend-budget-mb",
-        str(args.backend_mb),
-        "--combined-budget-mb",
-        str(args.combined_mb),
+        *budget_limits,
         *budget,
         "--temperature",
         "0",
@@ -417,6 +437,16 @@ def main():
     )
     parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
     parser.add_argument(
+        "--metal-resident-video-decode",
+        action="store_true",
+        help="Use eager Metal with the request-scoped resident video schedule",
+    )
+    parser.add_argument(
+        "--replay-video-token-file",
+        type=Path,
+        help="Require frozen native IDs and make the instrumented llama.cpp replay them",
+    )
+    parser.add_argument(
         "--split-decode",
         action="store_true",
         help="Use warp-split F16 decode attention for the GB10 24-frame fixture",
@@ -476,15 +506,19 @@ def main():
     if args.split_decode and not args.gb10_24_frame_video:
         parser.error("--split-decode requires --gb10-24-frame-video")
     long_video = args.gb10_24_frame_video or args.metal_24_frame_video
+    if args.metal_resident_video_decode and not args.metal_24_frame_video:
+        parser.error("--metal-resident-video-decode requires --metal-24-frame-video")
+    if args.replay_video_token_file and not long_video:
+        parser.error("--replay-video-token-file requires a 24-frame fixture")
     if args.prefill_chunk_size is not None and (
         not long_video or args.prefill_chunk_size < 1
     ):
         parser.error(
             "--prefill-chunk-size requires a 24-frame fixture and a positive count"
         )
-    if args.backend_mb is None:
+    if args.backend_mb is None and not args.metal_resident_video_decode:
         args.backend_mb = 57344 if args.gb10_24_frame_video else 20480
-    if args.combined_mb is None:
+    if args.combined_mb is None and not args.metal_resident_video_decode:
         args.combined_mb = 92160 if args.gb10_24_frame_video else 40960
     if long_video:
         expected_backend = "cuda" if args.gb10_24_frame_video else "metal"
@@ -515,12 +549,26 @@ def main():
         parser.error("--llama-gpu-layers must be nonnegative")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
+    replay_ids = None
+    if args.replay_video_token_file:
+        try:
+            replay_ids = [
+                int(value) for value in args.replay_video_token_file.read_text().split()
+            ]
+        except (OSError, ValueError) as err:
+            parser.error(f"could not read replay tokens: {err}")
+        if len(replay_ids) < max(args.output_tokens) or any(
+            token < 0 or token >= (1 << 31) for token in replay_ids
+        ):
+            parser.error("replay file requires enough nonnegative int32 token IDs")
     for executable in ("ffprobe", "ffmpeg"):
         if shutil.which(executable) is None:
             parser.error(f"{executable} must be in PATH for llama.cpp video decoding")
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
     native_env = {**env, **LONG_VIDEO_CUDA_ENV} if args.gb10_24_frame_video else env
+    if args.metal_resident_video_decode:
+        native_env = {**native_env, "ANTFLY_INFERENCE_METAL_VIDEO_RESIDENT_DECODE": "1"}
     if args.split_decode:
         native_env.update(
             ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK="0",
@@ -549,6 +597,12 @@ def main():
     with path.open("a" if args.resume else "x") as records:
         native_input = verify_long_video_input(args, native_env) if long_video else {}
         for n in dict.fromkeys(args.output_tokens):
+            replay_path = None
+            replay_digest = None
+            if replay_ids is not None:
+                replay_path = (args.output / f"replay-{n}.tokens").resolve()
+                replay_path.write_text(" ".join(map(str, replay_ids[:n])) + "\n")
+                replay_digest = token_digest(replay_ids[:n])
             for rep in range(args.rounds):
                 for kind in ("video",) if long_video else FIXTURES:
                     for engine in (
@@ -561,7 +615,11 @@ def main():
                         video_settings = {}
                         if kind == "video":
                             video_settings["video_sha256"] = video_sha256
+                            if replay_digest is not None:
+                                video_settings["replay_sha256"] = replay_digest
                             if engine == "antfly":
+                                if args.metal_resident_video_decode:
+                                    video_settings["metal_resident_video_decode"] = True
                                 if args.gb10_24_frame_video:
                                     video_settings["split_decode"] = args.split_decode
                                 video_settings["video_reuse_setting"] = native_env.get(
@@ -581,6 +639,11 @@ def main():
                                 record.get("video_sha256", video_sha256) != video_sha256
                                 or record.get("video_reuse_setting")
                                 != video_settings.get("video_reuse_setting")
+                                or record.get("replay_sha256") != replay_digest
+                                or record.get("metal_resident_video_decode", False)
+                                != video_settings.get(
+                                    "metal_resident_video_decode", False
+                                )
                             ):
                                 raise ValueError(
                                     f"{case} resume video or projection reuse differs from its receipt"
@@ -611,6 +674,15 @@ def main():
                         # Keep sampled IDs on stderr separate from rendered text.
                         # llama.cpp flushes its logging thread independently.
                         diagnostic = args.output / (case + ".stderr")
+                        trace = diagnostic
+                        if engine == "llama" and replay_path is not None:
+                            trace = (args.output / (case + ".trace")).resolve()
+                            trace.unlink(missing_ok=True)
+                            process_env = {
+                                **process_env,
+                                "ANTFLY_LLAMA_BENCH_TRACE": str(trace),
+                                "ANTFLY_LLAMA_BENCH_FORCE_TOKENS": str(replay_path),
+                            }
                         visibility = {}
                         if args.first_visible_token:
                             elapsed, visibility = run_visible(
@@ -629,13 +701,42 @@ def main():
                             run.check_returncode()
                         log = logfile.read_text(errors="replace")
                         if engine == "llama":
+                            trace_text = trace.read_text(errors="replace")
+                            if replay_path is not None and not re.search(
+                                rf"(?m)^qualify forced_tokens={n}$", trace_text
+                            ):
+                                raise ValueError(
+                                    f"{case} missed the pinned replay route"
+                                )
                             metrics = llama_receipt(
-                                diagnostic.read_text(errors="replace"),
+                                trace_text,
                                 kind,
                                 args.video_prompt_sha256 if kind == "video" else None,
                             )
+                            if replay_path is not None:
+                                placement = re.search(
+                                    r"offloaded (\d+)/(\d+) layers to GPU",
+                                    diagnostic.read_text(errors="replace"),
+                                )
+                                if placement is None or (
+                                    args.llama_gpu_layers is None
+                                    and placement[1] != placement[2]
+                                ):
+                                    raise ValueError(
+                                        f"{case} could not verify the requested GPU placement"
+                                    )
+                                metrics["gpu_layers"] = int(placement[1])
+                                metrics["total_layers"] = int(placement[2])
                         else:
                             data = json.loads(timing.read_text())
+                            if (
+                                args.metal_resident_video_decode
+                                and "metal_a4b_resident_video_decode: enabled"
+                                not in log
+                            ):
+                                raise ValueError(
+                                    f"{case} missed the resident video decode route"
+                                )
                             if args.split_decode:
                                 counts = data["cuda_generate"]
                                 launches = counts["launch_attention_gqa_decode"]
@@ -669,6 +770,13 @@ def main():
                         ):
                             raise ValueError(
                                 f"{case} failed output length or invoice check"
+                            )
+                        if (
+                            replay_digest is not None
+                            and metrics["output_sha256"] != replay_digest
+                        ):
+                            raise ValueError(
+                                f"{case} diverged from the frozen token history"
                             )
                         row = dict(
                             case=case,
