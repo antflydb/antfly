@@ -3426,6 +3426,8 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
 
 test {
     _ = query_shape;
+    _ = @import("query_predicate.zig");
+    _ = @import("query_plan.zig");
 }
 
 test "api query contract storage public consumers reject coordinator stages before execution" {
