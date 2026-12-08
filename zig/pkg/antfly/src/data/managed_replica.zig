@@ -398,7 +398,11 @@ pub const ManagedReadRow = struct {
     }
 };
 
-pub const AppliedPosition = struct { term: u64, index: u64 };
+pub const AppliedReceipt = struct {
+    term: u64,
+    index: u64,
+    proof: ?struct { digest: [32]u8, outcome: row_log.Outcome } = null,
+};
 
 /// Physical owner for the exact file selected by an authenticated ticket.
 /// The protecting engine copies policy, schema and secret bytes. The owner
@@ -483,12 +487,26 @@ pub const ManagedFileOwner = struct {
         try self.selected.owner.relational.authorizeCommittedConditional(token, mutations);
     }
 
-    pub fn appliedPosition(self: *ManagedFileOwner) !?AppliedPosition {
-        const receipt = (try switch (self.selected.owner) {
-            .document => |owner| owner.orderedApplyReceipt(),
-            .relational => |owner| owner.orderedApplyReceipt(),
-        }) orelse return null;
-        return .{ .term = receipt.term, .index = receipt.index };
+    pub fn appliedReceipt(self: *ManagedFileOwner) !?AppliedReceipt {
+        switch (self.selected.owner) {
+            .document => |owner| {
+                const position = (try owner.orderedApplyReceipt()) orelse return null;
+                return .{ .term = position.term, .index = position.index };
+            },
+            .relational => |owner| {
+                const receipt = (try owner.appliedReceipt()) orelse return null;
+                return .{
+                    .term = receipt.position.term,
+                    .index = receipt.position.index,
+                    .proof = if (receipt.proof) |proof| .{
+                        .digest = proof.digest,
+                        .outcome = switch (proof.outcome) {
+                            inline else => |outcome| @field(row_log.Outcome, @tagName(outcome)),
+                        },
+                    } else null,
+                };
+            },
+        }
     }
 
     pub fn applyRows(self: *ManagedFileOwner, term: u64, index: u64, bytes: []const u8) !void {
@@ -695,14 +713,21 @@ pub const ManagedFileOwnerRef = struct {
         };
     }
 
-    pub fn appliedPosition(self: ManagedFileOwnerRef) !?AppliedPosition {
-        if (!linked) return self.native.appliedPosition();
+    pub fn appliedReceipt(self: ManagedFileOwnerRef) !?AppliedReceipt {
+        if (!linked) return self.native.appliedReceipt();
         const abi = @import("kernel_owner_abi");
-        var result: abi.ManagedFileAppliedPosition = .{};
-        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_applied_position(self.native, &result));
+        var result: abi.ManagedFileAppliedReceipt = .{};
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_applied_receipt(self.native, &result));
         if (result.index == 0 and result.term == 0) return null;
         if (result.index == 0 or result.term == 0) return error.InvalidManagedApplyIdentity;
-        return .{ .term = result.term, .index = result.index };
+        return .{
+            .term = result.term,
+            .index = result.index,
+            .proof = if (result.proof.outcome == 0) null else .{
+                .digest = result.proof.digest,
+                .outcome = std.enums.fromInt(row_log.Outcome, result.proof.outcome) orelse return error.InvalidManagedApplyIdentity,
+            },
+        };
     }
 
     pub fn selectedAcknowledgment(self: ManagedFileOwnerRef, a: std.mem.Allocator, node: Node, ticket: managed_file.Ticket, secret: []const u8) !managed_file.Acknowledgment {
@@ -1042,8 +1067,15 @@ pub const Replica = struct {
         // or persisting an additional metadata record on each write.
         if (self.wal.store.compactedIndex() != 0) return error.InvalidManagedApplyIdentity;
         const retained_entries = self.wal.store.entries_state.items;
-        const primary = if (self.row_owner) |owner| try owner.appliedPosition() else null;
+        const primary = if (self.row_owner) |owner| try owner.appliedReceipt() else null;
         try requirePrimaryCut(retained_entries, projected_index, primary);
+        if (primary) |receipt| {
+            if (receipt.proof) |proof| {
+                if (receipt.index <= projected_index and
+                    try self.verifyCommittedRow(a, receipt.term, receipt.index, proof.digest, true) != proof.outcome)
+                    return error.InvalidManagedApplyIdentity;
+            }
+        }
         if (scope.kind != .relational) return;
         var page = try self.projection.groupStatePageInRange(a, group, .{
             .start = activation_key,
@@ -1077,7 +1109,7 @@ pub const Replica = struct {
         }
     }
 
-    fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedPosition) !void {
+    fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedReceipt) !void {
         if (projected > entries.len) return error.InvalidManagedApplyIdentity;
         const applied = if (primary) |position| entry: {
             if (position.index == 0 or position.index > entries.len or position.term == 0)
@@ -1085,6 +1117,14 @@ pub const Replica = struct {
             const entry = entries[@intCast(position.index - 1)];
             if (entry.index != position.index or entry.term != position.term or entry.entry_type != .normal or
                 !row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
+            if (row_log.hasConditions(entry.data) != (position.proof != null))
+                return error.InvalidManagedApplyIdentity;
+            if (position.proof) |proof| {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.Blake3.hash(entry.data, &digest, .{});
+                if (!std.crypto.timing_safe.eql([32]u8, digest, proof.digest))
+                    return error.InvalidManagedApplyIdentity;
+            }
             break :entry position.index;
         } else 0;
         if (applied >= projected) return;
@@ -1623,6 +1663,16 @@ test "managed row recovery reconciles the primary receipt with the encrypted WAL
     const conditional = try row_log.encode(a, @splat(1), 11, .relational, &.{.{ .key = "row", .json = "{}", .condition = .absent }});
     defer a.free(conditional);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requireLegacyRowEncoding(&.{.{ .index = 5, .term = 2, .data = conditional }}));
+    const conditional_entries = entries ++ [_]raft.Entry{.{ .index = 5, .term = 2, .data = conditional }};
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(conditional, &digest, .{});
+    const matched: AppliedReceipt = .{ .term = 2, .index = 5, .proof = .{ .digest = digest, .outcome = .duplicate_key } };
+    try Replica.requirePrimaryCut(&conditional_entries, 5, matched);
+    try Replica.requirePrimaryCut(&conditional_entries, 4, matched);
+    var wrong_digest = matched;
+    wrong_digest.proof.?.digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&conditional_entries, 5, wrong_digest));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&conditional_entries, 5, .{ .term = 2, .index = 5 }));
 }
 
 test "controlled data replica isolates two encrypted groups beside an ordinary projection" {

@@ -4044,11 +4044,12 @@ pub fn managedFileApplyVersionedRows(owner: ?*anyopaque, request: *const kernel_
     return .ok;
 }
 
-pub fn managedFileAppliedPosition(owner: ?*anyopaque, out_position: *kernel_owner_abi.ManagedFileAppliedPosition) callconv(.c) kernel_owner_abi.Status {
-    out_position.* = .{};
+pub fn managedFileAppliedReceipt(owner: ?*anyopaque, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
+    out_receipt.* = .{};
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
-    const position = handle.owner.appliedPosition() catch |err| return storageOwnerStatusFromError(err);
-    if (position) |value| out_position.* = .{ .term = value.term, .index = value.index };
+    const receipt = (handle.owner.appliedReceipt() catch |err| return storageOwnerStatusFromError(err)) orelse return .ok;
+    out_receipt.* = .{ .term = receipt.term, .index = receipt.index };
+    if (receipt.proof) |proof| out_receipt.proof = .{ .digest = proof.digest, .outcome = @backingInt(proof.outcome) };
     return .ok;
 }
 

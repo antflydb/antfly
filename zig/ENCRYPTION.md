@@ -853,7 +853,9 @@ literal and prepared private reads while public reads still succeed.
 Protected predicates and expressions and range and multi-source snapshots
 remain open. The current SQL write implementation handles autocommit
 single-row `INSERT` with an explicit `_id`, and exact-`_id` `UPDATE` and
-`DELETE`. Cluster qualification is pending. These commands require the
+`DELETE`. A six-process cluster test passed for prepared writes, uniqueness
+and version conflicts, a leadership change, cold reopen and live role
+revocation. These commands require the
 enrolled writer role and disable statement spill. Updates and deletes read
 the public row with reader and writer authority before submitting its
 version. A public-only update preserves the sealed value. The committed
@@ -894,10 +896,12 @@ WAL. It rejects an apply projection older than the
 WAL's durable completed cursor because replay would skip the missing entries.
 It also rejects an applied activation or conditional command in the WAL if
 the projection lacks its activation proof.
-Recovery also checks the native table's ordered receipt against its
-authenticated Raft entry. It rejects an older table file if the projection
-contains a row command beyond that receipt. A table file ahead of the
-projection can replay from its receipt after a crash.
+Recovery reads the table's ordered receipt and conditional outcome in one
+authenticated snapshot. It checks the command digest against the retained
+Raft entry and compares the outcome with the apply projection when that
+projection has reached the operation. It rejects an older table file if the
+projection contains a row command beyond that receipt. A table file ahead of
+the projection can replay from its receipt after a crash.
 Keep each owner's outcome until the projection durably carries it and
 recovery can use that projection through the replay boundary. An
 owner can then reclaim outcomes in bounded batches during writes. The

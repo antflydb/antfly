@@ -512,9 +512,10 @@ pub const ManagedFileApplyResult = extern struct {
     outcome: u8 = 0,
 };
 
-pub const ManagedFileAppliedPosition = extern struct {
+pub const ManagedFileAppliedReceipt = extern struct {
     term: u64 = 0,
     index: u64 = 0,
+    proof: ManagedFileApplyResult = .{},
 };
 
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
@@ -2464,9 +2465,9 @@ pub extern fn antfly_managed_file_apply_versioned_rows(
     out_result: *ManagedFileApplyResult,
 ) callconv(.c) Status;
 
-pub extern fn antfly_managed_file_applied_position(
+pub extern fn antfly_managed_file_applied_receipt(
     owner: ?*anyopaque,
-    out_position: *ManagedFileAppliedPosition,
+    out_receipt: *ManagedFileAppliedReceipt,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_read(

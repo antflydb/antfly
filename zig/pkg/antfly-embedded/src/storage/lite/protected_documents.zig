@@ -1382,10 +1382,6 @@ pub const ColumnTable = opaque {
         try applyCommittedMutations(self.table().state(), position, mutations, true);
     }
 
-    pub fn orderedApplyReceipt(self: *ColumnTable) !?db_types.OrderedApplyReceipt {
-        return self.table().orderedApplyReceipt();
-    }
-
     pub const ConditionalMutation = struct {
         key: []const u8,
         public_json: ?[]const u8,
@@ -1419,10 +1415,38 @@ pub const ColumnTable = opaque {
     };
 
     pub const CommittedOutcome = enum(u8) { applied = 1, version_conflict = 2, duplicate_key = 3 };
+    pub const OutcomeProof = struct {
+        digest: [32]u8,
+        outcome: CommittedOutcome,
+    };
+    pub const AppliedReceipt = struct {
+        position: db_types.OrderedApplyReceipt,
+        proof: ?OutcomeProof,
+    };
     const outcome_key_prefix = "\x00\x00__metadata__:managed-conditional/";
     const OutcomeKey = [outcome_key_prefix.len + 8]u8;
     const OutcomeValue = [8 + 32 + 1]u8;
     const max_pruned_outcomes = 32;
+
+    /// The current ordered position and its optional conditional outcome
+    /// come from the same authenticated primary snapshot. Outcome pruning
+    /// only removes markers at positions below the incoming commit.
+    pub fn appliedReceipt(self: *ColumnTable) !?AppliedReceipt {
+        const s = self.table().state();
+        if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        var read = try s.connection.db.core.store.beginReadTxn();
+        defer read.abort();
+        const position = (try @import("../db/apply_receipts.zig").readOrderedApplyReceiptTxn(&read)) orelse return null;
+        const key = outcomeKey(position.index);
+        return .{ .position = position, .proof = try readOutcomeProof(&read, &key, position.term) };
+    }
+
+    fn outcomeKey(index: u64) OutcomeKey {
+        var key: OutcomeKey = undefined;
+        @memcpy(key[0..outcome_key_prefix.len], outcome_key_prefix);
+        std.mem.writeInt(u64, key[outcome_key_prefix.len..][0..8], index, .big);
+        return key;
+    }
 
     pub fn authorizeCommittedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation) !void {
         try authorizeCommittedMutations(self.table().state(), token, mutations);
@@ -1439,9 +1463,7 @@ pub const ColumnTable = opaque {
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         if (position.term == 0 or position.index == 0 or position.committed_at_ns <= 0 or mutations.len == 0) return error.InvalidBatchRequest;
         if (durable_applied >= position.index) return error.InvalidManagedApplyIdentity;
-        var marker_key: OutcomeKey = undefined;
-        @memcpy(marker_key[0..outcome_key_prefix.len], outcome_key_prefix);
-        std.mem.writeInt(u64, marker_key[outcome_key_prefix.len..][0..8], position.index, .big);
+        const marker_key = outcomeKey(position.index);
         if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
         const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
         if (try s.connection.db.orderedMutationAlreadyApplied(receipt))
@@ -1608,13 +1630,21 @@ pub const ColumnTable = opaque {
     fn readOutcome(s: *State, key: []const u8, term: u64, command_digest: [32]u8) !?CommittedOutcome {
         var read = try s.connection.backend.native_docstore.?.beginRead();
         defer read.abort();
+        const proof = (try readOutcomeProof(&read, key, term)) orelse return null;
+        if (!std.crypto.timing_safe.eql([32]u8, proof.digest, command_digest)) return error.InvalidManagedApplyIdentity;
+        return proof.outcome;
+    }
+
+    fn readOutcomeProof(read: anytype, key: []const u8, term: u64) !?OutcomeProof {
         const value = read.get(key) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
-        if (value.len != @sizeOf(OutcomeValue) or std.mem.readInt(u64, value[0..8], .big) != term or
-            !std.crypto.timing_safe.eql([32]u8, value[8..40].*, command_digest)) return error.InvalidManagedApplyIdentity;
-        return std.enums.fromInt(CommittedOutcome, value[40]) orelse return error.InvalidManagedApplyIdentity;
+        if (value.len != @sizeOf(OutcomeValue) or std.mem.readInt(u64, value[0..8], .big) != term) return error.InvalidManagedApplyIdentity;
+        return .{
+            .digest = value[8..40].*,
+            .outcome = std.enums.fromInt(CommittedOutcome, value[40]) orelse return error.InvalidManagedApplyIdentity,
+        };
     }
 
     pub const Row = struct {
@@ -2376,6 +2406,11 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         }
         const reopened = try ColumnTable.open(a, io, replica_path, replica_cfg, schema, false);
         defer reopened.close();
+        const recovered_receipt = (try reopened.appliedReceipt()).?;
+        try std.testing.expectEqual(stale_batch.term, recovered_receipt.position.term);
+        try std.testing.expectEqual(stale_batch.index, recovered_receipt.position.index);
+        try std.testing.expectEqual(@as([32]u8, @splat(5)), recovered_receipt.proof.?.digest);
+        try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, recovered_receipt.proof.?.outcome);
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyCommittedConditional(first, @splat(1), initial, 0));
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.duplicate_key, try reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 0));
@@ -2383,6 +2418,9 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(6), initial, 0));
         const retire: CommittedPosition = .{ .term = 2, .index = 7, .committed_at_ns = 600 };
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(retire, @splat(6), stale_delete, 3));
+        const after_prune = (try reopened.appliedReceipt()).?;
+        try std.testing.expectEqual(retire.index, after_prune.position.index);
+        try std.testing.expectEqual(@as([32]u8, @splat(6)), after_prune.proof.?.digest);
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.applyCommittedConditional(duplicate, @splat(2), initial, 0));
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try reopened.applyCommittedConditional(stale, @splat(4), stale_delete, 3));
         const replica_reader = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{
