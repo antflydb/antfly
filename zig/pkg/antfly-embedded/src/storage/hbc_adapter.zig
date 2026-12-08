@@ -35139,9 +35139,9 @@ test "bulk ingest uses kway kmeans for large deferred oversized leaf" {
         try std.testing.expect(!root.is_leaf);
     }
 
-    var items: [9]BatchInsertItem = undefined;
-    var vectors: [9][2]f32 = undefined;
-    var metadata: [9][8]u8 = undefined;
+    var items: [140]BatchInsertItem = undefined;
+    var vectors: [140][2]f32 = undefined;
+    var metadata: [140][8]u8 = undefined;
     for (&items, 0..) |*item, i| {
         vectors[i] = .{ 100.0 + @as(f32, @floatFromInt(i + 1)) * 0.01, 0.0 };
         const key = try std.fmt.bufPrint(&metadata[i], "doc:{d:0>4}", .{i + seed_items.len});
@@ -35168,21 +35168,56 @@ test "bulk ingest uses kway kmeans for large deferred oversized leaf" {
     try std.testing.expectEqual(@as(u64, 0), idx.getWriteProfile().split_leaf_calls);
     try std.testing.expectEqual(@as(u32, 1), idx.deferred_oversized_leaves.count());
 
+    const SplitSource = struct {
+        seed: []const [2]f32,
+        appended: []const [2]f32,
+        batch_count: usize = 0,
+        max_batch: usize = 0,
+
+        fn vectorFor(self: *@This(), id: u64) ![]const f32 {
+            if (id == 0 or id > self.seed.len + self.appended.len) return error.NotFound;
+            const i: usize = @intCast(id - 1);
+            return if (i < self.seed.len) &self.seed[i] else &self.appended[i - self.seed.len];
+        }
+
+        fn loadPoint(ctx: *anyopaque, loader_alloc: Allocator, id: u64, _: []const u8) ![]f32 {
+            const source: *@This() = @ptrCast(@alignCast(ctx));
+            return loader_alloc.dupe(f32, try source.vectorFor(id));
+        }
+
+        fn load(ctx: *anyopaque, ids: []const u64, _: []const ?[]const u8, positions: []const usize, matrix: []f32, _: []f32, dims: usize, index: *HBCIndex, transform: HBCIndex.ExternalVectorTransformFn) !void {
+            const source: *@This() = @ptrCast(@alignCast(ctx));
+            source.batch_count += 1;
+            source.max_batch = @max(source.max_batch, ids.len);
+            for (ids, positions) |id, pos| {
+                const vector = try source.vectorFor(id);
+                _ = transform(index, vector, matrix[pos * dims ..][0..dims]);
+            }
+        }
+    };
+    var source = SplitSource{ .seed = &seed_vectors, .appended = &vectors };
+    idx.setExternalVectorLoader(&source, SplitSource.loadPoint);
+    idx.setExternalVectorBatchTransformedMatrixLoader(&source, SplitSource.load);
     try idx.finishBulkIngestSessionWithOptions(.{
         .compact = false,
         .bulk_rebuild_hbc_leaf_min_members = 999,
     });
     session_open = false;
+    try std.testing.expect(source.batch_count > 1);
+    try std.testing.expect(source.max_batch > 1);
+    try std.testing.expect(source.max_batch <= 128);
 
     const profile = idx.getWriteProfile();
     try std.testing.expectEqual(@as(u32, 0), idx.deferred_oversized_leaves.count());
     try std.testing.expectEqual(@as(u64, 1), profile.split_leaf_calls);
+    try std.testing.expectEqual(@as(u64, 1), profile.nonroot_split_leaf_calls);
     try std.testing.expect(profile.kmeans_assignment_calls > 0);
     try std.testing.expect(idx.stats().node_count > 2);
 
-    var results = try idx.search(&[_]f32{ 100.09, 0.0 }, 1);
+    var results = try idx.search(&vectors[vectors.len - 1], 1);
     defer results.deinit();
     try std.testing.expectEqual(@as(usize, 1), results.getHits().len);
+    try std.testing.expectEqual(items[items.len - 1].vector_id, results.getHits()[0].vector_id);
 }
 
 test "bulk ingest does not persist deferred oversized leaf quantized payloads" {
