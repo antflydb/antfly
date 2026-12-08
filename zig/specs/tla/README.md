@@ -262,11 +262,9 @@ Only `SCENARIO=distributed-transaction` (`distributed-transaction-lifecycle`,
 checked by `storage/db/TraceAntflyDistributedTransactionRecovery.tla`) is wired
 today. `SCENARIO=standby-scaling DOMAIN=split|merge` with
 `TRACE_MODEL_CONFORMANCE=TraceAntflyShardSplit|TraceAntflyShardMerge` is wired
-(events from `pkg/antfly/src/topology_trace.zig`), but split/merge conformance
-has emitters and Trace modules only: no real history has reached a split or
-merge, so there are no accepted real histories yet. `standby-scaling` fails in
-stage 1 (its standalone-standby write gets 405) before its split. Its histories
-past stage 0 do not replay exactly, so `vopr run --topology-out <x.ndjson>`
+(events from `pkg/antfly/src/topology_trace.zig`). Its histories do not
+replay exactly (a real-clock read on the routing deadline path), so record
+them with `vopr run --topology-out <x.ndjson>`, which
 captures the same events during recording. The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
 (gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
 `results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
