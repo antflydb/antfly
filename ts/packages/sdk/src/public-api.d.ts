@@ -8341,7 +8341,7 @@ export interface components {
             diagnostic?: string;
             /** @description Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed. */
             restore_job_id?: string;
-            /** @description Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL. */
+            /** @description Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation. */
             idempotency_key?: string;
             /** @description Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL. */
             fk_generation_publication_id?: string;
@@ -8349,6 +8349,8 @@ export interface components {
             schema_validation_token?: components["schemas"]["SchemaValidationToken"];
             /** @description Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID. */
             enrolled_file_id?: string;
+            /** @description Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas. */
+            managed_installation_digest?: string;
         };
         /** @description Opaque immutable validation-only schema job identity. Retain it across timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization. */
         SchemaValidationToken: string;

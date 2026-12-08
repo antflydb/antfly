@@ -41,12 +41,15 @@ pub const Request = struct {
     primary_policy: [16]u8,
     schema_json: []const u8,
 
+    expected_target: ?catalog.Target = null,
     command_fence: ?CommandFence = null,
 
     pub fn jsonStringify(self: Request, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Request).@"struct".field_names) |name| {
-            if (!std.mem.eql(u8, name, "command_fence") or self.command_fence != null) {
+            if ((!std.mem.eql(u8, name, "command_fence") or self.command_fence != null) and
+                (!std.mem.eql(u8, name, "expected_target") or self.expected_target != null))
+            {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -55,6 +58,10 @@ pub const Request = struct {
     }
 
     pub fn validate(self: Request) !void {
+        if (self.expected_target) |target| {
+            try target.validate();
+            if (self.command_fence == null or !std.mem.eql(u8, target.table, self.logical_name)) return error.InvalidCatalogMutation;
+        }
         if (self.command_fence) |fence| try fence.validate();
         if (self.namespace_id == 0 or self.logical_name.len == 0 or self.logical_name.len > names.max_name_bytes or
             self.issuer.len == 0 or self.issuer.len > 256 or self.schema_json.len == 0 or self.schema_json.len > 64 * 1024 or

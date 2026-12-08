@@ -201,7 +201,7 @@ pub fn execute(allocators: catalog.DdlAllocators, backend: catalog.Backend, inpu
         .create_table => |create| .{ .create_table = if (copies_definition) copied: {
             const provider = backend.prepare_definition_copy orelse return error.UnsupportedSqlExecution;
             break :copied try provider.prepare(provider.ptr, type_region.allocator(), create, preparation);
-        } else .{ .name = create.table, .partition_by = create.partition_by, .partition_of = create.partition_of, .managed_enrollment = create.managed_encryption != null, .persistence = create.persistence, .on_commit = create.on_commit, .schema_json = if (create.partition_of != null) try alloc.dupe(u8, "{}") else try createSchemaAllocWithLimits(alloc, create, preparation), .if_not_exists = create.if_not_exists, .tablespace = create.tablespace, .generated_constraint_names = generated_names, .column_sequences = column_sequences.items } },
+        } else .{ .name = create.table, .partition_by = create.partition_by, .partition_of = create.partition_of, .managed_enrollment = create.managed_encryption != null, .managed_cluster_enrollment = if (create.managed_encryption) |policy| policy.cluster else null, .persistence = create.persistence, .on_commit = create.on_commit, .schema_json = if (create.partition_of != null) try alloc.dupe(u8, "{}") else try createSchemaAllocWithLimits(alloc, create, preparation), .if_not_exists = create.if_not_exists, .tablespace = create.tablespace, .generated_constraint_names = generated_names, .column_sequences = column_sequences.items } },
         .drop_table => |drop| .{ .drop_table = drop },
         .catalog_ddl => |ddl| .{ .catalog_ddl = ddl },
         .policy_ddl => |ddl| .{ .policy_ddl = ddl },
@@ -214,42 +214,48 @@ pub fn execute(allocators: catalog.DdlAllocators, backend: catalog.Backend, inpu
     };
     try backend.vtable.checkpoint(backend.ptr);
     const outcome = try dispatch(backend.ptr, allocators, request);
-    if (request == .create_table and request.create_table.managed_enrollment) try requireManagedReceipt(request.create_table.name, outcome);
+    if (request == .create_table and request.create_table.managed_enrollment) try requireManagedReceipt(request.create_table.name, request.create_table.managed_cluster_enrollment, outcome);
     return .{ .command_tag = if (outcome.mutation_outcome == .committed_pending or (outcome.receipt != null and outcome.receipt.?.state != .ready) or (outcome.catalog_receipt != null and (outcome.catalog_receipt.?.state == .unknown or outcome.catalog_receipt.?.state == .pending))) "DDL PENDING" else command_tag, .mutation_outcome = outcome.mutation_outcome, .receipt = outcome.receipt, .catalog_receipt = outcome.catalog_receipt };
 }
 
 /// A backend can report pending work after durable admission. A successful
 /// managed CREATE must identify the actual physical enrollment, including
 /// after an interrupted DDL. Never tell a client to retry a dispatched write.
-fn requireManagedReceipt(name: ast.Name, outcome: catalog.DdlOutcome) !void {
+fn requireManagedReceipt(name: ast.Name, cluster: ?ast.ManagedClusterEnrollment, outcome: catalog.DdlOutcome) !void {
     const receipt = outcome.receipt orelse return error.SqlMutationOutcomeUnknown;
     if (!std.mem.eql(u8, receipt.table, name.table) or receipt.database.len == 0 or receipt.namespace.len == 0)
         return error.SqlMutationOutcomeUnknown;
     if (name.database) |database| if (!std.mem.eql(u8, database, receipt.database)) return error.SqlMutationOutcomeUnknown;
     if (name.namespace) |ns| if (!std.mem.eql(u8, ns, receipt.namespace)) return error.SqlMutationOutcomeUnknown;
+    if (cluster) |binding| {
+        const enrollment_id = std.fmt.bytesToHex(binding.enrollment_id, .lower);
+        if (!std.mem.eql(u8, receipt.idempotency_key orelse return error.SqlMutationOutcomeUnknown, &enrollment_id))
+            return error.SqlMutationOutcomeUnknown;
+        if (receipt.enrolled_file_id != null) return error.SqlMutationOutcomeUnknown;
+    }
     if (receipt.state != .ready) return;
     const table_id = std.fmt.parseUnsigned(u64, receipt.table_id, 10) catch return error.SqlMutationOutcomeUnknown;
     if (table_id == 0) return error.SqlMutationOutcomeUnknown;
-    const id = receipt.enrolled_file_id orelse return error.SqlMutationOutcomeUnknown;
-    if (id.len != 32) return error.SqlMutationOutcomeUnknown;
+    const id = (if (cluster != null) receipt.managed_installation_digest else receipt.enrolled_file_id) orelse return error.SqlMutationOutcomeUnknown;
+    if (id.len != (if (cluster != null) @as(usize, 64) else 32)) return error.SqlMutationOutcomeUnknown;
     for (id) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.SqlMutationOutcomeUnknown;
 }
 
 test "protected SQL CREATE requires an authenticated physical completion receipt" {
     const name: ast.Name = .{ .database = "clinic", .namespace = "public", .table = "reports" };
     var receipt: catalog.DdlReceipt = .{ .database = "clinic", .namespace = "public", .table = "reports", .table_id = "8", .schema_version = 1, .state = .ready };
-    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, .{}));
-    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, .{ .receipt = receipt }));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{}));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
     receipt.enrolled_file_id = "00112233445566778899aabbccddeefg";
-    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, .{ .receipt = receipt }));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
     receipt.enrolled_file_id = "00112233445566778899aabbccddeeff";
-    try requireManagedReceipt(name, .{ .receipt = receipt });
+    try requireManagedReceipt(name, null, .{ .receipt = receipt });
     receipt.table = "other";
-    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, .{ .receipt = receipt }));
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, requireManagedReceipt(name, null, .{ .receipt = receipt }));
     receipt.table = "reports";
     receipt.state = .pending;
     receipt.enrolled_file_id = null;
-    try requireManagedReceipt(name, .{ .mutation_outcome = .committed_pending, .receipt = receipt });
+    try requireManagedReceipt(name, null, .{ .mutation_outcome = .committed_pending, .receipt = receipt });
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, receipt, .{});
     defer std.testing.allocator.free(encoded);
     try std.testing.expect(std.mem.indexOf(u8, encoded, "enrolled_file_id") == null);

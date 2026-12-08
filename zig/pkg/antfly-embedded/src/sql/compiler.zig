@@ -3305,13 +3305,15 @@ const Parser = struct {
         const Mode = enum { document, protected_document, protected_relational };
         var mode: ?Mode = null;
         var grants: ?[]const u8 = null;
-        var seen: u4 = 0;
+        var primary_policy: ?[16]u8 = null;
+        var enrollment_id: ?[16]u8 = null;
+        var seen: u6 = 0;
         while (true) {
             try self.node();
             if (!self.ddlWord("antfly")) return self.fail(error.UnsupportedSqlShape, "unknown CREATE TABLE storage option namespace");
             try self.expect(.dot);
             const option = try self.identifier();
-            const bit: u4 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else if (std.mem.eql(u8, option, "managed_encryption")) 8 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
+            const bit: u6 = if (std.mem.eql(u8, option, "storage_mode")) 1 else if (std.mem.eql(u8, option, "default_type")) 2 else if (std.mem.eql(u8, option, "enforce_types")) 4 else if (std.mem.eql(u8, option, "managed_encryption")) 8 else if (std.mem.eql(u8, option, "primary_key_policy")) 16 else if (std.mem.eql(u8, option, "enrollment_id")) 32 else return self.fail(error.UnsupportedSqlShape, "unknown Antfly table option");
             if (seen & bit != 0) return self.fail(error.SqlInvalidParameterValue, "duplicate Antfly table option");
             seen |= bit;
             try self.expect(.eq);
@@ -3324,6 +3326,8 @@ const Parser = struct {
                 switch (bit) {
                     1 => mode = std.meta.stringToEnum(Mode, value_) orelse return self.fail(error.UnsupportedSqlShape, "unsupported Antfly table storage mode"),
                     2 => result.default_type = try self.alloc.dupe(u8, value_),
+                    16 => primary_policy = try self.managedTableId(value_),
+                    32 => enrollment_id = try self.managedTableId(value_),
                     8 => grants = try self.alloc.dupe(u8, value_),
                     else => unreachable,
                 }
@@ -3334,13 +3338,29 @@ const Parser = struct {
         const selected = mode orelse return self.fail(error.InvalidSqlSyntax, "Antfly table options require an explicit storage mode");
         if (selected != .document) {
             if (seen & 6 != 0 or constraints != 0 or (selected == .protected_document and columns != 0)) return self.fail(error.UnsupportedSqlShape, "unsupported protected table definition");
-            result.managed = .{ .relational = selected == .protected_relational, .grants_json = grants orelse return self.fail(error.InvalidSqlSyntax, "protected tables require antfly.managed_encryption") };
+            if ((primary_policy == null) != (enrollment_id == null))
+                return self.fail(error.SqlInvalidParameterValue, "cluster enrollment requires both antfly.primary_key_policy and antfly.enrollment_id");
+            result.managed = .{
+                .relational = selected == .protected_relational,
+                .grants_json = grants orelse return self.fail(error.InvalidSqlSyntax, "protected tables require antfly.managed_encryption"),
+                .cluster = if (primary_policy) |policy| .{ .primary_policy = policy, .enrollment_id = enrollment_id.? } else null,
+            };
             return result;
         }
-        if (grants != null) return self.fail(error.UnsupportedSqlShape, "managed encryption requires a protected table owner");
+        if (grants != null or primary_policy != null or enrollment_id != null) return self.fail(error.UnsupportedSqlShape, "managed encryption requires a protected table owner");
         result.enabled = true;
         if (columns != 0 or constraints != 0) return self.fail(error.UnsupportedSqlShape, "document tables declare DOCUMENT SCHEMA rather than SQL row columns or constraints");
         return result;
+    }
+
+    fn managedTableId(self: *Parser, encoded: []const u8) Error![16]u8 {
+        var id: [16]u8 = undefined;
+        if (encoded.len != 32) return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        for (encoded) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f'))
+            return self.fail(error.SqlInvalidParameterValue, "managed table IDs require 32 lowercase hexadecimal digits");
+        _ = std.fmt.hexToBytes(&id, encoded) catch return self.fail(error.SqlInvalidParameterValue, "invalid managed table ID");
+        if (std.mem.allEqual(u8, &id, 0)) return self.fail(error.SqlInvalidParameterValue, "managed table IDs must be nonzero");
+        return id;
     }
 
     fn documentTableSchemas(self: *Parser, options: DocumentOptions) Error!?*const ast.DocumentTable {

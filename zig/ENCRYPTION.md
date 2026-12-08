@@ -834,8 +834,30 @@ the protected column as `BYTEA` when the caller holds the table's reader and
 decrypt roles. This path disables SQL spill and excludes SQL cursors that can
 materialize results to disk. A wildcard projection returns the public columns.
 Protected predicates and expressions, range and multi-source snapshots, and
-SQL mutations remain open. Managed SQL CREATE still needs a receipt that binds
-the SQL table identity to the storage enrollment and resumes after interruption.
+SQL row mutations remain open. Cluster pgwire supports autocommit managed
+`CREATE TABLE` when durable SQL sessions and the managed grant key are
+configured. Set `antfly.primary_key_policy` to the 32-digit hexadecimal
+wrapping policy ID provisioned on the data nodes. Set `antfly.enrollment_id`
+to a fresh nonzero 32-digit hexadecimal operation ID and retain it when
+submitting the statement.
+
+```sql
+CREATE TABLE research.vitals (visits BIGINT NOT NULL, notes BYTEA NOT NULL)
+WITH (
+  antfly.storage_mode='protected_relational',
+  antfly.managed_encryption='{"field":"notes","read_role":"11111111111111111111111111111111","write_role":"22222222222222222222222222222222","decrypt_role":"33333333333333333333333333333333"}',
+  antfly.primary_key_policy='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  antfly.enrollment_id='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+);
+```
+
+Replace the role identities and key policy with the cluster's assigned
+values. If replicas still need to install files, pgwire returns SQLSTATE
+`55000` with a pending receipt containing the durable table ID and the
+enrollment ID. The same SQL principal can
+repeat the exact statement, including the enrollment ID, to resume. A ready
+receipt includes `managed_installation_digest` for the published set of
+encrypted replicas.
 The private metadata enrollment lookup recovers the assigned catalog and
 physical table IDs from the logical target and the original policy ID. It
 reports whether the enrollment is reserved, sealed, or published. A published

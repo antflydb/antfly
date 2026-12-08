@@ -2662,6 +2662,31 @@ test "pgwire pending DDL returns error receipt without successful command comple
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "do not replay") != null);
 }
 
+test "pgwire pending managed CREATE returns an exact retry receipt" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try frame(&input.writer, 'Q', "CREATE TABLE records (notes bytea NOT NULL)\x00");
+    try frame(&input.writer, 'X', "");
+    const receipt = "{\"state\":\"pending\",\"table_id\":\"19\",\"idempotency_key\":\"04040404040404040404040404040404\"}";
+    var mock: Mock = .{ .result_override = .{
+        .command_tag = "DDL PENDING",
+        .mutation_outcome = .committed_pending,
+        .ddl_receipt_json = receipt,
+        .resumable_managed_create = true,
+    } };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    const observed = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(observed);
+    try std.testing.expect(mock.completion_safe_after_run);
+    try std.testing.expect(std.mem.indexOfScalar(u8, observed, 'E') != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, observed, 'C') == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "55000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "repeat the exact CREATE TABLE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), receipt) != null);
+}
+
 test "pgwire original prepared DDL defers execution and preserves pending receipt" {
     const cases = [_]struct { prepare: []const u8, execute_command: []const u8, statement: []const u8 }{
         .{ .prepare = "PREPARE truncate_usage_plan AS TRUNCATE usage_records\x00", .execute_command = "EXECUTE truncate_usage_plan\x00", .statement = "TRUNCATE usage_records" }, // sql-0003

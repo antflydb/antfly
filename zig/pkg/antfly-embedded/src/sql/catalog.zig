@@ -1719,6 +1719,7 @@ pub const CreateTableDefinition = struct {
     creation_object_comments: []const @import("../system_catalog/object_annotations.zig").Copy = &.{},
     creation_revision: ?u64 = null,
     existing: bool = false,
+    managed_cluster_enrollment: ?ast.ManagedClusterEnrollment = null,
     managed_enrollment: bool = false,
     schema_json: []const u8,
     if_not_exists: bool,
@@ -1762,6 +1763,7 @@ pub const DdlReceipt = struct {
     fk_generation_publication_id: ?[]const u8 = null,
     index_publication_token: ?[]const u8 = null,
     schema_validation_token: ?[]const u8 = null,
+    managed_installation_digest: ?[]const u8 = null,
     enrolled_file_id: ?[]const u8 = null,
 
     pub fn initPending(alloc: std.mem.Allocator, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, table_id: u64, version: u32) !DdlReceipt {
@@ -1778,8 +1780,9 @@ pub const DdlReceipt = struct {
         try writer.beginObject();
         inline for (@typeInfo(DdlReceipt).@"struct".field_names) |field| {
             const value = @field(self, field);
+            const managed_identity = comptime std.mem.eql(u8, field, "enrolled_file_id") or std.mem.eql(u8, field, "managed_installation_digest");
             const omit = if (@typeInfo(@TypeOf(value)) == .optional)
-                value == null and (!writer.options.emit_null_optional_fields or comptime std.mem.eql(u8, field, "enrolled_file_id"))
+                value == null and (!writer.options.emit_null_optional_fields or managed_identity)
             else
                 false;
             if (!omit) {

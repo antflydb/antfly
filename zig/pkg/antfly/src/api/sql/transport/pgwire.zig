@@ -4238,6 +4238,11 @@ const Job = struct {
             } else null,
             .transaction_id = native_adapter.outcome_transaction_id,
             .ddl_receipt_json = if (result.output.ddl_receipt) |receipt| try std.json.Stringify.valueAlloc(self.alloc, receipt, .{ .emit_null_optional_fields = false }) else null,
+            .resumable_managed_create = if (result.output.ddl_receipt) |receipt|
+                receipt.state == .pending and compiled.statement == .create_table and
+                    (if (compiled.statement.create_table.managed_encryption) |policy| policy.cluster != null else false)
+            else
+                false,
             .catalog_receipt_json = if (result.output.catalog_receipt) |receipt| try std.json.Stringify.valueAlloc(self.alloc, receipt, .{ .emit_null_optional_fields = false }) else null,
             .session_id = if (native_adapter.result_session_id) |id| try self.alloc.dupe(u8, &id) else null,
             .transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status)),

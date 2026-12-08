@@ -429,7 +429,15 @@ pub const PartitionAlter = union(enum) {
     detach: Name,
 };
 
-pub const ManagedEncryption = struct { relational: bool, grants_json: []const u8 };
+pub const ManagedClusterEnrollment = struct {
+    primary_policy: [16]u8,
+    enrollment_id: [16]u8,
+};
+pub const ManagedEncryption = struct {
+    relational: bool,
+    grants_json: []const u8,
+    cluster: ?ManagedClusterEnrollment = null,
+};
 pub const CreateTable = struct { partition_by: ?PartitionBy = null, partition_of: ?PartitionOf = null, table: Name, columns: []const Column, constraints: []const SchemaChange = &.{}, like_tables: []const LikeTable = &.{}, if_not_exists: bool = false, tablespace: ?[]const u8 = null, document: ?*const DocumentTable = null, managed_encryption: ?ManagedEncryption = null, persistence: RelationPopulation.Persistence = .permanent, on_commit: ?RelationPopulation.OnCommit = null };
 pub const DropTable = struct { table: Name, if_exists: bool = false, cascade: bool = false };
 /// Immutable SQL intent, not a catalog identity. OWNED BY names must bind to

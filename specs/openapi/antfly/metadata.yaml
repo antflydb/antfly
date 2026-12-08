@@ -1926,7 +1926,7 @@ components:
           description: Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed.
         idempotency_key:
           type: string
-          description: Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL.
+          description: Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation.
         fk_generation_publication_id:
           type: string
           pattern: "^[0-9a-f]{32}$"
@@ -1939,6 +1939,12 @@ components:
           type: string
           pattern: "^[0-9a-f]{32}$"
           description: Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID.
+        managed_installation_digest:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: "^[0-9a-f]{64}$"
+          description: Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas.
     SchemaValidationToken:
       type: string
       minLength: 182

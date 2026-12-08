@@ -1048,8 +1048,8 @@ pub const Session = struct {
         self.snapshot_import_allowed = false;
         var result = try self.source.vtable.execute(self.source.context, alloc, self.identity orelse return error.AuthenticationFailed, req);
         errdefer result.deinit();
-        if (result.mutation_outcome == .committed_pending or result.mutation_outcome == .committed_repair_required or
-            (result.ddl_receipt_json != null and std.mem.eql(u8, result.command_tag, "DDL PENDING")))
+        if (!result.resumable_managed_create and (result.mutation_outcome == .committed_pending or result.mutation_outcome == .committed_repair_required or
+            (result.ddl_receipt_json != null and std.mem.eql(u8, result.command_tag, "DDL PENDING"))))
         {
             self.completion_safe = false;
             self.addCompletion(if (result.transaction_id) |*id| id else null, result.ddl_receipt_json);
@@ -3161,6 +3161,8 @@ pub const Session = struct {
         if (first orelse second) |receipt| {
             try self.sendDdlReceipt(if (pending) 'E' else 'N', if (unknown)
                 "SERROR\x00C40003\x00MDDL admission outcome is unknown; do not replay; inspect receipt\x00D"
+            else if (pending and result.resumable_managed_create)
+                "SERROR\x00C55000\x00MManaged table enrollment is pending; repeat the exact CREATE TABLE with the same enrollment ID to resume\x00D"
             else if (pending)
                 "SERROR\x00C55000\x00MDDL operation was durably admitted but is not ready; do not replay; inspect receipt\x00D"
             else

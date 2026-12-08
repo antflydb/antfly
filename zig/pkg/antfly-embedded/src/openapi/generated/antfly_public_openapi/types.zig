@@ -15597,7 +15597,7 @@ pub const SQLDDLReceipt = struct {
     diagnostic: ?[]const u8 = null,
     /// Native staging job for an atomic schema rewrite or TRUNCATE generation barrier. table_id identifies the source generation. Poll the job; pending or admission_unknown is not completed DDL and must not be replayed.
     restore_job_id: ?[]const u8 = null,
-    /// Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL.
+    /// Durable retry identity for a schema rewrite or managed enrollment. For a schema rewrite, retain it with restore_job_id for status checks. For managed enrollment, reuse this value in the exact CREATE TABLE statement to resume the reservation.
     idempotency_key: ?[]const u8 = null,
     /// Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL.
     fk_generation_publication_id: ?[]const u8 = null,
@@ -15605,6 +15605,8 @@ pub const SQLDDLReceipt = struct {
     schema_validation_token: ?SchemaValidationToken = null,
     /// Authenticated physical Lite file ID recorded when a managed table becomes ready. Stable snapshots and wrapping-key rotation preserve this ID.
     enrolled_file_id: ?[]const u8 = null,
+    /// Authenticated digest of the published distributed managed table installation across all enrolled shards and replicas.
+    managed_installation_digest: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -15621,6 +15623,7 @@ pub const SQLDDLReceipt = struct {
         .{ "index_publication_token", "index_publication_token", false },
         .{ "schema_validation_token", "schema_validation_token", true },
         .{ "enrolled_file_id", "enrolled_file_id", true },
+        .{ "managed_installation_digest", "managed_installation_digest", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -15674,6 +15677,10 @@ pub const SQLDDLReceipt = struct {
         }
         if (self.enrolled_file_id) |value| {
             try jw.objectField("enrolled_file_id");
+            try jw.write(value);
+        }
+        if (self.managed_installation_digest) |value| {
+            try jw.objectField("managed_installation_digest");
             try jw.write(value);
         }
         try jw.endObject();

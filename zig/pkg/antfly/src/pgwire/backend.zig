@@ -323,6 +323,8 @@ pub const Result = struct {
     transaction_status: TransactionStatus = .idle,
     mutation_outcome: ?MutationOutcome = null,
     ddl_receipt_json: ?[]const u8 = null,
+    /// A durable managed CREATE can resume by resubmitting its exact identity.
+    resumable_managed_create: bool = false,
     catalog_receipt_json: ?[]const u8 = null,
     transaction_id: ?[32]u8 = null,
     /// Optional zero-copy owner for native result arenas. Released before the

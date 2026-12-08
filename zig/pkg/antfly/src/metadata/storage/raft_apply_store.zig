@@ -24830,6 +24830,10 @@ pub const RaftApplyStore = struct {
         const meta = try system_catalog_storage.readMeta(a, &txn, group);
         const view: system_catalog_storage.View = .{ .alloc = a, .txn = &txn, .group_id = group, .meta = meta };
         const location = try managedTableCatalogLocation(view, request.namespace_id);
+        if (request.expected_target) |target| {
+            if (!std.mem.eql(u8, location.database, target.database) or !std.mem.eql(u8, location.namespace.name, target.namespace))
+                return error.CatalogGenerationChanged;
+        }
         if (request.command_fence) |fence| {
             if (activation.version < topology_protocol.managed_sql_reservation_version) return error.TableTopologyProtocolUpgradeRequired;
             if (fence.group != group or location.namespace.parent_id != fence.database or

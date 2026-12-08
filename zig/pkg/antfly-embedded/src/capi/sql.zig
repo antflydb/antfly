@@ -126,6 +126,7 @@ pub fn Adapter(comptime native: type) type {
             switch (request) {
                 .create_table => |create| {
                     if (create.name.database != null or (create.name.namespace != null and !std.mem.eql(u8, create.name.namespace.?, "public")) or create.tablespace != null) return error.UnsupportedSqlExecution;
+                    if (create.managed_cluster_enrollment != null) return error.UnsupportedSqlExecution;
                     if (create.managed_enrollment) return createEnrolledTable(handle, allocators.result, create);
                     @import("tables.zig").create(handle, create.name.table, create.schema_json, create.if_not_exists) catch |err| switch (err) {
                         error.SqlDdlPending => return .{ .mutation_outcome = .committed_pending },

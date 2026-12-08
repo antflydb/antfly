@@ -1550,6 +1550,8 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     const alter_path_lookup = input == .catalog_ddl and input.catalog_ddl.action == .alter_schema and
         path != null and name.namespace == null and name.database == null;
     if (!alter_path_lookup and !table_path_mutation) if (identity) |authenticated| if (!server_mod.permissionsAllow(authenticated.permissions, permission_kind, resource, .admin)) return error.Forbidden;
+    if (input == .create_table and input.create_table.managed_enrollment)
+        return @import("managed_create.zig").execute(server, identity, context, allocators, target, input.create_table, if (bound) |guard| guard.parent_id else null);
     // Capture the native host only after authorizing the requested logical
     // scope. Metadata independently rejoins this boot during publication.
     const lifetime = if (input == .create_table)
