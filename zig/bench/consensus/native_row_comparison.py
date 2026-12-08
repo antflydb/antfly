@@ -92,6 +92,7 @@ def trial(
     require_paired_wal,
     require_follower_wal,
     clients=None,
+    raft_routed=False,
 ):
     nodes = [Replica(binary, root, i) for i in range(3)]
     values = {
@@ -124,6 +125,8 @@ def trial(
         if protocol == "raft":
             nodes[0].check("campaign", "ok")
             expect(raft_leader(nodes, (0, 1, 2)), 0)
+            if raft_routed:
+                nodes[0].check("route-writes", "ok")
         write(nodes[0], {"inserts": {"a-warmup": {"count": 0}}})
         write(nodes[0], {"inserts": {"a-warmup": {"count": 1}}})
         pairs_before = wal_pair_count(nodes[0]) if require_paired_wal else None
@@ -208,6 +211,11 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--raft", type=Path)
+    parser.add_argument(
+        "--raft-routed",
+        action="store_true",
+        help="add a Raft trial with shared routed table admission to every matched run",
+    )
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--require-paired-wal", action="store_true")
     parser.add_argument("--require-follower-wal", action="store_true")
@@ -231,25 +239,32 @@ def main():
         parser.error(
             "--clients requires 1 to 64 clients and between client count and 1024 batches"
         )
+    if args.raft_routed and not args.raft:
+        parser.error("--raft-routed requires --raft")
     candidate = args.binary.resolve()
-    executables = [(candidate, "quepaxa")]
+    executables = [(candidate, "quepaxa", "routed")]
     if args.previous:
-        executables.insert(0, (args.previous.resolve(), "quepaxa"))
+        executables.insert(0, (args.previous.resolve(), "quepaxa", "routed"))
     if args.raft:
-        executables.insert(0, (args.raft.resolve(), "raft"))
+        raft = args.raft.resolve()
+        executables.insert(0, (raft, "raft", "fixed"))
+        if args.raft_routed:
+            executables.insert(1, (raft, "raft", "routed"))
     digests = {}
-    for binary, _ in executables:
+    for binary, _, _ in executables:
+        if binary in digests:
+            continue
         digest = hashlib.sha256()
         with binary.open("rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
                 digest.update(block)
         digests[binary] = digest.hexdigest()
-    if len(set(digests.values())) != len(executables):
+    if len(set(digests.values())) != len(executables) - int(args.raft_routed):
         parser.error("the previous and candidate executables must differ")
     for pair in range(args.pairs):
         order = executables if pair % 2 == 0 else list(reversed(executables))
         for size, clients in product(args.rows_per_batch, args.clients or [None]):
-            for binary, protocol in order:
+            for binary, protocol, write_path in order:
                 with tempfile.TemporaryDirectory(
                     prefix="antfly-native-row-"
                 ) as directory:
@@ -262,6 +277,7 @@ def main():
                         args.require_paired_wal and binary == candidate,
                         args.require_follower_wal and binary == candidate,
                         clients,
+                        protocol == "raft" and write_path == "routed",
                     )
                 print(
                     json.dumps(
@@ -269,6 +285,7 @@ def main():
                             "pair": pair + 1,
                             "binary_sha256": digests[binary],
                             "protocol": protocol,
+                            **({"write_path": write_path} if args.raft_routed else {}),
                             **({"clients": clients} if clients is not None else {}),
                             **result,
                         }

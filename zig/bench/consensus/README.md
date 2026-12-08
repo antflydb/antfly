@@ -303,6 +303,8 @@ Run `zig build shard-consensus-native-row-bench -Doptimize=ReleaseSafe` from `zi
 
 Both fixtures apply the production native document commands through Antfly's table state machine. QuePaxa runs the routed table admission path. Raft uses a fixed shard and sends its encoded native batch to the elected local leader. The measurements include process control and local durable application.
 
+Pass `-- --raft-routed` to include a second Raft trial that uses the shared table router and catalog route-fence admission. Both Raft trials use the same executable and fixed placement against the test catalog. The routed trial holds structural admission through proposal acceptance on the local leader and waits for durable application. The `write_path` field identifies the fixed and routed trials.
+
 Pass `-- --rows-per-batch 1 --clients 1 2 4 8 16` to vary the number of concurrent clients targeting one shard. Both fixtures send independent requests to the same replica. Each client sends its next request after the previous one returns. The fixture loads the request bodies before timing and measures through durable local application. Results include per-request p50 and p99 latency, and the trial fails if any request is rejected or any acknowledged document is absent or differs after cold recovery. Use executables with batch-stream support when comparing previous builds in this mode.
 
 Four matched pairs at each batch size compared Raft with the optimistic QuePaxa write path on one shared Apple M4 Max. Each trial measured 96 insert batches followed by 96 update batches. The cold majority recovered all 6,912 documents across the 16 trials. Each table entry is the median of four trial summaries. [Per-cluster results](results/native-rows-applied-predecessor-vs-raft-macos-arm64.jsonl)
@@ -443,3 +445,16 @@ The revised queue passed process crash recovery and mixed-version native voting 
 Four interleaved pairs on the same QuePaxa executable compared 96 serial raw puts with 96 serial native inserts. The raw fixture uses `create` and `recover` with the `write` and `read` control commands. Each raw row carries a 128-character hexadecimal value. The native path also runs Antfly's table routing, row application, and typed completion journal. Raw puts sustained a median 466 rows/s and native inserts sustained 332 rows/s. All timed rows and the raw warmup rows were verified on cold majorities. The measurements describe whole application paths with different command encoding and storage work. [Probe measurements](results/native-rows-raw-path-probe-macos-arm64.jsonl)
 
 A separate filesystem probe overlapped a typed journal append with staging the temporary checkpoint. It published the checkpoint after the result sync and exercised failures on both sides of the publication. Across six matched 96-record runs it reduced this isolated stage by 13.4%, or 22.5 microseconds per slot. This was a checkpoint-stage experiment using the production result frames and sync primitives.
+
+#### Routed Raft comparison
+
+Four interleaved ReleaseSafe pairs per workload compared the queued QuePaxa build with fixed and routed admission on the same Raft executable. Both Raft modes use the same encoder, proposal lock scope, and durable-apply wait. The routed mode additionally selects the route and validates its structural admission fence against the test catalog. The 48 three-voter trials recovered the exact values of 20,736 documents after cold restart. [Per-trial results and executable digests](results/native-rows-routed-raft-macos-arm64.jsonl)
+
+| Rows per batch | Clients | Fixed Raft inserts/s | Fixed Raft updates/s | Routed Raft inserts/s | Routed Raft updates/s | QuePaxa inserts/s | QuePaxa updates/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 480.0 | 455.6 | 473.5 | 452.8 | 284.8 | 287.5 |
+| 1 | 16 | 1,367.6 | 1,403.7 | 1,332.3 | 1,513.8 | 307.9 | 294.2 |
+| 8 | 1 | 2,894.1 | 2,744.2 | 2,713.5 | 2,548.7 | 2,287.5 | 2,315.0 |
+| 8 | 16 | 7,294.8 | 8,259.3 | 7,552.8 | 7,640.8 | 2,135.1 | 2,198.6 |
+
+Each cell is the median of four trials. The absolute median matched throughput difference between the Raft modes was at most 6.7% for every workload. At one client and eight rows, QuePaxa trailed routed Raft by 15.0% for inserts and 11.1% for updates. At sixteen clients and one row, the corresponding matched gaps were 76.3% and 80.5%. The routed measurements include a fixed, in-process catalog.

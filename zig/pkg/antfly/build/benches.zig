@@ -356,6 +356,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     raft_replica_module.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
     options.antfly_imports.build_info.link(raft_replica_module);
     const raft_replica = b.addExecutable(.{ .name = "raft-bench-replica", .root_module = raft_replica_module });
+    b.step("shard-consensus-raft-fixture", "Build the durable Raft process fixture").dependOn(&raft_replica.step);
     const write_receipts = b.addSystemCommand(&.{"python3"});
     write_receipts.addFileArg(b.path("bench/consensus/write_receipts.py"));
     write_receipts.addArtifactArg(raft_replica);

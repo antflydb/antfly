@@ -33,6 +33,8 @@ const Node = struct {
     host: *raft.ManagedHttpHost,
     store: *antfly.data.ApplyStore,
     documents: ?*document.Documents = null,
+    routed_ingress: ?antfly.public_api.ProvisionedTableWriteSource = null,
+    rows_active: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
 
@@ -65,53 +67,139 @@ const Node = struct {
     fn applied(self: *@This()) !u64 {
         return if (try self.store.latestBatch(group)) |batch| batch.commit_index else 0;
     }
-    // The control loop holds mutex on entry. A progress wake reacquires it
-    // before observing the original leader term, WAL and projection together.
-    pub fn write(self: *@This(), comptime guarantee: antfly.common.replicated_write.Guarantee, command_bytes: antfly.common.replicated_write.Command) !antfly.common.replicated_write.Receipt(guarantee) {
-        if (guarantee == .result) return error.ApplicationResultsUnavailable;
+    const Proposal = struct { index: u64, term: u64 };
+
+    // Both helpers require the progress mutex. Waiting for application lets
+    // the driver reacquire it and carry the proposal through durable Ready.
+    fn propose(self: *Node, bytes: []const u8) !Proposal {
         const host = self.host.http_host.host;
         const status = host.raftStatus(group) orelse return error.UnknownGroup;
-        const term = status.hard.current_term;
-        const receipt = try host.proposeAccepted(group, command_bytes.bytes);
-        if (guarantee == .accepted) return receipt;
-        const index = receipt.accepted_index;
+        const receipt = try host.proposeAccepted(group, bytes);
+        return .{ .index = receipt.accepted_index, .term = status.hard.current_term };
+    }
+
+    fn waitFor(self: *Node, comptime guarantee: antfly.common.replicated_write.Guarantee, proposal: Proposal) !antfly.common.replicated_write.Receipt(guarantee) {
+        const host = self.host.http_host.host;
         const deadline = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(self.io);
         while (true) {
-            if (!host.isLocalLeader(group) or host.raftStatus(group).?.hard.current_term != term) return error.NotLeader;
-            const state = self.host.owned_wal_replica_provider.?.stateForGroup(group) orelse return error.UnknownGroup;
+            if (!host.isLocalLeader(group) or host.raftStatus(group).?.hard.current_term != proposal.term) return error.NotLeader;
             if (guarantee == .committed) {
-                if (try state.confirmsCommit(index, term))
-                    return .{ .committed_index = index };
-            } else if (try self.applied() >= index) return .{ .applied_index = index };
+                const state = self.host.owned_wal_replica_provider.?.stateForGroup(group) orelse return error.UnknownGroup;
+                if (try state.confirmsCommit(proposal.index, proposal.term))
+                    return .{ .committed_index = proposal.index };
+            } else if (try self.applied() >= proposal.index) return .{ .applied_index = proposal.index };
             try self.changed.waitTimeout(self.io, &self.mutex, deadline);
         }
     }
-    pub fn writeNativeBatch(self: *@This(), table: []const u8, body: []const u8) !void {
-        const documents = self.documents orelse return error.MissingTableMount;
-        if (!std.mem.eql(u8, table, documents.table)) return error.InvalidCommand;
+
+    pub fn write(self: *Node, comptime guarantee: antfly.common.replicated_write.Guarantee, command_bytes: antfly.common.replicated_write.Command) !antfly.common.replicated_write.Receipt(guarantee) {
+        if (guarantee == .result) return error.ApplicationResultsUnavailable;
+        const proposal = try self.propose(command_bytes.bytes);
+        if (guarantee == .accepted) return .{ .accepted_index = proposal.index };
+        return self.waitFor(guarantee, proposal);
+    }
+
+    fn activateRows(self: *Node, table: []const u8) !void {
+        if (self.rows_active.load(.acquire)) return;
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        var parsed = try document.parseBatch(body);
-        defer parsed.deinit(a);
-        var req = antfly.db.types.fromPublicMutation(parsed.req);
-        if (req.sync_level != .write) return error.UnsupportedTableCommand;
-        req.source_producer = .ordinary;
         if (try self.store.raftBatchProtocolVersionForRequest(group) != row_protocol) {
             const barrier = try std.json.Stringify.valueAlloc(a, .{ .table = table, .protocol_barrier = row_protocol, .batch = null }, .{});
             defer a.free(barrier);
             _ = try self.write(.applied, .{ .request_id = 0, .bytes = barrier });
         }
+        self.rows_active.store(true, .release);
+    }
+
+    fn encodeRows(self: *Node, alloc: std.mem.Allocator, table: []const u8, req: antfly.db.types.BatchRequest) ![]u8 {
         const timestamp: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.io).nanoseconds));
         var proposal = try antfly.data.runtime.DataServer.raftBatchRequestForActiveProtocol(req, row_protocol, timestamp);
         proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
-        const encoded = try antfly.data.runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, timestamp, null);
-        defer a.free(encoded);
-        _ = try self.write(.applied, .{ .request_id = 0, .bytes = encoded });
+        return antfly.data.runtime.DataServer.encodeAdmittedTableBatch(alloc, table, proposal, row_protocol, timestamp, null);
+    }
+
+    fn missingRoute(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: antfly.db.types.BatchRequest) anyerror!void {
+        return error.CatalogRouteFenceRequired;
+    }
+
+    const Route = struct {
+        fence: antfly.metadata_api.CatalogRouteFence,
+        cancellation: antfly.db.types.CancellationToken,
+    };
+
+    fn routedWrite(ptr: *anyopaque, alloc: std.mem.Allocator, fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, req: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) anyerror!void {
+        const self: *Node = @ptrCast(@alignCast(ptr));
+        if (fence.route.execution != .raft or fence.route.group_id != group) return error.TopologyChanged;
+        try self.writeRows(alloc, table, req, .{ .fence = fence, .cancellation = cancellation });
+    }
+
+    fn writeRows(self: *Node, alloc: std.mem.Allocator, table: []const u8, req: antfly.db.types.BatchRequest, route: ?Route) !void {
+        const documents = self.documents orelse return error.MissingTableMount;
+        if (!std.mem.eql(u8, table, documents.table)) return error.TopologyChanged;
+        try self.activateRows(table);
+        const encoded = try self.encodeRows(alloc, table, req);
+        defer alloc.free(encoded);
+
+        const source = &documents.delegate.write_source;
+        const accepted = blk: {
+            const deadline: ?u64 = if (route) |r|
+                source.catalog.routeFenceDeadline(r.fence) orelse source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s
+            else
+                null;
+            var admission: ?antfly.public_api.ProvisionedTableWriteSource.RoutedWriteAdmission = if (route) |r|
+                try source.acquireRoutedWriteAdmission(alloc, table, r.fence, deadline.?, r.cancellation)
+            else
+                null;
+            defer if (admission) |*lease| lease.deinit();
+
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (route) |r| {
+                try r.cancellation.check();
+                try r.fence.admission_cancellation.check();
+                if (source.catalog.budget(null).nowNs() >= deadline.?) return error.CatalogRoutingSnapshotTimeout;
+            }
+            break :blk try self.propose(encoded);
+        };
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        _ = try self.waitFor(.applied, accepted);
+    }
+
+    fn enableRoutedWrites(self: *Node) !void {
+        if (self.routed_ingress != null) return;
+        const documents = self.documents orelse return error.MissingTableMount;
+        const source = &documents.delegate.write_source;
+        self.routed_ingress = .initWithBackendRuntime(source.replica_root_dir, source.catalog, source.backend_runtime);
+        _ = self.routed_ingress.?.withRaftBatcher(.{ .ptr = self, .vtable = &.{
+            .batch_group = missingRoute,
+            .batch_group_local = missingRoute,
+            .batch_group_routed_with_cancellation = routedWrite,
+        } });
+    }
+
+    pub fn writeNativeBatch(self: *@This(), table: []const u8, body: []const u8) !void {
+        const documents = self.documents orelse return error.MissingTableMount;
+        if (!std.mem.eql(u8, table, documents.table)) return error.InvalidCommand;
+        var parsed = try document.parseBatch(body);
+        defer parsed.deinit(a);
+        var req = antfly.db.types.fromPublicMutation(parsed.req);
+        if (req.sync_level != .write) return error.UnsupportedTableCommand;
+        req.source_producer = .ordinary;
+        if (self.routed_ingress) |*ingress| {
+            _ = (try ingress.source().batch(a, table, req)) orelse return error.TableNotFound;
+            return;
+        }
+        try self.writeRows(a, table, req, null);
     }
 
     fn command(self: *@This(), line: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const operation = args.next() orelse "";
+        if (std.mem.eql(u8, line, "route-writes")) {
+            try self.enableRoutedWrites();
+            return out.writeAll("ok\n");
+        }
         if (std.mem.eql(u8, operation, "batch-stream")) {
             const table = args.next() orelse return error.MissingTable;
             const clients = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
@@ -267,6 +355,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (endpoints.next() != null) return error.InvalidRoutes;
     var node = Node{ .io = init.io, .host = &host, .store = &store, .documents = if (native) &documents else null };
+    defer if (node.routed_ingress) |*source| source.deinit();
     var driver = raft.ManagedProgressDriver.init(init.io, .{ .ptr = &node, .run_once = Node.timed, .run_progress_once = Node.ready, .acquire_owner = Node.acquire, .release_owner = Node.release }, raft.RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms);
     try driver.start();
     defer driver.deinit();
