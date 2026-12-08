@@ -1469,6 +1469,8 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.identity_upsert_keys += delta.identity_upsert_keys;
     total.identity_delete_keys += delta.identity_delete_keys;
     total.store_write_ns += delta.store_write_ns;
+    total.store_prepare_ns += delta.store_prepare_ns;
+    total.primary_submit_ns += delta.primary_submit_ns;
     total.store_write_count += delta.store_write_count;
     total.store_delete_count += delta.store_delete_count;
     total.split_delta_ns += delta.split_delta_ns;
@@ -1520,6 +1522,7 @@ fn addBatchProfile(total: *BatchProfile, delta: BatchProfile) void {
     total.hbc_split_leaf_input_overflow_members_total += delta.hbc_split_leaf_input_overflow_members_total;
     total.hbc_save_node_calls += delta.hbc_save_node_calls;
     total.hbc_split_leaf_calls += delta.hbc_split_leaf_calls;
+    total.hbc_nonroot_split_leaf_calls += delta.hbc_nonroot_split_leaf_calls;
     total.hbc_split_internal_calls += delta.hbc_split_internal_calls;
     total.hbc_range_put_calls += delta.hbc_range_put_calls;
     total.hbc_range_delete_calls += delta.hbc_range_delete_calls;
@@ -1662,7 +1665,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
+        "antfly_bench_batch sequence={d} writes={d} deletes={d} graph_writes={d} graph_deletes={d} transforms={d} sync={s} total_ms={d} resolve_ms={d} merge_ms={d} predicates_ms={d} range_ms={d} extract_ms={d} delete_artifacts_ms={d} precompute_ms={d} identity_capacity_ms={d} identity_metadata_ms={d} identity_metadata_writes={d} store_ms={d} store_prepare_ms={d} primary_submit_ms={d} split_delta_ms={d} build_derived_ms={d} shadow_ms={d} collect_sync_ms={d} backlog_admission_ms={d} append_replay_journal_ms={d} backlog_pressure_ms={d} executor_notify_ms={d} sync_wait_ms={d} wait_sync_ms={d} notify_enrichment_ms={d}",
         .{
             profile.source_sequence,
             req.writes.len,
@@ -1683,6 +1686,8 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             nsToMs(profile.identity_metadata_ns),
             profile.identity_metadata_writes,
             nsToMs(profile.store_write_ns),
+            nsToMs(profile.store_prepare_ns),
+            nsToMs(profile.primary_submit_ns),
             nsToMs(profile.split_delta_ns),
             nsToMs(profile.build_derived_ns),
             nsToMs(profile.apply_shadow_ns),
@@ -1738,7 +1743,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
         },
     );
     std.log.info(
-        "antfly_bench_batch_hbc writes={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
+        "antfly_bench_batch_hbc writes={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} nonroot_split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
         .{
             req.writes.len,
             profile.hbc_insert_calls,
@@ -1765,6 +1770,7 @@ fn logBatchProfile(req: types.BatchRequest, profile: BatchProfile) void {
             profile.hbc_grouped_vec_leaf_writes,
             profile.hbc_save_node_calls,
             profile.hbc_split_leaf_calls,
+            profile.hbc_nonroot_split_leaf_calls,
             profile.hbc_split_internal_calls,
             profile.hbc_range_put_calls,
             profile.hbc_range_delete_calls,
@@ -1866,7 +1872,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
         },
     );
     std.log.info(
-        "antfly_bench_derived_worker_hbc index={s} sequence={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
+        "antfly_bench_derived_worker_hbc index={s} sequence={d} insert_calls={d} batch_route_calls={d} batch_route_internal_nodes={d} batch_route_leaf_groups={d} batch_route_items={d} batch_route_quantized_nodes={d} batch_route_exact_child_scores={d} batch_route_fallback_nodes={d} grouped_items={d} grouped_fallback_items={d} leaf_groups={d} split_candidates={d} recursive_splits={d} split_scan_iterations={d} split_queue_peak_total={d} split_input_members_total={d} split_input_overflow_members_total={d} leaf_range_writes={d} ancestor_range_refreshes={d} ancestor_range_nodes={d} node_body_writes={d} vec_leaf_writes={d} save_node_calls={d} split_leaf_calls={d} nonroot_split_leaf_calls={d} split_internal_calls={d} range_put_calls={d} range_delete_calls={d}",
         .{
             index_ref.name,
             batch.sequence,
@@ -1894,6 +1900,7 @@ fn logDerivedWorkerProfile(index_ref: index_manager_mod.ManagedIndexRef, batch: 
             profile.hbc_grouped_vec_leaf_writes,
             profile.hbc_save_node_calls,
             profile.hbc_split_leaf_calls,
+            profile.hbc_nonroot_split_leaf_calls,
             profile.hbc_split_internal_calls,
             profile.hbc_range_put_calls,
             profile.hbc_range_delete_calls,

@@ -72,6 +72,7 @@ test "public sync level text accepts full_index and rejects removed aknn alias" 
     try std.testing.expectEqualStrings("full_index", publicSyncLevelText(.full_index));
 }
 
+pub const write_stall_trace = @import("write_stall_trace.zig");
 pub const BatchWrite = @import("mutation_values.zig").BatchWrite;
 pub const cloneJsonNullFields = @import("mutation_values.zig").cloneJsonNullFields;
 pub const TransformOpType = @import("mutation_values.zig").TransformOpType;

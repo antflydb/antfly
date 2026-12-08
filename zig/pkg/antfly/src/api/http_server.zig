@@ -17180,6 +17180,20 @@ pub const ApiHttpServer = struct {
         return self.commitPublicBatchWithPolicy(alloc, source, prepared.tables, snapshot.tables, sync_level, request);
     }
 
+    var batch_phase_profile_enabled = std.atomic.Value(u8).init(0);
+    var batch_phase_profile_next_id = std.atomic.Value(u64).init(0);
+
+    fn beginBatchPhaseProfile() ?u64 {
+        if (comptime !builtin.link_libc) return null;
+        var enabled = batch_phase_profile_enabled.load(.monotonic);
+        if (enabled == 0) {
+            enabled = if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE")) 2 else 1;
+            batch_phase_profile_enabled.store(enabled, .monotonic);
+        }
+        if (enabled == 1) return null;
+        return batch_phase_profile_next_id.fetchAdd(1, .monotonic);
+    }
+
     fn executePublicTableBatch(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -17193,6 +17207,12 @@ pub const ApiHttpServer = struct {
         if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or req.transaction != null or req.online_source != null) return error.InvalidBatchRequest;
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
+        const stall_batch = db_mod.types.write_stall_trace.batch(req.writes);
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_schema");
+        defer db_mod.types.write_stall_trace.phase(stall_batch, "public_return");
+        const profile_id = beginBatchPhaseProfile();
+        if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
+        defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
         self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
             error.InvalidBatchRequest => return error.InvalidBatchRequest,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
@@ -17235,6 +17255,8 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
+        if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,

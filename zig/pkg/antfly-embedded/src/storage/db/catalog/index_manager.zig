@@ -34245,16 +34245,15 @@ pub const IndexManager = struct {
         );
     }
 
-    /// Repair may start from primary rows without any derived vector artifacts.
-    /// Read bounded, sorted waves from the retained source, projecting typed
-    /// vector cells directly. Only artifact-only rows need the scalar fallback;
-    /// finish the borrowed row wave before that fallback can recycle scratch.
-    fn loadDenseRepairPrimaryMatrix(
+    /// Load inline vectors in sorted waves. Finish each borrowed row wave
+    /// before looking up fallback artifacts, which can recycle read scratch.
+    /// When native vectors already filled some slots, visit only the misses.
+    fn loadDenseInlinePrimaryMatrix(
         loader: *DenseVectorLoadContext,
         entry: *DenseIndex,
         session: *DenseVectorLoadSession,
-        vector_ids: []const u64,
         metadata: []const ?[]const u8,
+        misses: ?[]const DenseArtifactReadKey,
         positions: []const usize,
         matrix: []f32,
         scratch: []f32,
@@ -34267,17 +34266,17 @@ pub const IndexManager = struct {
         var schema_views = SchemaViewSet.init(manager);
         defer schema_views.deinit();
         const wave_size = 64;
+        const read_count = if (misses) |unresolved| unresolved.len else metadata.len;
         var offset: usize = 0;
-        while (offset < vector_ids.len) {
-            const wave_count = @min(wave_size, vector_ids.len - offset);
+        while (offset < read_count) {
+            const wave_count = @min(wave_size, read_count - offset);
             var reads: [wave_size]DenseArtifactReadKey = undefined;
             var keys: [wave_size][]const u8 = undefined;
             var values: [wave_size]?[]const u8 = undefined;
-            var fallback: [wave_size]bool = @splat(false);
             var owned: usize = 0;
             defer for (reads[0..owned]) |read| manager.alloc.free(read.key);
             for (0..wave_count) |i| {
-                const slot = offset + i;
+                const slot = if (misses) |unresolved| unresolved[offset + i].position else offset + i;
                 const start = std.math.mul(usize, positions[slot], dims) catch return error.BufferTooSmall;
                 const end = std.math.add(usize, start, dims) catch return error.BufferTooSmall;
                 if (end > matrix.len) return error.BufferTooSmall;
@@ -34292,7 +34291,10 @@ pub const IndexManager = struct {
             std.mem.sort(DenseArtifactReadKey, reads[0..wave_count], {}, DenseArtifactReadKey.lessThan);
             for (reads[0..wave_count], 0..) |read, i| keys[i] = read.key;
             try session.getManySorted(store, keys[0..wave_count], values[0..wave_count]);
-            for (reads[0..wave_count], values[0..wave_count], 0..) |read, maybe_raw, i| {
+            var artifacts: [wave_size]DenseArtifactReadKey = undefined;
+            var artifact_count: usize = 0;
+            defer for (artifacts[0..artifact_count]) |artifact| manager.alloc.free(artifact.key);
+            for (reads[0..wave_count], values[0..wave_count]) |read, maybe_raw| {
                 const vector = if (maybe_raw) |raw|
                     try manager.extractDenseVectorFromStoredAlloc(manager.alloc, read.key, raw, entry.field_name, @intCast(dims), &schema_views)
                 else
@@ -34301,15 +34303,29 @@ pub const IndexManager = struct {
                     defer manager.alloc.free(value);
                     const start = positions[read.position] * dims;
                     _ = transform(index, value, matrix[start..][0..dims]);
-                } else fallback[i] = true;
+                } else {
+                    const key = try denseVectorArtifactKeyForMetadataAlloc(manager.alloc, entry, metadata[read.position].?);
+                    artifacts[artifact_count] = DenseArtifactReadKey.init(key, read.position);
+                    artifact_count += 1;
+                }
             }
-            for (reads[0..wave_count], fallback[0..wave_count]) |read, needed| {
-                if (!needed) continue;
-                const slot = read.position;
-                const vector = try manager.loadDenseVectorArtifactForHbcIntoScratch(store, metadata[slot].?, entry.config.name, session, scratch);
-                if (vector.len != dims) return error.InvalidVectorDimensions;
-                const start = positions[slot] * dims;
-                _ = transform(index, vector, matrix[start..][0..dims]);
+            // All primary row views have been consumed. The fallback lookup
+            // may recycle the session's raw read storage.
+            if (artifact_count != 0) {
+                const artifact_reads = artifacts[0..artifact_count];
+                std.mem.sort(DenseArtifactReadKey, artifact_reads, {}, DenseArtifactReadKey.lessThan);
+                for (artifact_reads, 0..) |artifact, i| keys[i] = artifact.key;
+                try session.getManySorted(store, keys[0..artifact_count], values[0..artifact_count]);
+                for (artifact_reads, values[0..artifact_count]) |artifact, maybe_raw| {
+                    const raw = maybe_raw orelse return error.NotFound;
+                    const vector = enrichment_artifact_codec.decodeDenseEmbeddingViewOrInto(raw, scratch) catch |err| {
+                        if (isRecoverableEmbeddingArtifactError(err)) return error.NotFound;
+                        return err;
+                    };
+                    if (vector.len != dims) return error.InvalidVectorDimensions;
+                    const start = positions[artifact.position] * dims;
+                    _ = transform(index, vector, matrix[start..][0..dims]);
+                }
             }
             offset += wave_count;
         }
@@ -34336,14 +34352,14 @@ pub const IndexManager = struct {
         if (dims == 0) return error.InvalidVectorDimensions;
         if (scratch.len < dims) return error.BufferTooSmall;
 
-        // An explicit replay base still owns previous-vector authority. Only
-        // ordinary source-snapshot construction projects current primary rows.
-        if (replay_base == null and !entry.external and entry.chunk_name == null and
-            entry.embedding_name == null and entry.embedding_names.len == 0)
-        {
+        // An explicit replay base still owns previous-vector authority.
+        const read_inline_primary = replay_base == null and !entry.external and entry.chunk_name == null and
+            entry.embedding_name == null and entry.embedding_names.len == 0;
+
+        if (read_inline_primary) {
             if (active_dense_repair_read) |scope| {
                 if (scope.entry == entry)
-                    return loadDenseRepairPrimaryMatrix(loader, entry, &scope.source, vector_ids, metadata, matrix_positions, matrix, scratch, dims, index, transform);
+                    return loadDenseInlinePrimaryMatrix(loader, entry, &scope.source, metadata, null, matrix_positions, matrix, scratch, dims, index, transform);
             }
         }
 
@@ -34477,21 +34493,33 @@ pub const IndexManager = struct {
                     remaining_count += 1;
                     continue;
                 }
-                // This key has been satisfied by the immutable vector block
-                // and is removed from the compacted fallback prefix below.
-                // Release it now; the final defer owns only that prefix.
-                manager.alloc.free(artifact_read.key);
+                const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                    artifact_reads[remaining_count] = artifact_read;
+                    remaining_count += 1;
+                    continue;
+                };
                 const slot = artifact_read.position;
-                const matrix_pos = matrix_positions[slot];
-                const matrix_start = std.math.mul(usize, matrix_pos, dims) catch return error.BufferTooSmall;
-                const matrix_end = std.math.add(usize, matrix_start, dims) catch return error.BufferTooSmall;
-                if (matrix_end > matrix.len) return error.BufferTooSmall;
-                const vector = value.vectorView() orelse try value.decodeExactInto(scratch);
-                _ = transform(index, vector, matrix[matrix_start..matrix_end]);
+                const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                // Only successful reads leave the fallback prefix. This loop
+                // has no error exits while the ownership count is being rebuilt.
+                manager.alloc.free(artifact_read.key);
             }
             if (load_session) |session| session.matrix_generation_vectors += key_count - remaining_count;
             key_count = remaining_count;
             if (key_count == 0) return;
+        }
+
+        if (read_inline_primary) {
+            var local_session: DenseVectorLoadSession = .{
+                .context = loader,
+                .cache_raw_values = false,
+                .cache_vectors = false,
+            };
+            defer local_session.deinit();
+            const session = load_session orelse &local_session;
+            session.useLsmResidency();
+            return loadDenseInlinePrimaryMatrix(loader, entry, session, metadata, artifact_reads[0..key_count], matrix_positions, matrix, scratch, dims, index, transform);
         }
 
         std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], {}, DenseArtifactReadKey.lessThan);
@@ -55453,6 +55481,76 @@ test "dense repair primary matrix projects bounded source-only waves without der
         try std.testing.expectEqualSlices(f32, &.{ 999, 999, 7, 8 }, &mixed_matrix);
         try std.testing.expectError(error.NotFound, IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(entry.vector_loader_context.?, &.{1002}, &.{"missing-at-source"}, &.{0}, &mixed_matrix, &scratch, 2, entry.index, Transform.copy, true));
     }
+}
+
+test "dense split matrix reads inline primary vectors before artifact fallback" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-matrix", .{tmp.sub_path}, 0);
+    defer alloc.free(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, path);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "v", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" }});
+    const entry = manager.denseIndex("v").?;
+
+    const primary_key = try internal_keys.documentKeyAlloc(alloc, "inline-only");
+    defer alloc.free(primary_key);
+    try store.put(primary_key, "{\"embedding\":[1,2]}");
+    const mixed_key = try internal_keys.documentKeyAlloc(alloc, "inline-and-artifact");
+    defer alloc.free(mixed_key);
+    try store.put(mixed_key, "{\"embedding\":[3,4]}");
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, null, &.{ 5, 6 });
+    defer alloc.free(artifact);
+    for ([_][]const u8{ "artifact-only", "inline-and-artifact" }) |doc| {
+        const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc, "v");
+        defer alloc.free(key);
+        try store.put(key, artifact);
+    }
+
+    const Transform = struct {
+        fn copy(_: *hbc_mod.HBCIndex, input: []const f32, output: []f32) []const f32 {
+            @memcpy(output, input);
+            return output;
+        }
+    };
+    const ctx = entry.vector_loader_context.?;
+    var session: IndexManager.DenseVectorLoadSession = .{ .context = ctx };
+    defer session.deinit();
+    IndexManager.active_dense_vector_load_session = &session;
+    defer IndexManager.active_dense_vector_load_session = null;
+    var matrix: [6]f32 = undefined;
+    var scratch: [2]f32 = undefined;
+    try IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(
+        ctx,
+        &.{ 1, 2, 3 },
+        &.{ "inline-only", "artifact-only", "inline-and-artifact" },
+        &.{ 2, 0, 1 },
+        &matrix,
+        &scratch,
+        2,
+        entry.index,
+        Transform.copy,
+        true,
+    );
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 3, 4, 1, 2 }, &matrix);
+    try std.testing.expectEqual(@as(u64, 2), session.raw_batch_reads);
+    try std.testing.expectEqual(@as(u64, 0), session.raw_scalar_reads);
+    try std.testing.expectError(error.NotFound, IndexManager.loadDenseVectorsForHbcBatchIntoTransformedMatrixWithReplay(
+        ctx,
+        &.{4},
+        &.{"missing"},
+        &.{0},
+        &matrix,
+        &scratch,
+        2,
+        entry.index,
+        Transform.copy,
+        true,
+    ));
 }
 
 test "replay matrix reads exact native base plus captured updates and fences deletes and newer generations" {

@@ -22037,6 +22037,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
         cancellation: db_mod.types.CancellationToken,
     ) !void {
+        db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "owner_open");
         if (group.route_fence) |captured| if (captured.route.execution == .native_local) {
             if (captured.route.group_id != group.group_id) return error.TopologyChanged;
             var fence = captured;
@@ -22269,6 +22270,7 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
+        db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "group_admission");
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);

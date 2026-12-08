@@ -112,6 +112,27 @@ pub const SegmentSizing = struct {
     }
 };
 
+// Source writes may hold this lock through a WAL sync. Park contending host
+// threads so the I/O owner and foreground requests can use the available CPUs.
+const SourceMutex = struct {
+    const freestanding = @import("builtin").os.tag == .freestanding;
+    state: if (freestanding) std.atomic.Mutex else std.Io.Mutex = if (freestanding) .unlocked else .init,
+
+    pub fn tryLock(self: *@This()) bool {
+        return self.state.tryLock();
+    }
+
+    fn lock(self: *@This()) void {
+        if (comptime freestanding) {
+            while (!self.tryLock()) std.atomic.spinLoopHint();
+        } else self.state.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    pub fn unlock(self: *@This()) void {
+        if (comptime freestanding) self.state.unlock() else self.state.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+};
+
 pub const Store = struct {
     /// Candidate references are protected by the durable migration job until
     /// all primary rows and their final reference coverage have been verified.
@@ -120,7 +141,7 @@ pub const Store = struct {
     migration_temporary_limit: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
     alloc: Allocator,
-    mutex: std.atomic.Mutex = .unlocked,
+    mutex: SourceMutex = .{},
     publication_mutex: std.atomic.Mutex = .unlocked,
     published: ?*ReadView = null,
     published_poisoned: bool = false,
@@ -135,6 +156,7 @@ pub const Store = struct {
     active_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     session_start_epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
     read_stats: ReadStats = .{},
+    outer_db_batch_lock_wait_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     opened: native.Opened,
     stats: Stats = .{},
     read_only: bool,
@@ -1265,9 +1287,7 @@ pub const Store = struct {
     }
 
     pub fn recordBatchLockWait(self: *Store, elapsed_ns: u64) void {
-        self.lock();
-        defer self.mutex.unlock();
-        self.stats.outer_db_batch_lock_wait_ns += elapsed_ns;
+        _ = self.outer_db_batch_lock_wait_ns.fetchAdd(elapsed_ns, .monotonic);
     }
 
     pub fn collectionPending(self: *Store) bool {
@@ -1724,7 +1744,7 @@ pub const Store = struct {
         return @ptrCast(@alignCast(ptr));
     }
     fn lock(self: *Store) void {
-        while (!self.mutex.tryLock()) @import("antfly_platform").time.yieldNow();
+        self.mutex.lock();
     }
     fn retain(ptr: *anyopaque) void {
         const self = cast(ptr);
@@ -1975,9 +1995,11 @@ pub const Store = struct {
             vector.* = (try codec.denseEmbeddingVectorView(item.artifact)) orelse try codec.decodeDenseEmbeddingAlloc(decode_arena.allocator(), item.artifact);
         };
         const lock_started = time.monotonicNs();
+        @import("db/write_stall_trace.zig").sourcePhase("source_admission");
         self.lock();
         defer self.mutex.unlock();
         self.waitWriteAdmissionLocked();
+        @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         const limit = self.migration_temporary_limit.load(.acquire);
         if (limit != 0) {
@@ -2095,11 +2117,13 @@ pub const Store = struct {
         // Prepare all reader allocations before the durable append. This sync
         // establishes payload durability before ANY subsequent primary commit
         // or asynchronous primary checkpoint can persist its reference.
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_sync");
         const append_started = time.monotonicNs();
         self.opened.store.appendEncodedBatch(&encoded, records.items, .{ .sync = true }) catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
         };
+        @import("db/write_stall_trace.zig").sourcePhase("source_wal_synced");
         self.stats.durable_append_ns += time.monotonicNs() -| append_started;
         self.opened.deinit();
         self.opened = successor;
@@ -2563,6 +2587,7 @@ pub const Store = struct {
 
     fn statsLocked(self: *Store) Stats {
         var stats = self.stats;
+        stats.outer_db_batch_lock_wait_ns = self.outer_db_batch_lock_wait_ns.load(.monotonic);
         stats.active_sessions = self.active_sessions.load(.acquire);
         inline for (comptime std.meta.fieldNames(ReadStats)) |reflected_name| {
             @field(stats, reflected_name) += @field(self.read_stats, reflected_name).load(.monotonic);
@@ -3441,6 +3466,36 @@ test "source vector payloads collection syncs primary WAL without flushing hot d
     const artifact = try store.get(alloc, key);
     defer alloc.free(artifact);
     try std.testing.expectEqualSlices(u8, second, artifact);
+}
+
+test "source vector payloads batch wait accounting progresses during source maintenance" {
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var source = try Store.open(alloc, memory.storage(), "/source", false);
+    defer source.deinit();
+
+    const Recorder = struct {
+        fn run(store: *Store, done: *std.atomic.Value(bool)) void {
+            store.recordBatchLockWait(7);
+            store.recordBatchLockWait(13);
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    {
+        source.lock();
+        const thread = std.Thread.spawn(.{}, Recorder.run, .{ &source, &done }) catch |err| {
+            source.mutex.unlock();
+            return err;
+        };
+        defer thread.join();
+        defer source.mutex.unlock();
+        try MarkInterleaving.awaitFlag(&done);
+    }
+    try std.testing.expectEqual(@as(u64, 20), source.statsSnapshot().outer_db_batch_lock_wait_ns);
 }
 
 test "source vector payloads survive restart and preserve independent model versions" {
