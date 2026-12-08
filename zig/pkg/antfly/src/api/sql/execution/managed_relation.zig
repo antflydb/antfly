@@ -41,6 +41,12 @@ pub fn plaintextProjections(statement: local.sql_ast.Statement) []const local.sq
 }
 
 pub const PointWrite = ManagedOperation.Ticket.Action;
+const api = @import("../../http_server.zig").ApiHttpServer;
+
+pub const TrackedExecution = struct {
+    ticket: api.ManagedOperationTicketInput,
+    row_key: []const u8,
+};
 
 fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
     const comparison = switch ((predicate orelse return false).*) {
@@ -87,6 +93,7 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
 pub const TrackedWrite = struct {
     binding: catalog.Table,
     lookup: PointRouteRequest,
+    row_key: []const u8,
     action: PointWrite,
     intent_digest: [32]u8,
 
@@ -106,10 +113,13 @@ pub const TrackedWrite = struct {
     /// Recover an earlier result before the executor sees a changed preimage.
     /// Only an operation still inside its retained window can enter execution.
     pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
-        root.managed_operation_ticket = null;
+        root.managed_operation = null;
         const result = try self.observe(root, a, token);
         switch (result.observation) {
-            .unknown => root.managed_operation_ticket = .{ .token = token, .intent_digest = self.intent_digest },
+            .unknown => root.managed_operation = .{
+                .ticket = .{ .token = token, .intent_digest = self.intent_digest },
+                .row_key = self.row_key,
+            },
             .expired => return error.ManagedOperationIdExpired,
             .intent_conflict => return error.ManagedOperationIdConflict,
             .committed => return result.observation,
@@ -166,6 +176,7 @@ pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compile
     return .{
         .binding = bindings[0],
         .lookup = .{ .target = target, .key_hex = key_hex },
+        .row_key = key,
         .action = action,
         .intent_digest = intent_digest,
     };
@@ -268,15 +279,19 @@ pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const ca
     const operation = root.managed_point_write orelse return error.UnsupportedSqlExecution;
     if (root.session_id != null or root.active_transaction != null or root.staged != null or input.len > 1)
         return error.UnsupportedSqlExecution;
-    if (input.len == 0) return .committed;
+    if (input.len == 0) {
+        const tracked = root.managed_operation orelse return .committed;
+        return commitPoint(root, a, table, tracked.row_key, null, switch (operation) {
+            .insert => return error.InvalidSqlBackendResponse,
+            .update => .no_match_update,
+            .delete => .no_match_delete,
+        });
+    }
     const mutation = input[0];
     if ((mutation.expected_version == 0) != (operation == .insert) or mutation.unique_absence != (operation == .insert) or
         (mutation.row == null) != (operation == .delete) or mutation.predicate_only or mutation.expected_content_digest != null or
         mutation.expected_mutation_revision != null or mutation.conflict_guard != null or mutation.previous != null)
         return error.UnsupportedSqlExecution;
-    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
-    const scope = table.scope orelse return error.InvalidSqlBackendResponse;
-    const version = table.managed_relational orelse return error.InvalidSqlBackendResponse;
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const temp = scratch.allocator();
@@ -297,23 +312,32 @@ pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const ca
     const private = private_base64 orelse "";
     const private_size = std.base64.standard.Decoder.calcSizeForSlice(private) catch return error.InvalidManagedRowCommand;
     if (private_size > @import("../../../data/managed_row_log.zig").max_private_value) return error.SqlProgramLimitExceeded;
-    const key_hex = try @import("../../../metadata/managed_table_birth.zig").PointRouteRequest.keyHexAlloc(temp, mutation.key);
     const condition: @import("../../../data/managed_row_log.zig").Condition = switch (operation) {
         .insert => .absent,
         .delete => .{ .version = mutation.expected_version },
         .update => if (private_base64 == null) .{ .preserve_private = mutation.expected_version } else .{ .version = mutation.expected_version },
     };
-    _ = root.server.writeManagedRelationalPointWithOperation(a, identity, .{
-        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
-        .key_hex = key_hex,
-    }, table.id, table.physical_name, version, if (mutation.row != null) .{
+    return commitPoint(root, temp, table, mutation.key, if (mutation.row != null) .{
         .json = try std.json.Stringify.valueAlloc(temp, std.json.Value{ .object = public }, .{}),
         .private_base64 = @constCast(private),
-    } else null, condition, root.managed_operation_ticket, root.context) catch |err| switch (err) {
+    } else null, condition);
+}
+
+fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row: @FieldType(@import("../../managed_point_operations.zig").WriteRequest, "row"), condition: @import("../../../data/managed_row_log.zig").Condition) !catalog.MutationOutcome {
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    const scope = table.scope orelse return error.InvalidSqlBackendResponse;
+    const version = table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    defer a.free(key_hex);
+    const receipt = root.server.writeManagedRelationalPointWithOperation(a, identity, .{
+        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+        .key_hex = key_hex,
+    }, table.id, table.physical_name, version, row, condition, if (root.managed_operation) |tracked| tracked.ticket else null, root.context) catch |err| switch (err) {
         error.ManagedWriteOutcomeUnknown => return error.SqlMutationOutcomeUnknown,
         error.ManagedWriteTooLarge => return error.SqlProgramLimitExceeded,
         else => return err,
     };
+    root.managed_operation_affected = receipt.rows_affected;
     return .committed;
 }
 

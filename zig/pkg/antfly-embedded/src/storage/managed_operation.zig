@@ -123,6 +123,7 @@ pub const Outcome = enum(u8) {
     duplicate_key = 3,
     operation_id_conflict = 4,
     operation_id_expired = 5,
+    no_match = 6,
 };
 
 pub const Observation = union(Tag) {
@@ -207,6 +208,7 @@ test "operation observations preserve exact Raft positions and reject invalid ou
         .unknown,
         .expired,
         .intent_conflict,
+        .{ .committed = .{ .term = 7, .index = 9, .outcome = .no_match } },
         .{ .committed = .{ .term = 8, .index = (1 << 53) + 9, .outcome = .version_conflict } },
     }) |expected| {
         expected.encode(&bytes);

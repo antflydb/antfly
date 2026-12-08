@@ -722,7 +722,8 @@ pub const Adapter = struct {
     target: ?system_catalog.Target = null,
     managed_plaintext_projections: []const ast.Projection = &.{},
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
-    managed_operation_ticket: ?http_server.ApiHttpServer.ManagedOperationTicketInput = null,
+    managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
+    managed_operation_affected: ?u8 = null,
     outcome_transaction_id: ?[32]u8 = null,
     reports_existing_commit: bool = false,
     durable_http_session: bool = false,
@@ -835,6 +836,7 @@ pub const Adapter = struct {
 
     pub fn execute(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
         self.admitted_mutation = null;
+        self.managed_operation_affected = null;
         if (@import("../session/ephemeral_command.zig").needed(self, compiled.statement))
             return @import("../session/ephemeral_command.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         const previous_graph_parameters = self.graph_parameters;
@@ -851,6 +853,10 @@ pub const Adapter = struct {
             return self.finishFailure(err);
         };
         errdefer result.deinit();
+        if (self.managed_operation_affected) |count| {
+            result.output.rows_affected = count;
+            result.output.completion_rows = count;
+        }
         try @import("sequence_execution.zig").flush(self);
         if (self.result_ddl_notices.len != 0) result.output.notices = self.result_ddl_notices;
         if (self.routine_owner) |owner| {

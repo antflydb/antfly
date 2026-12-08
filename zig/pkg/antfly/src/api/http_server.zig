@@ -10293,7 +10293,8 @@ pub const ApiHttpServer = struct {
         const action: ManagedOperationTicket.Action = switch (condition) {
             .absent => .insert,
             .version => if (row == null) .delete else .update,
-            .preserve_private => .update,
+            .preserve_private, .no_match_update => .update,
+            .no_match_delete => .delete,
         };
         var admitted = try self.admitManagedSqlPoint(alloc, identity, lookup, table_id, physical_table, expected_policy, managedOperationPrivilege(action), null, false, tracked != null, context);
         defer admitted.deinit();
@@ -42817,6 +42818,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         decrypted: usize = 0,
         managed_row_exists: bool = true,
         committed_operation: ?tracked_storage.Operation = null,
+        tracked_outcome: tracked_storage.Outcome = .applied,
         write_result: enum { applied, version_conflict, lost_reply } = .applied,
 
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
@@ -42897,7 +42899,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                     try self.check(alloc, parsed.value.lookup, parsed.value.grant, .write, false, operation);
                     const result: tracked_storage.QualifiedObservation = if (self.committed_operation) |committed| .{
                         .observation = if (std.meta.eql(committed, operation))
-                            .{ .committed = .{ .term = 3, .index = 9, .outcome = .applied } }
+                            .{ .committed = .{ .term = 3, .index = 9, .outcome = self.tracked_outcome } }
                         else
                             .unknown,
                         .applied_index = 9,
@@ -42936,6 +42938,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                         try std.testing.expect(parsed.value.row == null);
                         self.managed_row_exists = false;
                     },
+                    .no_match_update, .no_match_delete => try std.testing.expect(parsed.value.row == null),
                 }
             } else try std.testing.expect(parsed.value.row == null);
             if (self.write_result == .lost_reply) {
@@ -42945,10 +42948,17 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             const conflict = self.write_result == .version_conflict;
             if (parsed.value.operation) |operation| {
                 try std.testing.expectEqual(@as(u64, 8), operation.observed_index);
-                try std.testing.expect(parsed.value.condition.? == .absent);
                 self.committed_operation = operation;
+                self.tracked_outcome = switch (parsed.value.condition.?) {
+                    .no_match_update, .no_match_delete => .no_match,
+                    else => .applied,
+                };
             }
-            const body = try alloc.dupe(u8, if (conflict) @errorName(error.VersionConflict) else "{\"term\":3,\"index\":9}");
+            const body = if (conflict) try alloc.dupe(u8, @errorName(error.VersionConflict)) else try std.json.Stringify.valueAlloc(alloc, points.WriteReceipt{
+                .term = 3,
+                .index = 9,
+                .rows_affected = if (parsed.value.operation != null) (if (self.tracked_outcome == .no_match) 0 else 1) else null,
+            }, .{});
             errdefer alloc.free(body);
             const headers = try alloc.alloc(http.Header, 1);
             errdefer alloc.free(headers);
@@ -43238,7 +43248,21 @@ test "HTTP managed table principal issues live document and typed SQL point gran
     const observed = (try bound.admit(&adapter, ra, &encoded)).?;
     try std.testing.expect(observed == .committed);
     try std.testing.expectEqual(@as(u64, 9), observed.committed.index);
-    try std.testing.expect(adapter.managed_operation_ticket == null);
+    try std.testing.expect(adapter.managed_operation == null);
+    const delete_statement = "DELETE FROM research.records WHERE _id = $1";
+    var compiled_delete = try @import("antfly_local_sources").sql_compiler.compile(ra, delete_statement, .{});
+    defer compiled_delete.deinit();
+    fixture.committed_operation = null;
+    const delete_parameters: []const std.json.Value = &.{.{ .string = "row" }};
+    const delete = try managed_relation.bindTrackedWrite(&adapter, ra, &compiled_delete, delete_statement, delete_parameters);
+    const delete_ticket = try delete.prepare(&adapter, ra);
+    try std.testing.expect((try delete.admit(&adapter, ra, &delete_ticket)) == null);
+    var absent = try adapter.execute(ra, &compiled_delete, delete_parameters, .{}, null);
+    defer absent.deinit();
+    try std.testing.expectEqual(@as(u64, 0), absent.output.rows_affected);
+    try std.testing.expectEqual(@as(?u8, 0), adapter.managed_operation_affected);
+    const no_match = (try delete.admit(&adapter, ra, &delete_ticket)).?;
+    try std.testing.expectEqual(tracked_storage.Outcome.no_match, no_match.committed.outcome);
     fixture.route.sql_authority.?.roles = &.{reader};
     try std.testing.expectError(error.Forbidden, bound.observe(&adapter, ra, &encoded));
 }

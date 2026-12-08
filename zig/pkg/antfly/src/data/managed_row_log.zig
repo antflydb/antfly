@@ -146,13 +146,7 @@ pub const Activation = struct {
     }
 };
 
-pub const Outcome = enum(u8) {
-    applied = 1,
-    version_conflict = 2,
-    duplicate_key = 3,
-    operation_id_conflict = 4,
-    operation_id_expired = 5,
-};
+pub const Outcome = @import("antfly_local_sources").storage_managed_operation.Outcome;
 pub const Projection = struct {
     digest: [32]u8,
     outcome: ?Outcome = null,
@@ -191,6 +185,8 @@ pub const Condition = union(enum(u8)) {
     absent = 1,
     version: u64 = 2,
     preserve_private: u64 = 3,
+    no_match_update = 4,
+    no_match_delete = 5,
 };
 const ConditionTag = std.meta.Tag(Condition);
 
@@ -242,14 +238,18 @@ pub const Iterator = struct {
         const row_end = json_end + private_len;
         const condition: ?Condition = if (self.conditional) blk: {
             const version = std.mem.readInt(u64, self.bytes[mutation_header_len + 1 ..][0..8], .big);
-            break :blk switch (self.bytes[mutation_header_len]) {
-                @backingInt(ConditionTag.absent) => if (version == 0 and json_len != deleted) .absent else return error.InvalidManagedRowCommand,
-                @backingInt(ConditionTag.version) => if (version != 0) .{ .version = version } else return error.InvalidManagedRowCommand,
-                @backingInt(ConditionTag.preserve_private) => if (version != 0 and json_len != deleted and private_len == 0)
+            const tag = std.enums.fromInt(ConditionTag, self.bytes[mutation_header_len]) orelse return error.InvalidManagedRowCommand;
+            break :blk switch (tag) {
+                .absent => if (version == 0 and json_len != deleted) .absent else return error.InvalidManagedRowCommand,
+                .version => if (version != 0) .{ .version = version } else return error.InvalidManagedRowCommand,
+                .preserve_private => if (version != 0 and json_len != deleted and private_len == 0)
                     .{ .preserve_private = version }
                 else
                     return error.InvalidManagedRowCommand,
-                else => return error.InvalidManagedRowCommand,
+                .no_match_update, .no_match_delete => if (version == 0 and json_len == deleted)
+                    if (tag == .no_match_update) .no_match_update else .no_match_delete
+                else
+                    return error.InvalidManagedRowCommand,
             };
         } else null;
         const body = self.bytes[prefix_len..];
@@ -304,6 +304,10 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     var rows = result.iterator();
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
+        if (row.condition) |condition| switch (condition) {
+            .no_match_update, .no_match_delete => if (result.operation == null or result.count != 1) return error.InvalidManagedRowCommand,
+            else => {},
+        };
         if (bounds) |range| if (!range.contains(row.key)) return error.ManagedRowOutsideRange;
     }
     return result;
@@ -348,7 +352,7 @@ pub fn encodeWithOperation(a: std.mem.Allocator, digest: [32]u8, time: i64, kind
         if (row.condition) |condition| {
             next[mutation_header_len] = @backingInt(std.meta.activeTag(condition));
             const version = switch (condition) {
-                .absent => 0,
+                .absent, .no_match_update, .no_match_delete => 0,
                 .version, .preserve_private => |value| value,
             };
             std.mem.writeInt(u64, next[mutation_header_len + 1 ..][0..8], version, .big);
@@ -451,6 +455,25 @@ test "managed tracked row commands bind the principal and logical operation" {
     try std.testing.expectError(error.InvalidManagedApplyIdentity, encodeWithOperation(a, @splat(5), 60, .relational, rows, missing_principal));
     try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, @splat(5), 60, .document, rows, operation));
     try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, @splat(5), 60, .relational, &.{.{ .key = "r", .json = "{}" }}, operation));
+}
+
+test "managed zero-row results require one tracked relational absence check" {
+    const a = std.testing.allocator;
+    const operation: Operation = .{ .observed_index = 9, .principal = @splat(4), .id = @splat(3), .intent_digest = @splat(6) };
+    const digest: [32]u8 = @splat(5);
+    for ([_]Condition{ .no_match_update, .no_match_delete }) |condition| {
+        const row: Row = .{ .key = "absent", .json = null, .condition = condition };
+        const encoded = try encodeWithOperation(a, digest, 60, .relational, &.{row}, operation);
+        defer a.free(encoded);
+        var rows = (try decode(encoded)).iterator();
+        try std.testing.expectEqualDeep(row, (try rows.next()).?);
+        try std.testing.expect((try rows.next()) == null);
+        try std.testing.expectError(error.InvalidManagedRowCommand, encode(a, digest, 60, .relational, &.{row}));
+        try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, digest, 60, .relational, &.{ row, row }, operation));
+        var malformed = row;
+        malformed.json = "{}";
+        try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, digest, 60, .relational, &.{malformed}, operation));
+    }
 }
 
 test "managed conditional decoder activation requires every enrolled voter in the elected term" {

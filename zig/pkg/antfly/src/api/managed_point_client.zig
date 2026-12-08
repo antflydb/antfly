@@ -87,6 +87,9 @@ pub const Client = struct {
         const decoded = std.json.parseFromSlice(ops.WriteReceipt, a, response.body, .{}) catch return error.ManagedWriteOutcomeUnknown;
         defer decoded.deinit();
         if (decoded.value.term == 0 or decoded.value.index == 0) return error.ManagedWriteOutcomeUnknown;
+        if (request.operation != null) {
+            if ((decoded.value.rows_affected orelse return error.ManagedWriteOutcomeUnknown) > 1) return error.ManagedWriteOutcomeUnknown;
+        } else if (decoded.value.rows_affected != null) return error.ManagedWriteOutcomeUnknown;
         return decoded.value;
     }
 

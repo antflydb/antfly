@@ -2582,7 +2582,7 @@ pub const Context = struct {
         // serialization capacity before the statement result is released.
         var commit_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer commit_arena.deinit();
-        return if (committed.len == 0) .committed else if (did_prepare)
+        return if (committed.len == 0 and table.managed_relational == null) .committed else if (did_prepare)
             try (self.backend.vtable.mutate_prepared orelse return error.UnsupportedSqlExecution)(self.backend.ptr, commit_arena.allocator(), self.alloc, table, committed)
         else
             try self.backend.vtable.mutate(self.backend.ptr, commit_arena.allocator(), self.alloc, table, committed);

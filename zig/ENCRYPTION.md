@@ -963,8 +963,12 @@ Coordinators must use the same managed grant signing secret while tickets
 are outstanding. The exact-key SQL adapter can derive an intent from the
 original statement bytes and positional JSON scalar values. It looks for
 a terminal receipt before evaluating a retry against a changed row.
-Public SQL ticket negotiation and durable zero-row outcomes still need
-to be connected to that adapter.
+An exact-key update or delete that finds no row records a zero-row outcome
+with an atomic absence check. A retry returns zero even if another write
+created the row after the first attempt. A row that appears before the
+absence check commits causes a version conflict. The new command and
+outcome need a decoder upgrade fence before mixed-version clusters can
+use the zero-row path. Public SQL ticket negotiation remains open.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

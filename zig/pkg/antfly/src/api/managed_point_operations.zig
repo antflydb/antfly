@@ -136,7 +136,16 @@ pub const WriteRequest = struct {
     }
 };
 
-pub const WriteReceipt = struct { term: u64, index: u64 };
+pub const WriteReceipt = struct {
+    term: u64,
+    index: u64,
+    rows_affected: ?u8 = null,
+
+    pub fn jsonStringify(self: WriteReceipt, writer: anytype) !void {
+        if (self.rows_affected) |count| return writer.write(.{ .term = self.term, .index = self.index, .rows_affected = count });
+        try writer.write(.{ .term = self.term, .index = self.index });
+    }
+};
 
 pub const WritePort = struct {
     ptr: *anyopaque,
@@ -235,6 +244,7 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         .absent => if (row.json == null) return error.InvalidCatalogMutation,
         .version => |version| if (version == 0) return error.InvalidCatalogMutation,
         .preserve_private => |version| if (version == 0 or row.json == null or row.private.len != 0) return error.InvalidCatalogMutation,
+        .no_match_update, .no_match_delete => if (input.operation == null or row.json != null) return error.InvalidCatalogMutation,
     };
     try context.ensureActive();
     return write.write(a, input, &.{row}, context);

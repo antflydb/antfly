@@ -5321,7 +5321,8 @@ pub const ManagedRaftRanges = struct {
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
             if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
-                .applied => .{ .term = pending.term, .index = pending.index },
+                .applied => .{ .term = pending.term, .index = pending.index, .rows_affected = if (operation != null) 1 else null },
+                .no_match => .{ .term = pending.term, .index = pending.index, .rows_affected = 0 },
                 .version_conflict => error.VersionConflict,
                 .duplicate_key => error.UniqueConstraintViolation,
                 .operation_id_conflict => error.ManagedOperationIdConflict,

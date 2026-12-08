@@ -541,13 +541,7 @@ pub const ManagedFileOwner = struct {
             try self.selected.owner.relational.applyTrackedConditional(position, digest, mutations, durable_applied, operation)
         else
             try self.selected.owner.relational.applyCommittedConditional(position, digest, mutations, durable_applied);
-        return .{ .digest = digest, .outcome = switch (outcome) {
-            .applied => .applied,
-            .version_conflict => .version_conflict,
-            .duplicate_key => .duplicate_key,
-            .operation_id_conflict => .operation_id_conflict,
-            .operation_id_expired => .operation_id_expired,
-        } };
+        return .{ .digest = digest, .outcome = outcome };
     }
 
     fn conditionalRows(self: *ManagedFileOwner, command: row_log.Command) ![]local.storage_lite_protected_documents.ColumnTable.ConditionalMutation {
@@ -567,6 +561,7 @@ pub const ManagedFileOwner = struct {
                     .absent => .absent,
                     .version => |version| .{ .version = version },
                     .preserve_private => |version| .{ .preserve_private = version },
+                    .no_match_update, .no_match_delete => .missing,
                 },
             };
         }

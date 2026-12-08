@@ -1398,7 +1398,7 @@ pub const ColumnTable = opaque {
         key: []const u8,
         public_json: ?[]const u8,
         private_value: []const u8 = "",
-        condition: union(enum) { absent, version: u64, preserve_private: u64 },
+        condition: union(enum) { absent, version: u64, preserve_private: u64, missing },
 
         fn payload(self: ConditionalMutation) ?MutationPayload {
             return .{
@@ -1420,6 +1420,10 @@ pub const ColumnTable = opaque {
                     error.InvalidBatchRequest,
                 .preserve_private => |version| if (version != 0 and present and self.private_value.len == 0)
                     .{ .key = self.key, .expected_version = version }
+                else
+                    error.InvalidBatchRequest,
+                .missing => if (!present and self.private_value.len == 0)
+                    .{ .key = self.key, .expected_version = 0 }
                 else
                     error.InvalidBatchRequest,
             };
@@ -1523,13 +1527,20 @@ pub const ColumnTable = opaque {
 
     pub fn authorizeCommittedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation) !void {
         try authorizeCommittedMutations(self.table().state(), token, mutations, null);
-        for (mutations) |mutation| _ = try mutation.versionPredicate();
+        try validateConditional(mutations, false);
     }
 
     pub fn authorizeTrackedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation, operation: Operation) !void {
         try operation.validate();
         try authorizeCommittedMutations(self.table().state(), token, mutations, operation.principal);
-        for (mutations) |mutation| _ = try mutation.versionPredicate();
+        try validateConditional(mutations, true);
+    }
+
+    fn validateConditional(mutations: []const ConditionalMutation, tracked: bool) !void {
+        for (mutations) |mutation| {
+            if (mutation.condition == .missing and (!tracked or mutations.len != 1)) return error.InvalidBatchRequest;
+            _ = try mutation.versionPredicate();
+        }
     }
 
     /// Apply one admitted command, or advance its position with a durable
@@ -1552,6 +1563,7 @@ pub const ColumnTable = opaque {
         if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
         if (position.term == 0 or position.index == 0 or position.committed_at_ns <= 0 or mutations.len == 0) return error.InvalidBatchRequest;
         if (durable_applied >= position.index) return error.InvalidManagedApplyIdentity;
+        try validateConditional(mutations, operation != null);
         const marker_key = outcomeKey(position.index);
         if (try readOutcome(s, &marker_key, position.term, command_digest)) |outcome| return outcome;
         const receipt: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
@@ -1561,6 +1573,7 @@ pub const ColumnTable = opaque {
 
         const initial = try checkOperation(s, operation, position.index);
         const pending: []const ConditionalMutation = if (initial == .unknown) mutations else &.{};
+        const success: CommittedOutcome = if (pending.len == 1 and pending[0].condition == .missing) .no_match else .applied;
         const insert_count = if (pending.len != 0) try validateMutationLimits(s, pending) else 0;
         const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
         defer s.alloc.free(writes);
@@ -1581,6 +1594,7 @@ pub const ColumnTable = opaque {
         var preparation_error: ?anyerror = null;
         var insert_at: usize = 0;
         for (pending, predicates) |mutation, *predicate| {
+            if (mutation.condition == .missing) continue;
             const public_json = mutation.public_json orelse {
                 deletes[deleted] = mutation.key;
                 deleted += 1;
@@ -1672,11 +1686,11 @@ pub const ColumnTable = opaque {
         else if (preparation_error) |err|
             try resolvePreparationConflict(s, predicates, err)
         else result: {
-            marker[40] = @backingInt(CommittedOutcome.applied);
+            marker[40] = @backingInt(success);
             if (marker_count == 2) operation_value[48] = marker[40];
             s.connection.db.batchInternal(.{
                 .writes = writes,
-                .deletes = deletes,
+                .deletes = deletes[0..deleted],
                 .predicates = predicates,
                 .sync_level = .write,
                 .timestamp_ns = @intCast(position.committed_at_ns),
@@ -1688,9 +1702,9 @@ pub const ColumnTable = opaque {
                     else => return err,
                 };
             };
-            break :result CommittedOutcome.applied;
+            break :result success;
         };
-        if (retried != null or outcome != .applied) {
+        if (retried != null or (outcome != .applied and outcome != .no_match)) {
             marker[40] = @backingInt(outcome);
             if (marker_count == 2) operation_value[48] = marker[40];
             s.connection.db.batchInternal(.{ .sync_level = .write, .source_producer = .ordinary }, null, options) catch |err| {
@@ -2690,7 +2704,34 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             try std.testing.expect((try owner.operationResult(different, conflicting.index)) == .intent_conflict);
             different.principal[0] ^= 1;
             try std.testing.expect((try owner.operationResult(different, conflicting.index)) == .unknown);
-            const expired: CommittedPosition = .{ .term = 4, .index = tracked.observed_index + ColumnTable.Operation.retention_positions, .committed_at_ns = 103 };
+            var no_match = tracked;
+            no_match.id[0] ^= 1;
+            no_match.observed_index = conflicting.index;
+            const missing = [_]ColumnTable.ConditionalMutation{.{ .key = "arrives-later", .public_json = null, .condition = .missing }};
+            const missing_position: CommittedPosition = .{ .term = 4, .index = 17, .committed_at_ns = 103 };
+            try std.testing.expectError(error.InvalidBatchRequest, owner.applyCommittedConditional(missing_position, @splat(18), &missing, 3));
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, try owner.applyTrackedConditional(missing_position, @splat(18), &missing, 3, no_match));
+            const appeared: CommittedPosition = .{ .term = 4, .index = 18, .committed_at_ns = 104 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try owner.applyCommittedConditional(appeared, @splat(19), &.{.{
+                .key = "arrives-later",
+                .public_json = pubrow,
+                .private_value = marker,
+                .condition = .absent,
+            }}, 3));
+            const replayed: CommittedPosition = .{ .term = 5, .index = 19, .committed_at_ns = 105 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, try owner.applyTrackedConditional(replayed, @splat(20), &.{.{
+                .key = "arrives-later",
+                .public_json = null,
+                .condition = .{ .version = try @import("../ttl.zig").orderedRelationalVersion(appeared.index) },
+            }}, 3, no_match));
+            const receipt_no_match = (try owner.operationResult(no_match, replayed.index)).committed;
+            try std.testing.expectEqual(missing_position.index, receipt_no_match.index);
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.no_match, receipt_no_match.outcome);
+            var stale_absence = no_match;
+            stale_absence.id[0] ^= 2;
+            const stale_position: CommittedPosition = .{ .term = 5, .index = 20, .committed_at_ns = 106 };
+            try std.testing.expectEqual(ColumnTable.CommittedOutcome.version_conflict, try owner.applyTrackedConditional(stale_position, @splat(21), &missing, 3, stale_absence));
+            const expired: CommittedPosition = .{ .term = 5, .index = tracked.observed_index + ColumnTable.Operation.retention_positions, .committed_at_ns = 107 };
             try std.testing.expectEqual(ColumnTable.CommittedOutcome.operation_id_expired, try owner.applyTrackedConditional(expired, @splat(17), retry_delete, 3, tracked));
             try std.testing.expect((try owner.operationResult(tracked, expired.index)) == .expired);
             {
@@ -2712,6 +2753,9 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             var kept = (try owner.get(a, reader_proof, "retry-test", false)).?;
             defer kept.deinit(a);
             try std.testing.expectEqualStrings(pubrow, kept.public_json);
+            var arrived = (try owner.get(a, reader_proof, "arrives-later", false)).?;
+            defer arrived.deinit(a);
+            try std.testing.expectEqualStrings(pubrow, arrived.public_json);
         }
     }
     for ([_][]const u8{ "relational_indexes", "primary_key", "unique_constraints", "foreign_keys", "checks", "generated", "ttl", "triggers" }) |kind| {
