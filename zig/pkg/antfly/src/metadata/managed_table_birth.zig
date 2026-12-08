@@ -491,6 +491,9 @@ pub const Pending = struct {
         const physical_id = std.hash.Wyhash.hash(0x54424c45, physical_name);
         var input = (try definitions.Input.parse(a, request.schema_json)) orelse return error.InvalidProtectedFieldPolicy;
         const decl = try input.declaration(a);
+        // A mixed metadata cohort must decode the same reservation. The
+        // existing birth protocol only attests to single-field definitions.
+        if (decl.grants.fields.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         const pending: Pending = .{ .group = group, .cluster = cluster, .namespace_id = request.namespace_id, .catalog_id = oid, .previous_revision = revision, .primary_policy = request.primary_policy, .command_fence = request.command_fence, .definition = .{
             .issuer = request.issuer,
             .policy = .{ .id = request.policy_id, .database = database, .table = request.logical_name, .table_id = if (physical_id == 0) 1 else physical_id, .field = decl.grants.field, .generation = 1, .catalog_epoch = epoch, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .proof_binding = .{ .namespace = namespace, .physical_name = physical_name } },
@@ -507,6 +510,7 @@ pub const Pending = struct {
                 return error.InvalidProtectedFieldPolicy;
         }
         const policy = self.definition.policy;
+        if (policy.fields.len != 0) return error.TableTopologyProtocolUpgradeRequired;
         const binding = policy.proof_binding orelse return error.InvalidProtectedFieldPolicy;
         if (self.group == 0 or !incarnation.isValid(self.cluster) or self.namespace_id == 0 or self.catalog_id < 3 or self.previous_revision == std.math.maxInt(u64) or
             policy.generation != 1 or policy.catalog_epoch != self.previous_revision + 1 or std.mem.allEqual(u8, &self.primary_policy, 0)) return error.InvalidProtectedFieldPolicy;

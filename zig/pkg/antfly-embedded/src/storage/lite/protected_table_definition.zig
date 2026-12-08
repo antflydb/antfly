@@ -27,7 +27,7 @@ pub const Policy = struct {
     database: []const u8,
     table: []const u8,
     table_id: u64,
-    field: []const u8,
+    field: []const u8 = "",
     generation: u64,
     catalog_epoch: u64,
     read_role: []const u8,
@@ -35,11 +35,22 @@ pub const Policy = struct {
     decrypt_role: []const u8,
     /// Older enrollments used ordinary logical table role proofs.
     proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
+    /// A document policy may protect several disjoint leaves with one grant.
+    /// Preserve the single-field wire format for existing files.
+    fields: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: Policy, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Policy).@"struct".field_names) |name| {
-            if (!std.mem.eql(u8, name, "proof_binding") or self.proof_binding != null) {
+            const emit = if (comptime std.mem.eql(u8, name, "proof_binding"))
+                self.proof_binding != null
+            else if (comptime std.mem.eql(u8, name, "fields"))
+                self.fields.len != 0
+            else if (comptime std.mem.eql(u8, name, "field"))
+                self.fields.len == 0 or self.field.len != 0
+            else
+                true;
+            if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
             }
@@ -49,16 +60,24 @@ pub const Policy = struct {
 
     fn validate(p: Policy, relational: bool) !void {
         if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
-        inline for (.{ p.database, p.table, p.field, p.read_role, p.write_role, p.decrypt_role }) |name| {
+        inline for (.{ p.database, p.table, p.read_role, p.write_role, p.decrypt_role }) |name| {
             if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
             try contract.validateName(name);
         }
         if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
-        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validPath(p.field, !relational)) return error.InvalidProtectedFieldPolicy;
+        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC")) return error.InvalidProtectedFieldPolicy;
+        try validateFields(p.field, p.fields, relational);
+    }
+
+    pub fn paths(p: *const Policy) []const []const u8 {
+        return if (p.fields.len != 0) p.fields else (&p.field)[0..1];
     }
 
     pub fn nested(p: Policy) bool {
-        return std.mem.indexOfScalar(u8, p.field, '.') != null;
+        for (p.paths()) |path| {
+            if (std.mem.indexOfScalar(u8, path, '.') != null) return true;
+        }
+        return false;
     }
 
     /// Use this scope when the authenticated user manager signs a statement.
@@ -75,6 +94,28 @@ pub fn validField(name: []const u8) bool {
 }
 
 pub const max_path_depth = 16;
+pub const max_protected_fields = 16;
+
+pub fn ancestorPath(parent: []const u8, child: []const u8) bool {
+    return child.len > parent.len and child[parent.len] == '.' and std.mem.startsWith(u8, child, parent);
+}
+
+fn validateFields(field: []const u8, fields: []const []const u8, relational: bool) !void {
+    if (fields.len == 0) {
+        if (!validPath(field, !relational)) return error.InvalidProtectedFieldPolicy;
+        try contract.validateName(field);
+        return;
+    }
+    if (relational or field.len != 0 or fields.len > max_protected_fields) return error.InvalidProtectedFieldPolicy;
+    for (fields, 0..) |path, index| {
+        if (!validPath(path, true)) return error.InvalidProtectedFieldPolicy;
+        try contract.validateName(path);
+        for (fields[0..index]) |previous| {
+            if (std.mem.eql(u8, path, previous) or ancestorPath(path, previous) or ancestorPath(previous, path))
+                return error.InvalidProtectedFieldPolicy;
+        }
+    }
+}
 
 pub fn validPath(path: []const u8, nested: bool) bool {
     if (!nested) return validField(path);
@@ -88,7 +129,13 @@ pub fn validPath(path: []const u8, nested: bool) bool {
     return true;
 }
 
-pub const Grants = struct { field: []const u8, read_role: []const u8, write_role: []const u8, decrypt_role: []const u8 };
+pub const Grants = struct {
+    field: []const u8 = "",
+    read_role: []const u8,
+    write_role: []const u8,
+    decrypt_role: []const u8,
+    fields: []const []const u8 = &.{},
+};
 
 pub const Declaration = struct {
     grants: Grants,
@@ -120,6 +167,7 @@ pub const Input = struct {
         const raw = self.value.object.fetchOrderedRemove("managed_encryption") orelse return error.InvalidProtectedFieldPolicy;
         if (!self.relational and self.value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
         const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
+        try validateFields(grants.field, grants.fields, self.relational);
         self.value.object.getPtr("storage_mode").?.* = .{ .string = if (self.relational) "relational" else "document" };
         return .{ .grants = grants, .relational_schema = if (self.relational) try std.json.Stringify.valueAlloc(a, self.value, .{}) else null };
     }

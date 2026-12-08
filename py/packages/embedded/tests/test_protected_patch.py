@@ -23,6 +23,66 @@ from test_protected_tables import _proof
 import antfly_embedded as af
 
 
+def test_protected_document_fields_survive_reopen_without_field_key(require_native, tmp_path):
+    source = tmp_path / "multiple-fields"
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "multi-file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "multi-field.keys")),
+    }
+    grants = {"read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+
+    with af.open(source, storage=af.Storage.DIRECTORY) as root:
+        root.configure_protected_tables(options, signing_secret=secret)
+        for fields in (["patient.notes", "patient"], ["patient.notes", "patient.notes"]):
+            with pytest.raises(af.errors.AntflyError):
+                root.create_table(
+                    "invalid",
+                    {"storage_mode": "protected_document", "managed_encryption": {**grants, "fields": fields}},
+                )
+        root.create_table(
+            "reports",
+            {
+                "storage_mode": "protected_document",
+                "managed_encryption": {**grants, "fields": ["patient.notes", "patient.diagnosis", "account"]},
+            },
+        )
+        reports = root.protected_table("reports")
+        policy = reports.policy()["policy"]
+        assert policy["fields"] == ["patient.notes", "patient.diagnosis", "account"]
+        assert "field" not in policy
+        writer = _proof(secret, policy, ["writer"], "write", relational=False)
+        reader = _proof(secret, policy, ["reader"], "read", relational=False)
+        doctor = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        reports.put(
+            writer, "row", {"patient": {"notes": "note", "diagnosis": "diagnosis", "visits": 2}, "account": "account"}
+        )
+
+    with af.open(source, storage=af.Storage.DIRECTORY) as root:
+        root.configure_protected_tables(
+            {k: v for k, v in options.items() if k != "field_keyring"}, signing_secret=secret
+        )
+        reports = root.protected_table("reports")
+        reports.patch(writer, "row", [{"op": "$inc", "path": "patient.visits", "value": 1}])
+        assert reports.get(reader, "row") == {"patient": {"visits": 3}}
+        with pytest.raises(af.errors.AntflyError):
+            reports.patch(writer, "row", [{"op": "$set", "path": "patient.notes", "value": "replacement"}])
+        with pytest.raises(af.errors.AntflyError):
+            reports.get(doctor, "row", decrypt=True)
+
+    with af.open(source, storage=af.Storage.DIRECTORY) as root:
+        root.configure_protected_tables(options, signing_secret=secret)
+        reports = root.protected_table("reports")
+        assert reports.get(doctor, "row", decrypt=True) == {
+            "patient": {"notes": "note", "diagnosis": "diagnosis", "visits": 3},
+            "account": "account",
+        }
+
+
 def test_protected_patch_preserves_ciphertext_and_native_versions(require_native, tmp_path):
     source = tmp_path / "directory"
     secret = secrets.token_bytes(32)
