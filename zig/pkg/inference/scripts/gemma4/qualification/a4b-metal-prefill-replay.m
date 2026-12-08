@@ -56,7 +56,7 @@ static double dispatch(id<MTLCommandQueue> queue, id<MTLComputePipelineState> pi
   [encoder setBytes:p length:sizeof(*p) atIndex:6];
   [encoder setThreadgroupMemoryLength:scratch atIndex:0];
   [encoder dispatchThreadgroups:MTLSizeMake((p->q_len + tile_rows - 1) / tile_rows, p->num_heads / heads_per_group, 1)
-          threadsPerThreadgroup:MTLSizeMake(tile_rows == 1 ? 256 : 128, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(tile_rows <= 2 ? 256 : 128, 1, 1)];
   [encoder endEncoding];
   [cb commit];
   [cb waitUntilCompleted];
@@ -99,7 +99,7 @@ static NSString *vector_value_variant(NSString *name, NSUInteger dimensions) {
 
 int main(int argc, const char **argv) {
   @autoreleasepool {
-    if (argc != 2) return 1;
+    if (argc < 2 || argc > 3) return 1;
     if (strcmp(argv[1], "--dump-ordered-source") == 0) {
       fputs(ANTFLY_METAL_PAGED_GQA2_ORDERED_SOURCE, stdout);
       return 0;
@@ -136,6 +136,11 @@ int main(int argc, const char **argv) {
     NSString *value4 = @"replay_gqa2_value_dim4";
     source = [source stringByAppendingFormat:@"\n%@\n%@",
         vector_value_variant(value2, 2), vector_value_variant(value4, 4)];
+    if (argc == 3) {
+      NSString *experiment = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
+      if (!experiment.length) return 1;
+      source = [source stringByAppendingFormat:@"\n%@", experiment];
+    }
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = [NSJSONSerialization JSONObjectWithData:read_input(directory, @"macros.json")
@@ -168,6 +173,13 @@ int main(int argc, const char **argv) {
         @{@"name":@"replay_gqa2_shuffle_value4", @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":value2, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)},
         @{@"name":value4, @"tile":@1, @"heads":@2, @"scratch":@(ordered_scratch)}, control];
+    if (argc == 3) {
+      const NSUInteger span = MIN(p->kv_tokens, (NSUInteger)p->sliding_window + 256);
+      const NSUInteger scratch = (span * 5 * sizeof(float) + 256 * 4 * sizeof(float) + 15) & ~15UL;
+      NSDictionary *arm = @{@"name":@"replay_paged_f16_adjacent_rows", @"tile":@2,
+                            @"heads":@2, @"scratch":@(scratch)};
+      arms = [arms arrayByAddingObjectsFromArray:@[arm, control]];
+    }
     NSArray *inputs = @[upload(device, read_input(directory, @"q.f32"), 0),
                       upload(device, read_input(directory, @"k.f16"), 7 * p->key_row_bytes),
                       upload(device, read_input(directory, @"v.f16"), 0),

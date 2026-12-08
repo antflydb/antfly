@@ -45,6 +45,9 @@ static NSString *ordered_source;
 static id<MTLComputePipelineState> ordered_pipeline;
 static atomic_bool ordered_reported;
 static BOOL ordered_control;
+static NSString *adjacent_source;
+static id<MTLComputePipelineState> adjacent_pipeline;
+static atomic_bool adjacent_reported;
 static NSUInteger want_rows, want_position;
 static atomic_bool captured;
 static BOOL debug;
@@ -230,6 +233,30 @@ static void observe_encoder(Class c) {
         }
       }
     }
+    if (adjacent_pipeline && b && !b->replaying &&
+        [b->function isEqualToString:@"paged_attention_f16_gqa2_fp32_ordered_value4"]) {
+      const AttentionParams p = b->params;
+      const NSUInteger span = MIN(p.kv_tokens, (NSUInteger)p.sliding_window + 256);
+      const NSUInteger scratch = (span * 5 * sizeof(float) + 256 * 4 * sizeof(float) + 15) & ~15UL;
+      if (p.q_len > 1 && p.head_dim == 256 && p.num_heads == 2 * p.num_kv_heads &&
+          p.format == 3 && p.sliding_window == 1024 && p.page_size && p.v_element_bytes == 2 &&
+          !p.has_sinks && !p.has_explicit_positions && !p.contiguous_blocks && p.softcap == 0 &&
+          grid.width == p.q_len && grid.height == p.num_kv_heads && grid.depth == 1 &&
+          threads.width == 256 && scratch + adjacent_pipeline.staticThreadgroupMemoryLength <=
+              adjacent_pipeline.device.maxThreadgroupMemoryLength) {
+        b->replaying = YES;
+        [self setComputePipelineState:adjacent_pipeline];
+        [self setThreadgroupMemoryLength:scratch atIndex:0];
+        ((void (*)(id, SEL, MTLSize, MTLSize))groups)(self, dispatch,
+            MTLSizeMake((grid.width + 1) / 2, grid.height, 1), threads);
+        [self setComputePipelineState:b->original_pipeline];
+        [self setThreadgroupMemoryLength:b->scratch atIndex:0];
+        b->replaying = NO;
+        if (!atomic_exchange(&adjacent_reported, true))
+          fprintf(stderr, "attention adjacent rows replay hook: rows=%u scratch=%lu\n", p.q_len, scratch);
+        return;
+      }
+    }
     ((void (*)(id, SEL, MTLSize, MTLSize))groups)(self, dispatch, grid, threads);
     if (directory && b && !b->replaying && wanted(b->function) && !atomic_load(&captured)) {
       const AttentionParams p = b->params;
@@ -261,8 +288,14 @@ __attribute__((constructor)) static void install(void) {
   @autoreleasepool {
     const char *path = getenv("A4B_ATTENTION_CAPTURE_DIRECTORY");
     const char *ordered_path = getenv("A4B_ATTENTION_TEST_ORDERED_GQA2_PATH");
+    const char *adjacent_path = getenv("A4B_ATTENTION_TEST_ADJACENT_ROWS_PATH");
+    if (adjacent_path) {
+      adjacent_source = [NSString stringWithContentsOfFile:@(adjacent_path)
+                                                  encoding:NSUTF8StringEncoding error:nil];
+      if (!adjacent_source) exit(1);
+    }
     ordered_control = getenv("A4B_ATTENTION_TEST_ORDERED_GQA2_CONTROL") != NULL;
-    if (!path && !ordered_path && !ordered_control) return;
+    if (!path && !ordered_path && !ordered_control && !adjacent_path) return;
     if (path) directory = @(path);
     if (ordered_path) {
       ordered_source = [NSString stringWithContentsOfFile:@(ordered_path)
@@ -305,10 +338,16 @@ __attribute__((constructor)) static void install(void) {
       }
       if (ordered_source && main_safe && ![source containsString:@"kernel void paged_attention_f16_gqa2_fp32_ordered("])
         source = [source stringByAppendingFormat:@"\n%@", ordered_source];
+      if (adjacent_source && main_safe)
+        source = [source stringByAppendingFormat:@"\n%@", adjacent_source];
       void *raw = ((void *(*)(id, SEL, id, id, NSError *__autoreleasing *))library)(self, make_lib, source, opts, error);
       if (raw && ordered_source && main_safe && !ordered_pipeline) {
         id<MTLFunction> fn = [(__bridge id<MTLLibrary>)raw newFunctionWithName:@"paged_attention_f16_gqa2_fp32_ordered"];
         if (fn) ordered_pipeline = [self newComputePipelineStateWithFunction:fn error:error];
+      }
+      if (raw && adjacent_source && main_safe && !adjacent_pipeline) {
+        id<MTLFunction> fn = [(__bridge id<MTLLibrary>)raw newFunctionWithName:@"replay_paged_f16_adjacent_rows"];
+        if (fn) adjacent_pipeline = [self newComputePipelineStateWithFunction:fn error:error];
       }
       return raw;
     });
