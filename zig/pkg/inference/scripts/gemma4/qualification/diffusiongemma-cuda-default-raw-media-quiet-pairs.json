@@ -1,0 +1,424 @@
+{
+  "host": "Glowworm",
+  "binaries": {
+    "native": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "pinned_fork": "bef826d15ec9769d205116c52863ca2d431ee5a6129c02bf50dcc4d049c4a481"
+  },
+  "weights": {
+    "native_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "fork_projector": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e"
+  },
+  "scope": "Default-budget CUDA pair for invoice and both video orders. Rotate the engine order, and repeat only close pilots. Same BF16 checkpoint and raw files. The pinned fork projects the raw files in its own process.",
+  "runs": [
+    {
+      "case": "invoice",
+      "round": 0,
+      "engine": "fork",
+      "fresh_s": 18.232996275,
+      "first_commit_s": 17.23791539,
+      "peak_rss_bytes": 4874158080,
+      "output_tokens": 15,
+      "passes": 2,
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "ready_s": 13.864291861,
+      "ready_through_done_s": 3.373655881,
+      "stats": {
+        "prompt_n": "287",
+        "predicted_n": "15",
+        "prompt_prepare_ms": "9.808",
+        "wall_ms": "3363.584",
+        "decode_ms": "3363.523",
+        "blocks": "1",
+        "steps": "2",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "invoice",
+      "round": 0,
+      "engine": "native",
+      "fresh_s": 19.853347793,
+      "first_commit_s": 19.017182896,
+      "peak_rss_bytes": 2040524800,
+      "output_tokens": 15,
+      "passes": 2,
+      "prompt_sha256": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 18037509260,
+        "media_projection_ns": 1457418955,
+        "prompt_prefill_ns": 358344313,
+        "refinement_ns": 602508607,
+        "committed_block_encode_ns": 0,
+        "request_ns": 972142038,
+        "total_ns": 19009651298,
+        "first_commit_ns": 18998367668,
+        "first_visible_ns": 19009635698
+      },
+      "gpu_peak_bytes": 52960764516,
+      "output_sha256": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+      "frozen_output": true
+    },
+    {
+      "case": "forward",
+      "round": 0,
+      "engine": "native",
+      "fresh_s": 10.327624688,
+      "first_commit_s": 9.503314637,
+      "peak_rss_bytes": 2046259200,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 8207379280,
+        "media_projection_ns": 1292170824,
+        "prompt_prefill_ns": 358783597,
+        "refinement_ns": 935300968,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1294180773,
+        "total_ns": 9501560053,
+        "first_commit_ns": 9501470965,
+        "first_visible_ns": 9501549189
+      },
+      "gpu_peak_bytes": 52815458656,
+      "output_sha256": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+      "frozen_output": true
+    },
+    {
+      "case": "forward",
+      "round": 0,
+      "engine": "fork",
+      "fresh_s": 11.316048809,
+      "first_commit_s": 10.295127563,
+      "peak_rss_bytes": 4879257600,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "ready_s": 7.313356721,
+      "ready_through_done_s": 2.991650606,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "0.105",
+        "wall_ms": "2971.805",
+        "decode_ms": "2971.736",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "reverse",
+      "round": 0,
+      "engine": "fork",
+      "fresh_s": 16.285140463,
+      "first_commit_s": 15.292464775,
+      "peak_rss_bytes": 4878622720,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "ready_s": 10.901708039,
+      "ready_through_done_s": 4.390790928,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "0.167",
+        "wall_ms": "4390.125",
+        "decode_ms": "4390.039",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "reverse",
+      "round": 0,
+      "engine": "native",
+      "fresh_s": 13.9973415,
+      "first_commit_s": 13.197542796,
+      "peak_rss_bytes": 2048610304,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 11916928619,
+        "media_projection_ns": 1233204233,
+        "prompt_prefill_ns": 357419233,
+        "refinement_ns": 910887007,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1268402695,
+        "total_ns": 13185331314,
+        "first_commit_ns": 13185241594,
+        "first_visible_ns": 13185321043
+      },
+      "gpu_peak_bytes": 52745428064,
+      "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "frozen_output": true
+    },
+    {
+      "case": "forward",
+      "round": 1,
+      "engine": "fork",
+      "fresh_s": 13.711596286,
+      "first_commit_s": 12.719304217,
+      "peak_rss_bytes": 4877328384,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "ready_s": 10.37532954,
+      "ready_through_done_s": 2.344004226,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "0.146",
+        "wall_ms": "2343.440",
+        "decode_ms": "2343.356",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "forward",
+      "round": 1,
+      "engine": "native",
+      "fresh_s": 10.235362401,
+      "first_commit_s": 9.397126956,
+      "peak_rss_bytes": 2060468224,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 8092248732,
+        "media_projection_ns": 1172244166,
+        "prompt_prefill_ns": 358353577,
+        "refinement_ns": 922257159,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1290665756,
+        "total_ns": 9382914488,
+        "first_commit_ns": 9372864716,
+        "first_visible_ns": 9382904057
+      },
+      "gpu_peak_bytes": 52815458656,
+      "output_sha256": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+      "frozen_output": true
+    },
+    {
+      "case": "forward",
+      "round": 2,
+      "engine": "native",
+      "fresh_s": 9.268948494,
+      "first_commit_s": 8.4743523,
+      "peak_rss_bytes": 2060165120,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 7217029239,
+        "media_projection_ns": 1041729367,
+        "prompt_prefill_ns": 347812562,
+        "refinement_ns": 907510188,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1255396520,
+        "total_ns": 8472425759,
+        "first_commit_ns": 8472356405,
+        "first_visible_ns": 8472415824
+      },
+      "gpu_peak_bytes": 52815458656,
+      "output_sha256": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+      "frozen_output": true
+    },
+    {
+      "case": "forward",
+      "round": 2,
+      "engine": "fork",
+      "fresh_s": 9.440937133,
+      "first_commit_s": 8.446312936,
+      "peak_rss_bytes": 4879249408,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "ready_s": 6.255177626,
+      "ready_through_done_s": 2.191163068,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "0.094",
+        "wall_ms": "2190.926",
+        "decode_ms": "2190.845",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "reverse",
+      "round": 1,
+      "engine": "native",
+      "fresh_s": 9.389962731,
+      "first_commit_s": 8.577503605,
+      "peak_rss_bytes": 2061856768,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 7321629909,
+        "media_projection_ns": 1226562060,
+        "prompt_prefill_ns": 351914030,
+        "refinement_ns": 902032459,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1254036674,
+        "total_ns": 8575666583,
+        "first_commit_ns": 8575580733,
+        "first_visible_ns": 8575653176
+      },
+      "gpu_peak_bytes": 52745428064,
+      "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "frozen_output": true
+    },
+    {
+      "case": "reverse",
+      "round": 1,
+      "engine": "fork",
+      "fresh_s": 10.817362517,
+      "first_commit_s": 9.836010592,
+      "peak_rss_bytes": 4878987264,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "ready_s": 6.883538741,
+      "ready_through_done_s": 2.952499561,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "9.865",
+        "wall_ms": "2942.370",
+        "decode_ms": "2942.285",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "reverse",
+      "round": 2,
+      "engine": "fork",
+      "fresh_s": 11.441768405,
+      "first_commit_s": 10.467245013,
+      "peak_rss_bytes": 4879245312,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "ready_s": 7.494838786,
+      "ready_through_done_s": 2.972432625,
+      "stats": {
+        "prompt_n": "307",
+        "predicted_n": "27",
+        "prompt_prepare_ms": "10.288",
+        "wall_ms": "2961.065",
+        "decode_ms": "2960.990",
+        "blocks": "1",
+        "steps": "3",
+        "canvas": "256",
+        "n_ctx": "1024"
+      }
+    },
+    {
+      "case": "reverse",
+      "round": 2,
+      "engine": "native",
+      "fresh_s": 8.702623242,
+      "first_commit_s": 7.902855614,
+      "peak_rss_bytes": 2061488128,
+      "output_tokens": 27,
+      "passes": 3,
+      "prompt_sha256": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "native_timing_ns": {
+        "load_and_prompt_ns": 6655517478,
+        "media_projection_ns": 1188220751,
+        "prompt_prefill_ns": 347600122,
+        "refinement_ns": 897866051,
+        "committed_block_encode_ns": 0,
+        "request_ns": 1245542840,
+        "total_ns": 7901060318,
+        "first_commit_ns": 7900987443,
+        "first_visible_ns": 7901050511
+      },
+      "gpu_peak_bytes": 52745428064,
+      "output_sha256": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+      "frozen_output": true
+    }
+  ],
+  "rejected": [],
+  "qualification": {
+    "invoice": {
+      "pairs": 1,
+      "native": {
+        "fresh_s": 19.853347793,
+        "first_commit_s": 19.017182896,
+        "peak_rss_bytes": 2040524800
+      },
+      "fork": {
+        "fresh_s": 18.232996275,
+        "first_commit_s": 17.23791539,
+        "peak_rss_bytes": 4874158080
+      },
+      "native_peak_cuda_owned_bytes_median": 52960764516,
+      "fresh_wins": 0,
+      "first_commit_wins": 0
+    },
+    "forward": {
+      "pairs": 3,
+      "native": {
+        "fresh_s": 10.235362401,
+        "first_commit_s": 9.397126956,
+        "peak_rss_bytes": 2060165120
+      },
+      "fork": {
+        "fresh_s": 11.316048809,
+        "first_commit_s": 10.295127563,
+        "peak_rss_bytes": 4879249408
+      },
+      "native_peak_cuda_owned_bytes_median": 52815458656,
+      "fresh_wins": 3,
+      "first_commit_wins": 2
+    },
+    "reverse": {
+      "pairs": 3,
+      "native": {
+        "fresh_s": 9.389962731,
+        "first_commit_s": 8.577503605,
+        "peak_rss_bytes": 2061488128
+      },
+      "fork": {
+        "fresh_s": 11.441768405,
+        "first_commit_s": 10.467245013,
+        "peak_rss_bytes": 4878987264
+      },
+      "native_peak_cuda_owned_bytes_median": 52745428064,
+      "fresh_wins": 3,
+      "first_commit_wins": 3
+    }
+  },
+  "timing_window": "Six paired raw MP4 trials and one invoice pair. Both engines loaded and projected the same input file independently. Timing began after warm-file reads and ended at process exit. The harness rejected overlapping compiler or GPU workloads when detected before warmup, after warmup or at exit. Engine order alternated across repeats.",
+  "repeat_gate": "A first pair advanced if Antfly stayed within 10% of the fork in both fresh time and time to first committed text. Both clips advanced. The invoice first-commit result missed the gate."
+}
