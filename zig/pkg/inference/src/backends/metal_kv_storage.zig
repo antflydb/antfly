@@ -2254,6 +2254,13 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
         // This Shared download checks and flushes the actual active frame.
         // Selected positions are command-owned until that terminal boundary;
         // interval metadata must observe real SDK death, not encode return.
+        // The command's completion handler may drop its retain after the
+        // waiter wakes, so give that release a bounded window to publish.
+        for (0..200) |_| {
+            const live = positions_interval.snapshot(true).?;
+            if (live.owned_frees >= live.owned_allocations) break;
+            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+        }
         const positions_owned = positions_interval.finish(true).?;
         // Small table/sinks use setBytes; this existing selected-position
         // route owns exactly one copied key-position MTLBuffer.
