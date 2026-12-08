@@ -148,6 +148,74 @@ test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff
     try std.testing.expectEqualStrings("owned", published.name);
 }
 
+test "QuePaxa HTTP catalog voter requires its enrolled projection before mounting" {
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Wal = antfly.wal.WAL;
+    const Log = @import("quepaxa").ReplicaLog(1, Wal);
+    const transport = antfly.raft.transport;
+    const Peer = transport.QuePaxaPeer(Log);
+    const Voter = catalog.Voter(Peer);
+    const Router = transport.QuePaxaRouter(@import("quepaxa").wire);
+    const io = std.testing.io;
+    const group = 41;
+    const cfg: Log.Config = .{
+        .group = group,
+        .node = 11,
+        .members = .{11},
+        .epoch = 1,
+        .ordered_membership = true,
+        .application = catalog.application_id,
+        .incarnation = "11111111111111111111111111111111".*,
+    };
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const wal_path = try std.fmt.allocPrintSentinel(tmp, ".zig-cache/tmp/{s}/replica/wal", .{dir.sub_path}, 0);
+    const projection = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/replica/metadata", .{dir.sub_path});
+    const crossed = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/crossed", .{dir.sub_path});
+    var http = transport.StdHttpExecutor.init(a, .{ .request_timeout_ms = 2000 });
+    defer http.deinit();
+    var router: Router = .{ .alloc = a, .io = io };
+    defer router.deinit();
+    try std.testing.expectError(error.MissingReplicaLog, Voter.openDirectory(io, dir.dir, "replica", cfg, .recover));
+
+    const command: antfly.metadata.TransitionCommand = .{ .upsert_table = .{ .table_id = 7, .name = "durable" } };
+    var receipt: catalog.CommittedReceipt = undefined;
+    for ([_]Voter.Genesis.Mode{ .provision, .recover }) |mode| {
+        var genesis = try Voter.openDirectory(io, dir.dir, "replica", cfg, mode);
+        defer genesis.deinit();
+        try std.testing.expectError(error.ReplicaAlreadyOpen, Voter.openDirectory(io, dir.dir, "replica", cfg, .recover));
+        var journal = try Wal.open(wal_path.ptr, .{ .backend = .lsm });
+        defer journal.close();
+        var log = try genesis.openLog(a, &journal);
+        defer log.deinit();
+        const peer_cfg: Peer.Config = .{ .key = @splat(71), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 };
+        var voter: Voter = undefined;
+        if (mode == .recover) {
+            var other = try MetadataStore.init(a, .{ .root_dir = crossed });
+            defer other.deinit();
+            try std.testing.expectError(error.MissingMetadataCheckpoint, voter.init(a, &genesis, &log, &other, http.executor(), peer_cfg));
+        }
+        var store = try MetadataStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        try voter.init(a, &genesis, &log, &store, http.executor(), peer_cfg);
+        const registration = try voter.mount(&genesis, &router);
+        defer registration.unmount() catch unreachable;
+        try std.testing.expect(!genesis.pending);
+        if (mode == .provision) {
+            try voter.catalog.activate();
+            receipt = try voter.catalog.propose(1, command);
+            try std.testing.expectEqual(null, try store.getTable(tmp, group, 7));
+        } else {
+            try std.testing.expectEqual(receipt.index, (try voter.catalog.waitForApplied(receipt)).applied_index);
+            const row = (try store.getTable(tmp, group, 7)) orelse return error.MissingTable;
+            try std.testing.expectEqualStrings("durable", row.name);
+        }
+    }
+}
+
 // Match the document worker's persisted outer job and inner run record.
 // The billing principal stays fixed while successive attempts hold the lease.
 fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {

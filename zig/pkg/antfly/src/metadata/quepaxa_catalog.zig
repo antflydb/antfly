@@ -295,3 +295,38 @@ pub fn Group(comptime Peer: type) type {
         }
     };
 }
+
+/// Managed voter for a catalog replica. The host holds the directory lock
+/// until it has drained the router registration and closed both stores.
+pub fn Voter(comptime Peer: type) type {
+    return struct {
+        const Self = @This();
+        const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
+        pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis(Log);
+
+        peer: Peer,
+        catalog: Group(Peer),
+
+        pub fn openDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8, cfg: Log.Config, mode: Genesis.Mode) !Genesis {
+            const identity = cfg.incarnation orelse return error.MissingMetadataIncarnation;
+            if (cfg.application != application_id or !incarnation.isValid(identity)) return error.WrongCatalogApplication;
+            return Genesis.open(io, parent, name, cfg, mode);
+        }
+
+        /// Initialize at its final address before registering this peer.
+        pub fn init(self: *Self, a: std.mem.Allocator, genesis: *const Genesis, log: *Log, store: *storage.ApplyStore, executor: @FieldType(Peer, "transport"), config: Peer.Config) !void {
+            if (!std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
+            if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
+            self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
+        }
+
+        pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            const index = try self.catalog.appliedIndex(genesis.config.group);
+            try genesis.finishAt(self.peer.log, application_id, index);
+            return router.mount(&self.peer);
+        }
+    };
+}
