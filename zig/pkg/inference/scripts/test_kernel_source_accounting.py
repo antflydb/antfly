@@ -239,6 +239,16 @@ const multiline =
         self.assertEqual(count, 1)
         self.assertEqual(len(authored) + len(tests), len(production + block + after))
 
+    def test_metal_pre_rename_spellings_are_device_source(self):
+        # Comparisons against revisions before the antfly rename must charge
+        # termite_metal_* factories and TERMITE_MSL_* owners the same way.
+        owner = '#define TERMITE_MSL_PHASE \\\n    "first\\n"\n'
+        function = 'static NSString *termite_metal_shader_source(void) {\n    return @"x" TERMITE_MSL_PHASE;\n}'
+        source = "host\n" + owner + "middle\n" + function + "\ntail\n"
+        device, host = accounting.shader(source)
+        self.assertEqual(device, owner + function)
+        self.assertEqual(host, "host\nmiddle\n\ntail\n")
+
     def test_metal_fragment_owners_are_device_source_and_conserve_all_bytes(self):
         owner = '// Native phase contract.\n#define ANTFLY_MSL_PHASE \\\n    "first\\n" \\\n    "second\\n"\n'
         function = 'static NSString *antfly_metal_shader_source(void) {\n    return @"prefix\\n" ANTFLY_MSL_PHASE;\n}'
