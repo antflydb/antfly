@@ -2549,6 +2549,9 @@ pub const SearchRequest = struct {
     /// Each serves only the exact string it was parsed from.
     parsed_filter: ?*const filter_predicate.Parsed = null,
     parsed_exclusion: ?*const filter_predicate.Parsed = null,
+    /// The request's other filters (per-list, bindings, graph node filters),
+    /// parsed once and found by content.
+    parsed_filters: ?*const filter_predicate.ParsedSet = null,
     /// Trusted request-local row authorization predicate. Public request
     /// parsing never populates this field. The HTTP authorization boundary
     /// records it separately from retrieval filters so canonical graph MATCH
@@ -2717,6 +2720,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "exclusion_query_json",
     "parsed_filter",
     "parsed_exclusion",
+    "parsed_filters",
     "authorization_filter_query_json",
     "hierarchy_parent_admitted",
     "defer_hierarchy_child_hydration",

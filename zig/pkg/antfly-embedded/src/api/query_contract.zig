@@ -3449,6 +3449,7 @@ fn parseQueryRequestWithDeadlineCore(
     wire_filters.filter = null;
     req.parsed_exclusion = try filter_predicate.reuseOrParseOwned(alloc, wire_filters.exclusion, req.exclusion_query_json);
     wire_filters.exclusion = null;
+    req.parsed_filters = try parseOtherFiltersAlloc(alloc, req);
 
     if (worker_projection_fields != null) try prepareSourceOnlyProjection(alloc, &req, &projection_owner, true);
     return .{
@@ -11738,6 +11739,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     if (req.exclusion_query_json.len > 0) alloc.free(req.exclusion_query_json);
     if (req.parsed_filter) |parsed| filter_predicate.destroyOwned(alloc, parsed);
     if (req.parsed_exclusion) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+    if (req.parsed_filters) |set| filter_predicate.destroyOwnedSet(alloc, set);
     if (req.authorization_filter_query_json.len > 0) alloc.free(req.authorization_filter_query_json);
     for (req.order_by) |field| alloc.free(field.field);
     if (req.order_by.len > 0) alloc.free(req.order_by);
@@ -13617,6 +13619,20 @@ fn validatePublicDocFilterRootRefsAlloc(
             deadline_ns,
         );
     }
+}
+
+/// Per-list filters, binding filters and graph node filters, parsed once.
+fn parseOtherFiltersAlloc(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !?*const filter_predicate.ParsedSet {
+    var jsons: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer jsons.deinit(alloc);
+    for (req.list_filters) |entry| try jsons.append(alloc, entry.filter_query_json);
+    for (req.doc_filter_bindings) |binding| try jsons.append(alloc, binding.filter_query_json);
+    for (req.graph_queries) |named| {
+        if (named.query.params.node_filter.filter_query_json) |json| try jsons.append(alloc, json);
+        for (named.query.pattern) |step| if (step.node_filter.filter_query_json) |json| try jsons.append(alloc, json);
+    }
+    for (req.graph_retrievers) |retriever| if (retriever.query.params.node_filter.filter_query_json) |json| try jsons.append(alloc, json);
+    return filter_predicate.parseOwnedSet(alloc, jsons.items);
 }
 
 /// Parsed filters decoded from the wire's binary form, held until admission

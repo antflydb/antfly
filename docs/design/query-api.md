@@ -749,21 +749,29 @@ Implemented:
   metric blend. A `$hits` graph operation that only a shard can run (pattern and match)
   is refused together with coordinator reranking, rather than reading the fused page.
 
+- Every rerank order. `SearchRequest.rerank_order` orders all three stages; the graph
+  metric blend runs inside retrieval when it is first, and otherwise at its position at
+  the coordinator, which reads the window's published scores with one id-filtered
+  fanout and blends them with the same `graph/metric_rerank.zig` selection.
+- Global fusion. On several groups every request with traversal retrievers or more than
+  one ranked list fuses once at the coordinator (`distributed_graph_retrievers.zig`
+  `executeCoordinatorFusion`) in one round trip: shards keep their list windows but
+  return their fused union with per-list scores (`fusion_union`), and the coordinator
+  rebuilds each list's global ranking, cut to the window one node keeps
+  (`control_contract.componentPaging`), before traversals and fusion. Bodies come from
+  the union; only nodes reached by traversal alone are read again. Requests with graph
+  operations, text filters, highlighting, hit evaluation, sort cursors or hierarchy
+  children keep per-shard fusion.
+- Filters parsed once everywhere. Per-list filters, doc-filter bindings and graph node
+  filters are parsed at admission into a set found by content
+  (`SearchRequest.parsed_filters`); per-list filters compose their parsed parts, the
+  algebraic resolver and the node-filter compiler read the parsed trees, and the storage
+  search entry builds the parsed forms for callers that skip admission (context
+  sources, embedded SQL and Cypher search, internal fan-outs). Privacy reads parse
+  documents and policies, not query filters.
+
 Remaining:
 
-- The graph metric blend after other rerank stages. It runs inside retrieval on the
-  shards; running it later needs metric reads for the window at the coordinator.
-- Global fusion for multi-list distributed requests without `graph_retrievers`: each
-  shard still fuses its own top-k per list and the coordinator merges the fused hits by
-  score, which can rank a document too low (or drop it) when the shards disagree about
-  which candidates belong in their local top-k for one list. `traverse` retrievers forced
-  a correct general mechanism (per-list global fanout, `graph_exec.fuseNamedSets` once at
-  the coordinator); reusing it for every multi-list request is mostly a matter of running
-  it unconditionally and measuring that common hybrid queries are not slower, deferred
-  here to keep the single-shard/embedded fast path provably unchanged.
-- Filter readers outside the search path (graph node filters, context sources, privacy
-  reads, list and binding filters) still take filter strings; they can move onto the
-  parsed predicate the same way.
 - searchaf still sends the retired v0.2 hierarchy keys.
 
 ## Compatibility

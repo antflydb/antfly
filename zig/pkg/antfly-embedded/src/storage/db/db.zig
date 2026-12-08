@@ -148,6 +148,7 @@ const db_core = @import("core.zig");
 const internal_keys = @import("../internal_keys.zig");
 const hierarchy_navigation = @import("../hierarchy_navigation.zig");
 const hierarchy_graph = @import("hierarchy_graph.zig");
+const filter_predicate = @import("query/predicate.zig");
 const HierarchyGraphSource = hierarchy_graph.Source(DB);
 const doc_identity = @import("doc_identity.zig");
 const document_content_hash = @import("document_content_hash.zig");
@@ -54818,6 +54819,11 @@ pub const DB = struct {
         var membership_rewritten_req = req;
         var membership_ownership = try self.rewriteMembershipPredicatesLocked(alloc, &membership_rewritten_req);
         defer membership_ownership.deinit(alloc);
+        // Callers that skip public admission (context sources, embedded SQL
+        // and Cypher search, internal fan-outs) get the same parse-once
+        // filters, so every reader below parses at most once per call.
+        var entry_filters = try EntryParsedFilters.ensure(alloc, &membership_rewritten_req);
+        defer entry_filters.deinit(alloc);
         const execution_req = directSingleVectorRequest(membership_rewritten_req) orelse membership_rewritten_req;
         if (execution_req.hierarchy_children != null) {
             var children = try self.navigateHierarchyChildren(alloc, execution_req);
@@ -54895,6 +54901,43 @@ pub const DB = struct {
         if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
         return base;
     }
+
+    /// Parsed filters created at the search entry for a request that did not
+    /// carry them (or whose strings changed since admission).
+    const EntryParsedFilters = struct {
+        filter: ?*const filter_predicate.Parsed = null,
+        exclusion: ?*const filter_predicate.Parsed = null,
+        others: ?*const filter_predicate.ParsedSet = null,
+
+        fn ensure(alloc: Allocator, req: *types.SearchRequest) !EntryParsedFilters {
+            var out: EntryParsedFilters = .{};
+            errdefer out.deinit(alloc);
+            if (req.filter_query_json.len > 0 and filter_predicate.cachedFor(req.parsed_filter, null, req.filter_query_json) == null) {
+                out.filter = try filter_predicate.parseOwnedOptional(alloc, req.filter_query_json);
+                if (out.filter) |parsed| req.parsed_filter = parsed;
+            }
+            if (req.exclusion_query_json.len > 0 and filter_predicate.cachedFor(req.parsed_exclusion, null, req.exclusion_query_json) == null) {
+                out.exclusion = try filter_predicate.parseOwnedOptional(alloc, req.exclusion_query_json);
+                if (out.exclusion) |parsed| req.parsed_exclusion = parsed;
+            }
+            if (req.parsed_filters == null and (req.list_filters.len > 0 or req.doc_filter_bindings.len > 0)) {
+                var jsons: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer jsons.deinit(alloc);
+                for (req.list_filters) |entry| try jsons.append(alloc, entry.filter_query_json);
+                for (req.doc_filter_bindings) |binding| try jsons.append(alloc, binding.filter_query_json);
+                out.others = try filter_predicate.parseOwnedSet(alloc, jsons.items);
+                if (out.others) |set| req.parsed_filters = set;
+            }
+            return out;
+        }
+
+        fn deinit(self: *EntryParsedFilters, alloc: Allocator) void {
+            if (self.filter) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+            if (self.exclusion) |parsed| filter_predicate.destroyOwned(alloc, parsed);
+            if (self.others) |set| filter_predicate.destroyOwnedSet(alloc, set);
+            self.* = .{};
+        }
+    };
 
     const MembershipPredicateContext = struct {
         graph_execution_limits: graph_work_budget_mod.Limits,
@@ -58979,10 +59022,11 @@ pub const DB = struct {
             for (filter_bindings.items) |existing| {
                 if (std.mem.eql(u8, existing.name, binding.name)) return error.InvalidArgument;
             }
-            var set = (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(
+            var set = (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(
                 self.core.store,
                 binding.filter_query_json,
                 filter_bindings.items,
+                filter_predicate.lookup(req.parsed_filters, binding.filter_query_json),
             )) orelse {
                 entry.index.recordVectorFilterUnsupported(req.require_algebraic_filter_resolution);
                 self.recordUnsupportedDocSetFilterShape();
@@ -58998,7 +59042,7 @@ pub const DB = struct {
         }
 
         if (req.filter_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(self.core.store, req.filter_query_json, filter_bindings.items)) |set| {
+            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.filter_query_json, filter_bindings.items, req.parsed_filter)) |set| {
                 var owned_set = set;
                 defer owned_set.deinit(entry.index);
                 if (owned_set.include) |ids| {
@@ -59022,7 +59066,7 @@ pub const DB = struct {
             }
         }
         if (req.exclusion_query_json.len > 0) {
-            if (try entry.index.docIdSetForFilterJsonWithBindingsAlloc(self.core.store, req.exclusion_query_json, filter_bindings.items)) |set| {
+            if (try entry.index.docIdSetForFilterJsonWithBindingsCachedAlloc(self.core.store, req.exclusion_query_json, filter_bindings.items, req.parsed_exclusion)) |set| {
                 var owned_set = set;
                 defer owned_set.deinit(entry.index);
                 if (owned_set.include) |ids| {
@@ -59178,7 +59222,7 @@ pub const DB = struct {
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationAlloc(self.core.store, req.filter_query_json, req.identity_read_generation)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.filter_query_json, req.identity_read_generation, req.parsed_filter)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -59205,7 +59249,7 @@ pub const DB = struct {
                     resolved_bindings.items,
                 )
             else
-                try index.resolvedDocFilterForFilterJsonAtGenerationAlloc(self.core.store, req.exclusion_query_json, req.identity_read_generation)) orelse {
+                try index.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(self.core.store, req.exclusion_query_json, req.identity_read_generation, req.parsed_exclusion)) orelse {
                 filter.deinit(index.alloc);
                 return null;
             };
@@ -61987,7 +62031,7 @@ pub const DB = struct {
                     if (source.mapping.node_model == .external) break true;
                 } else false,
                 .node_filter = node_filter,
-                .prepared_filters = db_query_graph.PreparedPatternFilterCache.init(alloc),
+                .prepared_filters = db_query_graph.PreparedPatternFilterCache.initParsed(alloc, req.parsed_filters),
             };
         }
 

@@ -927,3 +927,116 @@ test "binary filters rebuild the same parsed filter as JSON" {
     try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, bytes[0 .. bytes.len - 1]));
     try std.testing.expectError(error.InvalidQueryRequest, parseOwnedBinary(alloc, &.{ 5, 0xff, 0xff, 0xff, 0x7f }));
 }
+
+// -- every other filter in a request ----------------------------------------
+
+/// The request's other filters (per-list filters, doc-filter bindings, graph
+/// node filters), each parsed once at admission and found by content, so a
+/// reader holding only the string reaches the parsed form.
+pub const ParsedSet = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: std.StringHashMapUnmanaged(*Parsed) = .empty,
+
+    pub fn get(self: *const ParsedSet, json: []const u8) ?*const Parsed {
+        return self.entries.get(json);
+    }
+
+    fn add(self: *ParsedSet, json: []const u8) !void {
+        if (json.len == 0 or self.entries.contains(json)) return;
+        const arena = self.arena.allocator();
+        const parsed = try arena.create(Parsed);
+        parseInto(arena, json, parsed) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Not JSON (a query string): readers keep their own handling.
+            else => return,
+        };
+        try self.entries.put(arena, parsed.source, parsed);
+    }
+};
+
+/// Parses `jsons` into an owned set; null when none parses.
+pub fn parseOwnedSet(alloc: std.mem.Allocator, jsons: []const []const u8) !?*const ParsedSet {
+    if (jsons.len == 0) return null;
+    const set = try alloc.create(ParsedSet);
+    set.* = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+    errdefer {
+        set.arena.deinit();
+        alloc.destroy(set);
+    }
+    for (jsons) |json| try set.add(json);
+    if (set.entries.count() == 0) {
+        set.arena.deinit();
+        alloc.destroy(set);
+        return null;
+    }
+    return set;
+}
+
+pub fn destroyOwnedSet(alloc: std.mem.Allocator, set: *const ParsedSet) void {
+    const owned: *ParsedSet = @constCast(set);
+    owned.arena.deinit();
+    alloc.destroy(owned);
+}
+
+pub fn lookup(set: ?*const ParsedSet, json: []const u8) ?*const Parsed {
+    const value = set orelse return null;
+    return value.get(json);
+}
+
+test "parsed sets find each filter by content" {
+    const alloc = std.testing.allocator;
+    const set = (try parseOwnedSet(alloc, &.{ "{\"term\":{\"path\":\"/a\",\"value\":1}}", "title:raft", "{\"exists\":{\"path\":\"/b\"}}" })).?;
+    defer destroyOwnedSet(alloc, set);
+    try std.testing.expect(lookup(set, "{\"exists\":{\"path\":\"/b\"}}").?.predicate == .exists);
+    try std.testing.expect(lookup(set, "title:raft") == null);
+    try std.testing.expect(lookup(set, "{}") == null);
+    try std.testing.expect((try parseOwnedSet(alloc, &.{"not json"})) == null);
+}
+
+/// The parsed form of `{"bool":{"filter":[parts...]}}`, built from parsed
+/// parts without parsing; `source` is that combined string.
+pub fn composeAllOwned(alloc: std.mem.Allocator, source: []const u8, parts: []const *const Parsed) !*const Parsed {
+    const owned = try alloc.create(OwnedParsed);
+    owned.arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer {
+        owned.arena.deinit();
+        alloc.destroy(owned);
+    }
+    const arena = owned.arena.allocator();
+    var trees: [3]Value = undefined;
+    inline for (.{ "value", "exact" }, 0..) |field, slot| {
+        var filter = Array.init(arena);
+        for (parts) |part| try filter.append(@field(part, field));
+        trees[slot] = try single(arena, "bool", try single(arena, "filter", .{ .array = filter }));
+    }
+    trees[2] = try copyTree(arena, trees[1]);
+    try @import("graph_exec.zig").normalizePatternNumbers(&trees[2]);
+    const predicates = try arena.alloc(Predicate, parts.len);
+    for (parts, predicates) |part, *out| out.* = part.predicate;
+    owned.parsed = .{
+        .source = try arena.dupe(u8, source),
+        .value = trees[0],
+        .exact = trees[1],
+        .pattern = trees[2],
+        .predicate = .{ .boolean = .{ .filter = predicates } },
+    };
+    return &owned.parsed;
+}
+
+test "composed filters equal parsing the combined string" {
+    const alloc = std.testing.allocator;
+    const a = try parseOwned(alloc, "{\"term\":{\"path\":\"/a\",\"value\":1}}");
+    defer destroyOwned(alloc, a);
+    const b = try parseOwned(alloc, "{\"range\":{\"n\":{\"gte\":2.5}}}");
+    defer destroyOwned(alloc, b);
+    const combined = "{\"bool\":{\"filter\":[{\"term\":{\"path\":\"/a\",\"value\":1}},{\"range\":{\"n\":{\"gte\":2.5}}}]}}";
+    const composed = try composeAllOwned(alloc, combined, &.{ a, b });
+    defer destroyOwned(alloc, composed);
+    const parsed = try parseOwned(alloc, combined);
+    defer destroyOwned(alloc, parsed);
+    try std.testing.expect(composed.matches(combined));
+    try std.testing.expect(composed.predicate.eql(parsed.predicate));
+    try std.testing.expect(jsonEqual(composed.value, parsed.value));
+    try std.testing.expect(jsonEqual(composed.exact, parsed.exact));
+    try std.testing.expect(jsonEqual(composed.pattern, parsed.pattern));
+}

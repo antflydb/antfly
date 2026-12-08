@@ -1762,6 +1762,8 @@ const ListFilterSet = struct {
     alloc: Allocator,
     original: types.SearchRequest,
     resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
+    /// Composed parsed filters, alive as long as the filters resolved from them.
+    composed: std.ArrayListUnmanaged(*const filter_predicate.Parsed) = .empty,
 
     fn deinit(self: *ListFilterSet) void {
         for (self.resolved.items) |entry| {
@@ -1769,6 +1771,8 @@ const ListFilterSet = struct {
             self.alloc.destroy(entry.filter);
         }
         self.resolved.deinit(self.alloc);
+        for (self.composed.items) |parsed| filter_predicate.destroyOwned(self.alloc, parsed);
+        self.composed.deinit(self.alloc);
     }
 
     fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
@@ -1783,6 +1787,21 @@ const ListFilterSet = struct {
         else
             try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
         defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        // The combined filter's parsed form, built from the parsed parts.
+        const own_parsed = filter_predicate.lookup(self.original.parsed_filters, own);
+        const request_parsed = filter_predicate.cachedFor(self.original.parsed_filter, null, self.original.filter_query_json);
+        if (own_parsed) |list_part| {
+            if (self.original.filter_query_json.len == 0) {
+                combined.parsed_filter = list_part;
+            } else if (request_parsed) |request_part| {
+                const composed = try filter_predicate.composeAllOwned(self.alloc, combined.filter_query_json, &.{ request_part, list_part });
+                self.composed.append(self.alloc, composed) catch |err| {
+                    filter_predicate.destroyOwned(self.alloc, composed);
+                    return err;
+                };
+                combined.parsed_filter = composed;
+            }
+        }
         const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
         errdefer self.alloc.destroy(filter);
         filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;

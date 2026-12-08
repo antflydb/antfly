@@ -2948,9 +2948,16 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
 pub const PreparedPatternFilterCache = struct {
     alloc: Allocator,
     entries: std.StringHashMapUnmanaged(*PreparedPatternFilter) = .empty,
+    /// The request's parsed filters; a node filter found here is compiled
+    /// from its parsed pattern tree instead of parsing the string.
+    parsed: ?*const @import("predicate.zig").ParsedSet = null,
 
     pub fn init(alloc: Allocator) PreparedPatternFilterCache {
         return .{ .alloc = alloc };
+    }
+
+    pub fn initParsed(alloc: Allocator, parsed: ?*const @import("predicate.zig").ParsedSet) PreparedPatternFilterCache {
+        return .{ .alloc = alloc, .parsed = parsed };
     }
 
     pub fn deinit(self: *PreparedPatternFilterCache) void {
@@ -2971,7 +2978,10 @@ pub const PreparedPatternFilterCache = struct {
 
         const prepared = try self.alloc.create(PreparedPatternFilter);
         errdefer self.alloc.destroy(prepared);
-        prepared.* = try PreparedPatternFilter.init(self.alloc, filter_query_json);
+        prepared.* = if (@import("predicate.zig").lookup(self.parsed, filter_query_json)) |parsed|
+            try PreparedPatternFilter.initValue(self.alloc, parsed.pattern)
+        else
+            try PreparedPatternFilter.init(self.alloc, filter_query_json);
         errdefer prepared.deinit();
         try self.entries.put(self.alloc, filter_query_json, prepared);
         return prepared;
