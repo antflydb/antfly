@@ -215,7 +215,9 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
-def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
+def assert_initial_placement(
+    cluster, binary, node, admin_route, quepaxa_data, worker_probe=None
+):
     processes = {}
     logs = {}
     ids = (100, 101, 102)
@@ -404,13 +406,16 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
         ]
         if quepaxa_data:
             args.append("--quepaxa-data")
+        environment = {**os.environ, **cluster.credentials}
+        if worker_probe is not None:
+            environment.update(worker_probe.environment(node_id))
         with logs[node_id].open("ab") as log:
             processes[node_id] = subprocess.Popen(
                 args,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                env={**os.environ, **cluster.credentials},
+                env=environment,
             )
 
     try:
@@ -484,6 +489,11 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if worker_probe is not None:
+                            worker_probe.run(
+                                processes, {i: stores[i]["api_url"] for i in ids}
+                            )
+                            return intents
                         writer = stores[100]["api_url"]
                         status, body = json_request(
                             writer + "/db/v1/tables/placed/batch",
@@ -658,7 +668,7 @@ def assert_initial_placement(cluster, binary, node, admin_route, quepaxa_data):
             proc.wait(timeout=15)
 
 
-def exercise(binary, root, data_binary=None, quepaxa_data=False):
+def exercise(binary, root, data_binary=None, quepaxa_data=False, worker_probe=None):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
             ANTFLY_INTERNAL_SERVICE_ROLLOUT_MODE="enforce",
@@ -805,7 +815,7 @@ def exercise(binary, root, data_binary=None, quepaxa_data=False):
         assert status == 200 and json.loads(body)["tables"] == [], (status, body)
         if data_binary is not None:
             placement = assert_initial_placement(
-                cluster, data_binary, 2, admin_route, quepaxa_data
+                cluster, data_binary, 2, admin_route, quepaxa_data, worker_probe
             )
             for node in (2, 3):
                 cluster.stop(node)

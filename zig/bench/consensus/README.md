@@ -55,6 +55,17 @@ trace replay. A crash test preserves one surviving recorder's copy of a
 fast-path proposal and checks that the survivors recover the client's
 acknowledged value even when the original proposer never announces it.
 
+### Production shard worker handoff
+
+Run `python3 bench/consensus/hosted_worker_failover.py zig-out/bin/antfly-metadata zig-out/bin/antfly-data`
+from `zig/` with the matching production runtime binaries. The test holds an
+embedding response and suspends the requesting data voter. It checks that a
+surviving voter publishes its replacement vector while clients send a bounded
+write workload through the surviving voters. After the old voter resumes, the test checks vector
+visibility on every voter and reads back each acknowledged write. The report
+includes HTTP 503 responses encountered while the worker was suspended. Pass
+`--root` with an empty directory to retain the replica files and process logs.
+
 ## Measured results
 
 | Protocol | Fault | p99 latency (ms) | Longest gap (ms) | Peer messages/write |

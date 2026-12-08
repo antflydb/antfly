@@ -36920,7 +36920,7 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
         _ = try freestandingOrderedUnavailable(runtime);
         return null;
     }
-    var token = capture: {
+    var captured: ?producer_input.Token = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
         var read = try runtime.store.beginProbe();
@@ -36930,18 +36930,30 @@ fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.G
         const source_owner = try @import("../artifact_publication_owner.zig").documentAlloc(runtime.alloc, source_key);
         defer runtime.alloc.free(source_owner);
         try intent_guard.check(&read, source_owner);
-        if (try ordered_publication.authority(&read) == null) return null;
+        if (try ordered_publication.authority(&read) == null) break :capture null;
         var plan = try runtime.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
-        break :capture (try producer_input.capture(runtime.alloc, &read, runtime.config.root_incarnation, request, plan.plan(), source_key, logical_input, .{
+        break :capture try producer_input.capture(runtime.alloc, &read, runtime.config.root_incarnation, request, plan.plan(), source_key, logical_input, .{
             .ptr = runtime.index_manager,
             .materialize = materializeProducerInput,
-        })) orelse return null;
+        });
     };
-    errdefer token.deinit();
-    if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(&token))) return error.ArtifactPublicationPending;
-    if (runtime.artifact_publication_dispatcher) |dispatcher| token.work_token = try dispatcher.acquireWork();
-    return token;
+    errdefer if (captured) |*token| token.deinit();
+    if (captured) |*token| {
+        if (try runtime.publication_flights.reconcile(runtime, baseVectorFlightOwner(token)))
+            return error.ArtifactPublicationPending;
+    }
+    if (runtime.artifact_publication_dispatcher) |dispatcher| {
+        const work = try dispatcher.acquireWork();
+        if (captured) |*token| {
+            token.work_token = work;
+        } else if (work != null) {
+            // The shard has an assigned worker but publication is not ready.
+            // Defer replay until the ordered source proof can be captured.
+            return error.ArtifactPublicationPending;
+        }
+    }
+    return captured;
 }
 
 fn baseVectorFlightOwner(token: *const producer_input.Token) u64 {
@@ -48246,12 +48258,8 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
     defer catalog.catalogs.deinit(alloc);
     // Exercise admission's actual protocol selection for dense AND sparse.
     try std.testing.expectEqual(@as(u16, 17), catalog.binding.effect_protocol);
-    index += 1;
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = index });
     var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
     activation.publication_digest = activation.digest();
-    index += 1;
-    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = index });
     try db.reconfigureEnrichmentRuntimePaused(.{
         .enable_without_producers = true,
         .dense_embedder = .{ .ptr = &harness, .dense_embed_fn = Harness.embed, .cache_revision_fn = Harness.revision, .capabilities_fn = Harness.caps, .dense_embed_batch_planned_fn = Harness.planned },
@@ -48264,6 +48272,17 @@ fn testOrderedDirectProducerCarry(dense: bool, reprocess_generation: u64, fenced
     var request = pin.plan().generated_templates[0];
     request.doc_key = "doc";
     request.reprocess_generation = reprocess_generation;
+    if (fenced) {
+        const primary = try documentSourceStoreKeyAlloc(runtime, request.doc_key);
+        defer runtime.alloc.free(primary);
+        const raw = (try storeGetOptionalDocumentAllocWithRetry(runtime, primary)).?;
+        defer runtime.alloc.free(raw);
+        try std.testing.expectError(error.ArtifactPublicationPending, captureProducerInput(runtime, request, primary, raw));
+    }
+    index += 1;
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_catalog = catalog }, .{ .term = 1, .index = index });
+    index += 1;
+    try server_test_adapter.applyOrdered(&db, .{ .artifact_publication = activation }, .{ .term = 1, .index = index });
     if (reprocess_generation != 0) {
         const intent = @import("../artifact_reprocess_intent.zig");
         const key = try intent.embeddingKeyAlloc(alloc, "doc", requestEmbeddingName(request));
