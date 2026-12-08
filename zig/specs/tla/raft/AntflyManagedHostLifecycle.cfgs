@@ -1,0 +1,319 @@
+\* All TLC check configs for AntflyManagedHostLifecycle.tla, one section per check.
+\* Sections are verbatim TLC config syntax; the build extracts them
+\* (scripts/tla-check.sh). Section names match the check ids.
+
+==== positive tier=fast
+\* Safety plus convergence liveness under FairSpec.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANTS
+    TypeOK
+    LiveReplicaCatalogBound
+    RecoverableCatalog
+    TombstonedNeverLive
+    NoUnauthorizedDestroy
+    LiveBackedByVerifiedArtifact
+    NoStrandedBootstrapStatus
+    QuarantineClearMatchesIncident
+
+PROPERTIES
+    EventuallyConverged
+
+==== BadSkipAdmissionClassify
+\* Expected failure: Desired identity switches while the old identity is live; without admission
+\* classification the catalog binds the new identity under the live one.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = TRUE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT LiveReplicaCatalogBound
+
+==== BadPublishBeforeAdmit
+\* Expected failure: The replica is installed live before its admission is durable in the catalog.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = TRUE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT LiveReplicaCatalogBound
+
+==== BadTeardownBeforeCatalogRetire
+\* Expected failure: Retirement destroys storage before the catalog removal commits; a crash
+\* there leaves a restorable catalog entry with no artifact.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = TRUE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT RecoverableCatalog
+
+==== BadUnlinkBeforeJournal
+\* Expected failure: FK retirement unlinks the root before the journal tombstone is durable, so
+\* the preserved catalog entry is restorable but has no artifact.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = TRUE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT RecoverableCatalog
+
+==== BadNoEpochFence
+\* Expected failure: A stale plan retires a group that metadata re-desired after the plan's
+\* snapshot, destroying a desired identity's storage.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = TRUE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT NoUnauthorizedDestroy
+
+==== BadRestoreIgnoresTombstone
+\* Expected failure: Restart restores a catalog entry that the FK retirement journal blocks.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = TRUE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT TombstonedNeverLive
+
+==== BadAcceptMismatchedArtifact
+\* Expected failure: Restore bootstrap accepts an artifact that fails sha256/size verification.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = TRUE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT LiveBackedByVerifiedArtifact
+
+==== BadAbortKeepsPreparing
+\* Expected failure: An epoch-aborted plan does not cancel its restore bootstrap status.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = TRUE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT NoStrandedBootstrapStatus
+
+==== BadStaleQuarantineResume
+\* Expected failure: A resume carrying an older incident id clears a newer quarantine.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = TRUE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT QuarantineClearMatchesIncident
+
+==== BadEnsureResumesQuarantine
+\* Expected failure: Reconciliation treats a quarantined replica as incomplete and its re-ensure
+\* resumes it without an operator acknowledgement.
+
+SPECIFICATION Spec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = TRUE
+    BuggyFinishSkipsLiveTeardown = FALSE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+INVARIANT QuarantineClearMatchesIncident
+
+==== BadFinishSkipsLiveTeardown
+\* Expected failure: Retirement removes the catalog entry but never tears down the live replica.
+
+SPECIFICATION FairSpec
+
+CONSTANTS
+    BuggySkipAdmissionClassify = FALSE
+    BuggyPublishBeforeAdmit = FALSE
+    BuggyTeardownBeforeCatalogRetire = FALSE
+    BuggyUnlinkBeforeJournal = FALSE
+    BuggyNoEpochFence = FALSE
+    BuggyRestoreIgnoresTombstone = FALSE
+    BuggyAcceptMismatchedArtifact = FALSE
+    BuggyAbortKeepsPreparing = FALSE
+    BuggyStaleQuarantineResume = FALSE
+    BuggyEnsureResumesQuarantine = FALSE
+    BuggyFinishSkipsLiveTeardown = TRUE
+    MaxEnv = 3
+    MaxCrashes = 1
+    MaxIncidents = 2
+    FkGroups = {"g2"}
+    QGroups = {"g1"}
+
+PROPERTY EventuallyConverged
