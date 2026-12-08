@@ -19377,6 +19377,9 @@ pub const Node = struct {
         // The session shares its Metal provider across requests. Apply the
         // per-request schedule after that provider has been acquired.
         const a4b_features = @import("../util/a4b_feature_flags.zig");
+        // Higher row counts require the compact vocabulary projection. The
+        // full-row head exhausted Metal memory even without prepared decode.
+        const use_prepared_decode = prompt_tokens <= 29;
         const resident_metal_fast_path = if (comptime build_options.enable_metal)
             platform.env.getenvBool("ANTFLY_INFERENCE_METAL_SERVER_RESIDENT_FAST_PATH") and
                 backend_kind == .metal and kv_dtype == .f16 and owns_generation_lock and
@@ -19386,21 +19389,32 @@ pub const Node = struct {
                 !generateMessagesHaveMedia(effective_messages) and tool_parser == null and config.grammar == null and
                 generation.isPureGreedyConfig(config) and prompt_tokens > 0 and prompt_tokens <= 870 and
                 config.max_tokens > 0 and config.max_tokens <= 512 and
+                (use_prepared_decode or (config.max_tokens <= 128 and a4b_features.metalLastRowPrefillEnabled())) and
                 @import("../architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
                 a4b_features.residentDecodeEnvironmentUnspecified()
         else
             false;
         const previous_resident_request = a4b_features.resident_decode_request;
+        const previous_high_memory_request = a4b_features.resident_high_memory_request;
         const previous_metal_request = if (comptime build_options.enable_metal) blk: {
             if (!resident_metal_fast_path) break :blk false;
-            a4b_features.resident_decode_request = true;
-            if (serverGenerateTimingEnabled()) std.log.info("metal_a4b_resident_decode: enabled for admitted HTTP request", .{});
-            break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
+            if (serverGenerateTimingEnabled()) std.log.info("metal_a4b_resident_decode: enabled for admitted HTTP request prepared={}", .{use_prepared_decode});
+            if (use_prepared_decode) {
+                a4b_features.resident_decode_request = true;
+                break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
+            }
+            a4b_features.resident_high_memory_request = true;
+            break :blk metal_runtime.antfly_metal_set_resident_high_memory_request(true);
         } else false;
         defer if (comptime build_options.enable_metal) {
             if (resident_metal_fast_path) {
-                _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
-                a4b_features.resident_decode_request = previous_resident_request;
+                if (use_prepared_decode) {
+                    _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
+                    a4b_features.resident_decode_request = previous_resident_request;
+                } else {
+                    _ = metal_runtime.antfly_metal_set_resident_high_memory_request(previous_metal_request);
+                    a4b_features.resident_high_memory_request = previous_high_memory_request;
+                }
             }
         };
         if (setup_scope) |*scope| scope.bind(cb) catch |err| return inferenceFailureResponse(ctx, err);

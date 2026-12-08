@@ -4484,6 +4484,13 @@ static bool termite_metal_env_flag_truthy(const char *value) {
 }
 
 static _Thread_local bool antfly_metal_resident_decode_request;
+static _Thread_local bool antfly_metal_resident_high_memory_request;
+
+bool antfly_metal_set_resident_high_memory_request(bool enabled) {
+    const bool previous = antfly_metal_resident_high_memory_request;
+    antfly_metal_resident_high_memory_request = enabled;
+    return previous;
+}
 
 bool antfly_metal_set_resident_decode_request(bool enabled) {
     const bool previous = antfly_metal_resident_decode_request;
@@ -4497,8 +4504,8 @@ static bool termite_metal_a4b_expert_run_matmul_enabled(void) {
 }
 
 static bool termite_metal_a4b_high_memory_fast_path_enabled(void) {
-    return (antfly_metal_resident_decode_request || termite_metal_env_flag_truthy(
-               getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"))) &&
+    return (antfly_metal_resident_decode_request || antfly_metal_resident_high_memory_request ||
+            termite_metal_env_flag_truthy(getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"))) &&
         !termite_metal_env_flag_truthy(
                getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"));
 }

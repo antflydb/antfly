@@ -45,6 +45,11 @@ pub fn highMemoryFeatureEnabledForValues(
 
 // Synchronous Metal entry points scope this to one admitted resident request.
 pub threadlocal var resident_decode_request: bool = false;
+pub threadlocal var resident_high_memory_request: bool = false;
+
+pub fn metalLastRowPrefillEnabled() bool {
+    return cachedEnvBool("ANTFLY_INFERENCE_METAL_A4B_LAST_ROW_PREFILL");
+}
 
 pub fn residentDecodeEnvironmentUnspecified() bool {
     return platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
@@ -55,7 +60,8 @@ pub fn residentDecodeEnvironmentUnspecified() bool {
 
 pub fn highMemoryFastPathEnabled() bool {
     return highMemoryFastPathEnabledForValues(
-        resident_decode_request or cachedEnvBool("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
+        resident_decode_request or resident_high_memory_request or
+            cachedEnvBool("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
         cachedEnvBool("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"),
     );
 }

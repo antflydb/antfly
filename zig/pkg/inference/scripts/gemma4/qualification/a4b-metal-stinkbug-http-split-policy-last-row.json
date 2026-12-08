@@ -1,0 +1,495 @@
+{
+  "host": "Stinkbug",
+  "pilots": {
+    "16": {
+      "package": {
+        "sha256": "af357b9d6a0b70c0ae2046d508b1a56549a0dbe92a4fc7d6cdddbe92a5223004",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": "1d028b8a86b1f0a6f83b281aef6bb2a8671bfbcc75d7b08c935ec06bec3697bc"
+      },
+      "input_tokens": 870,
+      "output_limit": 16,
+      "runs": {
+        "control": [
+          {
+            "request": 0,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.9992827080423012,
+            "total_s": 4.127776458044536,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1962,
+              "decode": 2117,
+              "text_decode": 0,
+              "total": 4079
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 1,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.9431174580240622,
+            "total_s": 4.057929500006139,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1917,
+              "decode": 2104,
+              "text_decode": 0,
+              "total": 4021
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 2,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 1,
+              "total_tokens": 871
+            },
+            "first_visible_s": 1.9506336669437587,
+            "total_s": 1.9829164169495925,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1924,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 1924
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 3,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.941655374947004,
+            "total_s": 4.041591500048526,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1916,
+              "decode": 2089,
+              "text_decode": 0,
+              "total": 4005
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          }
+        ],
+        "scoped": [
+          {
+            "request": 0,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.4717335839523003,
+            "total_s": 1.9159617919940501,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1428,
+              "decode": 438,
+              "text_decode": 0,
+              "total": 1866
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 16,
+            "largest_residency_request_bytes": 28850864128
+          },
+          {
+            "request": 1,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.3823417079402134,
+            "total_s": 1.8213960418943316,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1356,
+              "decode": 433,
+              "text_decode": 0,
+              "total": 1789
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 15,
+            "largest_residency_request_bytes": 28850864128
+          },
+          {
+            "request": 2,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 1,
+              "total_tokens": 871
+            },
+            "first_visible_s": 1.7855198750039563,
+            "total_s": 1.7936530840815976,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1759,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 1759
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 3,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 16,
+              "total_tokens": 886
+            },
+            "first_visible_s": 1.3764366670511663,
+            "total_s": 1.8144977090414613,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1350,
+              "decode": 433,
+              "text_decode": 0,
+              "total": 1783
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 15,
+            "largest_residency_request_bytes": 28850864128
+          }
+        ]
+      },
+      "warm_prefill_ms": {
+        "control": 1916.5,
+        "scoped": 1353.0
+      },
+      "warm_decode_ms": {
+        "control": 2096.5,
+        "scoped": 433.0
+      },
+      "advance": true,
+      "warm_request_s": {
+        "control": 4.0497605000273325,
+        "scoped": 1.8179468754678965
+      }
+    },
+    "128": {
+      "package": {
+        "sha256": "af357b9d6a0b70c0ae2046d508b1a56549a0dbe92a4fc7d6cdddbe92a5223004",
+        "compiler": "0.17.0",
+        "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+        "patch_sha256": "1d028b8a86b1f0a6f83b281aef6bb2a8671bfbcc75d7b08c935ec06bec3697bc"
+      },
+      "input_tokens": 870,
+      "output_limit": 128,
+      "runs": {
+        "control": [
+          {
+            "request": 0,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.9893953329883516,
+            "total_s": 9.037882582983002,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1943,
+              "decode": 7036,
+              "text_decode": 0,
+              "total": 8979
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 1,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.936200833064504,
+            "total_s": 8.952007916057482,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1910,
+              "decode": 7005,
+              "text_decode": 0,
+              "total": 8915
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 2,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 1,
+              "total_tokens": 871
+            },
+            "first_visible_s": 1.9549395840149373,
+            "total_s": 1.9859184590168297,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1929,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 1929
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 3,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.9480573340551928,
+            "total_s": 8.945010250085033,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1922,
+              "decode": 6985,
+              "text_decode": 0,
+              "total": 8907
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          }
+        ],
+        "scoped": [
+          {
+            "request": 0,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.4670932919252664,
+            "total_s": 2.969329542014748,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1430,
+              "decode": 1495,
+              "text_decode": 0,
+              "total": 2925
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 53,
+            "largest_residency_request_bytes": 28850864128
+          },
+          {
+            "request": 1,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.3740497919498011,
+            "total_s": 2.8732742079300806,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1348,
+              "decode": 1493,
+              "text_decode": 0,
+              "total": 2841
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 52,
+            "largest_residency_request_bytes": 28850864128
+          },
+          {
+            "request": 2,
+            "scope_enabled": false,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "L",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 1,
+              "total_tokens": 871
+            },
+            "first_visible_s": 1.7887165000429377,
+            "total_s": 1.797128290985711,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1763,
+              "decode": 0,
+              "text_decode": 0,
+              "total": 1763
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 0,
+            "largest_residency_request_bytes": 0
+          },
+          {
+            "request": 3,
+            "scope_enabled": true,
+            "last_row": true,
+            "prepared_scope": false,
+            "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes to disk, which avoids the high cost of random I/O. They further maintain efficiency by using background compaction processes to merge and organize these sorted files without blocking active write operations.",
+            "usage": {
+              "prompt_tokens": 870,
+              "completion_tokens": 52,
+              "total_tokens": 922
+            },
+            "first_visible_s": 1.378199249971658,
+            "total_s": 2.8834679580759257,
+            "request_timing_ms": {
+              "prompt_format": 0,
+              "tokenize": 0,
+              "multimodal_prepare": 0,
+              "runtime_prepare": 0,
+              "prefill": 1352,
+              "decode": 1499,
+              "text_decode": 0,
+              "total": 2851
+            },
+            "concurrent_processes": [],
+            "residency_request_count": 52,
+            "largest_residency_request_bytes": 28850864128
+          }
+        ]
+      },
+      "warm_prefill_ms": {
+        "control": 1916.0,
+        "scoped": 1350.0
+      },
+      "warm_decode_ms": {
+        "control": 6995.0,
+        "scoped": 1496.0
+      },
+      "advance": true,
+      "warm_request_s": {
+        "control": 8.948509083071258,
+        "scoped": 2.878371083003003
+      }
+    }
+  }
+}

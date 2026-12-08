@@ -15324,6 +15324,7 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 
 pub extern fn termite_metal_device_available() c_int;
 pub extern fn antfly_metal_set_resident_decode_request(enabled: bool) bool;
+pub extern fn antfly_metal_set_resident_high_memory_request(enabled: bool) bool;
 pub fn isM4Max() bool {
     var name: [64]u8 = undefined;
     const len = termite_metal_copy_device_name(&name, name.len);

@@ -2125,7 +2125,7 @@ pub const Executor = struct {
         if (claimed.len == 1 and claimed[0].phase == .prefill) {
             const metal_a4b_last_row = self.context.cb.kind() == .metal and self.graph_cache == null and
                 self.context.compiled_partition_backend == null and
-                platform.env.getenvBool("ANTFLY_INFERENCE_METAL_A4B_LAST_ROW_PREFILL") and
+                @import("../util/a4b_feature_flags.zig").metalLastRowPrefillEnabled() and
                 @import("../architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(self.context.gpt_config.*);
             if (cuda_lighton or metal_a4b_last_row) {
                 // The singleton publisher consumes only the final vocabulary row.
