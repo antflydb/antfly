@@ -248,5 +248,33 @@
     "local_available_bytes": 7344394076,
     "local_capacity_bytes": 1207959552,
     "retryable": true
+  },
+  "compact_host_kv_admission": {
+    "revision": "dbf9786acbc80607f64c72b7e75ab2e262af16b9",
+    "package_sha256": "01691aebb8175f3bd2368a676518cc1af4c3aaedb6da208d315d01e672ae645c",
+    "placement": [
+      "Spiderbeetle:0\u20131",
+      "local:1\u201311",
+      "Stinkbug:11\u201321",
+      "Wolfspider:21\u201330"
+    ],
+    "prompt_tokens": 3750,
+    "output_cap": 16,
+    "worker": "Wolfspider",
+    "layer_range": [
+      21,
+      30
+    ],
+    "mode": "resident",
+    "memory_budget_mib": 14500,
+    "outcome": "Model loading ended before the worker became ready",
+    "error": "ResourceTemporarilyUnavailable",
+    "admission": {
+      "requested_bytes": 15204352000,
+      "pending_bytes": 0,
+      "available_bytes": 23965917511,
+      "reserve_bytes": 9663676416,
+      "capacity_bytes": 14302241095
+    }
   }
 }

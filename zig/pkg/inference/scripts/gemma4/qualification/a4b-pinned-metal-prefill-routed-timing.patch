@@ -1,0 +1,78 @@
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <limits>
+ #include <cmath>
++#include <cstdlib>
+
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -42,6 +43,7 @@
+         bool use_concurrency,
+         bool use_capture,
+         int  debug_graph) {
++        this->trace_command_buffer = cmd_buf;
+         this->dev             = dev;
+         this->lib             = ggml_metal_device_get_library(dev);
+         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
+@@ -101,6 +103,13 @@
+         ggml_metal_fusion_info_count_fusion(finfo, fusion);
+     }
+
++    void next_trace_encoder() {
++        ggml_metal_encoder_end_encoding(enc);
++        ggml_metal_encoder_free(enc);
++        enc = ggml_metal_encoder_init(trace_command_buffer, use_concurrency);
++    }
++
++    ggml_metal_cmd_buf_t trace_command_buffer = nullptr;
+     ggml_metal_device_t  dev;
+     ggml_metal_library_t lib;
+     ggml_metal_encoder_t enc;
+@@ -2992,6 +3001,19 @@
+         //    default: break;
+         //}
+
++        // Qualification only. Split the encoder at the same map-to-matrix
++        // dependency that the ordinary path already fences.
++        const char * trace = std::getenv("ANTFLY_QUALIFICATION_TRACE_ROUTED_PREFILL");
++        const bool trace_routed = trace && trace[0] == '1' && trace[1] == '\0' &&
++            op->src[0]->type == GGML_TYPE_Q4_0 && ne02 == 128 && ne20 == 8 &&
++            ne21 > 1 && (ne00 == 2816 || ne00 == 704);
++        if (trace_routed) {
++            ggml_metal_op_concurrency_reset(ctx);
++            ctx->next_trace_encoder();
++            enc = ctx->enc;
++            ggml_metal_encoder_debug_group_push(enc, "a4b-profile-prefill-routed-q4-map");
++        }
++
+         // extra buffers for intermediate id mapping
+         ggml_metal_buffer_id bid_tpe = bid_dst;
+         bid_tpe.offs += ggml_nbytes(op);
+@@ -3050,6 +3072,13 @@
+
+         // this barrier is always needed because the next kernel has to wait for the id maps to be computed
+         ggml_metal_op_concurrency_reset(ctx);
++        if (trace_routed) {
++            ggml_metal_encoder_debug_group_pop(enc);
++            ctx->next_trace_encoder();
++            enc = ctx->enc;
++            ggml_metal_encoder_debug_group_push(enc, ne00 == 704
++                ? "a4b-profile-prefill-routed-q4-down" : "a4b-profile-prefill-routed-q4-gate-up");
++        }
+
+         {
+             auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
+@@ -3089,6 +3118,11 @@
+             const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+
+             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
++        }
++        if (trace_routed) {
++            ggml_metal_op_concurrency_reset(ctx);
++            ggml_metal_encoder_debug_group_pop(enc);
++            ctx->next_trace_encoder();
+         }
+     } else {
+         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
