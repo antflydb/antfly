@@ -1,0 +1,60 @@
+{
+  "host": "Spiderbeetle",
+  "prompt_tokens": 29,
+  "output_tokens": 128,
+  "cache_dtype": "f16",
+  "hashes": {
+    "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chat-0.txt": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6"
+  },
+  "runs": [
+    {
+      "arm": "native",
+      "prefill_ms": 3289.0,
+      "decode_ms": 20248.0,
+      "fresh_s": 24.353080665999997,
+      "offload": "streamed, 2048 MiB",
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331"
+    },
+    {
+      "arm": "pinned-fixed",
+      "prefill_ms": 4809.54,
+      "decode_ms": 7048.41,
+      "fresh_s": 50.904552792000004,
+      "offload": "31/31",
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "04edf6ba2197119c1e9445de60866867d4d7487bdfae543c2a3a92e77f311331",
+      "matching_native_positions": 128,
+      "matching_native_prefix": 128
+    },
+    {
+      "arm": "pinned-natural",
+      "prefill_ms": 4591.07,
+      "decode_ms": 7537.28,
+      "fresh_s": 33.573619166,
+      "offload": "31/31",
+      "prompt_ids_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_ids_sha256": "4df59cd977e298a9cb5e1a9f0ce7dc32173fefc4216f1c5289a12b8553f06db1",
+      "matching_native_positions": 10,
+      "matching_native_prefix": 3
+    }
+  ],
+  "package": {
+    "sha256": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": "6d56a8124247ea3a0c2331aee23a2522b48227e20a2ab6454fba307dfa2f0810"
+  },
+  "pinned_placement": {
+    "automatic_fit": true,
+    "context_slots": 4096,
+    "reported_layer_offload": "31/31",
+    "cpu_tensor_overrides": true,
+    "cpu_mapped_and_repacked_model_mib": 4260.65
+  },
+  "model_file_cache": "Read through the complete GGUF before each process.",
+  "procedure": "One screening process per arm in the listed order."
+}
