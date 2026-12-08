@@ -854,18 +854,30 @@ WITH (
 Replace the role identities and key policy with the cluster's assigned
 values. If replicas still need to install files, pgwire returns SQLSTATE
 `55000` with a pending receipt containing the durable table ID and the
-enrollment ID. The same SQL principal can
-repeat the exact statement, including the enrollment ID, to resume. A ready
-receipt includes `managed_installation_digest` for the published set of
-encrypted replicas.
+enrollment ID. The same SQL principal can repeat the exact statement,
+including the enrollment ID, to resume. For locally bootstrapped accounts,
+the durable principal includes the account instance, which can differ
+across nodes with the same login. A ready receipt includes
+`managed_installation_digest` for the published set of encrypted replicas.
 
 The metadata leader advances committed SQL enrollments after the
-client disconnects. It works from the durable reservation inventory
-and takes turns across pending tables before advancing to later shard
-pages. A restarted leader can begin at the first page and reuse the
+client disconnects. It uses the local reservation index to find work
+and checks the committed reservation through Raft before advancing it.
+The worker takes turns across pending tables before advancing to later
+shard pages. A restarted leader can begin at the first page and reuse the
 cohorts and files that are already committed. The local work index is
 rebuilt from the catalog after snapshot installation. Explicit
 administrative reservations retain their existing advancement path.
+
+A live test with three metadata and three data processes withheld the
+owner key until pgwire returned a pending receipt and the client
+disconnected. The worker published the installation after key delivery,
+including a run where the successor published while the accepting leader
+was offline. The steady run replayed the original SQL and recovered the
+matching installation digest. The failover run rejected replay by the
+successor's independent local account and recovered the unchanged
+installation through metadata after the original node restarted.
+[Managed enrollment test](e2e/antfly/test_managed_enrollment.py)
 
 The private metadata enrollment lookup recovers the assigned catalog and
 physical table IDs from the logical target and the original policy ID. It

@@ -1399,6 +1399,9 @@ class ThreeByThreeBackupCluster:
             command.extend(["--metadata-api", url])
         return command
 
+    def _metadata_listener_ports(self, index):
+        return (self.metadata_raft_ports[index], self.metadata_admin_ports[index])
+
     def _data_listener_ports(self, index):
         return (self.data_ports[index], self.data_raft_ports[index])
 
@@ -1406,7 +1409,7 @@ class ThreeByThreeBackupCluster:
         for i in range(3):
             command = self._metadata_command(i + 1)
             proc = self.port_reservations.handoff_to(
-                (self.metadata_raft_ports[i], self.metadata_admin_ports[i]),
+                self._metadata_listener_ports(i),
                 lambda command=command, log_file=self.metadata_log_files[i]: (
                     subprocess.Popen(
                         debuggable_command(command),
@@ -1763,7 +1766,7 @@ class ThreeByThreeBackupCluster:
         assert procs[index].poll() is not None, "restart requires a stopped node"
         if metadata:
             command = self._metadata_command(index + 1)
-            ports = (self.metadata_raft_ports[index], self.metadata_admin_ports[index])
+            ports = self._metadata_listener_ports(index)
             log = self.metadata_log_files[index]
             url, path = self.metadata_admin_urls[index], "/metadata/v1/status"
         else:

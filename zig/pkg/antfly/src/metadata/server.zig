@@ -948,7 +948,9 @@ pub const MetadataServer = struct {
             .cancellation = .fromAtomic(&self.restore_supervisor_stop),
         };
         const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        try svc.ensureLinearizableReadWithContext(context);
+        // The local index only selects a candidate. Advance reads the
+        // reservation under ReadIndex before acting, so idle polls need no
+        // quorum round trip and a stale candidate cannot advance enrollment.
         const bytes = (try store.nextManagedEnrollmentWorkJson(self.alloc, svc.metadata_group_id, self.managed_enrollment_sweep.after_table)) orelse {
             _ = try self.managed_enrollment_sweep.begin(null);
             return;
