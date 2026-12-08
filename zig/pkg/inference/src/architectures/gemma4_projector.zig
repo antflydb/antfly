@@ -766,8 +766,15 @@ pub const PortableVideoFrames = struct {
         if (kept == 0) return error.EmptyVideo;
         const timestamps = try a.dupe(i64, timestamps_us[0..kept]);
         errdefer a.free(timestamps);
-        const reuse_batches = cb.kind() == .metal and platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES");
-        const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, .{}, reuse_batches);
+        const metal = cb.kind() == .metal;
+        const reuse_batches = metal and platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES");
+        var options: ImageBatchOptions = .{};
+        if (metal) {
+            if (platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_VIDEO_BATCH_SIZE")) |batch_size| {
+                if (batch_size >= 1 and batch_size <= 8) options.max_batch = batch_size;
+            }
+        }
+        const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, options, reuse_batches);
         return .{ .images = images, .timestamps_us = timestamps, .stats = .{ .decoder_source_bytes = decoder_source_bytes, .selected_frames = kept } };
     }
 };
