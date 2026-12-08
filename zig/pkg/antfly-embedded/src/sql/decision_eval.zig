@@ -297,8 +297,17 @@ fn evaluateGrouped(a: std.mem.Allocator, provider: decisions.DecisionProvider, r
         try entry.value_ptr.append(s, index);
     }
     if (groups.count() == 1) return provider.evaluateBatch(a, requests);
-    const results = try a.alloc(std.json.Value, requests.len);
+    // Repeated question sets go as homogeneous batches; one-off requests
+    // stay together, since splitting them would only add provider calls.
+    var batches: std.ArrayList(std.ArrayList(usize)) = .empty;
+    var singles: std.ArrayList(usize) = .empty;
     for (groups.values()) |members| {
+        if (members.items.len > 1) try batches.append(s, members) else try singles.append(s, members.items[0]);
+    }
+    if (singles.items.len > 0) try batches.append(s, singles);
+    if (batches.items.len == 1) return provider.evaluateBatch(a, requests);
+    const results = try a.alloc(std.json.Value, requests.len);
+    for (batches.items) |members| {
         const batch = try s.alloc(decisions.Request, members.items.len);
         for (members.items, batch) |index, *request| request.* = requests[index];
         const answered = try provider.evaluateBatch(a, batch);

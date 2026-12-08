@@ -495,3 +495,44 @@ def test_vector_aggregation_budget_counts_windows_not_index(monkeypatch, request
     assert (
         failure.value.response.json()["error"] == "query_candidate_budget_exceeded"
     ), failure.value.response.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_multi_list_fusion_matches_one_shard(stateful_api):
+    # Shards return their fused unions with per-list scores and the
+    # coordinator fuses once, so ranks are those of one node holding every
+    # document, not a merge of per-shard fusions.
+    stamp = time.time_ns()
+    one, three = f"fusion_one_{stamp}", f"fusion_three_{stamp}"
+    _create_domain_table(stateful_api, one, 1)
+    _create_domain_table(stateful_api, three, 3)
+
+    def ids(name, shape):
+        return [
+            hit["_id"]
+            for hit in _domain_query(stateful_api, name, shape)["hits"]["hits"]
+        ]
+
+    for shape in (
+        {
+            "embeddings": {"va": _QUERY_A, "vb": _QUERY_B},
+            "indexes": ["va", "vb"],
+            "merge_config": _DOMAIN_MERGE,
+        },
+        {"embeddings": {"va": _QUERY_A, "vb": _QUERY_B}, "indexes": ["va", "vb"]},
+        {
+            "embeddings": {"va": _QUERY_A, "vb": _QUERY_B},
+            "indexes": ["va", "vb"],
+            "merge_config": _DOMAIN_MERGE,
+            "filter_query": {"term": {"path": "/status", "value": "active"}},
+        },
+    ):
+        assert ids(three, shape) == ids(one, shape), shape
+
+    hybrid = {
+        "full_text_search": {"match": "needle", "field": "body"},
+        "embeddings": {"va": _QUERY_A, "vb": _QUERY_B},
+        "indexes": ["va", "vb"],
+        "merge_config": _DOMAIN_MERGE,
+    }
+    assert set(ids(three, hybrid)) == set(ids(one, hybrid))
