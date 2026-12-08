@@ -36325,7 +36325,8 @@ static bool termite_metal_a4b_parallel_rms_norm_enabled(void) {
             termite_metal_env_flag_truthy(getenv("TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM"))) ||
             (request_enabled && termite_metal_env_flag_truthy(getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH")));
     });
-    return process_enabled || (request_enabled && antfly_metal_resident_decode_request);
+    return process_enabled || (request_enabled &&
+        (antfly_metal_resident_decode_request || antfly_metal_resident_high_memory_request));
 }
 
 // A threadgroup per row avoids serial scans in short, wide decode norms.
