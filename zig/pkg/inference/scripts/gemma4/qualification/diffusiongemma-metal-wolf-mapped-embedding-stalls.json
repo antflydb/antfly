@@ -1,0 +1,27 @@
+{
+  "host": "Wolfspider (Apple M4 Max)",
+  "model": "google/diffusiongemma-26B-A4B-it BF16",
+  "compiler": "Nix Zig 0.17.0 (d06d3fa9b871a8a9ef154cfd0076abaf81c00806)",
+  "scope": "Two package diagnostics with default memory. Both borrowed the text weights from the external T9 volume. Neither emitted a completed refinement or committed text, so both are excluded from paired timing totals.",
+  "runs": [
+    {
+      "case": "Paris text",
+      "package_sha256": "58af55591c2d3448cb4458f31bb851553d59d4753e93a43086871d00356a51b0",
+      "status": "stopped after observing a stalled mapped read",
+      "observed_elapsed_s": 451,
+      "last_phase": "read token_embd.weight",
+      "sampled_loader": "MetalCompute.uploadBf16AsSharedF32"
+    },
+    {
+      "case": "reverse MP4",
+      "package_sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "status": "timed out",
+      "timeout_s": 540,
+      "prompt_tokens_expanded": 307,
+      "projector_storage": "internal disk",
+      "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+      "sampled_loader": "DiffusionGemma TextModel.loadGguf → MetalCompute.uploadBf16AsSharedF32",
+      "one_second_stack_samples_at_loader": 790
+    }
+  ]
+}
