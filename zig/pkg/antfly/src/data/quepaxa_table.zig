@@ -31,6 +31,11 @@ const protocol = @import("../common/data_raft_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const shard_work = @import("quepaxa_work.zig");
 const local = @import("antfly_local_sources");
+const InitialChildBootstrap = local.storage_db_relational_initial_child_publication.Bootstrap;
+const InitialChildMutation = struct {
+    predecessor: u64,
+    command: local.storage_db_relational_integrity_topology_contract.Command,
+};
 pub const WorkToken = shard_work.Token;
 
 pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis;
@@ -120,6 +125,7 @@ pub const TableHost = struct {
         reads: ReadSafetyBarrier,
         writes: writes.RaftBatcher,
         work: Work,
+        private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
         active: usize = 0,
         retiring: bool = false,
         drained: std.Io.Condition = .init,
@@ -230,7 +236,13 @@ pub const TableHost = struct {
         if (slot.value_ptr.application != application or slot.value_ptr.table_id != binding.table_id) return error.WrongTableApplication;
         if (slot.value_ptr.entry != null) return error.TableAlreadyMounted;
         const generation = try std.math.add(u64, slot.value_ptr.generation, 1);
-        entry.* = .{ .generation = generation, .reads = table.readSafetyBarrier(), .writes = table.batcher(), .work = table.workDispatch() };
+        entry.* = .{
+            .generation = generation,
+            .reads = table.readSafetyBarrier(),
+            .writes = table.batcher(),
+            .work = table.workDispatch(),
+            .private_child = @TypeOf(table.*).privateChild,
+        };
         slot.value_ptr.generation = generation;
         slot.value_ptr.entry = entry;
         return .{ .host = self, .group = cfg.group, .generation = generation };
@@ -301,6 +313,14 @@ pub const TableHost = struct {
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.GenerationAdmissionPending;
         defer self.release(entry);
         try entry.writes.batchGroupRoutedWithCancellation(a, fence, table, req, cancellation);
+    }
+
+    /// Bounded quorum read or conditional durable apply for a child that
+    /// has no public route. The predecessor comes from the private preflight.
+    pub fn initialChild(self: *TableHost, a: std.mem.Allocator, group: u64, table: []const u8, catalog_incarnation: metadata.MetadataClusterIncarnation, bootstrap: InitialChildBootstrap, context: operation.RequestContext, mutation: ?InitialChildMutation) !u64 {
+        const entry = (try self.acquire(group)) orelse return error.GenerationAdmissionPending;
+        defer self.release(entry);
+        return entry.private_child(entry.work.ptr, a, table, catalog_incarnation, bootstrap, context, mutation);
     }
 
     pub fn readSafetyBarrier(self: *TableHost) ReadSafetyBarrier {
@@ -578,6 +598,57 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 capture.decision = entry.value;
             }
         };
+
+        fn privateChild(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, catalog_incarnation: metadata.MetadataClusterIncarnation, bootstrap: InitialChildBootstrap, context: operation.RequestContext, mutation: ?InitialChildMutation) anyerror!u64 {
+            if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            try bootstrap.validate();
+            const binding = self.binding;
+            const proof = binding.fk_reservation orelse return error.InitialChildPublicationChanged;
+            if (!std.mem.eql(u8, table, binding.table) or !std.meta.eql(catalog_incarnation, binding.metadata_incarnation) or
+                proof.child_table_id != bootstrap.namespace.table_id or
+                !std.mem.eql(u8, &proof.plan_id, &bootstrap.plan_id) or !std.mem.eql(u8, &proof.plan_digest, &bootstrap.plan_digest) or
+                self.peer.log.config.application != try binding.applicationId()) return error.InitialChildPublicationChanged;
+            const group = self.peer.log.config.group;
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = entropy.interface();
+            var quorum = self.workWait(context.cancellation);
+            quorum.clock.deadline_ns = @min(quorum.clock.deadline_ns.?, quorum.clock.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64));
+            const change = mutation orelse return quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds });
+            const command = change.command;
+            switch (command.action) {
+                .provision_initial_child, .release_initial_child, .cancel_initial_child => {},
+                else => return error.UnsupportedTableCommand,
+            }
+            if (command.fence.role != .child_generation_source or command.fence.owner_group_id != group or
+                command.fence.peer_group_id != group or command.fence.transition_id != binding.table_id or
+                command.fence.attempt != 1 or command.fence.admission_epoch != 1 or !command.fence.namespace.eql(bootstrap.namespace) or
+                !std.mem.eql(u8, &command.fence.catalog_digest, &bootstrap.catalog_digest)) return error.InitialChildPublicationChanged;
+            const source = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            var owner = try source.loadInitialChildDescriptor(a, group, table, bootstrap);
+            defer owner.deinit(a);
+            const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
+            const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(.{ .relational_topology = command }, row_protocol, time);
+            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, proposal) > row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+            const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, owner.view());
+            defer a.free(encoded);
+            try self.peer.validateProposalSize(encoded.len);
+
+            var predecessor = change.predecessor;
+            if (predecessor == 0) {
+                const activation = try binding.activation(a);
+                defer a.free(activation);
+                predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {
+                    error.PrefixChanged => return error.GenerationAdmissionPending,
+                    else => return err,
+                };
+            }
+            return quorum.run(.row, Peer.submitResultAfter, .{ self.peer, predecessor, random.int(u128) | 1, encoded, random, self.max_rounds, self.sink, self.max_entries }) catch |err| switch (err) {
+                error.PrefixChanged => error.GenerationAdmissionPending,
+                else => err,
+            };
+        }
 
         fn workWait(self: *@This(), cancellation: types.CancellationToken) ConsensusWait {
             var clock = catalog.RoutingBudget.initIo(null, self.peer.io);

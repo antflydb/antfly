@@ -463,6 +463,18 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .child_table_id = 8,
                 .range_id = hidden_group,
             };
+            const schema_json =
+                \\{"version":1,"storage_mode":"relational","default_type":"row","unique_constraints":[{"name":"pk","columns":["id"]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}}}
+            ;
+            const local = @import("antfly_local_sources");
+            var parsed_schema = try local.schema_mod.parseValidatedTableSchema(a, schema_json);
+            defer parsed_schema.deinit(a);
+            var compiled = try @import("metadata/fk_generation_publication.zig").compileCatalogWithCoverage(a, parsed_schema, proof.child_table_id, null, .legacy);
+            defer compiled.deinit();
+            var schema_json_digest: [32]u8 = undefined;
+            var catalog_digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(schema_json, &schema_json_digest, .{});
+            std.crypto.hash.Blake3.hash(compiled.value, &catalog_digest, .{});
             const private: @import("metadata/initial_placement.zig").PrivateInitial = .{
                 .table_name = "private",
                 .start_key = "",
@@ -473,9 +485,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     .plan_digest = proof.plan_digest,
                     .namespace = .{ .table_id = proof.child_table_id, .shard_id = hidden_group, .range_id = hidden_group },
                     .schema_version = 1,
-                    .schema_digest = @splat(3),
-                    .public_schema_json_digest = @splat(4),
-                    .catalog_digest = @splat(5),
+                    .schema_digest = compiled.catalog.schema_digest,
+                    .public_schema_json_digest = schema_json_digest,
+                    .catalog_digest = catalog_digest,
                 },
             };
             var hidden = options;
@@ -517,7 +529,63 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer preflight.deinit(a);
             const hidden_record = try std.json.parseFromSlice(struct { has_schema: bool }, a, preflight.json, .{ .ignore_unknown_fields = true });
             defer hidden_record.deinit();
-            try std.testing.expect(!hidden_record.value.has_schema);
+            try std.testing.expectEqual(pass != 0, hidden_record.value.has_schema);
+            const incarnation = hidden.binding.metadata_incarnation;
+            const prefix = try table_host.initialChild(a, hidden_group, private.table_name, incarnation, private.bootstrap, .{}, null);
+            if (pass == 0) {
+                try std.testing.expectEqual(@as(u64, 0), prefix);
+                const fence: local.storage_db_relational_integrity_topology_contract.Fence = .{
+                    .role = .child_generation_source,
+                    .transition_id = proof.child_table_id,
+                    .attempt = 1,
+                    .peer_group_id = hidden_group,
+                    .owner_group_id = hidden_group,
+                    .namespace = private.bootstrap.namespace,
+                    .catalog_digest = catalog_digest,
+                };
+                const provision: local.storage_db_relational_integrity_topology_contract.Command = .{
+                    .action = .provision_initial_child,
+                    .fence = fence,
+                    .initial_child_provision = .{
+                        .schema_json = schema_json,
+                        .child_table_name = private.table_name,
+                        .plan_id = proof.plan_id,
+                        .plan_digest = proof.plan_digest,
+                        .schema_digest = private.bootstrap.schema_digest,
+                        .public_schema_json_digest = schema_json_digest,
+                        .catalog_digest = catalog_digest,
+                    },
+                };
+                const installed = try table_host.initialChild(a, hidden_group, private.table_name, incarnation, private.bootstrap, .{}, .{ .predecessor = prefix, .command = provision });
+                try std.testing.expectEqual(@as(u64, 2), installed);
+                try std.testing.expectError(error.GenerationAdmissionPending, table_host.initialChild(a, hidden_group, private.table_name, incarnation, private.bootstrap, .{}, .{ .predecessor = prefix, .command = provision }));
+                const release: local.storage_db_relational_integrity_topology_contract.Command = .{
+                    .action = .release_initial_child,
+                    .fence = fence,
+                    .initial_child_control = .{
+                        .plan_id = proof.plan_id,
+                        .plan_digest = proof.plan_digest,
+                        .schema_version = private.bootstrap.schema_version,
+                        .schema_digest = private.bootstrap.schema_digest,
+                        .public_schema_json_digest = schema_json_digest,
+                        .catalog_digest = catalog_digest,
+                    },
+                };
+                const released = try table_host.initialChild(a, hidden_group, private.table_name, incarnation, private.bootstrap, .{}, .{ .predecessor = installed, .command = release });
+                try std.testing.expectEqual(@as(u64, 3), released);
+            } else {
+                try std.testing.expectEqual(@as(u64, 3), prefix);
+                var status = (try bound.owner.lookupInitialChildPrivate(a, hidden_group, private.table_name, private.bootstrap, .{
+                    .relational_topology_json = "{\"mode\":\"initial_child_publication\"}",
+                })) orelse return error.MissingHiddenOwner;
+                defer status.deinit(a);
+                const Record = local.storage_db_relational_initial_child_publication.Record;
+                var publication = try std.json.parseFromSlice(Record, a, status.json, .{});
+                defer publication.deinit();
+                try std.testing.expectEqual(.released, publication.value.phase);
+                try std.testing.expectEqual(@as(u64, 2), publication.value.provision_index);
+                try std.testing.expectEqual(@as(u64, 3), publication.value.phase_index);
+            }
             break :private_mount replica;
         };
         defer private_replica.deinit();

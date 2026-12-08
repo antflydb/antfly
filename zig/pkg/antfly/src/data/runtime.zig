@@ -15131,7 +15131,17 @@ pub const DataServer = struct {
         const schema = @import("antfly_local_sources").schema_mod;
         try context.ensureActive();
         try request.validate(group_id);
-        const leader_term: ?u64 = blk: {
+        const quepaxa_host = self.quepaxa_shards;
+        const quepaxa = if (quepaxa_host) |host| switch (host.route(group_id)) {
+            .raft => null,
+            .unavailable => return error.GenerationAdmissionPending,
+            .mounted => |mounted| mounted,
+        } else null;
+        const mount_generation = if (quepaxa != null)
+            quepaxa_host.?.localMountGeneration(group_id) orelse return error.GenerationAdmissionPending
+        else
+            0;
+        const leader_term: ?u64 = if (quepaxa != null) null else blk: {
             lockAtomic(&self.data_raft_mutex);
             defer self.data_raft_mutex.unlock();
             const raft = self.data_raft orelse break :blk null;
@@ -15141,7 +15151,7 @@ pub const DataServer = struct {
         };
         if (leader_term != null) {
             try self.waitDataReadSafeWithCancellation(group_id, "FK-initial-child", 30_000, context.cancellation);
-        } else {
+        } else if (quepaxa == null) {
             if (comptime !control_only_storage_sources) return error.GroupLeaderUnavailable;
             if (self.api_server_cfg.deployment_mode != .standalone or
                 self.hot_standby_cfg.internal_primary != null or self.hot_standby_cfg.standby_owner != null or
@@ -15215,6 +15225,10 @@ pub const DataServer = struct {
             .public_schema_json_digest = public_digest,
             .catalog_digest = catalog_digest,
         };
+        const predecessor = if (quepaxa) |mounted|
+            try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, null)
+        else
+            0;
         // The child is intentionally absent from the public catalog. Even a
         // hosted Raft leader must use the exact private compiled-owner route;
         // ordinary group-local lookup cannot resolve an unpublished table.
@@ -15266,7 +15280,9 @@ pub const DataServer = struct {
                         .public_schema_json_digest = public_digest,
                         .catalog_digest = catalog_digest,
                     } } };
-                    if (leader_term) |term|
+                    if (quepaxa) |mounted|
+                        _ = try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, .{ .predecessor = predecessor, .command = batch.relational_topology.? })
+                    else if (leader_term) |term|
                         try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = term, .initial_child_bootstrap = private_bootstrap })
                     else
                         try (try self.ensureKernelOwnerSource()).applyInitialChildNative(scratch, group_id, table_name, private_bootstrap, batch, 1);
@@ -15286,7 +15302,9 @@ pub const DataServer = struct {
                             .catalog_digest = catalog_digest,
                         },
                     } };
-                    if (leader_term) |term|
+                    if (quepaxa) |mounted|
+                        _ = try mounted.initialChild(scratch, group_id, table_name, decision.metadata_incarnation, private_bootstrap, context, .{ .predecessor = predecessor, .command = batch.relational_topology.? })
+                    else if (leader_term) |term|
                         try self.proposeRaftBatchGroup(alloc, group_id, table_name, batch, .{ .discovery = .cached, .required_local_term = term, .initial_child_bootstrap = private_bootstrap })
                     else
                         try (try self.ensureKernelOwnerSource()).applyInitialChildNative(scratch, group_id, table_name, private_bootstrap, batch, if (request.action == .release) 2 else 3);
@@ -15326,29 +15344,33 @@ pub const DataServer = struct {
             .applied_term = if (request.action == .provision) status.provision_term else status.phase_term,
             .applied_index = if (request.action == .provision) status.provision_index else status.phase_index,
         };
-        if (leader_term != null) {
+        if (leader_term != null or quepaxa != null) {
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
             const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(scratch, io, self.write_source.replica_root_dir);
-            var point = blk: {
+            const replica_id, const root_generation = if (quepaxa_host != null and quepaxa != null) .{
+                try quepaxa_host.?.initialChildReplicaId(group_id, mount_generation),
+                @as(u64, 1), // Fixed for an immutable QuePaxa genesis.
+            } else blk: {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 const raft = self.data_raft orelse return error.GroupLeaderUnavailable;
                 if (!raft.host.http_host.host.isLocalLeader(group_id)) return error.GroupLeaderUnavailable;
                 const current = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
                 if (current.hard.current_term != leader_term.?) return error.GroupLeaderUnavailable;
-                break :blk (try raft.host.http_host.host.readReplicaCatalogRecord(scratch, group_id)) orelse return error.ReplicaCatalogUnavailable;
+                var point = (try raft.host.http_host.host.readReplicaCatalogRecord(scratch, group_id)) orelse return error.ReplicaCatalogUnavailable;
+                defer point.deinit(scratch);
+                const record = point.record orelse return error.ReplicaCatalogUnavailable;
+                if (record.local_node_id != registration.node_id or record.group_id != group_id or record.initial_fk_root_generation == 0)
+                    return error.InitialChildPublicationChanged;
+                break :blk .{ record.replica_id, record.initial_fk_root_generation };
             };
-            defer point.deinit(scratch);
-            const record = point.record orelse return error.ReplicaCatalogUnavailable;
-            if (record.local_node_id != registration.node_id or record.group_id != group_id or record.initial_fk_root_generation == 0)
-                return error.InitialChildPublicationChanged;
             receipt.root_attestation = try (@import("../metadata/initial_child_root_attestation.zig").Attestation{
                 .identity = .{ .metadata_incarnation = decision.metadata_incarnation, .node_id = registration.node_id, .store_id = registration.store_id, .root_incarnation = root.root_incarnation, .public_key = root.public_key },
                 .reporter_incarnation = self.reporter_incarnation,
-                .replica_id = record.replica_id,
-                .root_generation = record.initial_fk_root_generation,
+                .replica_id = replica_id,
+                .root_generation = root_generation,
                 .signature = undefined,
             }).sign(root, receipt.digest());
         }

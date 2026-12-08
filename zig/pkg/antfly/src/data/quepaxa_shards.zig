@@ -98,6 +98,16 @@ pub const Host = struct {
         return if (mount.replica != null) mount.generation else null;
     }
 
+    pub fn initialChildReplicaId(self: *Host, group: u64, generation: u64) !u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.groups.get(group) orelse return error.GenerationAdmissionPending;
+        if (mount.generation != generation) return error.GenerationAdmissionPending;
+        const opened = mount.replica orelse return error.GenerationAdmissionPending;
+        if (opened.mount.binding.fk_reservation == null) return error.InitialChildPublicationChanged;
+        return @as(u64, @intCast(opened.log.local)) + 1;
+    }
+
     pub fn remember(self: *Host, group: u64) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
