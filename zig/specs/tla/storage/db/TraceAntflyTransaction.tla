@@ -14,24 +14,36 @@
 
 --------------------------- MODULE TraceAntflyTransaction ---------------------------
 (*
-  Trace validation spec for Antfly's distributed transaction protocol.
+  Trace validation spec for Antfly's local transaction protocol: NDJSON
+  events from the Zig TxnManager (writer:
+  pkg/antfly-embedded/src/tracing/antfly_trace_writer.zig) must be a
+  behavior of the AntflyTransaction specification.
 
-  Validates that NDJSON traces emitted by the Zig TxnManager (built with
-  -Dwith_tla=true; writer: pkg/antfly-embedded/src/tracing/antfly_trace_writer.zig)
-  are behaviors of the AntflyTransaction specification. CI runs it through
-  `make tla-trace-txn`, which first applies scripts/tla-filter-txn-trace.py
-  (drops lifecycles the spec does not model, plus key-connected transactions)
-  and scripts/tla-segment-txn-trace.py.
+  Two producers:
+    - Live unit-test traces (antfly-storage-db-txn-test built with
+      -Dwith_tla=true) through `make tla-trace-txn`, which first applies
+      scripts/tla-filter-txn-trace.py (drops lifecycles the spec does not
+      model, plus key-connected transactions) and
+      scripts/tla-segment-txn-trace.py.
+    - VOPR scenario "transaction-occ-recovery"
+      (pkg/antfly/src/vopr/transaction_occ.zig): three concurrent OCC
+      transactions on one production TxnManager with stale-pending recovery,
+      unfiltered, through `make tla-conformance SCENARIO=transaction-occ
+      TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction`. It adds two client
+      events TxnManager cannot see: ReadSnapshot and ClientCrash.
 
   All TLA+ constants (Txns, Shards, Keys, TxnShards, TxnKeys, TxnReadSet,
   TxnCoord, MaxTimestamp, StalePendingThreshold) are derived from the trace
-  itself -- no MC module or model values needed.
-
-  Modeled after etcd/raft's Traceetcdraft.tla.
+  itself. Each logged event is explained by one named model action (see
+  Observed); the only silent step is OrchestratorDone. Sections: positive
+  (POSTCONDITION TraceAccepted; on rejection TLC prints
+  <<"TraceUnmatched", index, name, shardId>>) and witness (adds
+  TraceNotFinished, whose counterexample labels each step with act).
 
   Usage (from zig/):
     make tla-trace-txn TRACE_FILES=<raw trace files>
     make tla-trace TRACE_MODEL=TraceAntflyTransaction TRACE_FILES=<segments>
+    make tla-conformance SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction
 
   The trace file must be ndjson where each line has:
     {"tag":"antfly-trace","event":{"name":"...","txnId":"...","shardId":"...","state":{...}}}
@@ -146,138 +158,149 @@ TraceMaxTimestamp == Len(TraceLog) * 2 + 2
 TraceStalePendingThreshold == 1
 
 -------------------------------------------------------------------------------------
-\* Trace cursor variables
+\* Trace cursor and witness labels
 
-VARIABLE l   \* Current position in TraceLog (1-indexed)
-VARIABLE pl  \* Previous position (for first-visit checks)
+VARIABLES
+    l,       \* index of the next unconsumed log event
+    act,     \* model action of the last step (labels the witness; not in VIEW)
+    lastObs  \* <<action, txn>> of the last event that changed a txn record
 
-logline == TraceLog[l]
+traceVars == <<vars, l, act, lastObs>>
 
--------------------------------------------------------------------------------------
-\* Helpers
+ev == TraceLog[l].event
+T == ev.txnId
+S == ev.shardId
 
-LoglineIsEvent(e) ==
-    /\ l <= Len(TraceLog)
-    /\ logline.event.name = e
+\* An event with no state effect (validation marker, idempotent repeat,
+\* rejected CAS).
+Noop == UNCHANGED <<vars, lastObs>> /\ act' = "(no-op)"
 
-LoglineIsTxnEvent(e, t) ==
-    /\ LoglineIsEvent(e)
-    /\ logline.event.txnId = t
-
-LoglineIsTxnShardEvent(e, t, s) ==
-    /\ LoglineIsTxnEvent(e, t)
-    /\ logline.event.shardId = s
-
-StepToNextTrace ==
-    /\ l' = l + 1
-    /\ pl' = l
+\* A record-changing event explained by model action `name`.
+Rec(name) == act' = name /\ lastObs' = <<name, T>>
 
 -------------------------------------------------------------------------------------
-\* Trace-guided actions
+\* Event -> model action. Each logged event must be explained by the named
+\* action(s) on the logged txn/shard; nothing else may change in that step.
 \*
-\* Each *IfLogged action checks the current logline, fires the corresponding
-\* AntflyTransaction action, and advances the trace cursor.
+\*   InitTransaction(t,s)      InitTransaction(t)
+\*   ReadSnapshot(t)           CheckPredicates(t): the client read whose
+\*                             versions become the WriteIntent predicates
+\*                             (scenario driver event, VOPR transaction-occ)
+\*   CheckPredicates(t,s)      TxnManager emits it inside writeIntents, just
+\*                             before validation. Without a ReadSnapshot it is
+\*                             CheckPredicates(t); after one it is a no-op.
+\*   WriteIntentOnShard(t,s)   WriteIntentOnShard(t,s)
+\*   WriteIntentFails(t,s)     WriteIntentFails(t,s)
+\*   CommitTransaction(t,s)    CommitTransaction(t); a repeat on a committed
+\*                             record is a no-op
+\*   AbortTransaction(t,s)     AbortTransaction(t) after a failed vote,
+\*                             DirectAbort(t) (client abort, or recovery
+\*                             aborting a live client's stale record),
+\*                             RecoveryAutoAbort(t) (client crashed); a
+\*                             repeat on an aborted record is a no-op
+\*   ResolveIntentsOnShard(t,s,reason)
+\*                             companion of the decision line before it: the
+\*                             record must equal reason; ResolveIntentsOnShard
+\*                             or RecoveryResolve
+\*   RecoveryResolve(t,s,auto-abort-stale)
+\*                             emitted by recovery after the abort it performed,
+\*                             so it checks that the last record change of t
+\*                             was an abort
+\*   ResolveDecisionConflict   a conflicting decision on a terminal record
+\*   CleanupTxnRecord(t,s)     CleanupTxnRecord(t)
+\*   ClientCrash(t)            OrchestratorCrashPrepare(t) (scenario driver
+\*                             event); a no-op once recovery has aborted t
+\* Silent steps (no event): OrchestratorDone, which changes only the
+\* orchestrator's own status. TickClock stays disabled: InitTransaction
+\* advances the clock, which is all RecoveryAutoAbort needs.
 
-InitTransactionIfLogged(t) ==
-    /\ LoglineIsTxnEvent("InitTransaction", t)
-    /\ InitTransaction(t)
-    /\ StepToNextTrace
+Observed ==
+    CASE ev.name = "InitTransaction" ->
+            InitTransaction(T) /\ Rec("InitTransaction")
+      [] ev.name = "ReadSnapshot" ->
+            CheckPredicates(T) /\ act' = "CheckPredicates" /\ UNCHANGED lastObs
+      [] ev.name = "CheckPredicates" ->
+            \/ CheckPredicates(T) /\ act' = "CheckPredicates" /\ UNCHANGED lastObs
+            \/ txnStatus[T] = "predicatesChecked" /\ Noop
+      [] ev.name = "WriteIntentOnShard" ->
+            WriteIntentOnShard(T, S) /\ act' = "WriteIntentOnShard" /\ UNCHANGED lastObs
+      [] ev.name = "WriteIntentFails" ->
+            WriteIntentFails(T, S) /\ act' = "WriteIntentFails" /\ UNCHANGED lastObs
+      [] ev.name = "CommitTransaction" ->
+            \/ CommitTransaction(T) /\ Rec("CommitTransaction")
+            \/ txnRecords[T] = "committed" /\ Noop
+      [] ev.name = "AbortTransaction" ->
+            \/ AbortTransaction(T) /\ Rec("AbortTransaction")
+            \/ DirectAbort(T) /\ Rec("DirectAbort")
+            \/ RecoveryAutoAbort(T) /\ Rec("RecoveryAutoAbort")
+            \/ txnRecords[T] = "aborted" /\ Noop
+      [] ev.name = "ResolveIntentsOnShard" ->
+            /\ txnRecords[T] \in {"committed", "aborted"}
+            /\ "state" \in DOMAIN ev => txnRecords[T] = ev.state.reason
+            /\ \/ ResolveIntentsOnShard(T, S) /\ act' = "ResolveIntentsOnShard"
+                  /\ UNCHANGED lastObs
+               \/ RecoveryResolve(T, S) /\ act' = "RecoveryResolve"
+                  /\ UNCHANGED lastObs
+               \/ intents[T, S] = "resolved" /\ Noop
+      [] ev.name = "RecoveryResolve" ->
+            /\ txnRecords[T] = "aborted"
+            /\ lastObs \in {<<a, T>> : a \in {"AbortTransaction", "DirectAbort",
+                                              "RecoveryAutoAbort"}}
+            /\ Noop
+      [] ev.name = "ResolveDecisionConflict" ->
+            txnRecords[T] \in {"committed", "aborted"} /\ Noop
+      [] ev.name = "CleanupTxnRecord" ->
+            CleanupTxnRecord(T) /\ Rec("CleanupTxnRecord")
+      [] ev.name = "ClientCrash" ->
+            \/ OrchestratorCrashPrepare(T) /\ act' = "OrchestratorCrashPrepare"
+               /\ UNCHANGED lastObs
+            \/ txnRecords[T] \in {"aborted", "deleted"} /\ Noop
+      [] OTHER -> FALSE
 
-CheckPredicatesIfLogged(t) ==
-    /\ LoglineIsTxnEvent("CheckPredicates", t)
-    /\ CheckPredicates(t)
-    /\ StepToNextTrace
-
-WriteIntentOnShardIfLogged(t, s) ==
-    /\ LoglineIsTxnShardEvent("WriteIntentOnShard", t, s)
-    /\ WriteIntentOnShard(t, s)
-    /\ StepToNextTrace
-
-WriteIntentFailsIfLogged(t, s) ==
-    /\ LoglineIsTxnShardEvent("WriteIntentFails", t, s)
-    /\ WriteIntentFails(t, s)
-    /\ StepToNextTrace
-
-CommitTransactionIfLogged(t) ==
-    /\ LoglineIsTxnEvent("CommitTransaction", t)
-    /\ CommitTransaction(t)
-    /\ StepToNextTrace
-
-AbortTransactionIfLogged(t) ==
-    /\ LoglineIsTxnEvent("AbortTransaction", t)
-    /\ \/ AbortTransaction(t)
-       \/ DirectAbort(t)
-    /\ StepToNextTrace
-
-ResolveIntentsOnShardIfLogged(t, s) ==
-    /\ LoglineIsTxnShardEvent("ResolveIntentsOnShard", t, s)
-    /\ ResolveIntentsOnShard(t, s)
-    /\ StepToNextTrace
-
-ResolveDecisionConflictIfLogged(t) ==
-    /\ LoglineIsTxnEvent("ResolveDecisionConflict", t)
-    /\ UNCHANGED vars
-    /\ StepToNextTrace
-
-RecoveryResolveIfLogged(t, s) ==
-    /\ LoglineIsTxnShardEvent("RecoveryResolve", t, s)
-    /\ \E s2 \in Shards : RecoveryResolve(t, s2)
-    /\ StepToNextTrace
-
-CleanupTxnRecordIfLogged(t) ==
-    /\ LoglineIsTxnEvent("CleanupTxnRecord", t)
-    /\ CleanupTxnRecord(t)
-    /\ StepToNextTrace
-
-\* RecoveryAutoAbort: coordinator-level auto-abort, shardId is empty
-RecoveryAutoAbortIfLogged(t) ==
-    /\ LoglineIsTxnEvent("RecoveryResolve", t)
-    /\ logline.event.shardId = ""
-    /\ RecoveryAutoAbort(t)
-    /\ StepToNextTrace
-
-\* TickClock is disabled during trace validation: the abstract model clock
-\* only exists for state-space bounding during model checking, not for
-\* replaying concrete traces. InitTransaction increments clock, which is
-\* sufficient to satisfy the clock < MaxTimestamp guard.
-TickClockIfNeeded == FALSE
+Silent ==
+    /\ \E t \in Txns : OrchestratorDone(t)
+    /\ act' = "OrchestratorDone"
+    /\ UNCHANGED lastObs
 
 -------------------------------------------------------------------------------------
-\* Trace-guided next-state relation
 
 TraceInit ==
     /\ l = 1
-    /\ pl = 0
+    /\ act = "(init)"
+    /\ lastObs = <<"(init)", "">>
     /\ Init
 
 TraceNext ==
-    \/ /\ l <= Len(TraceLog)
-       /\ \/ \E t \in Txns :
-               \/ InitTransactionIfLogged(t)
-               \/ CheckPredicatesIfLogged(t)
-               \/ CommitTransactionIfLogged(t)
-               \/ AbortTransactionIfLogged(t)
-               \/ CleanupTxnRecordIfLogged(t)
-               \/ RecoveryAutoAbortIfLogged(t)
-               \/ ResolveDecisionConflictIfLogged(t)
-               \/ \E s \in Shards :
-                   \/ WriteIntentOnShardIfLogged(t, s)
-                   \/ WriteIntentFailsIfLogged(t, s)
-                   \/ ResolveIntentsOnShardIfLogged(t, s)
-                   \/ RecoveryResolveIfLogged(t, s)
-    \/ TickClockIfNeeded
+    \/ l <= Len(TraceLog) /\ Observed /\ l' = l + 1
+    \/ Silent /\ UNCHANGED l
 
-TraceSpec == TraceInit /\ [][TraceNext]_<<l, pl, vars>>
+TraceSpec == TraceInit /\ [][TraceNext]_traceVars
+
+\* act is a label only; lastObs is read by RecoveryResolve, so it stays in.
+TraceView == <<vars, l, lastObs>>
 
 -------------------------------------------------------------------------------------
+\* Verdicts (same scheme as TraceAntflyDistributedTransactionRecovery).
+\* TLC register 1: some behavior consumed the whole log. Register 2: the
+\* largest l any behavior reached, i.e. the 1-based index of the first event
+\* no behavior could match. MarkAccepted is listed as an invariant so it runs
+\* on every state; it is always TRUE.
+MarkAccepted ==
+    /\ TLCSet(2, IF l > TLCGet(2) THEN l ELSE TLCGet(2))
+    /\ (l = Len(TraceLog) + 1 => TLCSet(1, TRUE))
 
-TraceView ==
-    <<vars, l>>
+TraceAccepted ==
+    \/ TLCGet(1) = TRUE
+    \/ /\ PrintT(<<"TraceUnmatched", TLCGet(2),
+                   TraceLog[TLCGet(2)].event.name,
+                   TraceLog[TLCGet(2)].event.shardId>>)
+       /\ FALSE
 
--------------------------------------------------------------------------------------
-\* TraceMatched: violated if TLC finishes with trace not fully consumed.
+\* Section "witness": violated by the first (shortest) behavior that consumed
+\* the whole log; its counterexample is the explanation, with act labels.
+TraceNotFinished == l <= Len(TraceLog)
 
-TraceMatched ==
-    [](l <= Len(TraceLog) => [](TLCGet("queue") = 1 \/ l > Len(TraceLog)))
+ASSUME TLCSet(1, FALSE)
+ASSUME TLCSet(2, 1)
 
 =============================================================================
