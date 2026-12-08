@@ -240,7 +240,7 @@ pub fn Service(comptime Node: type) type {
             return control.io orelse if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
         }
         fn driver(self: *Self) executor.Driver {
-            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .validate_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
+            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .verify_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
         }
         fn prepareRegions(raw: *anyopaque, run: *c.Run) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -592,7 +592,15 @@ pub fn Service(comptime Node: type) type {
             for (graph.plans.items) |plan| try plans.append(a, .{ .key = plan.key, .definition = plan.definition });
             const ModelPin = struct { binding: c.Binding, identity: durable.Digest, max_total_tokens: u64, token_usage: @FieldType(c.Snapshot, "token_usage"), adjustable_output_budget: bool };
             var models = std.ArrayList(ModelPin).empty;
-            for (graph.snapshots.items) |model| try models.append(a, .{ .binding = model.binding, .identity = model.identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            for (graph.snapshots.items) |model| {
+                // Identical model files can be published with different
+                // resolved revisions. Replay must pin that attribution too.
+                const identity = if (model.managed_publication) |publication|
+                    durable.hash(std.mem.asBytes(&[2]durable.Digest{ model.identity, publication }))
+                else
+                    model.identity;
+                try models.append(a, .{ .binding = model.binding, .identity = identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            }
             try durable.pin(session, a, .{ .root = key, .definition = definition, .children = plans.items, .limits = run.limits }, .{ .models = models.items, .audio_executions = graph.audio_pins.items }, adapter_version);
             const record = try session.store.loadAt(a, session.lease.run_id, session.lease.owner, durable.now(null));
             run.limits.max_model_calls = @min(run.limits.max_model_calls, @as(usize, @intCast(record.limits.calls)));
@@ -965,8 +973,8 @@ pub fn Service(comptime Node: type) type {
                         }
                     };
                     run.control = .{ .ptr = &nested.control, .check_fn = Probe.check };
-                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
-                    return .{ .text = page.text, .model = binding.model, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
+                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
+                    return .{ .text = page.text, .model = binding.model, .reader_attribution = page.reader_attribution, .base_reader_attribution = page.base_reader_attribution, .reader_evidence = page.reader_evidence, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
                 }
                 const pinned = try self.verifyBinding(a, binding);
                 var permit = try run.acquire(ioFor(self.node, self.control), false);
@@ -1119,13 +1127,26 @@ pub fn Service(comptime Node: type) type {
                 nested.source = &nested_source;
                 nested.rendered_costs = try view_costs.costs.snapshot(a);
                 nested.rendered = .{ .bytes = data, .mime_type = mime, .width = raster_width, .height = raster_height, .effective_dpi = 0, .raster_to_source = .{} };
-                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
+                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
                 const ir = @import("representation.zig");
                 const regions = try ir.cloneRegions(a, page.regions, run.limits.max_regions);
                 const tables = try ir.cloneTables(a, page.tables, run.limits.max_regions);
                 try ir.transformRegions(regions, view.raster_to_source, offset, binding.output_origin == .interpretation);
                 try ir.transformTables(tables, view.raster_to_source, offset, binding.output_origin == .interpretation);
-                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .blocks = page.blocks, .findings = page.findings, .fields = page.fields };
+                return .{
+                    .text = page.text,
+                    .model = binding.model,
+                    .reader_attribution = page.reader_attribution,
+                    .base_reader_attribution = page.base_reader_attribution,
+                    .reader_evidence = page.reader_evidence,
+                    .origin = ir.inheritOrigin(page.origin, binding.output_origin),
+                    .status = page.status,
+                    .regions = regions,
+                    .tables = tables,
+                    .blocks = page.blocks,
+                    .findings = page.findings,
+                    .fields = page.fields,
+                };
             }
             const pinned = try self.verifyBinding(a, binding);
             const request = readers.EncodedRequest{
@@ -1153,7 +1174,9 @@ pub fn Service(comptime Node: type) type {
                     const total: u64 = @intCast(usage.total_tokens);
                     if (@max(total, input + output) > pinned.max_total_tokens) return error.DocumentTokenLimitExceeded;
                 }
-                return @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
+                var candidate = try @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
+                @import("reader_result.zig").applyConfiguredAttribution(&candidate, pinned.reader_attribution);
+                return candidate;
             }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
                 run.physicalCall();
@@ -1263,18 +1286,18 @@ pub fn Service(comptime Node: type) type {
             if (answers != .array or answers.array.items.len != 1) return error.InvalidDocumentModelResult;
             return routingAction(answers.array.items[0], error.InvalidDocumentModelResult);
         }
-        fn validate(raw: *anyopaque, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.Validation {
+        fn validate(raw: *anyopaque, a: A, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.ValidationReceipt {
             const self: *Self = @ptrCast(@alignCast(raw));
             const ir = @import("representation.zig");
             const original = if (region) |r| r.text else page.text;
             const original_origin = if (region) |r| r.origin else page.origin;
             const unchanged = std.mem.eql(u8, original, candidate.text);
             const structure_changed = !try @import("content.zig").sameAccepted(page, region, candidate);
-            const no_support: executor.Validation = if (unchanged and !structure_changed) .unchanged else .unsupported;
+            const no_support: executor.ValidationReceipt = .{ .outcome = if (unchanged and !structure_changed) .unchanged else .unsupported };
             // Reusing equal literal text or another nonliteral answer is a
             // no-op. A literal upgrade of interpreted text still needs proof.
-            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .unchanged;
-            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .source_supported;
+            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .{ .outcome = .unchanged };
+            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .{ .outcome = .source_supported, .evidence = .{ .kind = .native_text } };
             if (region) |selected| if (selected.bbox == null) return no_support;
             const name = self.definition.read.?.verification_reader orelse return no_support;
             const binding = try self.definition.binding(name, .read);
@@ -1290,7 +1313,12 @@ pub fn Service(comptime Node: type) type {
             var arena = std.heap.ArenaAllocator.init(run.work_allocator orelse self.work_allocator);
             defer arena.deinit();
             const corroboration = try read(raw, arena.allocator(), binding, 0, if (region) |r| r.bbox else null, run);
-            return if (try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) .source_supported else no_support;
+            if (!try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) return no_support;
+            return .{ .outcome = .source_supported, .evidence = .{
+                .kind = .independent_reader,
+                .reader_alias = binding.model,
+                .reader_attribution = try ir.cloneReaderAttribution(a, corroboration.reader_attribution),
+            } };
         }
         fn corroborates(a: A, candidate: executor.Candidate, corroboration: executor.Candidate, structure_changed: bool) !bool {
             return !corroboration.truncated and (corroboration.status == null or corroboration.status.? == .complete) and
@@ -1342,7 +1370,7 @@ pub fn Service(comptime Node: type) type {
                     var segment = cf.object();
                     try cf.put(a, &segment, "start", .{ .integer = @intCast(offset) });
                     try cf.put(a, &segment, "end", .{ .integer = @intCast(offset + text.len) });
-                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
+                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio", "reader_attribution", "base_reader_attribution", "reader_evidence" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
                     try view.appendSegment(&segments, segment, &metadata_remaining);
                     try joined.raw(text);
                     offset += text.len;
@@ -1380,7 +1408,35 @@ pub fn Service(comptime Node: type) type {
         }
 
         const ExtractionPhase = enum { fresh, after_read };
-        const Produced = struct { value: V, output_bytes: usize };
+        const Produced = struct {
+            value: V,
+            output_bytes: usize,
+            attribution: ?c.ExtractionProvenance = null,
+        };
+
+        fn addExtractionVerifier(a: A, produced: *Produced, checked: Produced) !void {
+            const verifier = checked.attribution orelse return;
+            const accepted = if (produced.attribution) |*value| value else return;
+            var contributors: std.ArrayList(c.ExtractionAttribution) = .empty;
+            try contributors.appendSlice(a, accepted.verifiers);
+            const matches = struct {
+                fn same(left: c.ExtractionAttribution, right: c.ExtractionAttribution) bool {
+                    return std.mem.eql(u8, left.provider, right.provider) and
+                        std.mem.eql(u8, left.model, right.model) and
+                        std.mem.eql(u8, left.revision orelse "", right.revision orelse "") and
+                        std.mem.eql(u8, left.identity orelse "", right.identity orelse "");
+                }
+            }.same;
+            for (0..verifier.verifiers.len + 1) |index| {
+                if (contributors.items.len >= 16) break;
+                const candidate = if (index == 0) verifier.producer else verifier.verifiers[index - 1];
+                if (matches(accepted.producer, candidate)) continue;
+                for (contributors.items) |prior| {
+                    if (matches(prior, candidate)) break;
+                } else try contributors.append(a, candidate);
+            }
+            accepted.verifiers = try contributors.toOwnedSlice(a);
+        }
 
         // Keep caller intent separate from the effective leaf protocol. Native
         // extractors negotiate an omitted version using their pinned model.
@@ -1415,9 +1471,10 @@ pub fn Service(comptime Node: type) type {
             var corroborated = true;
             if (policy.verification_model) |name| {
                 const verifier = try def.binding(name, .extract);
-                const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
+                const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
                 try run.emit(.{ .phase = .verification, .source_id = if (cf.field(input, "id")) |id| try cf.text(id) else "", .page_number = 0, .model = verifier.model });
-                corroborated = try evidence.sameValues(a, item, check);
+                corroborated = try evidence.sameValues(a, item, check.value);
+                if (corroborated and supported) try addExtractionVerifier(a, &produced, check);
             }
             if (!supported or !corroborated) {
                 const fallback = try def.binding(policy.fallback_model orelse return error.DocumentUnresolved, .extract);
@@ -1428,11 +1485,13 @@ pub fn Service(comptime Node: type) type {
                 if (policy.verification_model) |name| {
                     const verifier = try def.binding(name, .extract);
                     if (!graph.independent(verifier, fallback)) return error.DocumentUnresolved;
-                    const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
-                    if (!try evidence.sameValues(a, item, check)) return error.DocumentUnresolved;
+                    const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
+                    if (!try evidence.sameValues(a, item, check.value)) return error.DocumentUnresolved;
+                    try addExtractionVerifier(a, &produced, check);
                 }
             }
-            return .{ .value = item, .output_bytes = produced.output_bytes };
+            produced.value = item;
+            return produced;
         }
 
         fn invokeExtraction(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, provenance: ?V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run, phase: ExtractionPhase) anyerror!Produced {
@@ -1465,7 +1524,7 @@ pub fn Service(comptime Node: type) type {
             };
             return extractionLeaf(node, a, binding, graph, input, schema, version, options, control, run);
         }
-        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32 };
+        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32, attribution: ?c.ExtractionProvenance = null };
         fn extractionLeaf(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const session = run.durable orelse return extractionLeafImpl(node, a, binding, graph, input, schema, version, options, control, run);
             const key = session.key(try std.json.Stringify.valueAlloc(a, .{ .operation = "extract", .binding = binding, .input = input, .schema = schema, .version = version.requested, .options = options }, .{}));
@@ -1487,7 +1546,7 @@ pub fn Service(comptime Node: type) type {
                     const before = ctx.run.usage;
                     const result = try extractionLeafImpl(ctx.node, work, ctx.binding, ctx.graph, ctx.input, ctx.schema, ctx.version, ctx.options, ctx.control, ctx.run);
                     const usage = durable.delta(ctx.run.usage, before);
-                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective }, .{});
+                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective, .attribution = result.attribution }, .{});
                     return .{ .bytes = bytes, .actual = durable.leafCharge(usage, bytes.len, 1), .tokens_measured = usage.unmeasured_tokens == 0 };
                 }
             };
@@ -1502,7 +1561,7 @@ pub fn Service(comptime Node: type) type {
                 try durable.restore(run, cached.usage, cached.costs, false);
                 try version.accept(if (cached.version) |v| V{ .integer = v } else null);
             }
-            return .{ .value = cached.value, .output_bytes = cached.output_bytes };
+            return .{ .value = cached.value, .output_bytes = cached.output_bytes, .attribution = cached.attribution };
         }
         fn extractionLeafImpl(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const content = try cf.text(cf.field(input, "content") orelse return error.UnsupportedDocumentFormat);
@@ -1514,6 +1573,7 @@ pub fn Service(comptime Node: type) type {
             run.physicalCall();
             const native_plan = if (binding.provider == .cloudflare) try cf.extractionSchema(work, schema) else null;
             var item: V = undefined;
+            var observed: ?c.ExtractionAttribution = null;
             if (binding.provider == .cloudflare) {
                 const payload = try cf.evidenceRequest(work, binding.model, .{ .state = content, .images = .{ .array = .init(a) } }, native_plan.?.fields);
                 const result = try node.invokeCloudflare(work, binding, payload, control, run);
@@ -1525,26 +1585,49 @@ pub fn Service(comptime Node: type) type {
                 const canonical = extracting.Input{ .id = if (cf.field(input, "id")) |id| try cf.text(id) else null, .content_json = try std.json.Stringify.valueAlloc(work, cf.string(content), .{}) };
                 const pinned = graph.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                 const current = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or !std.meta.eql(pinned.managed_publication, current.managed_publication) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                const selected: @import("../registry/model_selection.zig").ResolvedModel = .{ .path = pinned.path, .publication = pinned.managed_publication };
                 var response = try node.extractDirectWithControl(work, binding.model, .{
                     .inputs = &.{canonical},
                     .schema_json = try std.json.Stringify.valueAlloc(work, schema, .{}),
                     .schema_version = version.requested,
                     .options_json = try std.json.Stringify.valueAlloc(work, options, .{}),
                     .max_response_bytes = run.limits.max_output_bytes,
-                }, control);
+                }, selected.bind(control));
                 defer response.deinit();
                 const after = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity)) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity) or !std.meta.eql(pinned.managed_publication, after.managed_publication)) return error.DocumentModelRevisionMismatch;
                 const result = try std.json.parseFromSliceLeaky(V, work, response.json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 try recordUsage(run, result);
+                if (@hasDecl(Node, "documentExtractionAttribution")) {
+                    if (cf.field(result, "model_attribution")) |attribution| {
+                        var reported = try std.json.parseFromValueLeaky(c.ExtractionAttribution, a, attribution, .{ .allocate = .alloc_always });
+                        if (pinned.managed_publication) |generation| {
+                            if (!std.mem.eql(u8, reported.identity orelse "", &std.fmt.bytesToHex(generation, .lower))) return error.DocumentModelRevisionMismatch;
+                        } else if (reported.identity == null) {
+                            reported.identity = try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower));
+                        }
+                        observed = reported;
+                    }
+                }
                 try version.accept(cf.field(result, "schema_version"));
                 const rows = cf.field(result, "data") orelse return error.InvalidDocumentModelResult;
                 if (rows != .array or rows.array.items.len != 1) return error.InvalidDocumentModelResult;
                 item = rows.array.items[0];
             }
+            if (item != .object) return error.InvalidDocumentModelResult;
+            _ = item.object.swapRemove("extraction_provenance");
             const output_bytes = try run.outputJson(item);
-            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes };
+            const attribution: c.ExtractionAttribution = observed orelse if (@hasDecl(Node, "documentExtractionAttribution"))
+                try node.documentExtractionAttribution(a, binding, graph.snapshot(binding))
+            else
+                .{
+                    .alias = binding.model,
+                    .provider = @tagName(binding.provider),
+                    .model = binding.model,
+                    .identity = if (graph.snapshot(binding)) |pinned| try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower)) else null,
+                };
+            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes, .attribution = .{ .producer = attribution } };
         }
 
         pub fn extractJson(node: *Node, backing: A, bytes: []const u8, control: Control) ![]u8 {
@@ -1748,6 +1831,10 @@ pub fn Service(comptime Node: type) type {
                     break :fresh value;
                 };
                 var item = produced.value;
+                if (produced.attribution) |attribution| {
+                    const encoded = try std.json.Stringify.valueAlloc(row_allocator, attribution, .{ .emit_null_optional_fields = false });
+                    try cf.put(row_allocator, &item, "extraction_provenance", try std.json.parseFromSliceLeaky(V, row_allocator, encoded, .{}));
+                }
                 if (cf.field(input, "id")) |id| try cf.put(row_allocator, &item, "id", id);
                 if (cf.field(input, "metadata")) |metadata| try cf.put(row_allocator, &item, if (document_inputs) "document" else "metadata", metadata);
                 const credit = produced.output_bytes +| decorations[index];
@@ -2020,6 +2107,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
         require_omitted_version: bool = false,
         verifier_version: ?u32 = null,
         slides: bool = false,
+        publication: ?durable.Digest = null,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
             // The current PDF fixture must exhaust either budget on its first source.
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
@@ -2029,6 +2117,9 @@ test "document extraction keeps independent sources atomic and reuses retained r
                 \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":512}}
             );
             if (operation != .extract) return null;
+            if (std.mem.eql(u8, name, "nested-provenance")) return try a.dupe(u8,
+                \\{"models":[{"name":"child","model":"composite","operation":"extract"}],"extract":{"model":"child"}}
+            );
             if (std.mem.eql(u8, name, "nested-parent")) return try a.dupe(u8,
                 \\{"models":[{"name":"child","model":"nested-middle","operation":"extract"}],"extract":{"model":"child"}}
             );
@@ -2049,10 +2140,10 @@ test "document extraction keeps independent sources atomic and reuses retained r
                 \\{"models":[{"name":"extractor","model":"leaf","operation":"extract"},{"name":"verifier","model":"verifier","operation":"extract"}],"extract":{"model":"extractor","verification_model":"verifier","require_source_support":true},"budget":{"max_model_calls":4}}
             );
         }
-        fn documentResolveBinding(_: *@This(), _: A, binding: c.Binding) !c.Snapshot {
+        fn documentResolveBinding(self: *@This(), _: A, binding: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(binding.model, &identity, .{});
-            return .{ .binding = binding, .path = binding.model, .identity = identity };
+            return .{ .binding = binding, .path = binding.model, .identity = identity, .managed_publication = self.publication };
         }
         fn documentDownload(self: *@This(), _: A, url: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             self.downloads += 1;
@@ -2270,6 +2361,58 @@ test "document extraction keeps independent sources atomic and reuses retained r
     const fallback_response = try Service(Fake).extractJson(&fake, a, relation_request, .{});
     defer a.free(fallback_response);
     try std.testing.expectEqual(@as(usize, 4), fake.calls);
+    {
+        const nested_request =
+            \\{"model":"nested-provenance","schema_version":2,"schema":{"relations":["works_for"]},"inputs":[{"content":"Alice Antfly"}]}
+        ;
+        const runs = readers.document_runs;
+        var memory = readers.testing.Store{ .a = a };
+        defer memory.deinit();
+        const store = memory.interface();
+        var io_impl = std.Io.Threaded.init(a, .{});
+        defer io_impl.deinit();
+        var scope = std.heap.ArenaAllocator.init(a);
+        defer scope.deinit();
+        const work = scope.allocator();
+        const identity: runs.Identity = .{ .request = durable.hash(nested_request), .sources = @splat(0), .definition = @splat(0), .models = @splat(0), .runtime = @splat(0) };
+        try store.create(.{ .run_id = "extract", .owner = "alice", .identity = identity, .prepared = false, .limits = .{ .calls = 16, .tokens = 1000000, .pixels = 400000000, .source_bytes = 67108864 + nested_request.len, .output_bytes = 268435456 }, .inputs = &.{} });
+        const lease = try store.claim(work, "extract", "alice", identity, durable.now(null), 30000);
+        _ = try store.installRequest(work, lease, @splat(9), .{ .source_bytes = nested_request.len }, nested_request, durable.now(null));
+        var session = try runs.Session.init(a, store, lease, identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer session.deinit();
+        session.io = io_impl.io();
+        fake.calls = 0;
+        fake.publication = @splat(1);
+        const nested = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &session });
+        defer a.free(nested);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        try store.yieldLease(work, lease, durable.now(null));
+        const pinned = try store.load(work, "extract", "alice");
+        const next = try store.claim(work, "extract", "alice", pinned.identity, durable.now(null), 30000);
+        var resumed = try runs.Session.init(a, store, next, pinned.identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer resumed.deinit();
+        resumed.io = io_impl.io();
+        const replayed = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed });
+        defer a.free(replayed);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        for ([_][]const u8{ nested, replayed }) |response| {
+            var result = try std.json.parseFromSlice(V, a, response, .{});
+            defer result.deinit();
+            const row = result.value.object.get("data").?.array.items[0];
+            const proof = row.object.get("extraction_provenance").?;
+            try std.testing.expectEqualStrings("fallback", proof.object.get("producer").?.object.get("model").?.string);
+            const verifiers = proof.object.get("verifiers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), verifiers.len);
+            try std.testing.expectEqualStrings("verifier", verifiers[0].object.get("model").?.string);
+        }
+
+        // A new receipt may name a different revision for identical weights.
+        // Replay cannot silently relabel the existing accepted result.
+        fake.publication = @splat(2);
+        try std.testing.expectError(error.DocumentModelRevisionMismatch, Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed }));
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        fake.publication = null;
+    }
 
     fake.with_fallback = false;
     fake.unsupported_relation = false;
@@ -3143,10 +3286,10 @@ test "document specialists nested readers and verifiers receive identical alpha 
         digest: ?[32]u8 = null,
         pub fn documentDefinition(self: *@This(), a: A, name: []const u8, _: c.Operation) !?[]const u8 {
             if (std.mem.eql(u8, name, "child") and self.nested) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
+                \\{"allow_remote":true,"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
             );
             if (!std.mem.eql(u8, name, "agent")) return null;
-            return try std.json.Stringify.valueAlloc(a, c.Definition{ .models = &.{
+            return try std.json.Stringify.valueAlloc(a, c.Definition{ .allow_remote = true, .models = &.{
                 .{ .name = "initial", .model = "initial", .operation = .read },
                 .{ .name = "accurate", .model = if (self.nested) "child" else "accurate", .operation = .read },
                 .{ .name = "verifier", .model = "verifier", .operation = .read },
@@ -3155,10 +3298,20 @@ test "document specialists nested readers and verifiers receive identical alpha 
         pub fn documentResolveBinding(_: *@This(), _: A, b: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(b.model, &identity, .{});
-            return .{ .binding = b, .path = b.model, .identity = identity };
+            return .{
+                .binding = b,
+                .path = b.model,
+                .identity = identity,
+                .remote = true,
+                .max_total_tokens = 16384,
+                .reader_attribution = .{ .model = b.model, .revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c", .revision_source = .configured },
+            };
         }
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return error.UnexpectedCall;
+        }
+        pub fn documentReadRemoteImage(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, control: Control, _: *c.Run) !?readers.BatchResult {
+            return try self.readEncodedImagesReportedDirectWithControl(a, name, req, control);
         }
         pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.reads += 1;
@@ -3203,6 +3356,12 @@ test "document specialists nested readers and verifiers receive identical alpha 
         try std.testing.expectEqualStrings("complete", page.object.get("status").?.string);
         try std.testing.expectEqualStrings("Fixed", page.object.get("text").?.string);
         try std.testing.expect(region.object.get("validated").?.bool);
+        try std.testing.expect(page.object.get("reader_attribution").? == .null);
+        try std.testing.expectEqualStrings("initial", page.object.get("base_reader_attribution").?.object.get("model").?.string);
+        try std.testing.expectEqualStrings("accurate", region.object.get("reader_attribution").?.object.get("model").?.string);
+        const evidence = region.object.get("reader_evidence").?.array.items[0];
+        try std.testing.expectEqualStrings("independent_reader", evidence.object.get("kind").?.string);
+        try std.testing.expectEqualStrings("verifier", evidence.object.get("reader_attribution").?.object.get("model").?.string);
         try std.testing.expectEqual(@as(usize, 3), fake.reads);
     }
 }

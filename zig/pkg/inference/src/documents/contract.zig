@@ -24,6 +24,10 @@ pub const Action = @import("antfly_documents").types.Action;
 pub const Origin = @import("antfly_documents").types.Origin;
 pub const Operation = enum { read, decide, extract };
 pub const Provider = enum { antfly, cloudflare };
+
+/// Identity of a producer or verifier in an accepted extraction result.
+pub const ExtractionAttribution = @import("antfly_extracting").ModelAttribution;
+pub const ExtractionProvenance = @import("antfly_extracting").Provenance;
 pub const AudioReadOptions = @import("antfly_documents").types.AudioReadOptions;
 pub const Binding = struct {
     audio_options: AudioReadOptions = .{},
@@ -48,8 +52,10 @@ pub const Snapshot = struct {
     binding: Binding,
     path: []const u8,
     identity: [32]u8,
+    managed_publication: ?[32]u8 = null,
     /// Aliases with different prompts or caps can still run the same model.
     independence_identity: ?[32]u8 = null,
+    reader_attribution: ?@import("antfly_documents").types.ReaderAttribution = null,
     max_total_tokens: u64 = 131072,
     token_usage: enum { measured, unavailable } = .measured,
     /// Native decoder can enforce an aggregate output ceiling across windows

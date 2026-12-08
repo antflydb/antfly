@@ -111222,6 +111222,33 @@ test "db artifact seed preparation leaves unseeded outputs to the enrichments sy
     try std.testing.expectEqual(@as(usize, 1), producer.generator_calls);
 }
 
+test "db artifact seed stores extractor provenance as user declared without inference" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "extracted",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"extractor\",\"config\":{\"provider\":\"mock\"}}",
+    });
+    const seed =
+        \\{"body":"Alice","_artifacts":{"extracted":{"value":{"entities":[],"extraction_provenance":{"version":1,"producer":{"alias":"pin","provider":"antfly","model":"leaf","revision":"rev","revision_source":"verified_installation"}}}}}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:seeded-extraction", .value = seed }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:seeded-extraction", "extracted",
+        \\{"entities":[],"extraction_provenance":{"version":1,"producer":{"alias":"pin","provider":"antfly","model":"leaf","revision":"rev","revision_source":"user_declared"}}}
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
 test "db artifact seeds maintain an external asset with no producer" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");

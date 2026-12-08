@@ -66,6 +66,20 @@ test "data runtime commit requirements activate prepared effects before source a
     try std.testing.expectEqual(protocol.batch_prepared_enrichments_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, prepared));
 }
 
+test "document reader provenance catalog requires the v10 decoder on every replica" {
+    const protocol = @import("common/data_raft_protocol.zig");
+    const sources = @import("antfly_local_sources");
+    const inventory = sources.storage_db_artifact_inventory;
+    var request: sources.storage_db_selected_root.db.types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.artifact_seed_protocol },
+    } };
+    try std.testing.expectEqual(protocol.batch_seed_preparation_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.document_reader_provenance_protocol;
+    try std.testing.expectEqual(protocol.batch_document_reader_provenance_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+}
+
 test "data runtime commit requirements prepare seeds only where a packet is safe" {
     const Request = @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest;
     const Server = runtime.DataServer;

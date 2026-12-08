@@ -20282,8 +20282,63 @@ pub const ExtractionLongDocumentOptions = struct {
     }
 };
 
+pub const ExtractionModelAttribution = struct {
+    /// Model selector configured for the producing or verifying leaf.
+    alias: []const u8,
+    provider: []const u8,
+    /// Concrete model and variant when verified or reported by the execution owner.
+    model: []const u8,
+    revision: ?[]const u8 = null,
+    revision_source: ?[]const u8 = null,
+    /// Model configuration fingerprint captured for the execution.
+    identity: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "alias", "alias", false },
+        .{ "provider", "provider", false },
+        .{ "model", "model", false },
+        .{ "revision", "revision", true },
+        .{ "revision_source", "revision_source", true },
+        .{ "identity", "identity", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("alias");
+        try jw.write(self.alias);
+        try jw.objectField("provider");
+        try jw.write(self.provider);
+        try jw.objectField("model");
+        try jw.write(self.model);
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.revision_source) |value| {
+            try jw.objectField("revision_source");
+            try jw.write(value);
+        }
+        if (self.identity) |value| {
+            try jw.objectField("identity");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const ExtractionObject = struct {
     model: ?[]const u8 = null,
+    /// Model attribution for the accepted extraction row and its fields.
+    extraction_provenance: ?ExtractionProvenance = null,
     /// Generated extraction confidence comes from measured decoder evidence or explicit verdict-only assertions.
     probability_source: ?[]const u8 = null,
     /// Generated mention proposals dropped because they could not be aligned to the source.
@@ -20303,6 +20358,7 @@ pub const ExtractionObject = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model", "model", true },
+        .{ "extraction_provenance", "extraction_provenance", true },
         .{ "probability_source", "probability_source", true },
         .{ "unaligned_mentions", "unaligned_mentions", true },
         .{ "id", "id", true },
@@ -20328,6 +20384,10 @@ pub const ExtractionObject = struct {
         try jw.beginObject();
         if (self.model) |value| {
             try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.extraction_provenance) |value| {
+            try jw.objectField("extraction_provenance");
             try jw.write(value);
         }
         if (self.probability_source) |value| {
@@ -20502,6 +20562,41 @@ pub const ExtractionOptions = struct {
 };
 
 pub const ExtractionProbability = f64;
+
+pub const ExtractionProvenance = struct {
+    version: i64,
+    producer: ExtractionModelAttribution,
+    /// Independent models that corroborated the accepted result.
+    verifiers: ?[]const ExtractionModelAttribution = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "version", "version", false },
+        .{ "producer", "producer", false },
+        .{ "verifiers", "verifiers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("producer");
+        try jw.write(self.producer);
+        if (self.verifiers) |value| {
+            try jw.objectField("verifiers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
 
 pub const ExtractionProvider = enum {
     antfly,
@@ -20971,6 +21066,8 @@ pub const ExtractionResolverOptions = struct {
 pub const ExtractionResponse = struct {
     object: []const u8,
     model: []const u8,
+    /// Shared producing model for direct extraction rows without per-row provenance.
+    model_attribution: ?ExtractionModelAttribution = null,
     schema_version: ?std.json.Value = null,
     data: []const ExtractionObject,
     usage: ?std.json.ArrayHashMap(std.json.Value) = null,
@@ -20979,6 +21076,7 @@ pub const ExtractionResponse = struct {
     pub const openApiFieldMetadata = .{
         .{ "object", "object", false },
         .{ "model", "model", false },
+        .{ "model_attribution", "model_attribution", true },
         .{ "schema_version", "schema_version", true },
         .{ "data", "data", false },
         .{ "usage", "usage", true },
@@ -20998,6 +21096,10 @@ pub const ExtractionResponse = struct {
         try jw.write(self.object);
         try jw.objectField("model");
         try jw.write(self.model);
+        if (self.model_attribution) |value| {
+            try jw.objectField("model_attribution");
+            try jw.write(value);
+        }
         if (self.schema_version) |value| {
             try jw.objectField("schema_version");
             try jw.write(value);
@@ -35917,6 +36019,14 @@ pub const InferenceReadObject = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const InferenceReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -35949,6 +36059,10 @@ pub const InferenceReadObject = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -36010,6 +36124,43 @@ pub const InferenceReadObject = struct {
         }
         if (self.status) |value| {
             try jw.objectField("status");
+            try jw.write(value);
+        }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
             try jw.write(value);
         }
         if (self.origin) |value| {
@@ -36236,6 +36387,14 @@ pub const InferenceReadResult = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const InferenceReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -36265,6 +36424,10 @@ pub const InferenceReadResult = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
@@ -36326,6 +36489,43 @@ pub const InferenceReadResult = struct {
             try jw.objectField("status");
             try jw.write(value);
         }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
+            try jw.write(value);
+        }
         if (self.origin) |value| {
             try jw.objectField("origin");
             try jw.write(value);
@@ -36377,6 +36577,53 @@ pub const InferenceReadResult = struct {
         if (self.regions) |value| {
             try jw.objectField("regions");
             try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Configured immutable identity of the reader that supplied the attributed text or evidence.
+pub const InferenceReaderAttribution = struct {
+    /// Concrete model identifier including its artifact variant when configured.
+    model: []const u8,
+    /// Configured model revision.
+    revision: []const u8,
+    /// The coordinator resolved this revision from its immutable binding.
+    revision_source: []const u8,
+};
+
+pub const InferenceReaderEvidence = struct {
+    kind: []const u8,
+    /// Verifier binding, when corroborated by an independent reader.
+    reader_alias: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Concrete verifier identity, when available.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        switch (self.reader_alias) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_alias");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_alias");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
         }
         try jw.endObject();
     }
@@ -36653,6 +36900,10 @@ pub const InferenceTextRegion = struct {
     id: ?i64 = null,
     /// Default provenance of this region; nested region origins override it.
     origin: ?[]const u8 = null,
+    /// Accepted reader for this region. Explicit child attribution overrides it.
+    reader_attribution: OpenApiOptionalNullable(InferenceReaderAttribution) = .absent,
+    /// Evidence that supported this region's accepted text.
+    reader_evidence: ?[]const InferenceReaderEvidence = null,
     /// Start UTF-8 byte offset in the containing page text; null when unmapped.
     text_start: OpenApiOptionalNullable(i64) = .absent,
     /// Exclusive end UTF-8 byte offset in the containing page text.
@@ -36678,6 +36929,8 @@ pub const InferenceTextRegion = struct {
     pub const openApiFieldMetadata = .{
         .{ "id", "id", true },
         .{ "origin", "origin", true },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "text_start", "text_start", false },
         .{ "text_end", "text_end", false },
         .{ "children", "children", true },
@@ -36706,6 +36959,21 @@ pub const InferenceTextRegion = struct {
         }
         if (self.origin) |value| {
             try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
             try jw.write(value);
         }
         switch (self.text_start) {

@@ -283,6 +283,15 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+For a complete result from a pinned Antfly reader binding, the coordinator
+reports the accepted model and configured revision in `data[].reader_attribution`.
+Native indexing saves those values in the published unit's
+`provenance.reader_model` and `provenance.reader_revision` when it selects that
+whole-page OCR text. Mixed results use `base_reader_attribution` and regional
+overrides. Published units can carry those ranges in
+`provenance.reader_provenance_json`. Configured revisions record the binding
+chosen for execution. Older units can continue to report unknown attribution.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a pinned reader
 reports `ReadOutputTruncated`, Antfly can make up to that many additional

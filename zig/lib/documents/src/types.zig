@@ -65,6 +65,8 @@ pub const Region = struct {
     confidence: ?f64 = null,
     origin: Origin = .transcription,
     model: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
+    reader_evidence: []const ReaderEvidence = &.{},
     validated: bool = false,
     /// UTF-8 byte range in Page.text, shared by nested regions.
     text_start: ?usize = null,
@@ -182,6 +184,19 @@ pub const AudioMetadata = struct {
     speakers: ?[]const []const u8 = null,
 };
 
+/// Identity of a model that supplied accepted text or corroborating evidence.
+pub const ReaderAttribution = struct {
+    model: []const u8,
+    revision: []const u8,
+    revision_source: enum { configured },
+};
+
+pub const ReaderEvidence = struct {
+    kind: enum { native_text, independent_reader },
+    reader_alias: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
+};
+
 pub const Page = struct {
     audio: ?AudioMetadata = null,
     object: []const u8 = "read",
@@ -204,6 +219,10 @@ pub const Page = struct {
     raster_to_source: ?Transform = null,
     findings: []const []const u8 = &.{},
     model: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
+    /// Default attribution for text outside independently refined regions.
+    base_reader_attribution: ?ReaderAttribution = null,
+    reader_evidence: []const ReaderEvidence = &.{},
 };
 pub const Event = struct {
     phase: enum { source, native_text, reading, decision, verification, extracting, accepted, unresolved, complete },
