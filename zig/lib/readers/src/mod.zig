@@ -1925,7 +1925,7 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
             if (status != .string) return error.InvalidReadResultCount;
             item.completion = if (std.mem.eql(u8, status.string, "complete")) .complete else if (std.mem.eql(u8, status.string, "truncated")) .length else if (std.mem.eql(u8, status.string, "unresolved")) .unresolved else return error.InvalidReadResultCount;
         } else if (document_images) return error.InvalidReadResultCount;
-        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id"))
+        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id") or row.object.contains("reader_attribution"))
             item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
         if (!document_images) {
             if (row.object.get("source_id")) |id| if (id != .null) {

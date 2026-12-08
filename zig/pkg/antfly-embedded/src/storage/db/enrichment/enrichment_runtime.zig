@@ -29546,7 +29546,8 @@ const RuntimeReaderAttribution = struct {
     revision_source: []const u8,
 
     fn valid(self: RuntimeReaderAttribution) bool {
-        if (!std.mem.eql(u8, self.revision_source, "configured") or
+        if ((!std.mem.eql(u8, self.revision_source, "configured") and
+            !std.mem.eql(u8, self.revision_source, "verified_installation")) or
             self.model.len == 0 or self.model.len > 512 or
             (self.revision.len != 40 and self.revision.len != 64)) return false;
         for (self.revision) |byte| if (!std.ascii.isHex(byte)) return false;
@@ -29684,7 +29685,7 @@ const RuntimeReaderProofAssembly = struct {
             if (uniform) |ref| {
                 out.reader_model = try alloc.dupe(u8, ref.model);
                 out.reader_revision = try alloc.dupe(u8, ref.revision);
-                if (!has_evidence) return;
+                if (!has_evidence and std.mem.eql(u8, ref.revision_source, "configured")) return;
             }
         }
         if (!has_evidence and !has_reader) return;
@@ -29759,7 +29760,10 @@ fn readRuntimeReaderAttribution(alloc: Allocator, document_json: []const u8, out
         out.reader_model = try alloc.dupe(u8, attribution.model);
         out.reader_revision = try alloc.dupe(u8, attribution.revision);
     };
-    if (spans.items.len == 0 and metadata.reader_evidence.len == 0) return;
+    if (spans.items.len == 0 and metadata.reader_evidence.len == 0) {
+        const ref = base orelse return;
+        if (std.mem.eql(u8, ref.revision_source, "configured")) return;
+    }
     out.reader_provenance_json = try std.json.Stringify.valueAlloc(alloc, RuntimeReaderProof{
         .text_bytes = text.len,
         .base_reader = base,
@@ -47242,15 +47246,16 @@ test "structured Reader stores attribution only for its matching complete text" 
     const a = std.testing.allocator;
     const revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c";
     const Model = struct { model: []const u8, revision: []const u8, revision_source: []const u8 };
-    for ([_]struct { text: []const u8, status: []const u8, expected: bool }{
-        .{ .text = "Invoice total USD 42.50", .status = "complete", .expected = true },
-        .{ .text = "Different text", .status = "complete", .expected = false },
-        .{ .text = "Invoice total USD 42.50", .status = "truncated", .expected = false },
+    for ([_]struct { text: []const u8, status: []const u8, source: []const u8, expected: bool }{
+        .{ .text = "Invoice total USD 42.50", .status = "complete", .source = "configured", .expected = true },
+        .{ .text = "Invoice total USD 42.50", .status = "complete", .source = "verified_installation", .expected = true },
+        .{ .text = "Different text", .status = "complete", .source = "verified_installation", .expected = false },
+        .{ .text = "Invoice total USD 42.50", .status = "truncated", .source = "verified_installation", .expected = false },
     }) |fixture| {
         const document = try std.json.Stringify.valueAlloc(a, .{
             .text = fixture.text,
             .status = fixture.status,
-            .reader_attribution = Model{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = "configured" },
+            .reader_attribution = Model{ .model = "google/gemma:gguf:Q4_0", .revision = revision, .revision_source = fixture.source },
         }, .{});
         defer a.free(document);
         const produced = try std.json.Stringify.valueAlloc(a, .{.{ .text = "Invoice total USD 42.50", .document_json = document }}, .{});
@@ -47266,7 +47271,15 @@ test "structured Reader stores attribution only for its matching complete text" 
         if (fixture.expected) {
             try std.testing.expectEqualStrings("google/gemma:gguf:Q4_0", unit.reader_model.?);
             try std.testing.expectEqualStrings(revision, unit.reader_revision.?);
-        } else try std.testing.expect(unit.reader_revision == null);
+            if (std.mem.eql(u8, fixture.source, "verified_installation")) {
+                const proof = try std.json.parseFromSlice(RuntimeReaderProof, a, unit.reader_provenance_json.?, .{});
+                defer proof.deinit();
+                try std.testing.expectEqualStrings(fixture.source, proof.value.base_reader.?.revision_source);
+            } else try std.testing.expect(unit.reader_provenance_json == null);
+        } else {
+            try std.testing.expect(unit.reader_revision == null);
+            try std.testing.expect(unit.reader_provenance_json == null);
+        }
     }
 }
 

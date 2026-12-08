@@ -5,9 +5,12 @@ to the published output of a specific generation. Grepstein uses this data to
 explain which reader produced a searchable match, even after an alias changes
 or an inference trace expires.
 
-For whole-page OCR, `/read` returns `reader_attribution` when the accepted
-candidate came from an immutable Antfly reader binding. The model includes
-the configured variant and the revision has the evidence level `configured`.
+For whole-page OCR, `/read` returns `reader_attribution` when the serving
+runtime can identify the installed revision or the accepted candidate came
+from an immutable Antfly reader binding. The model includes the concrete variant.
+The evidence level is `verified_installation` for a verified serving receipt and
+`configured` for attribution from a binding. Grepstein uses managed model
+selectors, so the published revision comes from execution when available.
 The caller can use the page's `model` field to display the configured alias.
 The OCR writer transfers the concrete model and revision into the existing
 unit provenance fields only when it publishes the matching, complete OCR text.
