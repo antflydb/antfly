@@ -1,0 +1,634 @@
+{
+  "host": "Stinkbug",
+  "package_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "scope": "Two traced HTTP requests per arm with the same resident preload, FP16 KV cache, and prefix reuse disabled. The second is warm. Eager, compiled and auto enabled the high-memory switches and disabled prepared decode. Auto-ordinary omitted both switches. Auto and auto-ordinary omitted the request mode.",
+  "arms": {
+    "eager": {
+      "runs": [
+        {
+          "request": 0,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 5.758948124945164,
+          "total_s": 6.167031583958305,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 5722,
+            "decode": 394,
+            "text_decode": 0,
+            "total": 6116
+          },
+          "residency_requests": [
+            [
+              875,
+              15074541568
+            ],
+            [
+              500,
+              15074541568
+            ],
+            [
+              417,
+              15074541568
+            ],
+            [
+              833,
+              15074541568
+            ],
+            [
+              1208,
+              15074541568
+            ],
+            [
+              6250,
+              15074541568
+            ],
+            [
+              1167,
+              15074541568
+            ],
+            [
+              3375,
+              15074541568
+            ],
+            [
+              833,
+              15074541568
+            ],
+            [
+              834,
+              15074541568
+            ],
+            [
+              791,
+              15074541568
+            ],
+            [
+              750,
+              15074541568
+            ],
+            [
+              2750,
+              15074541568
+            ],
+            [
+              834,
+              15074541568
+            ],
+            [
+              4833,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 5.759384416975081,
+          "total_s": 6.157463959068991,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 5732,
+            "decode": 384,
+            "text_decode": 0,
+            "total": 6116
+          },
+          "residency_requests": [
+            [
+              667,
+              15074541568
+            ],
+            [
+              834,
+              15074541568
+            ],
+            [
+              625,
+              15074541568
+            ],
+            [
+              6334,
+              15074541568
+            ],
+            [
+              3416,
+              15074541568
+            ],
+            [
+              2583,
+              15074541568
+            ],
+            [
+              2833,
+              15074541568
+            ],
+            [
+              3542,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              3416,
+              15074541568
+            ],
+            [
+              792,
+              15074541568
+            ],
+            [
+              709,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              3375,
+              15074541568
+            ],
+            [
+              5041,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        }
+      ],
+      "matched_reference_text": true,
+      "route_lines": [
+        "gen_debug: executePrefill enter seq_len=14 prefilled=0 query_len=14 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=14 chunk_size=14 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=186 decode=0 text_decode=0 total=186",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=true compiled_whole_model=false prefill_greedy=false",
+        "gen_debug: executePrefill chunk start processed=0 chunk_len=870 total_chunk_end=870 current_chunk_size=870 output=last_logits weight_route_hint=default",
+        "gen_debug: executePrefill exit cached_logits=true greedy_token=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=5722 decode=394 text_decode=0 total=6116",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=true compiled_whole_model=false prefill_greedy=false",
+        "gen_debug: executePrefill chunk start processed=0 chunk_len=870 total_chunk_end=870 current_chunk_size=870 output=last_logits weight_route_hint=default",
+        "gen_debug: executePrefill exit cached_logits=true greedy_token=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=5732 decode=384 text_decode=0 total=6116"
+      ]
+    },
+    "compiled": {
+      "runs": [
+        {
+          "request": 0,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.3694666249211878,
+          "total_s": 1.6206534169614315,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1334,
+            "decode": 249,
+            "text_decode": 0,
+            "total": 1583
+          },
+          "residency_requests": [
+            [
+              1292,
+              15074541568
+            ],
+            [
+              1000,
+              15074541568
+            ],
+            [
+              1583,
+              15074541568
+            ],
+            [
+              3292,
+              15074541568
+            ],
+            [
+              833,
+              15074541568
+            ],
+            [
+              3334,
+              15074541568
+            ],
+            [
+              792,
+              15074541568
+            ],
+            [
+              3334,
+              15074541568
+            ],
+            [
+              916,
+              15074541568
+            ],
+            [
+              3292,
+              15074541568
+            ],
+            [
+              3792,
+              15074541568
+            ],
+            [
+              3375,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              3375,
+              15074541568
+            ],
+            [
+              959,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.3264134159544483,
+          "total_s": 1.5576294579077512,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1301,
+            "decode": 231,
+            "text_decode": 0,
+            "total": 1532
+          },
+          "residency_requests": [
+            [
+              2666,
+              15074541568
+            ],
+            [
+              5208,
+              15074541568
+            ],
+            [
+              3250,
+              15074541568
+            ],
+            [
+              4625,
+              15074541568
+            ],
+            [
+              3334,
+              15074541568
+            ],
+            [
+              3416,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              1625,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              5334,
+              15074541568
+            ],
+            [
+              833,
+              15074541568
+            ],
+            [
+              3250,
+              15074541568
+            ],
+            [
+              5250,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        }
+      ],
+      "matched_reference_text": true,
+      "route_lines": [
+        "gen_debug: executePrefill enter seq_len=14 prefilled=0 query_len=14 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=14 chunk_size=14 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=185 decode=1 text_decode=0 total=186",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1334 decode=249 text_decode=0 total=1583",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1301 decode=231 text_decode=0 total=1532",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0"
+      ]
+    },
+    "auto": {
+      "runs": [
+        {
+          "request": 0,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.3572437500115484,
+          "total_s": 1.607492999988608,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1340,
+            "decode": 248,
+            "text_decode": 0,
+            "total": 1588
+          },
+          "residency_requests": [
+            [
+              1458,
+              15074541568
+            ],
+            [
+              2750,
+              15074541568
+            ],
+            [
+              4500,
+              15074541568
+            ],
+            [
+              3166,
+              15074541568
+            ],
+            [
+              1041,
+              15074541568
+            ],
+            [
+              708,
+              15074541568
+            ],
+            [
+              5333,
+              15074541568
+            ],
+            [
+              3333,
+              15074541568
+            ],
+            [
+              834,
+              15074541568
+            ],
+            [
+              4958,
+              15074541568
+            ],
+            [
+              1291,
+              15074541568
+            ],
+            [
+              791,
+              15074541568
+            ],
+            [
+              1666,
+              15074541568
+            ],
+            [
+              5250,
+              15074541568
+            ],
+            [
+              3375,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.311516624991782,
+          "total_s": 1.541912166052498,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1303,
+            "decode": 230,
+            "text_decode": 0,
+            "total": 1533
+          },
+          "residency_requests": [
+            [
+              1417,
+              15074541568
+            ],
+            [
+              958,
+              15074541568
+            ],
+            [
+              709,
+              15074541568
+            ],
+            [
+              3417,
+              15074541568
+            ],
+            [
+              750,
+              15074541568
+            ],
+            [
+              3292,
+              15074541568
+            ],
+            [
+              1750,
+              15074541568
+            ],
+            [
+              1792,
+              15074541568
+            ],
+            [
+              1000,
+              15074541568
+            ],
+            [
+              6417,
+              15074541568
+            ],
+            [
+              5167,
+              15074541568
+            ],
+            [
+              791,
+              15074541568
+            ],
+            [
+              791,
+              15074541568
+            ],
+            [
+              792,
+              15074541568
+            ],
+            [
+              833,
+              15074541568
+            ]
+          ],
+          "concurrent_processes": []
+        }
+      ],
+      "matched_reference_text": true,
+      "route_lines": [
+        "gen_debug: executePrefill enter seq_len=14 prefilled=0 query_len=14 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=14 chunk_size=14 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=185 decode=0 text_decode=0 total=185",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1340 decode=248 text_decode=0 total=1588",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1303 decode=230 text_decode=0 total=1533",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0"
+      ]
+    },
+    "auto-ordinary": {
+      "runs": [
+        {
+          "request": 0,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.9429151669610292,
+          "total_s": 4.077222708961926,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1925,
+            "decode": 2132,
+            "text_decode": 0,
+            "total": 4057
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        },
+        {
+          "request": 1,
+          "text": "LSM trees optimize write performance by buffering incoming data in memory and performing sequential writes",
+          "usage": {
+            "prompt_tokens": 870,
+            "completion_tokens": 16,
+            "total_tokens": 886
+          },
+          "first_visible_s": 1.8617843340616673,
+          "total_s": 3.94295575004071,
+          "request_timing_ms": {
+            "prompt_format": 0,
+            "tokenize": 0,
+            "multimodal_prepare": 0,
+            "runtime_prepare": 0,
+            "prefill": 1853,
+            "decode": 2081,
+            "text_decode": 0,
+            "total": 3934
+          },
+          "residency_requests": [],
+          "concurrent_processes": []
+        }
+      ],
+      "matched_reference_text": true,
+      "route_lines": [
+        "gen_debug: executePrefill enter seq_len=14 prefilled=0 query_len=14 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=14 chunk_size=14 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=480 decode=0 text_decode=0 total=480",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1925 decode=2132 text_decode=0 total=4057",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0",
+        "gen_debug: executePrefill enter seq_len=870 prefilled=0 query_len=870 paged=true scheduler=false compiled_whole_model=true prefill_greedy=false",
+        "gen_debug: executePrefill whole-model fast path seq_len=870 chunk_size=870 ring=false",
+        "generate_timing_ms: prompt_format=0 tokenize=0 multimodal_prepare=0 runtime_prepare=0 prefill=1853 decode=2081 text_decode=0 total=3934",
+        "decoder_gated_prefill_ms: calls=0 embed=0 ple_prepare=0 block=0 tail=0 compare=0 sync=0 last_slice=0"
+      ]
+    }
+  }
+}
