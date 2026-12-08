@@ -1,0 +1,131 @@
+{
+  "host": "Wolfspider",
+  "package": {
+    "sha256": "69a6a890163d3c2e5e5a1979f8c899c78ab95d5122f55c83eab25a36fef07db7",
+    "revision": "7beb165245",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig"
+  },
+  "sha256": {
+    "clip": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+    "decoder": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "projector": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+    "exe": "69a6a890163d3c2e5e5a1979f8c899c78ab95d5122f55c83eab25a36fef07db7"
+  },
+  "prompt": "Describe what happens in this video.",
+  "scope": "Diagnostic Wolfspider raw 24-frame Metal prefill stage attribution. Vision profiling inserts synchronization and runtime encoder instrumentation. Untraced package pilots provide latency.",
+  "runs": [
+    {
+      "arm": "resident",
+      "cap": 1,
+      "fresh_s": 11.203256084118038,
+      "returncode": 0,
+      "diagnostic": true,
+      "token_ids": [
+        2094
+      ],
+      "offload": [
+        "+2026-12-08T21:30:49Z info  [default] gemma4_a4b_runtime: mode=resident budget_mb=13440 kv_mb=64 safety_mb=64 expert_slots=128 model=/Users/ajroetker/antfly/.benchmark-results/a4b/goal-media"
+      ],
+      "media_prefill_ms": 10836,
+      "timing_ms": {
+        "load_model": 174,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 10836,
+        "total": 11011,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 4793,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 6043,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 10836
+      },
+      "prompt_digest": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "prompt_positions": null,
+      "scoped_video_decode": true,
+      "frames": 24,
+      "batches": 6,
+      "max_batch": 4
+    }
+  ],
+  "vision": {
+    "attention_pre_norm": {
+      "calls": 162,
+      "wall_ns": 214278000,
+      "gpu_ns": 131389675,
+      "download_bytes": 0
+    },
+    "q_projection_norm_rope": {
+      "calls": 162,
+      "wall_ns": 282845000,
+      "gpu_ns": 197602130,
+      "download_bytes": 0
+    },
+    "k_projection_norm_rope": {
+      "calls": 162,
+      "wall_ns": 285381000,
+      "gpu_ns": 198001268,
+      "download_bytes": 0
+    },
+    "v_projection_norm": {
+      "calls": 162,
+      "wall_ns": 288834000,
+      "gpu_ns": 202578371,
+      "download_bytes": 0
+    },
+    "attention": {
+      "calls": 162,
+      "wall_ns": 359651000,
+      "gpu_ns": 292382172,
+      "download_bytes": 0
+    },
+    "attention_post_norm_residual": {
+      "calls": 162,
+      "wall_ns": 537849000,
+      "gpu_ns": 453990669,
+      "download_bytes": 0
+    },
+    "ffn": {
+      "calls": 162,
+      "wall_ns": 2379326000,
+      "gpu_ns": 2073905468,
+      "download_bytes": 0
+    },
+    "ffn_post_norm_residual": {
+      "calls": 162,
+      "wall_ns": 237691000,
+      "gpu_ns": 145052842,
+      "download_bytes": 0
+    }
+  },
+  "runtime": [
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=102121750 attention=87636578 ffn_unclassified=14346957 ple=0 tail=138215 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=100647249 attention=86940138 ffn_unclassified=13562389 ple=0 tail=144722 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=101496833 attention=87733247 ffn_unclassified=13613405 ple=0 tail=150181 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=100758083 attention=87030409 ffn_unclassified=13585204 ple=0 tail=142470 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=101000750 attention=87258628 ffn_unclassified=13596609 ple=0 tail=145513 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=48201625 attention=34389220 ffn_unclassified=13665986 ple=0 tail=146419 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=100471500 attention=86368104 ffn_unclassified=13953236 ple=0 tail=150160 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_detail_ns: regime=prefill layer=15 frame_gpu=99945708 attention=85951989 ffn_unclassified=13849765 ple=0 tail=143954 embedding=0 other=0 moe_gate_up=0 moe_activation=0 moe_down=0 moe_reduce=0",
+    "metal_stage_timing_ns: enabled=1 supported=1 complete=1 scope=runtime_frame prefill_frames=8 prefill_gpu=754643498 prefill_attention=643308313 prefill_ffn=110173551 prefill_ple=0 prefill_tail=1161634 prefill_embedding=0 prefill_other=0 decode_frames=0 decode_gpu=0 decode_attention=0 decode_ffn=0 decode_ple=0 decode_tail=0 decode_embedding=0 decode_other=0 samples=0 failures=0",
+    "metal_encoder_timing: frames=1156 frame_gpu_ms=5553.279 timed_ms=6599.931 untimed_ms=-1046.652 dropped=0",
+    "metal_encoder_timing_kernel: rank=1 share=69.8% total_ms=3878.670 count=1134 avg_us=3420.34 label=termite_apply_linear_bf16_mm_m64_n32",
+    "metal_encoder_timing_kernel: rank=2 share=25.6% total_ms=1419.525 count=530 avg_us=2678.35 label=termite_apply_rms_norm_rows",
+    "metal_encoder_timing_kernel: rank=3 share=9.3% total_ms=513.937 count=22 avg_us=23360.77 label=termite_q4_0_linear_mm_sg_aligned_tail",
+    "metal_encoder_timing_kernel: rank=4 share=5.3% total_ms=292.382 count=162 avg_us=1804.83 label=antfly_sdpa_f32_hd72_q24",
+    "metal_encoder_timing_kernel: rank=5 share=3.9% total_ms=216.575 count=22 avg_us=9844.32 label=termite_apply_linear_multi_row_tiled32_m16_f32",
+    "metal_encoder_timing_kernel: rank=6 share=2.9% total_ms=162.549 count=22 avg_us=7388.61 label=termite_moe_route_select",
+    "metal_encoder_timing_kernel: rank=7 share=1.5% total_ms=85.391 count=184 avg_us=464.08 label=termite_apply_activation_multiply_1x",
+    "metal_encoder_timing_kernel: rank=8 share=0.6% total_ms=30.900 count=324 avg_us=95.37 label=termite_vision_norm_rope"
+  ],
+  "expanded_prompt": {
+    "positions": 1747,
+    "sha256_i64le": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3"
+  },
+  "counter_scope": "The synchronized vision phases provide GPU time and wall time per phase. The encoder totals include overlapping intervals and exceed frame GPU time. The eight frame samples do not cover all language prefill."
+}

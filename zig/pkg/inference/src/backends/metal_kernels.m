@@ -47706,8 +47706,7 @@ static bool termite_metal_use_bf16_mm(
         !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_BF16_TILED"));
 }
 
-// Defaults cover Qwen3 0.6B shapes and model-scoped LightOnOCR
-// LightOnOCR shapes below. Other devices and shapes remain explicit-only.
+// Exact vector loads are enabled for the measured dense projection shapes.
 static bool termite_metal_bf16_qualified_default(
     termite_metal_decode_runtime *runtime, size_t rows, size_t in_dim, size_t out_dim
 ) {
@@ -47723,6 +47722,12 @@ static bool termite_metal_bf16_qualified_default(
             (in_dim == 9216u && out_dim == 2560u);
     }
     if (runtime == NULL || !runtime->apple_simdgroup_device || rows < 32u || rows > 2551u) return false;
+    // Four-frame video batches use 2,268 patch rows and 252 pooled rows.
+    const bool vision_projection =
+        (rows == 2268u && ((in_dim == 1152u && (out_dim == 1152u || out_dim == 4304u)) ||
+                          (in_dim == 4304u && out_dim == 1152u))) ||
+        (rows == 252u && in_dim == 1152u && out_dim == 2816u);
+    if (vision_projection && [runtime->device.name isEqualToString:@"Apple M4 Max"]) return true;
     return (in_dim == 1024u && (out_dim == 1024u || out_dim == 2048u || out_dim == 3072u)) ||
         ((in_dim == 2048u || in_dim == 3072u) && out_dim == 1024u);
 }
