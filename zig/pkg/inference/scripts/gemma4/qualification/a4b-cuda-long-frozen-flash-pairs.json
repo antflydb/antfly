@@ -1,0 +1,157 @@
+{
+  "host": "Glowworm",
+  "package_sha256": "e2f758cf474b7e0839120705007382d8fd57d64c498b3c68aa51bdb736af981a",
+  "runs": [
+    {
+      "arm": "flash",
+      "exact": true,
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "prefill_ms": 4155,
+      "decode_ms": 11027,
+      "fresh_s": 18.413985985331237,
+      "timings": {
+        "load_model": 2715,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 15182,
+        "total": 17899,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 4155,
+        "decode_inner": 11027,
+        "text_decode_inner": 0,
+        "total_inner": 15182
+      },
+      "dispatch": {
+        "a4b_prefill_calls": 120,
+        "launch_attention_gqa_decode": 15330,
+        "launch_attention_gqa_decode_generated": 15330,
+        "launch_attention_gqa_decode_score_prework": 15330,
+        "launch_attention_gqa_decode_score_prework_serial": 15330,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 12775,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 2555,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      }
+    },
+    {
+      "arm": "control",
+      "exact": true,
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "prefill_ms": 5659,
+      "decode_ms": 11001,
+      "fresh_s": 19.71813298901543,
+      "timings": {
+        "load_model": 2552,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 16660,
+        "total": 19215,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5659,
+        "decode_inner": 11001,
+        "text_decode_inner": 0,
+        "total_inner": 16660
+      },
+      "dispatch": {
+        "a4b_prefill_calls": 450,
+        "launch_attention_gqa_decode": 15330,
+        "launch_attention_gqa_decode_generated": 15330,
+        "launch_attention_gqa_decode_score_prework": 15330,
+        "launch_attention_gqa_decode_score_prework_serial": 15330,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 12775,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 2555,
+        "launch_attention_gqa_prefill_fast": 450
+      }
+    },
+    {
+      "arm": "control",
+      "exact": true,
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "prefill_ms": 5432,
+      "decode_ms": 10815,
+      "fresh_s": 19.456172054167837,
+      "timings": {
+        "load_model": 2719,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 16247,
+        "total": 18969,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 5432,
+        "decode_inner": 10815,
+        "text_decode_inner": 0,
+        "total_inner": 16247
+      },
+      "dispatch": {
+        "a4b_prefill_calls": 450,
+        "launch_attention_gqa_decode": 15330,
+        "launch_attention_gqa_decode_generated": 15330,
+        "launch_attention_gqa_decode_score_prework": 15330,
+        "launch_attention_gqa_decode_score_prework_serial": 15330,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 12775,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 2555,
+        "launch_attention_gqa_prefill_fast": 450
+      }
+    },
+    {
+      "arm": "flash",
+      "exact": true,
+      "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+      "prefill_ms": 4098,
+      "decode_ms": 10828,
+      "fresh_s": 17.98423199215904,
+      "timings": {
+        "load_model": 2622,
+        "prompt_prep": 0,
+        "scheduler": 1,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 14926,
+        "total": 17551,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 4098,
+        "decode_inner": 10828,
+        "text_decode_inner": 0,
+        "total_inner": 14926
+      },
+      "dispatch": {
+        "a4b_prefill_calls": 120,
+        "launch_attention_gqa_decode": 15330,
+        "launch_attention_gqa_decode_generated": 15330,
+        "launch_attention_gqa_decode_score_prework": 15330,
+        "launch_attention_gqa_decode_score_prework_serial": 15330,
+        "launch_attention_gqa_decode_score_prework_serial_hd256": 12775,
+        "launch_attention_gqa_decode_score_prework_serial_hd512": 2555,
+        "launch_attention_gqa_prefill_flash_f16_sm89": 120
+      }
+    }
+  ],
+  "frozen_output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+  "flash_cli_flags": [
+    "--prefill-chunk-size",
+    "1024",
+    "--a4b-scratch-reserve-mb",
+    "512"
+  ],
+  "flash_environment": {
+    "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both"
+  },
+  "scope": "Two reversed-order pairs with the same public CLI, Q4_0 checkpoint, warmed file, fixed 3750-token input and F16 KV. Every launch matched all 512 frozen raw IDs. The control used defaults. The flash arm selected a 1024-row chunk with 512 MiB reserved for scratch."
+}
