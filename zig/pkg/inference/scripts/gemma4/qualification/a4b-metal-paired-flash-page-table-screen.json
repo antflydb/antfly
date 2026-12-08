@@ -1,0 +1,497 @@
+{
+  "host": "wolfspider",
+  "scope": "Existing Metal paired-head control versus resolving aligned physical KV page bases once per query tile. All arms use actual captured pages, safe Metal math and independent captured FP32 outputs. Twelve alternating dispatch pairs per case.",
+  "captures": [
+    {
+      "width": 256,
+      "case": "896-0",
+      "capture": {
+        "physical_rows": 896,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 896,
+        "position": 0,
+        "kv_rows": 896
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              1.10725,
+              1.059958
+            ],
+            [
+              1.15975,
+              1.058208
+            ],
+            [
+              1.05975,
+              1.059375
+            ],
+            [
+              1.160625,
+              1.058667
+            ],
+            [
+              1.166667,
+              1.165583
+            ],
+            [
+              1.060875,
+              1.059083
+            ],
+            [
+              1.104,
+              1.146875
+            ],
+            [
+              1.05775,
+              1.177167
+            ],
+            [
+              1.172791,
+              1.12025
+            ],
+            [
+              1.156333,
+              1.114708
+            ],
+            [
+              1.058875,
+              1.059875
+            ],
+            [
+              1.059792,
+              1.059375
+            ]
+          ],
+          "control_ms": 1.105625,
+          "candidate_ms": 1.0599165
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+        "capture.log": "ce6d027f122fd8fb2f532b60e99ea5824e4792180e04672a1abcc3ce300d51ec",
+        "capture.json": "bc779c1ddd33e99d643fe4a4730934c87c987c477e78c1bc968f49facf713bc0",
+        "params.bin": "a9bc50c2a4c56136defd5d66f63a7ff681820cb10477de9c1bf515285feb6b5b",
+        "k.f16": "58b57b198daa0c8cd165d9311f0841bb5c0ef26ff77905b1a935bc1cc89a6fae",
+        "v.f16": "f365c9a1af4f12527e4cc08d6fcb10284d3cd0375bac08d8cb425e0a47e76339",
+        "output.f32": "533caba3c124e1f73fd108596533206be49d26051a8d4d28649f726c5a6c1af0",
+        "q.f32": "46d375949e54fcd51b4fd804dc8e4e90163833b83a2ab81961e125efa9fd9f3b"
+      }
+    },
+    {
+      "width": 256,
+      "case": "896-2688",
+      "capture": {
+        "physical_rows": 3584,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 896,
+        "position": 2688,
+        "kv_rows": 1920
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 3670016,
+          "exact": 3670016,
+          "pairs_ms": [
+            [
+              2.3635,
+              2.274875
+            ],
+            [
+              2.272917,
+              2.276083
+            ],
+            [
+              2.371125,
+              2.37675
+            ],
+            [
+              2.272875,
+              2.376792
+            ],
+            [
+              2.286917,
+              2.583375
+            ],
+            [
+              2.273375,
+              2.305167
+            ],
+            [
+              2.273292,
+              2.38375
+            ],
+            [
+              2.272708,
+              2.278
+            ],
+            [
+              2.304875,
+              2.37125
+            ],
+            [
+              2.272916,
+              2.275083
+            ],
+            [
+              2.273375,
+              2.767375
+            ],
+            [
+              2.2745,
+              2.27925
+            ]
+          ],
+          "control_ms": 2.273375,
+          "candidate_ms": 2.3382085
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "cf162815d0e30fd3d4105f3237bc0a53a8fda6f21ce72134ca18583c42bb238c",
+        "capture.log": "d462a3d21d9187cda7951b8ac5722e8e0fc6324a5c1822bbb232bc7cadaf5201",
+        "capture.json": "e9e484fe274e2d2ebe82f93a020426c0b780aad2d9042e2b71629f0e72919bd5",
+        "params.bin": "c9bf5322f30488e4aa603a73fd3531bddf16eeb548f94586bef58a2222eefc08",
+        "k.f16": "cb17be7f2ddd3be204d6ada0ff8d323ac51c294adb0446033a595ffc24bcd9b1",
+        "v.f16": "ea740160a911b82dd36fd1f7af29f77d8a06906e9d89c495e4cfcad0f1f3a427",
+        "output.f32": "404e1bd4149e072388f9a7c701ed3f8d91685d5ab217235f1198f78c9a95fcb0",
+        "q.f32": "7c76e60600a1056f7691bd4fbab589236603894be850d0ed70cc8e33b7b22333"
+      }
+    },
+    {
+      "width": 256,
+      "case": "166-3584",
+      "capture": {
+        "physical_rows": 3750,
+        "scratch": 8160,
+        "function": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+        "rows": 166,
+        "position": 3584,
+        "kv_rows": 1190
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 679936,
+          "exact": 679936,
+          "pairs_ms": [
+            [
+              0.6375,
+              0.564
+            ],
+            [
+              0.560833,
+              0.565
+            ],
+            [
+              0.561292,
+              0.56325
+            ],
+            [
+              0.560125,
+              0.564625
+            ],
+            [
+              0.574208,
+              0.564708
+            ],
+            [
+              0.5685,
+              0.569583
+            ],
+            [
+              0.570917,
+              0.57775
+            ],
+            [
+              0.562459,
+              0.573875
+            ],
+            [
+              0.562625,
+              0.565
+            ],
+            [
+              0.561167,
+              0.56325
+            ],
+            [
+              0.599792,
+              0.682833
+            ],
+            [
+              0.562833,
+              0.565875
+            ]
+          ],
+          "control_ms": 0.562729,
+          "candidate_ms": 0.565
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "c630d6630c20208e2674ac0b1c028ac7c59dccae9397d1225346dd44bbbf54ff",
+        "capture.log": "fd38735321cf0e4e7068dcfbdeaceb39a422dbac42506c7459c3741c2636389d",
+        "capture.json": "adf8bb95140d72e1bcfc13867e9332b0d780f3db287ad40ca156e4ed730d6443",
+        "params.bin": "b46e1b5be7521b811aed74a2010327bcce4572cc8c3ebeb6d7677bea61cadacb",
+        "k.f16": "cf1cabaa98e1ba0cc4d0790fd0cfbfd13bbc489773c4fb89beaa30ddcf86eb47",
+        "v.f16": "1995e0e67563890c8141853c004e49d115611f3a6a706ad48a1824ef01bd09c9",
+        "output.f32": "fea641bf928e9bb7453be0c99ebcd1ed59763a0919847ac1f5132c1236d10274",
+        "q.f32": "5939adad3a3c6bc3a8ac4ff44eccc908334bdce4278e3d52c6bb05bf2fd31edb"
+      }
+    },
+    {
+      "width": 512,
+      "case": "896-0",
+      "capture": {
+        "physical_rows": 896,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 896,
+        "position": 0,
+        "kv_rows": 896
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              2.14625,
+              2.147458
+            ],
+            [
+              2.1825,
+              2.146167
+            ],
+            [
+              2.017125,
+              2.559875
+            ],
+            [
+              2.121542,
+              2.18375
+            ],
+            [
+              2.20125,
+              2.029625
+            ],
+            [
+              2.0195,
+              2.17175
+            ],
+            [
+              2.02025,
+              2.15075
+            ],
+            [
+              2.150625,
+              2.15975
+            ],
+            [
+              2.01775,
+              2.107542
+            ],
+            [
+              2.14475,
+              2.253625
+            ],
+            [
+              2.080875,
+              2.027
+            ],
+            [
+              2.021833,
+              2.086458
+            ]
+          ],
+          "control_ms": 2.1012085,
+          "candidate_ms": 2.149104
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "2d527ae97d25dfe372879e075975f7d9ebfd7345fdf7ea31b515a2ed96416c34",
+        "capture.log": "d0dfa4f2a5f1e467a246781fa9c841b48cf98ab2312623f1fb818108b99a2109",
+        "capture.json": "4436840d27333ab28e881a1bc713cdc30f3ab4ed5467587c59ee059a00873d24",
+        "params.bin": "2f91979f1eafb1431a328081485e2673635afd0301aa9d0bc2c12715a845153f",
+        "k.f16": "f24e7bd95789fa27173de4015919dc1c4a6fff767026f733b66c96ebcf51a12d",
+        "v.f16": "9d408be5ac5b44615346d842152dd0333ac6a0db6b068992b3942f1005f9c98f",
+        "output.f32": "0e8fb2a2bcc1591faec322fc0229899685a6be39bb05acb6f2f039f009d4aa82",
+        "q.f32": "e9c6095d8afbed88a778b39bc74ebdcc459e8ddf6d74f6831dad4c7e3b1caa69"
+      }
+    },
+    {
+      "width": 512,
+      "case": "896-2688",
+      "capture": {
+        "physical_rows": 3584,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 896,
+        "position": 2688,
+        "kv_rows": 3584
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 7340032,
+          "exact": 7340032,
+          "pairs_ms": [
+            [
+              12.896667,
+              13.72975
+            ],
+            [
+              12.730958,
+              12.908875
+            ],
+            [
+              13.775,
+              12.794833
+            ],
+            [
+              12.7405,
+              13.684875
+            ],
+            [
+              12.7335,
+              13.306375
+            ],
+            [
+              13.2575,
+              12.798708
+            ],
+            [
+              12.742958,
+              12.909375
+            ],
+            [
+              12.737625,
+              12.866959
+            ],
+            [
+              13.262667,
+              12.80125
+            ],
+            [
+              13.511,
+              12.799875
+            ],
+            [
+              12.731333,
+              13.226125
+            ],
+            [
+              12.738875,
+              12.811125
+            ]
+          ],
+          "control_ms": 12.741729,
+          "candidate_ms": 12.887917
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "e308463aaef2514696cd3c966e106e6841daee1a336a8f8997ff18af5a18cdaa",
+        "capture.log": "d8d4aea88f887d331f290afea6c7661de0c1f8aed705a7800d056b8bc4efccba",
+        "capture.json": "a8c78162aba5463518e3c88a60ae9aa6dbfafff8bd90f811baa3a4cf41123e0d",
+        "params.bin": "080667722f30f189eda36e495227cf62f4c61cf7fa739f0cf6d6b074ae981881",
+        "k.f16": "86f450c4d3aeddd4aed10aa2cb95c4d2b6e9014def89c3aa8b7ee2451ab60aa9",
+        "v.f16": "ed5bd595f4452de600331569ae67f62935344fa672450e7f3a9765b5a3e6066b",
+        "output.f32": "684661657c72fe418e36f4ddbfa2e45a0658e97d44abab55f4652c023f4c25e0",
+        "q.f32": "c59819d9993dc9dfab2c7d7e716ae6d0c24935cf9aeda9e6843a3744a1df732f"
+      }
+    },
+    {
+      "width": 512,
+      "case": "166-3584",
+      "capture": {
+        "physical_rows": 3750,
+        "scratch": 13888,
+        "function": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+        "rows": 166,
+        "position": 3584,
+        "kv_rows": 3750
+      },
+      "arms": {
+        "hoisted_page_bases": {
+          "words": 1359872,
+          "exact": 1359872,
+          "pairs_ms": [
+            [
+              3.578833,
+              3.458333
+            ],
+            [
+              3.435375,
+              3.454958
+            ],
+            [
+              3.435208,
+              3.464167
+            ],
+            [
+              3.68175,
+              3.458
+            ],
+            [
+              3.454208,
+              3.453458
+            ],
+            [
+              3.434,
+              3.458875
+            ],
+            [
+              3.43925,
+              3.457375
+            ],
+            [
+              3.44725,
+              3.45125
+            ],
+            [
+              3.693625,
+              3.465625
+            ],
+            [
+              3.43575,
+              3.4605
+            ],
+            [
+              3.446833,
+              3.463125
+            ],
+            [
+              3.4425,
+              3.451417
+            ]
+          ],
+          "control_ms": 3.4446665,
+          "candidate_ms": 3.4581665
+        }
+      },
+      "files_sha256": {
+        "pages.u32": "366bfc59146f94617ad0ac0090b088d34ef15d90eabfee176a5163b4aaa548f0",
+        "capture.log": "86d82b9210e12ee15152f422e96051768d2007050d148ae979d82e05621af422",
+        "capture.json": "3e1eadef673c885aac46484dc125a352d985e87da0b806d737f9fcc7971fabc1",
+        "params.bin": "8b7454a494e8ee7a7d939bfb334345aca62f8491d3ed73fd5d32198850bc4be0",
+        "k.f16": "77aa10ae34abaf6c80cc1dc1da8fff0dcb8580f7ba8604d8590d7bf58e5bc21c",
+        "v.f16": "c9b4b1d302c89c32ea854fb63dd3bbb2754d402eab4dd9d4d5b09a5808e46145",
+        "output.f32": "a3a64fabe6b53f946964484d49f9b88d9fde40c7b6d06bbf15ed17c2b1af5f51",
+        "q.f32": "83f8245f60adb8973bb881581bb1a9c386b4e2dc85ac334cd4da0ff41399c63f"
+      }
+    }
+  ],
+  "source_sha256": {
+    "256/hoisted_page_bases": "c5974f2cf9fd98722e45dd124bb9157e30f5b7626b2d1d0bf65f6c9d461b849a",
+    "512/hoisted_page_bases": "d1526e3698680d2bf92ae2b38c87739fa1960ab8329cc5374529b6895e2057c5"
+  },
+  "qualification": {
+    "passed_fp32_words": 24059904,
+    "candidate_extra_threadgroup_bytes": 944,
+    "gate": "At least 10% on a relevant operator replay before a packaged screen.",
+    "advanced_to_cli": false,
+    "decision": "The opening width-256 tile improved 4.1%. The other five replays regressed. Keep the shipped paired-head schedule."
+  }
+}
