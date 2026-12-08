@@ -420,3 +420,18 @@ Two ReleaseSafe pairs at each concurrency ran 96 independent single-row inserts 
 QuePaxa throughput peaked at one client, and both write tails grew as clients increased. Each QuePaxa trial recorded 192 grouped proposer appends and 384 grouped follower appends. The counters measure the grouped appends that reached the WAL. Measuring competition before a slot is chosen requires instrumentation at proposal admission. The fixtures still differ in routed admission, so the measured gap covers the two fixture paths as a whole.
 
 A four-pair repeat at one, eight, and sixteen clients verified another 2,304 documents with the same executables. QuePaxa peaked at one client again. At sixteen clients, it handled 113 inserts/s and 137 updates/s, with p99 at 488 ms and 479 ms. The corresponding one-client results were 155 inserts/s and 165 updates/s, with p99 at 59 ms and 20 ms. Raft reached 725 inserts/s and 737 updates/s at sixteen clients. All QuePaxa trials again recorded 192 grouped proposer appends. The follower count was 384 in eleven trials and 381 in one. [Repeat results and executable digests](results/native-rows-concurrent-clients-repeat-macos-arm64.jsonl)
+
+#### Local write queue experiment
+
+The queue gives local callers a turn on the mounted shard before obtaining the predecessor used to admit a write. The caller releases its turn after the requested consensus and local application guarantee. Remote proposals still contend through the consensus protocol.
+
+Four interleaved ReleaseSafe trials per load compared the queue prototype with the earlier QuePaxa binary and the fixed-shard Raft fixture. The 48 trials recovered all 4,608 documents on cold majorities. Each QuePaxa comparison in the table is the median of four matched percentages. [Per-trial results and executable digests](results/native-rows-local-write-queue-experiment-macos-arm64.jsonl)
+
+| Clients | Insert throughput change | Update throughput change | Insert p99 change | Update p99 change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | −8.7% | −1.8% | +19.5% | +35.7% |
+| 4 | +14.1% | +16.8% | −59.7% | −75.8% |
+| 8 | +17.8% | +25.7% | −69.9% | −78.9% |
+| 16 | +39.4% | +44.6% | −76.9% | −79.4% |
+
+At sixteen clients the queue prototype sustained median rates of 227 inserts/s and 240 updates/s. The paired Raft fixture handled 1,111 inserts/s and 1,114 updates/s. The prototype checked cancellation with the queue mutex held during the final handoff. The code revision moves that callback outside the mutex. The throughput results above are for the prototype.
