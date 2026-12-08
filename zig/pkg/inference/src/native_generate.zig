@@ -6737,10 +6737,10 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
     const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const requested_chunk = metalLongPrefillChunk(opts.*, prompt_tokens);
+    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
     const long_prefill_enabled = if (comptime build_options.enable_metal)
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
-            requested_chunk != null and admitted_chunk >= requested_chunk.? and
+            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
             gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
             @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.isM4Max() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
@@ -6749,7 +6749,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     defer if (comptime build_options.enable_metal) {
         if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
     };
-    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk.? else admitted_chunk;
+    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
     if (opts.a4b_metal_long_prefill and opts.print_timing) {
         print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
     }
@@ -8409,28 +8409,13 @@ test "automatic Metal resident admission respects explicit execution and request
 }
 
 const metal_long_prefill_chunk: usize = 896;
-const metal_long_prefill_max_chunk: usize = 2048;
 
 fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
-    return metalLongPrefillChunk(opts, prompt_tokens) != null;
-}
-
-fn metalLongPrefillChunk(opts: Options, prompt_tokens: usize) ?usize {
-    if (!(opts.mode == .eager and opts.a4b_residency_mode == .resident and
+    return opts.mode == .eager and opts.a4b_residency_mode == .resident and
         opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
         opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk))) return null;
-
-    const requested = opts.prefill_chunk_size;
-    if (requested == 0 or requested == metal_long_prefill_chunk)
-        return @min(prompt_tokens, metal_long_prefill_chunk);
-
-    // Wide routed Q4 prefill admits at most 2,048 rows. Keep an explicit
-    // wider chunk on the resident path only for full 32-row projection tiles.
-    if (!opts.a4b_metal_long_prefill or requested < metal_long_prefill_chunk or
-        requested > metal_long_prefill_max_chunk or requested > prompt_tokens or requested % 32 != 0)
-        return null;
-    return requested;
+        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
+        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
 }
 
 test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
@@ -8443,16 +8428,6 @@ test "Metal long prefill preserves shorter, streamed and explicit chunk routes" 
     try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
     try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
     opts.prefill_chunk_size = 256;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.prefill_chunk_size = 1280;
-    try std.testing.expectEqual(@as(?usize, 1280), metalLongPrefillChunk(opts, 3750));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 870));
-    opts.a4b_metal_long_prefill = false;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.a4b_metal_long_prefill = true;
-    opts.prefill_chunk_size = 1281;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.prefill_chunk_size = 2080;
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
     opts.prefill_chunk_size = 0;
     opts.a4b_residency_mode = .streamed;
