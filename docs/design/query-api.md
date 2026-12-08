@@ -350,8 +350,8 @@ An ordered list. Each entry is one stage over the fused window:
   `scope`, `candidate_count` and `max_rows`; `candidate_count` means the same thing on
   every stage.
 
-`pruner` stays after `rerank`. Aliased fields keep today's order: `graph_metric_rerank`,
-then `reranker`, or `evaluate` alone. A `graph_metric` stage that follows a `model` stage
+`pruner` stays after `rerank`. The executor runs `graph_metric_rerank`, then `reranker`,
+then `evaluate`; the old fields keep that order. A `graph_metric` stage that follows a `model` stage
 cannot run on shards and moves to the coordinator; today's blend runs per shard over the
 widened window.
 
@@ -373,8 +373,9 @@ Each value is pre-page or post-page, decided by use, as SQL already does
 ```json
 "rerank": [{"evaluate": {"scope": "candidates", "candidate_count": 200}}],
 "computed": {
-  "relevant": {"call": "ai_score", "input": {"field": "body"}, "decider": "default",
-               "instructions": "How relevant is this to Raft?", "criteria": ["no", "partly", "yes"]},
+  "relevant": {"call": "ai_score", "args": [{"field": "body"},
+               {"literal": "How relevant is this to Raft?"}, {"literal": ["no", "partly", "yes"]},
+               {"literal": "default"}]},
   "title_lc": {"call": "lower", "args": [{"field": "title"}]}
 },
 "post_filter": {"gte": [{"ref": "relevant.score"}, {"literal": 0.7}]},
@@ -384,8 +385,9 @@ Each value is pre-page or post-page, decided by use, as SQL already does
 
 Orders and aggregations name computed values by their response path,
 `_computed.<name>`, the way `_score` names the score; `SortField` and
-`AggregationRequest` need no new shapes. Until the evaluation interpreter moves onto the
-SQL scalar IR, inference calls use the `evaluate` expression grammar shown above.
+`AggregationRequest` need no new shapes. Inference calls take the positional arguments
+of the SQL `ai_*` functions; lowering hands them to the evaluation interpreter in its
+named form, which also stays accepted.
 Pure expression nodes keep the `select` grammar (`literal`, `field`, `ref`, `param`, `call`,
 `case`, `cast`, binary nodes such as `{"gt": [a, b]}`). Expression `field` follows the
 same addressing rule as predicates: a declared column, with `path` for a JSON pointer;
@@ -614,11 +616,61 @@ The JSON `graph` operations and the Cypher runtime remain separate engines. Lowe
 `graph` `match` into `cypher.ast.Query`, as `GRAPH_TABLE` already does, is the
 follow-up `zig/CYPHER.md:533-540` describes, and is out of scope here.
 
+## Implementation
+
+Stage keys lower at admission onto the fields the executor runs
+(`zig/pkg/antfly-embedded/src/api/query_shape.zig`). Lowering runs in the public
+parser, the storage-only validator, and every HTTP query ingress (table, global and
+NDJSON, and the serverless table handler), before any code reads raw keys. The output
+uses legacy public fields plus internal wire fields that only lowering emits:
+`_embedding_limits` (per-retriever `k`), `_full_text_queries` (several text lists),
+`_graph_retrievers` (ranked traversals) and `_list_filters` (per-list filters). Public
+bodies may carry those under bounds, because ingress lowering runs before the public
+forbidden-field check.
+
+Implemented:
+
+- `retrievers`: `text` (one or several lists, each with an optional index),
+  `semantic` (one shared query text per request; per-index `k`), `graph_metric`, and
+  `traverse`, which runs before fusion from another retriever's list (shard-local,
+  1 / (1 + path distance)) and keeps the request's membership filter.
+- Per-retriever `filter` on text and semantic lists, resolved as the request filter AND
+  the list filter; components with their own filter run unbatched.
+- `fusion`, `rerank` (graph metric, then model, then evaluate), `computed`, `post_filter`
+  (aggregations count every evaluated row), `_computed.<name>` orders and aggregations,
+  pure computed values inside evaluation on the SQL scalar engine
+  (`evaluate.projection`), `graph` with `$hits`, `$fused`, `$retrievers.<name>` and
+  `$graph.<name>`, `execution.timeout_ms`/`profile`, `_id` prefix predicates.
+- `_hierarchy.parent`/`level`/`artifact` predicates ordered by `_hierarchy.position`
+  read units and members; `group_by.field` collapses on `_hierarchy.source|unit`.
+- SQL pushes `WHERE` conjuncts on document columns into `antfly_search` and exposes
+  `_score`; Cypher pushes `WHERE` conjuncts on the yielded node into `antfly.search` and
+  takes `text` for its search text.
+- `analyses` and `document_renderer` are removed from `QueryRequest`; `filter_prefix` is
+  a plain string; embedded storage rejects `reranker` and `pruner`.
+
+Remaining:
+
+- Inference calls take the SQL call form but still run on the `evaluate` interpreter
+  (`functions/expressions.zig`); executing them through `sql/decision_eval.zig`
+  removes it. Inference nested inside another expression is rejected until then.
+- Rerank stage orders other than graph metric, then model, then evaluate.
+- A traversal that starts from another traversal, and traversals that cross shards.
+- `reachable` membership predicates and `similar` thresholds in `query`.
+- The typed search plan of "Shared IR": filters still travel as JSON strings and the
+  stage order is still per path; `$hits` on a single-group fast path is the fused,
+  pre-rerank page.
+- `_hierarchy` pseudo-columns in SQL, and the `_contains` edge in graph traversals.
+- searchaf still sends the retired v0.2 hierarchy keys.
+
 ## Compatibility
 
-- v0.4: every old field and spelling is accepted and normalized at admission into the new
-  shape. Responses add a `deprecations` list naming each alias used. Docs and examples
-  switch to the new shape and stop leading with `query_string`.
+- v0.4: every old field and spelling is accepted. The new shape lowers onto the old
+  executor fields at admission, so both run the same code. Responses carry no
+  deprecation list: the CLI and SDK helpers still emit the old fields, and per-response
+  warnings would fire on nearly every request. The spec describes each old field as an
+  alias of its replacement, and docs and examples switch to the new shape and stop
+  leading with `query_string`.
 - v0.5: aliases are removed. SDK wrappers (`go/pkg/sdk`, `ts/packages/sdk`,
   `py/packages/sdk`, `rs/crates/sdk`) expose the new names only.
 - Mixing an alias and its replacement in one request (`filter_query` with `query`

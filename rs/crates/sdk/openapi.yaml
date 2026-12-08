@@ -37672,7 +37672,7 @@ components:
       type: object
       additionalProperties: false
       description: Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter`
-        on text retrievers.
+        on text and semantic retrievers.
       properties:
         text:
           $ref: '#/components/schemas/TextRetriever'
@@ -37703,8 +37703,9 @@ components:
           type: object
           x-zig-type: std.json.Value
           additionalProperties: true
-          description: Predicate restricting this retriever only. Supported when the retriever is the
-            only text list in the request; vector and graph retrievers reject it.
+          description: Structured predicate that restricts this retriever's list only, on top of `query`.
+            Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses
+            that need a text index (`match`, `query_string`) are rejected.
     TextRetriever:
       type: object
       additionalProperties: false
@@ -37824,7 +37825,6 @@ components:
       additionalProperties: false
       required:
         - scope
-        - compute
       description: >
         Evaluate expressions after global retrieval merging, before final
 
@@ -37832,9 +37832,11 @@ components:
 
         max_rows and fail if the full qualifying population exceeds that budget.
 
-        Cursor pagination, reranking, pruning, and ordinary aggregations cannot
+        Cursor pagination, pruning, and ordinary aggregations cannot be combined
 
-        be combined with evaluation. NULL inputs skip inference; errors fail.
+        with evaluation. A reranker may order the candidates first (candidates
+
+        scope only). NULL inputs skip inference; errors fail.
 
         Evaluation working memory is bounded at 64 MiB per request; exceeding it
 
@@ -37873,6 +37875,15 @@ components:
           maxProperties: 64
           additionalProperties:
             $ref: '#/components/schemas/QueryExpression'
+        projection:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          additionalProperties:
+            $ref: '#/components/schemas/ProjectionExpression'
+          description: Pure named values in the `select` grammar, computed on the SQL scalar engine before
+            `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires
+            `compute` or `projection`; not valid with `graph_query`.
         where:
           type: object
           description: Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression),
@@ -38358,9 +38369,9 @@ components:
           description: >
             Ordered stages over the fused candidates. Supported orders are a
 
-            `graph_metric` blend followed by either a `model` cross-encoder or an
+            `graph_metric` blend, then a `model` cross-encoder, then an `evaluate`
 
-            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the
 
             candidate window of `evaluate`.
         computed:
@@ -38374,17 +38385,22 @@ components:
             x-zig-type: std.json.Value
             additionalProperties: true
           description: >
-            Named computed values returned in `_computed`. Pure expressions use the
+            Named computed values returned in `_computed`, in the `select` grammar
 
-            `select` grammar (ProjectionExpression) and run after paging. Inference
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
 
-            calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`, using the
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
 
-            QueryExpression grammar) and values that `post_filter`, `order_by` or an
+            arguments of the SQL functions, for example
 
-            aggregation reference run over the candidates of an `evaluate` rerank
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
 
-            stage before paging. Order or aggregate on a value with the field path
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+
+            that `post_filter`, `order_by` or an aggregation reference run over the
+
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with
+            the field path
 
             `_computed.<name>`. Replaces `select` and `evaluate.compute`.
         post_filter:

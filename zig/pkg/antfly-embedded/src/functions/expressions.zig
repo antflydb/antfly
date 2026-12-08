@@ -24,6 +24,9 @@ pub const AggregationScope = enum { accepted, evaluated };
 pub const Plan = struct {
     scope: Scope,
     aggregation_scope: AggregationScope = .accepted,
+    /// Pure named values (the `select` grammar) computed before inference;
+    /// `compute`, `where`, orders and aggregations may reference them.
+    projection: ?Json = null,
     graph_query: ?[]const u8,
     candidate_count: u32,
     compute: std.json.ObjectMap,
@@ -34,7 +37,7 @@ pub const Plan = struct {
     required_fields: []const []const u8,
     pub fn parse(a: std.mem.Allocator, value: Json) !Plan {
         const root = try d.object(value);
-        try allowedKeys(root, &.{ "scope", "candidate_count", "max_rows", "compute", "where", "order_by", "aggregations", "aggregation_scope", "graph_query" });
+        try allowedKeys(root, &.{ "scope", "candidate_count", "max_rows", "compute", "where", "order_by", "aggregations", "aggregation_scope", "projection", "graph_query" });
         const aggregation_scope: AggregationScope = if (root.get("aggregation_scope")) |raw_scope|
             std.meta.stringToEnum(AggregationScope, try d.text(raw_scope)) orelse return error.InvalidFunctionExpression
         else
@@ -42,9 +45,17 @@ pub const Plan = struct {
         const scope = std.meta.stringToEnum(Scope, try d.text(root.get("scope") orelse return error.InvalidFunctionExpression)) orelse return error.InvalidFunctionExpression;
         const limit = root.get(if (scope == .candidates) "candidate_count" else "max_rows") orelse return error.InvalidFunctionExpression;
         if (limit != .integer or limit.integer <= 0 or limit.integer > 10000) return error.DecisionLimitExceeded;
-        const compute = try d.object(root.get("compute") orelse return error.InvalidFunctionExpression);
-        if (compute.count() == 0 or compute.count() > 64) return error.DecisionLimitExceeded;
-        var validator: Validator = .{ .a = a, .bindings = compute, .states = try a.alloc(u8, compute.count()) };
+        const projection = root.get("projection");
+        const external: std.json.ObjectMap = if (projection) |values| try d.object(values) else .empty;
+        if (external.count() > 64) return error.DecisionLimitExceeded;
+        const compute = if (root.get("compute")) |values| try d.object(values) else if (external.count() > 0) std.json.ObjectMap.empty else return error.InvalidFunctionExpression;
+        if ((compute.count() == 0 and external.count() == 0) or compute.count() > 64) return error.DecisionLimitExceeded;
+        for (external.keys()) |name| {
+            if (compute.contains(name) or std.mem.indexOfScalar(u8, name, '.') != null) return error.InvalidFunctionExpression;
+        }
+        // Graph-scoped evaluation reads MATCH bindings, not stored documents.
+        if (external.count() > 0 and root.get("graph_query") != null) return error.InvalidFunctionExpression;
+        var validator: Validator = .{ .a = a, .bindings = compute, .external = external, .states = try a.alloc(u8, compute.count()) };
         @memset(validator.states, 0);
         for (0..compute.count()) |i| try validator.binding(i);
         const where = root.get("where");
@@ -71,7 +82,7 @@ pub const Plan = struct {
                 try validator.expression(spec.get("expression") orelse return error.InvalidFunctionExpression, 0);
             }
         }
-        return .{ .graph_query = if (root.get("graph_query")) |name| try d.text(name) else null, .scope = scope, .candidate_count = @intCast(limit.integer), .compute = compute, .where = where, .order_by = order_by, .aggregations = aggregations, .aggregation_scope = aggregation_scope, .order = validator.order.items, .required_fields = validator.fields.items };
+        return .{ .graph_query = if (root.get("graph_query")) |name| try d.text(name) else null, .scope = scope, .candidate_count = @intCast(limit.integer), .compute = compute, .where = where, .order_by = order_by, .aggregations = aggregations, .aggregation_scope = aggregation_scope, .projection = projection, .order = validator.order.items, .required_fields = validator.fields.items };
     }
 };
 fn allowedKeys(obj: std.json.ObjectMap, allowed: []const []const u8) !void {
@@ -140,6 +151,8 @@ fn expressionType(value: Json, bindings: std.json.ObjectMap, depth: usize) Value
 const Validator = struct {
     a: std.mem.Allocator,
     bindings: std.json.ObjectMap,
+    /// Names computed outside this interpreter (the projection stage).
+    external: std.json.ObjectMap = .empty,
     states: []u8,
     order: std.ArrayList(usize) = .empty,
     fields: std.ArrayList([]const u8) = .empty,
@@ -177,7 +190,10 @@ const Validator = struct {
             if (obj.count() != 1) return error.InvalidFunctionExpression;
             const name = try d.text(ref);
             const dot = std.mem.indexOfScalar(u8, name, '.') orelse name.len;
-            const i = self.bindings.getIndex(name[0..dot]) orelse return error.UnknownFunctionBinding;
+            const i = self.bindings.getIndex(name[0..dot]) orelse {
+                if (self.external.contains(name[0..dot])) return;
+                return error.UnknownFunctionBinding;
+            };
             try self.binding(i);
             return;
         }
@@ -240,8 +256,12 @@ fn callArgs(a: std.mem.Allocator, function: d.Function, obj: std.json.ObjectMap,
 }
 pub const Evaluation = struct { computed: Json, accepted: bool };
 pub fn evaluateBatch(a: std.mem.Allocator, plan: Plan, provider: d.DecisionProvider, documents: []const Json) ![]Evaluation {
+    return evaluateBatchSeeded(a, plan, provider, documents, null);
+}
+/// `seeds` holds each row's projection values, computed before inference.
+pub fn evaluateBatchSeeded(a: std.mem.Allocator, plan: Plan, provider: d.DecisionProvider, documents: []const Json, seeds: ?[]const Json) ![]Evaluation {
     const rows = try a.alloc(Evaluation, documents.len);
-    for (rows) |*row| row.* = .{ .computed = d.jsonObject(), .accepted = true };
+    for (rows, 0..) |*row, i| row.* = .{ .computed = if (seeds) |values| values[i] else d.jsonObject(), .accepted = true };
     for (plan.order) |i| {
         const expr = plan.compute.values()[i];
         const name = plan.compute.keys()[i];

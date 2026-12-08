@@ -164,7 +164,7 @@ test "graph condition deduplication preserves exact operand domains and NULL sem
 pub fn outerGraphScans(a: Allocator, relation: *const binding.Bound, predicate: ?scalar.Program) ![]const catalog.StatementScan {
     const program = predicate orelse return relation.scans;
     const has_graph = for (relation.scans) |scan| {
-        if (scan.table.graph != null and !scan.request.graph_source_ordinals) break true;
+        if ((scan.table.graph != null or scan.request.search != null) and !scan.request.graph_source_ordinals) break true;
     } else false;
     if (!has_graph) return relation.scans;
     const scans = try a.dupe(catalog.StatementScan, relation.scans);

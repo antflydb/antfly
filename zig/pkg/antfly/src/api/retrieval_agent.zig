@@ -2636,7 +2636,7 @@ fn hasQuerySummaryEvidence(summaries: []const metadata_openapi.QueryResult) bool
     for (summaries) |summary| {
         if (summary.status < 200 or summary.status >= 300 or summary.@"error" != null) continue;
         if (summary.hits) |hits| if (hits.total != null) return true;
-        inline for (.{ "aggregations", "analyses", "graph_results", "graph_metric_results" }) |field| {
+        inline for (.{ "aggregations", "graph_results", "graph_metric_results" }) |field| {
             if (@field(summary, field)) |results| if (results.map.count() > 0) return true;
         }
     }

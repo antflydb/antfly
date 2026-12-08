@@ -2694,8 +2694,9 @@ fn projectScans(builder: *Builder, node: *const Node, needed: *std.StringHashMap
             const request = &builder.scans.items[scan.index];
             // Graph row IDs are source ordinals. An observable ID must keep
             // the unfiltered stream, even when another WHERE term is seekable.
+            // Search relations return document keys, which filters preserve.
             for (node.columns, scan.source_columns) |column, name| {
-                if (needed.contains(column.internal) and std.mem.eql(u8, name, "_id")) {
+                if (request.table.graph != null and needed.contains(column.internal) and std.mem.eql(u8, name, "_id")) {
                     request.request.graph_conditions = &.{};
                     request.request.graph_predicates = &.{};
                     request.request.graph_source_ordinals = true;

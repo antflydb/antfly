@@ -90,7 +90,8 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     try expr.validatePlanProviders(scratch, plan, provider);
     const documents = try scratch.alloc(Json, count);
     for (result.hits[0..count], documents) |hit, *doc| doc.* = if (hit.stored_data) |bytes| try publicExpressionDocument(scratch, bytes) else .null;
-    const evaluations = try expr.evaluateBatch(scratch, plan, provider, documents);
+    const seeds = try projectionSeeds(scratch, plan, result.hits[0..count], documents);
+    const evaluations = try expr.evaluateBatchSeeded(scratch, plan, provider, documents, seeds);
     var indexes: std.ArrayList(usize) = .empty;
     for (evaluations, 0..) |row, i| if (row.accepted) {
         try indexes.append(scratch, i);
@@ -250,6 +251,26 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
     graph.matches = matches;
     graph.total_hits = relation.total_hits;
     graph.truncated = graph.truncated or (plan.scope == .candidates and count < kept.len) or relation.total_hits > matches.len + req.offset;
+}
+
+/// Pure computed values run on the SQL scalar engine (the `select` program)
+/// before inference, so `where`, orders and aggregations can use them.
+fn projectionSeeds(a: std.mem.Allocator, plan: expr.Plan, hits: []const types.SearchHit, documents: []const Json) !?[]const Json {
+    const selected = plan.projection orelse return null;
+    const projection = @import("../api/field_projection.zig");
+    const encoded = try projection.encodePrepared(a, &.{}, selected, .{ .object = .empty });
+    defer {
+        encoded.plan.deinit();
+        a.destroy(encoded.plan);
+    }
+    const seeds = try a.alloc(Json, documents.len);
+    for (hits, documents, seeds) |hit, document, *seed| {
+        var source: projection.JsonSource = .{ .id = hit.id, .root = document };
+        var values = try encoded.plan.evaluate(a, source.source(), null, .{});
+        _ = values.object.orderedRemove(projection.marker);
+        seed.* = values;
+    }
+    return seeds;
 }
 
 fn aggregate(a: std.mem.Allocator, plan: expr.Plan, provider: d.DecisionProvider, documents: []const Json, rows: []const expr.Evaluation) !Json {

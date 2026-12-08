@@ -2562,6 +2562,7 @@ pub const SearchRequest = struct {
     /// `_graph_retrievers` wire form, forwarded verbatim to shards.
     graph_retrievers: []const NamedGraphRetriever = &.{},
     graph_retrievers_json: []const u8 = "",
+    list_filters: []const ListFilter = &.{},
     graph_metric_queries: []const NamedGraphMetricQuery = &.{},
     graph_metric_rerank: ?GraphMetricRerank = null,
     /// Trusted operator-owned graph admission ceilings. Public request parsing
@@ -2752,6 +2753,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "graph_query_transport",
     "graph_retrievers",
     "graph_retrievers_json",
+    "list_filters",
     "merge_config",
     "reranker",
     "reranker_query_text",
@@ -3065,6 +3067,14 @@ pub const HierarchyChildrenRequest = struct {
 pub const NamedGraphQuery = struct {
     name: []const u8,
     query: graph_query_mod.GraphQuery,
+};
+
+/// A structured filter that applies to one retrieval list only, on top of the
+/// request's shared filter. `list` is a named text list or `$full_text_results`
+/// for text, and the index name for dense and sparse lists.
+pub const ListFilter = struct {
+    list: []const u8,
+    filter_query_json: []const u8,
 };
 
 /// A traversal that ranks: it starts from another retrieval list, and each

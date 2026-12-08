@@ -80,6 +80,9 @@ pub fn applyHitPostProcessing(
 ) !void {
     if (req.evaluation_graph) return;
     if (req.evaluation_limit > 0) {
+        // `rerank: [model, evaluate]`: the cross-encoder orders the window,
+        // then evaluation reads its candidates in that order.
+        if (req.reranker != null and result.hits.len > 0) _ = try applyReranker(alloc, req, result, meta, runtime_cfg);
         try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
         return;
     }

@@ -2565,7 +2565,10 @@ fn applyCommonSearchRequestOptions(
             req.evaluation_graph = plan.graph_query != null;
             req.include_stored = true;
             req.defer_stored_projection = true;
-            if (request.search_after != null or request.search_before != null or request.reranker != null or request.pruner != null or request.aggregations != null) return error.UnsupportedQueryRequest;
+            if (request.search_after != null or request.search_before != null or request.pruner != null or request.aggregations != null) return error.UnsupportedQueryRequest;
+            // A cross-encoder may order the candidates evaluation then reads;
+            // match-scope and graph-scope evaluation have no ranked window.
+            if (request.reranker != null and (req.evaluation_matches or req.evaluation_graph)) return error.UnsupportedQueryRequest;
             if (req.evaluation_matches and (request.semantic_search != null or request.embeddings != null)) return error.UnsupportedQueryRequest;
         }
     }
@@ -2842,6 +2845,7 @@ const QueryBodyContractFields = struct {
     has_embedding_limits: bool,
     has_full_text_queries: bool = false,
     has_graph_retrievers: bool = false,
+    has_list_filters: bool = false,
     has_public_doc_filter_bindings: bool,
     has_public_hierarchy_controls: bool,
     has_query_timeout: bool,
@@ -3060,6 +3064,7 @@ fn queryBodyContractFields(alloc: std.mem.Allocator, body: []const u8) !QueryBod
         .has_embedding_limits = objectHasNonNullField(parsed.value.object, "_embedding_limits"),
         .has_full_text_queries = objectHasNonNullField(parsed.value.object, query_shape.full_text_queries_field),
         .has_graph_retrievers = objectHasNonNullField(parsed.value.object, query_shape.graph_retrievers_field),
+        .has_list_filters = objectHasNonNullField(parsed.value.object, query_shape.list_filters_field),
         .has_public_doc_filter_bindings = parsed.value.object.get("with") != null,
         .has_public_hierarchy_controls = objectHasNonNullField(parsed.value.object, "hierarchy"),
         .has_query_timeout = parsed.value.object.get("timeout_ms") != null,
@@ -3384,6 +3389,7 @@ fn parseQueryRequestWithDeadlineCore(
     if (req.graph_queries.len > 0) {
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
+    if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
     if (contract_fields.has_graph_retrievers) {
         const retrievers = try parseGraphRetrieversAlloc(alloc, effective_body);
         req.graph_retrievers = retrievers.items;
@@ -4128,6 +4134,7 @@ fn fastDensePublicQueryMayApply(body: []const u8) bool {
         "\"_embedding_limits\"",
         "\"_full_text_queries\"",
         "\"_graph_retrievers\"",
+        "\"_list_filters\"",
         "\"execution\"",
         "\"source_projection\"",
         "\"select\"",
@@ -11537,6 +11544,7 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     freeNamedSparseQueries(alloc, req.sparse_queries);
     freeNamedGraphQueries(alloc, req.graph_queries);
     freeNamedGraphRetrievers(alloc, req.graph_retrievers);
+    freeListFilters(alloc, req.list_filters);
     if (req.graph_retrievers_json.len > 0) alloc.free(@constCast(req.graph_retrievers_json));
     freeNamedGraphMetricQueries(alloc, req.graph_metric_queries);
     if (req.graph_metric_rerank) |rerank| {
@@ -11593,6 +11601,42 @@ fn captureGraphQueryTransportAlloc(
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidQueryRequest,
     };
+}
+
+/// Parses `_list_filters`: `{list: structured filter}`. Each filter must be a
+/// row-decidable structured filter; text-index clauses cannot narrow one list.
+fn parseListFiltersAlloc(alloc: std.mem.Allocator, body: []const u8) ![]const db_mod.types.ListFilter {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const filters = parsed.value.object.get(query_shape.list_filters_field) orelse return error.InvalidQueryRequest;
+    if (filters != .object or filters.object.count() == 0 or filters.object.count() > 32) return error.InvalidQueryRequest;
+    var out = std.ArrayListUnmanaged(db_mod.types.ListFilter).empty;
+    errdefer {
+        freeListFilters(alloc, out.items);
+        if (out.items.len == 0) out.deinit(alloc);
+    }
+    var it = filters.object.iterator();
+    while (it.next()) |entry| {
+        if (entry.key_ptr.len == 0) return error.InvalidQueryRequest;
+        db_mod.validateStructuredFilterValueAlloc(alloc, entry.value_ptr.*) catch |err| return switch (err) {
+            error.OutOfMemory => err,
+            else => error.UnsupportedQueryRequest,
+        };
+        const list = try alloc.dupe(u8, entry.key_ptr.*);
+        errdefer alloc.free(list);
+        const json = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{});
+        errdefer alloc.free(json);
+        try out.append(alloc, .{ .list = list, .filter_query_json = json });
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn freeListFilters(alloc: std.mem.Allocator, items: []const db_mod.types.ListFilter) void {
+    for (items) |item| {
+        alloc.free(item.list);
+        alloc.free(item.filter_query_json);
+    }
+    if (items.len > 0) alloc.free(items);
 }
 
 const max_graph_retrievers = 8;
@@ -12688,6 +12732,7 @@ const internal_shard_field_names = [_][]const u8{
     "_embedding_limits",
     query_shape.full_text_queries_field,
     query_shape.graph_retrievers_field,
+    query_shape.list_filters_field,
     "_hierarchy_parent_admitted",
     "_defer_hierarchy_child_hydration",
     "_require_algebraic_filter_resolution",
@@ -12729,7 +12774,8 @@ fn objectHasForbiddenPublicQueryField(object: std.json.ObjectMap) bool {
 fn isStageLoweringField(name: []const u8) bool {
     return std.mem.eql(u8, name, "_embedding_limits") or
         std.mem.eql(u8, name, query_shape.full_text_queries_field) or
-        std.mem.eql(u8, name, query_shape.graph_retrievers_field);
+        std.mem.eql(u8, name, query_shape.graph_retrievers_field) or
+        std.mem.eql(u8, name, query_shape.list_filters_field);
 }
 
 const max_public_embedding_limit: u32 = 10_000;
@@ -13031,6 +13077,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_embedding_limits",
         query_shape.full_text_queries_field,
         query_shape.graph_retrievers_field,
+        query_shape.list_filters_field,
         "_hierarchy_parent_admitted",
         "_defer_hierarchy_child_hydration",
         "_require_algebraic_filter_resolution",

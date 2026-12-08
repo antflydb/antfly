@@ -20,23 +20,25 @@ T = TypeVar("T", bound="QueryRetriever")
 
 @_attrs_define
 class QueryRetriever:
-    """Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text retrievers.
+    """Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic
+    retrievers.
 
-    Attributes:
-        text (TextRetriever | Unset):
-        semantic (SemanticRetriever | Unset): Exactly one of `text` or `vector`. Every semantic retriever in a request
-            shares one query text and the same template, effort and distance bounds.
-        graph_metric (GraphMetricQuery | Unset): Reads a published graph metric. Score-bearing graph metric queries on
-            multi-shard tables require a globally coordinated metric snapshot and otherwise return
-            graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.
-        traverse (QueryRetrieverTraverse | Unset): Ranked traversal: GraphTraversal fields plus `index`. `start` must be
-            `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
-            graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
-            count for unweighted traversals, and the list fuses with the others. Nodes keep
-            the request's `query` membership filter; nodes in other tables are dropped.
-            Runs on each shard from that shard's seeds.
-        filter_ (QueryRetrieverFilter | Unset): Predicate restricting this retriever only. Supported when the retriever
-            is the only text list in the request; vector and graph retrievers reject it.
+        Attributes:
+            text (TextRetriever | Unset):
+            semantic (SemanticRetriever | Unset): Exactly one of `text` or `vector`. Every semantic retriever in a request
+                shares one query text and the same template, effort and distance bounds.
+            graph_metric (GraphMetricQuery | Unset): Reads a published graph metric. Score-bearing graph metric queries on
+                multi-shard tables require a globally coordinated metric snapshot and otherwise return
+                graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores.
+            traverse (QueryRetrieverTraverse | Unset): Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+                `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or
+                graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop
+                count for unweighted traversals, and the list fuses with the others. Nodes keep
+                the request's `query` membership filter; nodes in other tables are dropped.
+                Runs on each shard from that shard's seeds.
+            filter_ (QueryRetrieverFilter | Unset): Structured predicate that restricts this retriever's list only, on top
+                of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that
+                need a text index (`match`, `query_string`) are rejected.
     """
 
     text: TextRetriever | Unset = UNSET

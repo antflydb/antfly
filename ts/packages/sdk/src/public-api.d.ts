@@ -14684,7 +14684,7 @@ export interface components {
             namespace?: string;
             table: string;
         };
-        /** @description Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text retrievers. */
+        /** @description Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers. */
         QueryRetriever: {
             text?: components["schemas"]["TextRetriever"];
             semantic?: components["schemas"]["SemanticRetriever"];
@@ -14700,7 +14700,7 @@ export interface components {
             traverse?: {
                 [key: string]: unknown;
             };
-            /** @description Predicate restricting this retriever only. Supported when the retriever is the only text list in the request; vector and graph retrievers reject it. */
+            /** @description Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected. */
             filter?: {
                 [key: string]: unknown;
             };
@@ -14774,8 +14774,9 @@ export interface components {
          * @description Evaluate expressions after global retrieval merging, before final
          *     offset/limit. Candidates require candidate_count; matches require
          *     max_rows and fail if the full qualifying population exceeds that budget.
-         *     Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-         *     be combined with evaluation. NULL inputs skip inference; errors fail.
+         *     Cursor pagination, pruning, and ordinary aggregations cannot be combined
+         *     with evaluation. A reranker may order the candidates first (candidates
+         *     scope only). NULL inputs skip inference; errors fail.
          *     Evaluation working memory is bounded at 64 MiB per request; exceeding it
          *     fails with a decision limit error instead of returning partial results.
          *     Embedded storage queries reject evaluation.
@@ -14792,8 +14793,12 @@ export interface components {
             aggregation_scope?: "accepted" | "evaluated";
             candidate_count?: number;
             max_rows?: number;
-            compute: {
+            compute?: {
                 [key: string]: components["schemas"]["QueryExpression"];
+            };
+            /** @description Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`. */
+            projection?: {
+                [key: string]: components["schemas"]["ProjectionExpression"];
             };
             /** @description Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL. */
             where?: {
@@ -14984,18 +14989,20 @@ export interface components {
             fusion?: components["schemas"]["QueryFusion"];
             /**
              * @description Ordered stages over the fused candidates. Supported orders are a
-             *     `graph_metric` blend followed by either a `model` cross-encoder or an
-             *     `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+             *     `graph_metric` blend, then a `model` cross-encoder, then an `evaluate`
+             *     stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the
              *     candidate window of `evaluate`.
              */
             rerank?: components["schemas"]["QueryRerankStage"][];
             /**
-             * @description Named computed values returned in `_computed`. Pure expressions use the
-             *     `select` grammar (ProjectionExpression) and run after paging. Inference
-             *     calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`, using the
-             *     QueryExpression grammar) and values that `post_filter`, `order_by` or an
-             *     aggregation reference run over the candidates of an `evaluate` rerank
-             *     stage before paging. Order or aggregate on a value with the field path
+             * @description Named computed values returned in `_computed`, in the `select` grammar
+             *     (ProjectionExpression). Pure expressions run after paging. Inference calls
+             *     (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+             *     arguments of the SQL functions, for example
+             *     `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+             *     {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+             *     that `post_filter`, `order_by` or an aggregation reference run over the
+             *     candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path
              *     `_computed.<name>`. Replaces `select` and `evaluate.compute`.
              */
             computed?: {

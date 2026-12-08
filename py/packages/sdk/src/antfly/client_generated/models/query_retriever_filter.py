@@ -11,8 +11,9 @@ T = TypeVar("T", bound="QueryRetrieverFilter")
 
 @_attrs_define
 class QueryRetrieverFilter:
-    """Predicate restricting this retriever only. Supported when the retriever is the only text list in the request; vector
-    and graph retrievers reject it.
+    """Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers
+    accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`)
+    are rejected.
 
     """
 

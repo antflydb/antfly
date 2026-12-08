@@ -18352,7 +18352,8 @@ const Engine = struct {
                 physical = label.table;
             }
             const selected = physical orelse return error.CypherSearchTableOutsideGraph;
-            const page = try search(self.backend.ptr, self.a, selected, .{ .parameters = request, .max_examined = self.limits.scanned_anchors -| self.stats.scanned_anchors });
+            const pushed = try self.searchWithPushedPredicate(request, operation, row);
+            const page = try search(self.backend.ptr, self.a, selected, .{ .parameters = pushed, .max_examined = self.limits.scanned_anchors -| self.stats.scanned_anchors });
             if (page.examined > self.limits.scanned_anchors -| self.stats.scanned_anchors) return error.CypherAnchorBudgetExceeded;
             self.stats.scanned_anchors += page.examined;
             self.stats.search_calls += 1;
@@ -18372,6 +18373,136 @@ const Engine = struct {
         }
         return output.toOwnedSlice(self.a);
     }
+    /// Adds the WHERE conjuncts that test the yielded node's properties to the
+    /// search request as `filter_query`, so the search ranks only nodes the
+    /// predicate can accept instead of a top-K that WHERE then shortens. The
+    /// predicate still runs on every seed, so each pushed filter only has to
+    /// admit a superset of what it admits.
+    fn searchWithPushedPredicate(self: *Engine, request: v.Value, operation: ast.Procedure, row: Row) !v.Value {
+        const predicate = operation.predicate orelse return request;
+        const alias = for (operation.yields) |yield| {
+            if (std.mem.eql(u8, yield.name, "node")) break yield.alias;
+        } else return request;
+        var leaves: std.ArrayList(v.Value) = .empty;
+        try self.collectSearchFilters(predicate, alias, row, &leaves, 0);
+        if (leaves.items.len == 0) return request;
+        const existing = request.property("filter_query");
+        if (existing != .null) try leaves.append(self.a, existing);
+        const filter = try searchMap(self.a, "bool", try searchMap(self.a, "filter", .{ .list = try leaves.toOwnedSlice(self.a) }));
+        var request_entries: std.ArrayList(v.Entry) = .empty;
+        for (request.map) |entry| if (!std.mem.eql(u8, entry.name, "filter_query")) try request_entries.append(self.a, entry);
+        try request_entries.append(self.a, .{ .name = "filter_query", .value = filter });
+        return .{ .map = try request_entries.toOwnedSlice(self.a) };
+    }
+
+    fn collectSearchFilters(self: *Engine, expr: *const ast.Expr, alias: []const u8, row: Row, leaves: *std.ArrayList(v.Value), depth: usize) !void {
+        if (depth > 32) return;
+        switch (expr.value) {
+            .binary => |operation| switch (operation.op) {
+                .@"and" => {
+                    try self.collectSearchFilters(operation.left, alias, row, leaves, depth + 1);
+                    try self.collectSearchFilters(operation.right, alias, row, leaves, depth + 1);
+                },
+                .eq, .neq, .lt, .lte, .gt, .gte => {
+                    var op = operation.op;
+                    var property = nodeProperty(operation.left, alias);
+                    var other = operation.right;
+                    if (property == null) {
+                        property = nodeProperty(operation.right, alias);
+                        other = operation.left;
+                        op = switch (op) {
+                            .lt => .gt,
+                            .lte => .gte,
+                            .gt => .lt,
+                            .gte => .lte,
+                            else => op,
+                        };
+                    }
+                    const name = property orelse return;
+                    if (expressionUses(other, alias)) return;
+                    const value = self.eval(other, row, null) catch return;
+                    const pointer = try searchPointer(self.a, name);
+                    const leaf: v.Value = switch (op) {
+                        .eq, .neq => blk: {
+                            switch (value) {
+                                .boolean, .integer, .number, .string => {},
+                                else => return,
+                            }
+                            const term = try searchMap2(self.a, "path", .{ .string = pointer }, "value", value);
+                            const leaf = try searchMap(self.a, "term", term);
+                            // Cypher <> rejects a missing property; must_not keeps it.
+                            break :blk if (op == .eq) leaf else try searchMustNot(self.a, leaf);
+                        },
+                        else => blk: {
+                            // String order differs between engines; push numbers only.
+                            if (value != .integer and value != .number) return;
+                            const bound = try searchMap(self.a, @tagName(op), value);
+                            break :blk try searchMap(self.a, "range", try searchMap(self.a, pointer, bound));
+                        },
+                    };
+                    try leaves.append(self.a, leaf);
+                },
+                else => {},
+            },
+            .unary => |unary| {
+                if (unary.op != .is_null and unary.op != .is_not_null) return;
+                const name = nodeProperty(unary.operand, alias) orelse return;
+                const exists = try searchMap(self.a, "exists", try searchMap(self.a, "path", .{ .string = try searchPointer(self.a, name) }));
+                try leaves.append(self.a, if (unary.op == .is_not_null) exists else try searchMustNot(self.a, exists));
+            },
+            else => {},
+        }
+    }
+
+    fn nodeProperty(expr: *const ast.Expr, alias: []const u8) ?[]const u8 {
+        if (expr.value != .property) return null;
+        const base = expr.value.property.base;
+        if (base.value != .variable or !std.mem.eql(u8, base.value.variable, alias)) return null;
+        return expr.value.property.name;
+    }
+
+    fn expressionUses(expr: *const ast.Expr, alias: []const u8) bool {
+        return switch (expr.value) {
+            .literal, .parameter => false,
+            .variable => |name| std.mem.eql(u8, name, alias),
+            .property => |property| expressionUses(property.base, alias),
+            .unary => |unary| expressionUses(unary.operand, alias),
+            .binary => |operation| expressionUses(operation.left, alias) or expressionUses(operation.right, alias),
+            // Anything else is not pushed; treat it as dependent.
+            else => true,
+        };
+    }
+
+    fn searchPointer(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        try out.writer.writeByte('/');
+        for (name) |byte| switch (byte) {
+            '~' => try out.writer.writeAll("~0"),
+            '/' => try out.writer.writeAll("~1"),
+            else => try out.writer.writeByte(byte),
+        };
+        return out.toOwnedSlice();
+    }
+
+    fn searchMap(a: std.mem.Allocator, name: []const u8, value: v.Value) !v.Value {
+        const single = try a.alloc(v.Entry, 1);
+        single[0] = .{ .name = name, .value = value };
+        return .{ .map = single };
+    }
+
+    fn searchMap2(a: std.mem.Allocator, first: []const u8, first_value: v.Value, second: []const u8, second_value: v.Value) !v.Value {
+        const pair = try a.alloc(v.Entry, 2);
+        pair[0] = .{ .name = first, .value = first_value };
+        pair[1] = .{ .name = second, .value = second_value };
+        return .{ .map = pair };
+    }
+
+    fn searchMustNot(a: std.mem.Allocator, leaf: v.Value) !v.Value {
+        const clauses = try a.alloc(v.Value, 1);
+        clauses[0] = leaf;
+        return try searchMap(a, "bool", try searchMap(a, "must_not", .{ .list = clauses }));
+    }
+
     fn mutate(self: *Engine, mutation: backend_mod.Mutation) !void {
         try self.checkpoint();
         const mutate_fn = self.backend.vtable.mutate orelse return error.CypherMutationsUnavailable;

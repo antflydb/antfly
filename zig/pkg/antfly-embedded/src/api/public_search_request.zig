@@ -62,6 +62,12 @@ pub fn looksLikePublicSearchRequest(value: std.json.Value) bool {
     if (value != .object) return false;
     const obj = value.object;
     return hasNonNullField(obj, "full_text_search") or
+        hasNonNullField(obj, "retrievers") or
+        hasNonNullField(obj, "fusion") or
+        hasNonNullField(obj, "rerank") or
+        hasNonNullField(obj, "computed") or
+        hasNonNullField(obj, "post_filter") or
+        hasNonNullField(obj, "graph") or
         hasNonNullField(obj, "embeddings") or
         hasNonNullField(obj, "filter_query") or
         hasNonNullField(obj, "exclusion_query") or

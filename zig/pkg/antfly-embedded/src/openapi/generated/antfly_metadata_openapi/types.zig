@@ -5569,9 +5569,9 @@ pub const GlobalStatefulQueryRequest = struct {
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
-    /// Ordered stages over the fused candidates. Supported orders are a `graph_metric` blend followed by either a `model` cross-encoder or an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    /// Ordered stages over the fused candidates. Supported orders are a `graph_metric` blend, then a `model` cross-encoder, then an `evaluate` stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
     rerank: ?[]const QueryRerankStage = null,
-    /// Named computed values returned in `_computed`. Pure expressions use the `select` grammar (ProjectionExpression) and run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`, using the QueryExpression grammar) and values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+    /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
     computed: ?std.json.Value = null,
     /// Predicate over computed values, applied after ranking and after aggregations, as in Elasticsearch: hits are filtered, facet counts are not. Requires an `evaluate` rerank stage. Uses the `evaluate.where` grammar.
     post_filter: ?std.json.Value = null,
@@ -9358,7 +9358,7 @@ pub const QueryDependencyError = struct {
     retryable: bool,
 };
 
-/// Evaluate expressions after global retrieval merging, before final offset/limit. Candidates require candidate_count; matches require max_rows and fail if the full qualifying population exceeds that budget. Cursor pagination, reranking, pruning, and ordinary aggregations cannot be combined with evaluation. NULL inputs skip inference; errors fail. Evaluation working memory is bounded at 64 MiB per request; exceeding it fails with a decision limit error instead of returning partial results. Embedded storage queries reject evaluation.
+/// Evaluate expressions after global retrieval merging, before final offset/limit. Candidates require candidate_count; matches require max_rows and fail if the full qualifying population exceeds that budget. Cursor pagination, pruning, and ordinary aggregations cannot be combined with evaluation. A reranker may order the candidates first (candidates scope only). NULL inputs skip inference; errors fail. Evaluation working memory is bounded at 64 MiB per request; exceeding it fails with a decision limit error instead of returning partial results. Embedded storage queries reject evaluation.
 pub const QueryEvaluation = struct {
     /// Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
     graph_query: ?[]const u8 = null,
@@ -9367,7 +9367,9 @@ pub const QueryEvaluation = struct {
     aggregation_scope: ?[]const u8 = null,
     candidate_count: ?i64 = null,
     max_rows: ?i64 = null,
-    compute: std.json.ArrayHashMap(QueryExpression),
+    compute: ?std.json.ArrayHashMap(QueryExpression) = null,
+    /// Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
+    projection: ?std.json.ArrayHashMap(ProjectionExpression) = null,
     /// Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL.
     where: ?std.json.ArrayHashMap(std.json.Value) = null,
     order_by: ?[]const std.json.Value = null,
@@ -9380,7 +9382,8 @@ pub const QueryEvaluation = struct {
         .{ "aggregation_scope", "aggregation_scope", true },
         .{ "candidate_count", "candidate_count", true },
         .{ "max_rows", "max_rows", true },
-        .{ "compute", "compute", false },
+        .{ "compute", "compute", true },
+        .{ "projection", "projection", true },
         .{ "where", "where", true },
         .{ "order_by", "order_by", true },
         .{ "aggregations", "aggregations", true },
@@ -9414,8 +9417,14 @@ pub const QueryEvaluation = struct {
             try jw.objectField("max_rows");
             try jw.write(value);
         }
-        try jw.objectField("compute");
-        try jw.write(self.compute);
+        if (self.compute) |value| {
+            try jw.objectField("compute");
+            try jw.write(value);
+        }
+        if (self.projection) |value| {
+            try jw.objectField("projection");
+            try jw.write(value);
+        }
         if (self.where) |value| {
             try jw.objectField("where");
             try jw.write(value);
@@ -10050,9 +10059,9 @@ pub const QueryRequest = struct {
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
-    /// Ordered stages over the fused candidates. Supported orders are a `graph_metric` blend followed by either a `model` cross-encoder or an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    /// Ordered stages over the fused candidates. Supported orders are a `graph_metric` blend, then a `model` cross-encoder, then an `evaluate` stage; any of them may be omitted. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
     rerank: ?[]const QueryRerankStage = null,
-    /// Named computed values returned in `_computed`. Pure expressions use the `select` grammar (ProjectionExpression) and run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`, using the QueryExpression grammar) and values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+    /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
     computed: ?std.json.Value = null,
     /// Predicate over computed values, applied after ranking and after aggregations, as in Elasticsearch: hits are filtered, facet counts are not. Requires an `evaluate` rerank stage. Uses the `evaluate.where` grammar.
     post_filter: ?std.json.Value = null,
@@ -10708,14 +10717,14 @@ pub const QueryResultBase = struct {
     }
 };
 
-/// Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text retrievers.
+/// Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers.
 pub const QueryRetriever = struct {
     text: ?TextRetriever = null,
     semantic: ?SemanticRetriever = null,
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
     /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming a text, semantic or graph metric retriever. Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. Runs on each shard from that shard's seeds.
     traverse: ?std.json.Value = null,
-    /// Predicate restricting this retriever only. Supported when the retriever is the only text list in the request; vector and graph retrievers reject it.
+    /// Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
     filter: ?std.json.Value = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.

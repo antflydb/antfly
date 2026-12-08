@@ -3578,6 +3578,17 @@ pub fn encodeQueryRequestWithOptions(
         try appendJsonFieldName(alloc, &out, &first, "_graph_retrievers");
         try out.appendSlice(alloc, req.graph_retrievers_json);
     }
+    if (req.list_filters.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_list_filters");
+        try out.append(alloc, '{');
+        for (req.list_filters, 0..) |filter, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try appendJsonString(alloc, &out, filter.list);
+            try out.append(alloc, ':');
+            try out.appendSlice(alloc, filter.filter_query_json);
+        }
+        try out.append(alloc, '}');
+    }
     if (req.hierarchy_children != null) {
         // Child traversal is an ordered hierarchy scan rather than a relevance
         // query. Keeping the query clause out of the internal wire request also

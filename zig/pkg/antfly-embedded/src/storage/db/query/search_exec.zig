@@ -1140,6 +1140,9 @@ pub fn searchComposed(
         null;
     defer if (shared_text_filter) |*filter| filter.deinit(alloc);
 
+    var list_filters = ListFilterSet{ .alloc = alloc, .original = req };
+    defer list_filters.deinit();
+
     // Component bodies are not inputs to score fusion. The fusion executor
     // hydrates its final winners under the same pinned read authority. Keep
     // eager payloads where named graph inputs, highlights or hierarchy output
@@ -1164,7 +1167,9 @@ pub fn searchComposed(
 
     var component_batch: ?ComposedComponentBatch = null;
     defer if (component_batch) |*batch| batch.deinit();
-    if (executor.search_components) |run| {
+    // Batched components share one request; per-list filters need their own.
+    if (executor.search_components != null and shared_req.list_filters.len == 0) {
+        const run = executor.search_components.?;
         // The optional single-dense profile sink is caller-owned mutable state.
         // Its existing serial executor remains authoritative when enabled.
         if (executor.search_dense_profiled == null or executor.dense_profile_sink == null) {
@@ -1181,7 +1186,7 @@ pub fn searchComposed(
     if (shared_req.full_text_queries.len == 0) {
         if (shared_req.full_text) |text| {
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, shared_req, text);
+            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, try list_filters.request(executor, shared_req, "$full_text_results"), text);
             owned_results.appendAssumeCapacity(text_result);
             if (bench_query_profile) text_ns += if (component_batch) |*batch| batch.lastExecutionNs() orelse (platform_time.monotonicNs() - phase_start_ns) else platform_time.monotonicNs() - phase_start_ns;
             composed_candidate_count += text_result.hits.len;
@@ -1218,7 +1223,7 @@ pub fn searchComposed(
         }
     } else {
         for (shared_req.full_text_queries) |full_text_query| {
-            const text_req = namedTextComponentRequest(shared_req, full_text_query.index_name, full_text_query.query);
+            const text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, text_req, full_text_query.query);
             owned_results.appendAssumeCapacity(text_result);
@@ -1253,7 +1258,7 @@ pub fn searchComposed(
         const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
             alloc,
-            vector_req,
+            try list_filters.request(executor, vector_req, vector_req.index_name orelse ""),
             vector_req.dense.?,
             executor,
             profile_dense_component,
@@ -1271,7 +1276,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.dense_queries) |dense_query| {
-            var dense_req = vector_req;
+            var dense_req = try list_filters.request(executor, vector_req, dense_query.index_name);
             dense_req.index_name = dense_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
@@ -1311,7 +1316,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.sparse_queries) |sparse_query| {
-            var sparse_req = vector_req;
+            var sparse_req = try list_filters.request(executor, vector_req, sparse_query.index_name);
             sparse_req.index_name = sparse_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const sparse_result = if (component_batch) |*batch| try batch.take() else try executor.search_sparse(executor.ctx, alloc, sparse_req, sparse_query.query);
@@ -1738,6 +1743,53 @@ fn validateSortPageOptions(req: types.SearchRequest) !void {
     }
     try validateSortCursorContract(req);
 }
+
+/// Resolves each per-list filter once, as the request filter AND the list's
+/// own filter, and hands out component requests that carry it.
+const ListFilterSet = struct {
+    alloc: Allocator,
+    original: types.SearchRequest,
+    resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
+
+    fn deinit(self: *ListFilterSet) void {
+        for (self.resolved.items) |entry| {
+            entry.filter.deinit(self.alloc);
+            self.alloc.destroy(entry.filter);
+        }
+        self.resolved.deinit(self.alloc);
+    }
+
+    fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
+        const own = for (self.original.list_filters) |entry| {
+            if (std.mem.eql(u8, entry.list, list)) break entry.filter_query_json;
+        } else return base;
+        for (self.resolved.items) |entry| if (std.mem.eql(u8, entry.list, list)) return withFilter(base, entry.filter);
+        const resolve = executor.resolve_structured_doc_filter orelse return error.UnsupportedQueryRequest;
+        var combined = self.original;
+        combined.filter_query_json = if (self.original.filter_query_json.len == 0)
+            own
+        else
+            try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
+        defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
+        errdefer self.alloc.destroy(filter);
+        filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;
+        errdefer filter.deinit(self.alloc);
+        try self.resolved.append(self.alloc, .{ .list = list, .filter = filter });
+        return withFilter(base, filter);
+    }
+
+    fn withFilter(base: types.SearchRequest, filter: *doc_set.ResolvedDocFilter) types.SearchRequest {
+        var out = base;
+        out.resolved_doc_filter = filter;
+        out.resolved_doc_filter_owned = false;
+        out.filter_text = null;
+        out.exclusion_text = null;
+        out.filter_query_json = "";
+        out.exclusion_query_json = "";
+        return out;
+    }
+};
 
 /// Ranked traversals run before fusion: each starts from an earlier list, and
 /// a reached node scores 1 / (1 + path distance). Hits keep the request's

@@ -3190,6 +3190,23 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
     assert multi is not None
     assert hit_ids(multi)[:2] == ["doc-a", "doc-b"], hit_ids(multi)
 
+    # A retriever's own filter narrows only its list.
+    filtered_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}},
+                "filter": {"term": {"field": "title", "value": "no such title"}},
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "limit": 10,
+    }
+    filtered = _try_query_table(backup_api, table_name, filtered_payload)
+    assert filtered is not None
+    assert hit_ids(filtered) == ["doc-b"], hit_ids(filtered)
+
     # `graph` and `$hits` are the stage spellings of `graph_queries` and
     # `$query_results`; `query` beside retrievers only filters.
     graph_payload = {
