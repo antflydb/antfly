@@ -92,7 +92,6 @@ const releaseDeviceBuffer = cuda_compute.releaseDeviceBuffer;
 const releaseDeviceBufferUsing = cuda_compute.releaseDeviceBufferUsing;
 const runCublasLtBf16Matmul = cuda_compute.runCublasLtBf16Matmul;
 const runDenseFfnDown = cuda_compute.runDenseFfnDown;
-const scoped_run_budget_vtable = cuda_compute.scoped_run_budget_vtable;
 const stageBf16ActivationForCublasLt = cuda_compute.stageBf16ActivationForCublasLt;
 const synchronizeAndDrainDeferredDeviceFreesUnlockedUsing = cuda_compute.synchronizeAndDrainDeferredDeviceFreesUnlockedUsing;
 const takeLightOnDeferredBufferUnlocked = cuda_compute.takeLightOnDeferredBufferUnlocked;
@@ -318,7 +317,7 @@ pub fn snapshotLightOnNormFunding(self: *const CudaCompute, funding: *@import(".
 /// Actual native_generate_lock/reader lane owner, before ctx publication;
 /// no inference that Session.execution_gate is the caller's real gate.
 pub fn validateLightOnNormFundingForEpoch(cb: *const ops.ComputeBackend, expected: *CudaCompute, work: @import("../../../prepared_cache.zig").Workload, funding: *const @import("../../../prepared_cache.zig").Funding, desired: ?@import("../../../video_cache_budget.zig").Admission) !void {
-    if ((cb.vtable != &vtable and cb.vtable != &scoped_run_budget_vtable) or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedPreparedCacheWorkload;
+    if ((cb.vtable != &cuda_compute.vtable and cb.vtable != &cuda_compute.scoped_run_budget_vtable) or cb.ptr != @as(*anyopaque, @ptrCast(expected))) return error.UnsupportedPreparedCacheWorkload;
     try expected.lightOnNormMetadataAvailable();
     for (work.requests) |request| {
         if (request == .ocr_retention) {
