@@ -495,6 +495,23 @@ fn AdapterFor(comptime Group: type) type {
             return mutation.kind == .table and (mutation.action == .create or mutation.action == .drop);
         }
 
+        fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
+            if (!request.fk_generation_publication_authority) return error.Forbidden;
+            try command.validateShape();
+            if (command.plan) |plan| {
+                if (plan.retirement_scope != .hosted_store or plan.child.sql_persistence != null or
+                    plan.partition_parent or plan.partition_birth != null or plan.creation_copy != null or
+                    plan.counter_effects != null or plan.support_pending or plan.historical_reference_coverage)
+                    return error.UnsupportedOperation;
+            }
+            const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+            defer a.free(bytes);
+            if (bytes.len > @import("fk_generation_publication.zig").max_bytes) return error.CatalogCommandTooLarge;
+            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_fk_initial_create = bytes });
+            try session.ensureCatalogDecoderActivation(request, required);
+            return @import("../system_catalog/operations.zig").mutateFkInitialCreate(session, a, request, command);
+        }
+
         fn systemCatalog(raw: *anyopaque, a: std.mem.Allocator, request: operation.RequestContext, unbound: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const reads = @import("../system_catalog/replicated_reads.zig");
             const operations = @import("../system_catalog/operations.zig");
@@ -514,7 +531,26 @@ fn AdapterFor(comptime Group: type) type {
                     if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
                     return operations.mutateSqlCatalog(&session, a, request, command);
                 },
+                .store_root_enroll => {
+                    if (!request.setting_admin) return error.Forbidden;
+                    try input.store_root_enroll.validate();
+                    try session.ensureCatalogDecoderActivation(request, topology_protocol.store_root_enrollment_version);
+                    return operations.storeRootMutation(&session, a, request, input);
+                },
+                .store_root_enrollment_status => |identity| return operations.storeRootEnrollmentStatus(&session, a, request, identity),
                 .fk_initial_create_prepare => |prepare| return operations.prepareFkInitialCreate(&session, a, request, prepare),
+                .fk_initial_create_begin => |plan| return mutateFkInitialCreate(&session, a, request, .{
+                    .catalog_coverage = plan.catalog_coverage,
+                    .plan_id = plan.id,
+                    .child_table_id = plan.child.table_id,
+                    .expected_revision = 0,
+                    .action = .begin,
+                    .plan = plan,
+                }),
+                .fk_initial_create_mutate => |command| {
+                    if (command.action == .begin) return error.UnsupportedOperation;
+                    return mutateFkInitialCreate(&session, a, request, command);
+                },
                 .fk_generation_publication_begin => |plan| {
                     if (!request.fk_generation_publication_authority) return error.Forbidden;
                     // This profile implements the relational shard source controls.

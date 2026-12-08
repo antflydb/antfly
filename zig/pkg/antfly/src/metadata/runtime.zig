@@ -1558,7 +1558,10 @@ fn runCatalog(server: *catalog_runtime.Server, io: std.Io, supervisor: *antfly.c
         if (server.host.profile.initial_placement and now_ms >= placement_at_ms) {
             placement_at_ms = now_ms +| 1000;
             placement_cursor = server.host.voter.catalog.reconcileInitialPlacements(placement_cursor, server.host.profile.initial_placement_backend) catch |err| switch (err) {
-                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending => null,
+                // A hidden placement requires every metadata voter to advertise
+                // the decoder. A missing voter delays placement without taking
+                // the serving quorum down.
+                error.QuorumUnavailable, error.PrefixChanged, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted, error.CatalogGenerationChanged, error.CatalogPublicationProofPending, error.ApplicationDecoderUnavailable => null,
                 else => return supervisor.fail("metadata", "quepaxa-initial-placement", err),
             };
         }

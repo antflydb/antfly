@@ -40,6 +40,25 @@ def service_token(credentials):
     return (message + b"." + encode(signature)).decode()
 
 
+def setting_grant(credentials, query, purpose):
+    expiry = int(time.time()) + 60
+    key = hmac.digest(
+        credentials["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
+        b"antfly/sql-setting-authority/key/v1",
+        "sha256",
+    )
+    payload = (
+        b"sql-setting-catalog-v1"
+        + credentials["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
+        + b"\x00"
+        + purpose.encode()
+        + expiry.to_bytes(8, "little", signed=True)
+        + hashlib.sha256(json.dumps(query).encode()).digest()
+    )
+    mac = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return f"v1:{expiry}:{mac}"
+
+
 def request(cluster, node, method, path, body=None, *, signed=True, headers=None):
     uri = cluster.cluster[str(node)]["orchestration_url"] + path
     headers = {"Content-Type": "application/json", **(headers or {})}
@@ -236,7 +255,9 @@ def assert_definition_changes(cluster, node, table, admin_route, head, other_nod
     return final
 
 
-def assert_public_sql_recovery(cluster, processes, apis, *, sql_drop=False):
+def assert_public_sql_recovery(
+    cluster, processes, apis, *, sql_drop=False, sql_fk=False
+):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
     statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
@@ -258,21 +279,47 @@ def assert_public_sql_recovery(cluster, processes, apis, *, sql_drop=False):
     assert reply["catalog_receipt"]["state"] == "committed", reply
     table_id = int(reply["ddl_receipt"]["table_id"])
 
-    def resolve(voter):
-        status, body = request(
-            cluster,
-            voter,
-            "POST",
-            "/internal/v1/system-catalog",
-            {"resolve": {"table": name}},
-            headers={
-                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
-                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-            },
-        )
+    def catalog_call(voter, query, *, retryable=False):
+        headers = {}
+        purpose = None
+        if "fk_initial_create_status" in query:
+            purpose = "read"
+        elif "store_root_enroll" in query or "store_root_enrollment_status" in query:
+            purpose = "admin"
+        if purpose:
+            headers["X-Antfly-Setting-Grant"] = setting_grant(
+                cluster.credentials, query, purpose
+            )
+        deadline = time.monotonic() + 10
+        while True:
+            status, body = request(
+                cluster,
+                voter,
+                "POST",
+                "/internal/v1/system-catalog",
+                query,
+                headers={
+                    "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                    "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                    "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                    **headers,
+                },
+            )
+            if not (
+                "store_root_enroll" in query
+                and status == 500
+                and body == b"MetadataMutationNotApplied"
+                and time.monotonic() < deadline
+            ):
+                break
+            time.sleep(0.1)
+        if retryable and status == 503:
+            return None
         assert status == 200, (voter, status, body)
         return json.loads(body)
+
+    def resolve(voter, table=name):
+        return catalog_call(voter, {"resolve": {"table": table}})
 
     def restart_majority():
         for voter in (2, 3):
@@ -321,7 +368,7 @@ def assert_public_sql_recovery(cluster, processes, apis, *, sql_drop=False):
         assert status == 200 and json.loads(body)["rows_affected"] == 1, (status, body)
 
     write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
-    if not sql_drop:
+    if not (sql_drop or sql_fk):
         processes[100].kill()
         processes[100].wait(timeout=15)
     survivor = apis[101] + "/db/v1/sql"
@@ -348,6 +395,108 @@ def assert_public_sql_recovery(cluster, processes, apis, *, sql_drop=False):
             time.sleep(0.4)
 
     read([["a", "10"]])
+    if sql_fk:
+        status, body = request(
+            cluster, 2, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
+        )
+        assert status == 200, (status, body)
+        metadata_incarnation = json.loads(body)["status"]["metadata_incarnation"]
+        for node in apis:
+            root = cluster.root / f"data-{node}" / "data" / "replicas"
+            proof = json.loads(
+                subprocess.check_output(
+                    [
+                        str(sql_fk),
+                        "internal",
+                        "store-root",
+                        "proof",
+                        "--replica-root-dir",
+                        str(root),
+                        "--metadata-incarnation",
+                        metadata_incarnation,
+                        "--node-id",
+                        str(node),
+                        "--store-id",
+                        str(node),
+                    ],
+                    timeout=20,
+                )
+            )
+            identity = proof["identity"]
+            identity["root_incarnation"] = int(identity["root_incarnation"])
+            identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+            proof["signature"] = list(bytes.fromhex(proof["signature"]))
+            assert catalog_call(2, {"store_root_enroll": proof}) == identity
+            assert (
+                catalog_call(3, {"store_root_enrollment_status": identity}) == identity
+            )
+
+        child = "sql_fk_qualification"
+        statement = (
+            f"CREATE TABLE {child} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, "
+            f"CONSTRAINT qualification_parent FOREIGN KEY (parent_id) REFERENCES {name}(id))"
+        )
+        status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
+        reply = json.loads(body)
+        assert status in (200, 202), (status, reply)
+        receipt = reply["ddl_receipt"]
+        assert receipt["fk_generation_publication_id"], receipt
+        child_id = int(receipt["table_id"])
+        publication_query = {"fk_initial_create_status": child_id}
+        deadline = time.monotonic() + 55
+        while True:
+            try:
+                published = catalog_call(
+                    2, {"resolve": {"table": child}}, retryable=True
+                )
+            except urllib.error.URLError:
+                if (
+                    cluster.processes[2].poll() is not None
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.4)
+                continue
+            if published is not None:
+                assert published["table_id"] == child_id, published
+                break
+            if time.monotonic() >= deadline:
+                publication = catalog_call(2, publication_query)
+                raise AssertionError(
+                    (receipt, publication["phase"], publication["revision"])
+                )
+            time.sleep(0.4)
+        assert resolve(3, child) == published
+        cluster.stop(1)
+        restart_majority()
+        assert resolve(2, child) == published == resolve(3, child)
+        publication = catalog_call(2, publication_query)
+        assert publication["phase"] == "published", publication
+        assert publication["child_provisioned"] and publication["child_released"], (
+            publication
+        )
+        assert publication["parent_staged"] and publication["parent_activated"], (
+            publication
+        )
+        assert publication["parent_acknowledged"], publication
+        assert catalog_call(3, publication_query) == publication
+
+        deadline = time.monotonic() + 25
+        while True:
+            status, body = json_request(
+                survivor,
+                "POST",
+                {"statement": f"SELECT id, parent_id FROM {child}"},
+                timeout=20,
+            )
+            reply = json.loads(body)
+            if status == 200:
+                assert reply["rows"] == [], reply
+                return
+            assert (
+                status == 503 and reply.get("retryable") and time.monotonic() < deadline
+            ), (status, reply)
+            time.sleep(0.4)
     if sql_drop:
         status, body = json_request(
             api, "POST", {"statement": f"DROP TABLE {name}"}, timeout=25
@@ -387,6 +536,7 @@ def assert_initial_placement(
     *,
     sql_ddl=False,
     sql_drop=False,
+    sql_fk=False,
 ):
     processes = {}
     logs = {}
@@ -682,12 +832,13 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
-                        if sql_ddl or sql_drop:
+                        if sql_ddl or sql_drop or sql_fk:
                             assert_public_sql_recovery(
                                 cluster,
                                 processes,
                                 {i: stores[i]["api_url"] for i in ids},
                                 sql_drop=sql_drop,
+                                sql_fk=sql_fk,
                             )
                             return intents
                         if worker_probe is not None:
@@ -871,8 +1022,12 @@ def assert_initial_placement(
         output = {
             i: path.read_text(errors="replace")[-3500:] for i, path in logs.items()
         }
+        metadata_logs = {
+            i: (proc.poll(), cluster.logs[i].read_text(errors="replace")[-3500:])
+            for i, proc in cluster.processes.items()
+        }
         raise AssertionError(
-            f"Shard exercise failed: {err}. Data logs: {output}"
+            f"Shard exercise failed: {err}. Metadata voters: {metadata_logs}. Data logs: {output}"
         ) from err
     finally:
         for proc in processes.values():
@@ -891,6 +1046,7 @@ def exercise(
     *,
     sql_ddl=False,
     sql_drop=False,
+    sql_fk=False,
 ):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
@@ -904,8 +1060,8 @@ def exercise(
                 node,
                 "provision",
                 catalog=True,
-                initial_placement=sql_drop,
-                placement_backend="quepaxa" if sql_drop else "raft",
+                initial_placement=sql_drop or sql_fk,
+                placement_backend="quepaxa" if sql_drop or sql_fk else "raft",
             )
 
         provision(1)
@@ -913,14 +1069,15 @@ def exercise(
         for node in (2, 3):
             provision(node)
         await_ready(cluster, (1, 2, 3))
-        if sql_drop:
+        if sql_drop or sql_fk:
             assert_initial_placement(
                 cluster,
                 data_binary,
                 2,
                 "/internal/v1/catalog/linearizable-snapshot",
                 quepaxa_data,
-                sql_drop=True,
+                sql_drop=sql_drop,
+                sql_fk=sql_fk,
             )
             return
 
@@ -1166,9 +1323,15 @@ if __name__ == "__main__":
         action="store_true",
         help="Verify SQL table retirement across cold metadata restarts",
     )
+    sql.add_argument(
+        "--sql-fk",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Enroll local roots using this CLI, then verify foreign-key publication and cold recovery",
+    )
     args = parser.parse_args()
-    if (args.sql_ddl or args.sql_drop) and not args.quepaxa_data:
-        parser.error("--sql-ddl and --sql-drop require --quepaxa-data")
+    if (args.sql_ddl or args.sql_drop or args.sql_fk) and not args.quepaxa_data:
+        parser.error("The SQL qualification options require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
@@ -1179,9 +1342,15 @@ if __name__ == "__main__":
             args.quepaxa_data,
             sql_ddl=args.sql_ddl,
             sql_drop=args.sql_drop,
+            sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
         )
-        if not args.sql_drop:
+        if not (args.sql_drop or args.sql_fk):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_fk:
+        print(
+            "Foreign-key CREATE TABLE published the child and survived a cold metadata majority restart."
+        )
+        raise SystemExit(0)
     if args.sql_drop:
         print(
             "Public SQL DROP TABLE retired the populated table and the deletion "

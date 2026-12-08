@@ -14584,11 +14584,11 @@ pub const DataServer = struct {
         quepaxa: *@import("quepaxa_table.zig").TableHost,
     };
 
-    fn fkGenerationControlTarget(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, sql_drop: bool, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !FkGenerationControlTarget {
+    fn fkGenerationControlTarget(self: *DataServer, group_id: u64, table_name: []const u8, native: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, quepaxa_supported: bool, scope: ?*antfly.public_api.ProvisionedKernelOwnerSource.NativeRetirementScope, context: antfly.public_api.operation.RequestContext) !FkGenerationControlTarget {
         try context.ensureActive();
         if (self.quepaxa_shards) |host| switch (host.route(group_id)) {
             .mounted => |mounted| {
-                if (native != null or !sql_drop) return error.UnsupportedOperation;
+                if (native != null or !quepaxa_supported) return error.UnsupportedOperation;
                 return .{ .quepaxa = mounted };
             },
             .unavailable => return error.GenerationAdmissionPending,
@@ -14635,7 +14635,9 @@ pub const DataServer = struct {
                 fence.admission_deadline_ns = budget.deadline_ns;
                 fence.admission_deadline_io = budget.io;
                 fence.admission_cancellation = context.cancellation;
-                return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
+                const command = req.relational_topology orelse return error.InvalidBatchRequest;
+                if (command.sql_drop_control) return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
+                return mounted.applyParentGeneration(a, fence, table, command, context.cancellation);
             },
         }
     }
@@ -14735,7 +14737,7 @@ pub const DataServer = struct {
         };
         const decision = try std.json.parseFromSliceLeaky(ParentDecision, scratch, decision_bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         const native_lane = decision.parent_table.sql_persistence != null;
-        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, decision.sql_drop_control, null, context);
+        const target = try self.fkGenerationControlTarget(group_id, table_name, decision.parent_table.sql_persistence, decision.sql_drop_control or decision.fence.role == .child_generation_parent, null, context);
         if (decision.parent_table.table_id != request.parent_table_id or
             !std.mem.eql(u8, decision.parent_table.name, table_name) or
             decision.parent_range.group_id != group_id or
