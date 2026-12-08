@@ -22,6 +22,31 @@ and inference).
 go get github.com/antflydb/antfly/go/pkg/sdk
 ```
 
+## Require hybrid post-quantum TLS
+
+Use `NewHybridTLSHTTPClient` when the API endpoint must negotiate
+X25519MLKEM768 or SecP384r1MLKEM1024. The client requires HTTPS and
+TLS 1.3, verifies the endpoint certificate and hostname, and refuses
+plaintext redirects. Pass a trusted certificate pool for a private CA
+or `nil` to use the system roots.
+
+```go
+httpClient := sdk.NewHybridTLSHTTPClient(nil)
+defer httpClient.CloseIdleConnections()
+
+client, err := sdk.NewClient(sdk.Config{
+    BaseURL:    "https://db.example.com",
+    HTTPClient: httpClient,
+})
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+Both database and inference requests use this transport. Any separate
+inference endpoint also needs hybrid TLS support.
+
 ## Usage
 
 Reuse one client to share its HTTP connections. Set `Config.RequestAdmission` to bound
