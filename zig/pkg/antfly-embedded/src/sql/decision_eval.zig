@@ -275,11 +275,39 @@ fn evaluateInvocationsCore(a: std.mem.Allocator, provider: ?decisions.DecisionPr
             break;
         }
         for (demands.items) |pending| try work[pending.row].poll();
-        const results = try provider.?.evaluateBatch(a, requests.items);
+        const results = try evaluateGrouped(a, provider.?, requests.items);
         for (demands.items, results) |pending, result| (pending.demand.destination orelse &values[pending.row][pending.demand.instruction]).* = scalar.Datum.json(try decisions.selectResult(pending.demand.function, result));
     }
     return output;
 }
+/// One wave can mix calls with different deciders and questions (two `ai_*`
+/// calls in one expression). Providers batch a homogeneous run in one model
+/// call, so send each (decider, questions) group as its own batch and return
+/// results in request order.
+fn evaluateGrouped(a: std.mem.Allocator, provider: decisions.DecisionProvider, requests: []const decisions.Request) ![]const std.json.Value {
+    if (requests.len <= 1) return provider.evaluateBatch(a, requests);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const s = scratch.allocator();
+    var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+    for (requests, 0..) |request, index| {
+        const key = try std.fmt.allocPrint(s, "{s}\x00{f}", .{ request.decider, std.json.fmt(request.questions, .{}) });
+        const entry = try groups.getOrPut(s, key);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(s, index);
+    }
+    if (groups.count() == 1) return provider.evaluateBatch(a, requests);
+    const results = try a.alloc(std.json.Value, requests.len);
+    for (groups.values()) |members| {
+        const batch = try s.alloc(decisions.Request, members.items.len);
+        for (members.items, batch) |index, *request| request.* = requests[index];
+        const answered = try provider.evaluateBatch(a, batch);
+        if (answered.len != batch.len) return error.InvalidSqlBackendResponse;
+        for (members.items, answered) |index, value| results[index] = value;
+    }
+    return results;
+}
+
 /// Evaluate a bounded relation page against several independent scalar programs.
 /// Each program retains its own conditional demand and per-occurrence results.
 pub fn evaluateProgramsBatch(a: std.mem.Allocator, provider: ?decisions.DecisionProvider, programs: []const scalar.Program, rows: []const []const scalar.Datum, parameters: []const std.json.Value) ![]const []const scalar.Datum {
@@ -336,6 +364,7 @@ pub fn hasExternal(program: *const scalar.Program) bool {
 const Mock = struct {
     expected_source: ?[]const u8 = null,
     calls: usize = 0,
+    batches: usize = 0,
     max_batch: usize = 0,
     fail: bool = false,
     fail_after: ?usize = null,
@@ -354,6 +383,7 @@ const Mock = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (self.fail or (self.fail_after != null and self.calls >= self.fail_after.?)) return error.DecisionProviderUnavailable;
         self.calls += requests.len;
+        self.batches += 1;
         self.max_batch = @max(self.max_batch, requests.len);
         const results = try a.alloc(decisions.Json, requests.len);
         for (requests, results) |request, *result| {
@@ -441,6 +471,30 @@ test "SQL decisions batch requested rows and preserve NULL and conditional evalu
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), results[0].value.float, 0.001);
     try std.testing.expectEqual(@as(f64, 0), results[1].value.float);
     try std.testing.expect(results[2].sql_null);
+}
+
+test "SQL decision waves batch each decider and question set separately" {
+    const compiler = @import("compiler.zig");
+    const a = std.testing.allocator;
+    var compiled = try compiler.compile(a, "SELECT CASE WHEN enabled THEN ai_probability(body, 'Refund?', 'local') ELSE ai_probability(body, 'Angry?', 'local') END", .{});
+    defer compiled.deinit();
+    var program = try scalar.bind(a, compiled.statement.select.columns[0].expression.?, &.{ .{ .name = "enabled", .type = .boolean }, .{ .name = "body", .type = .string } }, &.{}, .{});
+    defer program.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var mock: Mock = .{};
+    const rows = [_][]const scalar.Datum{
+        &.{ scalar.Datum.json(.{ .bool = true }), scalar.Datum.json(.{ .string = "a" }) },
+        &.{ scalar.Datum.json(.{ .bool = false }), scalar.Datum.json(.{ .string = "b" }) },
+        &.{ scalar.Datum.json(.{ .bool = true }), scalar.Datum.json(.{ .string = "c" }) },
+        &.{ scalar.Datum.json(.{ .bool = false }), scalar.Datum.json(.{ .string = "d" }) },
+    };
+    const results = try evaluateBatch(arena.allocator(), mock.provider(), &program, &rows, &.{});
+    // One wave, two homogeneous batches of two.
+    try std.testing.expectEqual(@as(usize, 4), mock.calls);
+    try std.testing.expectEqual(@as(usize, 2), mock.batches);
+    try std.testing.expectEqual(@as(usize, 2), mock.max_batch);
+    for (results) |result| try std.testing.expectApproxEqAbs(@as(f64, 0.9), result.value.float, 0.001);
 }
 
 test "SQL decisions bind all builtins and validate prepared question parameters without inference" {
