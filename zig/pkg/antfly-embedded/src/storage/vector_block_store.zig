@@ -828,6 +828,7 @@ pub const Store = struct {
         {
             return error.InvalidVectorBlockGeneration;
         }
+        for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
         try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
@@ -847,29 +848,45 @@ pub const Store = struct {
                 else
                     .bounded_float16,
             },
-        });
+        }, std.hash.XxHash64.hash(0, bytes), .none);
     }
 
     // Verify the file that CURRENT would name before releasing its WAL or
     // predecessor. A fresh mapping avoids validating a cached previous inode
     // when an unpublished generation number is reused after a failed attempt.
-    fn verifyStagedReceipt(self: *const Store, receipt: StagedBlock) !StagedBlock {
+    fn verifyStagedReceipt(self: *const Store, receipt: StagedBlock, expected_hash: u64, cancellation: CancellationToken) !StagedBlock {
         const path = try self.blockPathAlloc(receipt.generation, receipt.shard_id);
         defer self.alloc.free(path);
+        errdefer self.storage.deleteFileAbsolute(path) catch {};
+        try cancellation.check();
+        if (try self.storage.fileSize(path) != receipt.bytes) return error.VectorBlockDescriptorMismatch;
         var mapped = self.storage.mapFreshImmutableArtifact(self.alloc, path, .preserve_cached) catch |err| switch (err) {
             error.MappedArtifactUnsupported, error.MappedArtifactUnavailable => null,
             else => return err,
         };
         defer if (mapped) |*artifact| artifact.deinit();
-        const bytes: []const u8 = if (mapped) |artifact| artifact.bytes else try self.storage.readFileAlloc(self.alloc, path, boundedReadLimit(@intCast(receipt.bytes)));
-        defer if (mapped == null) self.alloc.free(bytes);
-        const reader = try validateBlockBytes(bytes, stagedDescriptor(receipt));
-        for (0..reader.count) |i| _ = reader.entryAt(i) catch |err| {
-            std.log.warn("staged vector block failed verification generation={d} shard={d} entry={d} error={s}", .{
-                receipt.generation, receipt.shard_id, i, @errorName(err),
-            });
-            return err;
-        };
+        if (mapped) |artifact| if (artifact.bytes.len != receipt.bytes) return error.VectorBlockDescriptorMismatch;
+        const window = 256 * 1024;
+        const size: usize = @intCast(receipt.bytes);
+        const scratch = if (mapped == null) try self.alloc.alloc(u8, @min(size, window)) else null;
+        defer if (scratch) |buf| self.alloc.free(buf);
+        var hash = std.hash.XxHash64.init(0);
+        var offset: usize = 0;
+        while (offset < size) {
+            try cancellation.check();
+            const len = @min(size - offset, window);
+            const bytes = if (mapped) |artifact| artifact.bytes[offset..][0..len] else blk: {
+                const buf = scratch.?[0..len];
+                try self.storage.readFileRangeInto(self.alloc, path, offset, buf);
+                break :blk buf;
+            };
+            hash.update(bytes);
+            offset += len;
+        }
+        if (hash.final() != expected_hash) {
+            std.log.warn("staged vector readback mismatch generation={d} shard={d}", .{ receipt.generation, receipt.shard_id });
+            return error.VectorBlockDescriptorMismatch;
+        }
         return receipt;
     }
 
@@ -894,6 +911,10 @@ pub const Store = struct {
             try self.writer.flushIfNeeded(&self.sink);
         }
         pub fn finish(self: *StreamingBlock) !StagedBlock {
+            return self.finishWithCancellation(.none);
+        }
+        fn finishWithCancellation(self: *StreamingBlock, cancellation: CancellationToken) !StagedBlock {
+            try cancellation.check();
             const result = try self.writer.finish(&self.sink);
             self.active = false; // finish consumes the sink on failure as well
             try self.sink.finish();
@@ -907,7 +928,7 @@ pub const Store = struct {
                 .admission_checksum = result.admission_checksum,
                 .encoding = page.encoding,
                 .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
-            });
+            }, self.writer.file_hash.final(), cancellation);
         }
     };
 
@@ -2707,7 +2728,7 @@ pub const Opened = struct {
                 }
                 try output.flushIfNeeded();
             }
-            staged[staged_count] = try output.finish();
+            staged[staged_count] = try output.finishWithCancellation(cancellation);
             staged_count += 1;
             // The next shard cannot reference these immutable input pages.
             // Drop only residency, not the mmap lease, so compaction does not
@@ -2971,7 +2992,7 @@ pub const Opened = struct {
                 }
                 try output.flushIfNeeded();
             }
-            staged[staged_count] = try output.finish();
+            staged[staged_count] = try output.finishWithCancellation(cancellation);
             staged_count += 1;
         }
         return .{
@@ -7436,4 +7457,51 @@ test "vector block streaming rejects damaged payload before replacing the commit
     try std.testing.expectEqual(@as(u64, 1), reopened.store.manifest.?.latest_generation);
     var scratch: [1]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &.{3.0}, try (try reopened.get("a", 1, 1)).vector.decodeInto(&scratch));
+}
+
+test "vector block readback yields and bounds memory without a mapping" {
+    const a = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.open(a, memory.storage(), "/readback");
+    defer store.deinit();
+    const data = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(data);
+    @memset(data, 42);
+    const expected = std.hash.XxHash64.hash(0, data);
+    const receipt: StagedBlock = .{
+        .bytes = data.len,
+        .generation = 1,
+        .shard_id = 0,
+        .shard_count = 1,
+        .covered_source_sequence = 0,
+        .admission_checksum = 0,
+        .encoding = .float32,
+        .score_precision = .authoritative_float32,
+    };
+    const path = try store.blockPathAlloc(1, 0);
+    defer a.free(path);
+    try atomicReplace(a, store.storage, path, data);
+    const arena = try a.alloc(u8, 600 * 1024);
+    defer a.free(arena);
+    var fixed = std.heap.FixedBufferAllocator.init(arena);
+    var verifier = store;
+    verifier.alloc = fixed.allocator();
+    _ = try verifier.verifyStagedReceipt(receipt, expected, .none);
+    const Probe = struct {
+        polls: usize = 0,
+        fn stop(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            return self.polls == 4;
+        }
+    };
+    var probe: Probe = .{};
+    fixed.reset();
+    try std.testing.expectError(error.Canceled, verifier.verifyStagedReceipt(receipt, expected, .{ .ptr = &probe, .is_cancelled_fn = Probe.stop }));
+    try std.testing.expectError(error.FileNotFound, store.storage.fileSize(path));
+    data[data.len - 1] ^= 1;
+    try atomicReplace(a, store.storage, path, data);
+    fixed.reset();
+    try std.testing.expectError(error.VectorBlockDescriptorMismatch, verifier.verifyStagedReceipt(receipt, expected, .none));
 }

@@ -7866,3 +7866,72 @@ test "source vector payloads session duplicate insertion at capacity does not gr
     try std.testing.expectEqual(capacity, session.prepared.capacity());
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 }
+
+test "source checkpoint foreground write latency benchmark" {
+    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(path);
+    var disk = try lsm.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    var store = try Store.open(a, disk.storage(), path, false);
+    defer store.deinit();
+    store.positional_batch_reads = true;
+    store.group_commit = false;
+    var coords: [768]f32 = undefined;
+    for (&coords, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) / 768;
+    const artifact = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &coords);
+    defer a.free(artifact);
+    const Trial = struct {
+        var started: std.atomic.Value(bool) = .init(false);
+        var finished: std.atomic.Value(bool) = .init(false);
+        var elapsed: u64 = 0;
+        var failure: ?anyerror = null;
+        fn stage(_: *Store, phase: Store.CheckpointPhase) !void {
+            if (phase == .stage) started.store(true, .release);
+        }
+        fn run(owner: *Store) void {
+            const begin = time.monotonicNs();
+            defer {
+                elapsed = time.monotonicNs() - begin;
+                finished.store(true, .release);
+            }
+            owner.checkpointOnline() catch |err| {
+                failure = err;
+            };
+        }
+        fn batch(owner: *Store, bytes: []const u8, first: usize, n: usize) !u64 {
+            var values: [128]payload.Prepared = undefined;
+            for (values[0..n], first..) |*item, id| {
+                var key: [8]u8 = undefined;
+                std.mem.writeInt(u64, &key, id, .little);
+                item.* = .{ .reference = try payload.Reference.forArtifact(&key, bytes), .artifact = bytes };
+            }
+            const start = time.monotonicNs();
+            try Store.prepare(owner, values[0..n]);
+            return time.monotonicNs() - start;
+        }
+    };
+    const rows = 16384;
+    for (0..rows / 128) |i| _ = try Trial.batch(&store, artifact, i * 128, 128);
+    store.checkpoint_test_hook = Trial.stage;
+    const thread = try std.Thread.spawn(.{}, Trial.run, .{&store});
+    var joined = false;
+    defer if (!joined) thread.join();
+    while (!Trial.started.load(.acquire) and !Trial.finished.load(.acquire)) time.yieldNow();
+    var durations: std.ArrayList(u64) = .empty;
+    defer durations.deinit(a);
+    while (!Trial.finished.load(.acquire)) {
+        try durations.append(a, try Trial.batch(&store, artifact, rows + 8 * durations.items.len, 8));
+    }
+    thread.join();
+    joined = true;
+    if (Trial.failure) |err| return err;
+    if (durations.items.len == 0) return error.NoOverlappingWrites;
+    std.mem.sort(u64, durations.items, {}, std.sort.asc(u64));
+    const n = durations.items.len;
+    const usage = std.posix.getrusage(std.posix.rusage.SELF);
+    std.debug.print("CHECKPOINT_RESULT n={d} checkpoint_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, Trial.elapsed, durations.items[(n * 95 + 99) / 100 - 1], durations.items[(n * 99 + 99) / 100 - 1], durations.items[n - 1], usage.maxrss });
+}
