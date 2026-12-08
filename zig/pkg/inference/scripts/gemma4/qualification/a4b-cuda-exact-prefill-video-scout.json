@@ -1,0 +1,100 @@
+{
+  "package": {
+    "revision": "ffa2a1597d4656e693780e5ee83360e42cdeb8bb",
+    "artifact_sha256": "78b28a6a7b3f59560ecaabfaa8388a505447df57a2e72f12f9eb22c7f76e9db7",
+    "package_sha256": "0d53beae9ff3652f23883deae1a256740c91048f3467a4d27d790ced55550353",
+    "compiler": "0.17.0"
+  },
+  "host": "Glowworm",
+  "scope": "Raw 24-frame distinct clip, two matched native arms with ordinary memory and runtime settings. The rollback disables the two new CUDA prefill operations. The same pinned video adapter is used as earlier. Pinned uses its own natural continuation. The short native pair gates sustained runs on 5% improvement in vision plus language prefill.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "projector_sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+  "video_sha256": "04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6",
+  "runs": [
+    {
+      "arm": "rollback",
+      "cap": 16,
+      "repeat": 0,
+      "fresh_s": 7.648539999965578,
+      "code": 0,
+      "input_positions": 21,
+      "prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "timing_ms": {
+        "load_model": 2160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4976,
+        "total": 7137,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2599,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 2050,
+        "decode_inner": 327,
+        "text_decode_inner": 0,
+        "total_inner": 4976
+      },
+      "vision_prefill_ms": 4649,
+      "decode_ms": 327,
+      "history_prefix": null,
+      "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+    },
+    {
+      "arm": "native",
+      "cap": 16,
+      "repeat": 0,
+      "fresh_s": 7.667019696906209,
+      "code": 0,
+      "input_positions": 21,
+      "prompt_sha256": "0fb60a960e8fedfef7b0fbed4e4d01b1dfc178f97c276197982ce61ef352c1f5",
+      "timing_ms": {
+        "load_model": 2199,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 4752,
+        "total": 6952,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2548,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 1882,
+        "decode_inner": 322,
+        "text_decode_inner": 0,
+        "total_inner": 4752
+      },
+      "vision_prefill_ms": 4430,
+      "decode_ms": 322,
+      "history_prefix": 16,
+      "output_sha256": "b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381"
+    },
+    {
+      "arm": "pinned",
+      "cap": 16,
+      "repeat": 0,
+      "fresh_s": 6.660367011092603,
+      "code": 0,
+      "timing": {
+        "tokens": 16,
+        "first_token_id": 2094,
+        "output_sha256": "931f99cb02293fab9c0a8624e9b9537db2f538a008bbcc1102d6b074d0b34a59",
+        "prompt_positions": 1747,
+        "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+        "first_sample_us": 30011,
+        "decode_us": 221677,
+        "vision_prefill_us": 2940997
+      },
+      "vision_prefill_ms": 2940.997,
+      "decode_ms": 221.677
+    }
+  ],
+  "pilot_gate": {
+    "minimum_vision_prefill_improvement": 0.05,
+    "observed_improvement": 0.047106904710690456,
+    "advanced_to_512": false
+  },
+  "token_scope": "The native prompt hash covers the text IDs logged before video expansion. The pinned prompt hash covers the expanded media sequence. Exact output IDs compare only the two native arms."
+}
