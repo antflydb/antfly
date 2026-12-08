@@ -1,0 +1,528 @@
+{
+  "host": "Stinkbug M4 Max",
+  "scope": "Metal command-buffer replay with the actual layer-zero K/V Q4_0 GGUF tensors and deterministic synthetic FP32 activations. All three arms preserve the shipped four-row scalar Metal arithmetic per output word. Each timing includes every activation pack and any weight-layout conversion. Twelve alternating pairs per shape, with bitwise checks for both outputs after every pair.",
+  "checkpoint_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "input_size": 2816,
+  "output_size_per_projection": 2048,
+  "activation_seed": 37,
+  "arms": {
+    "packed-input": {
+      "schedule": "Pack the four FP32 activations for each K coordinate in one float4, then keep the original four-row arithmetic.",
+      "weights_absolute_offsets": {
+        "blk.0.attn_k.weight": 621388864,
+        "blk.0.attn_v.weight": 637622336
+      },
+      "sha256": {
+        "pair.metal": "f1bc69c4ba1b7f7a9bcaa6c4212563c077fc0df7d9e4d77735329d2dd1f0754c",
+        "replay.mm": "493de4a93e544482471ac68252f1dca652b1b1df9b7878b406b00dac60ca0b94",
+        "results.csv": "7140944e39cf4812599b36046d42d268a8c41103408b4009b5463aa09dcd1765"
+      },
+      "shapes": [
+        {
+          "rows": 870,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 3563520,
+              "control_ms": 4.949292,
+              "candidate_ms": 4.889208
+            },
+            {
+              "rotation": 1,
+              "words": 3563520,
+              "control_ms": 4.948333,
+              "candidate_ms": 4.905875
+            },
+            {
+              "rotation": 2,
+              "words": 3563520,
+              "control_ms": 4.948292,
+              "candidate_ms": 4.887333
+            },
+            {
+              "rotation": 3,
+              "words": 3563520,
+              "control_ms": 4.947792,
+              "candidate_ms": 4.894708
+            },
+            {
+              "rotation": 4,
+              "words": 3563520,
+              "control_ms": 4.94525,
+              "candidate_ms": 4.88925
+            },
+            {
+              "rotation": 5,
+              "words": 3563520,
+              "control_ms": 4.949875,
+              "candidate_ms": 4.895417
+            },
+            {
+              "rotation": 6,
+              "words": 3563520,
+              "control_ms": 4.9455,
+              "candidate_ms": 4.882625
+            },
+            {
+              "rotation": 7,
+              "words": 3563520,
+              "control_ms": 4.947125,
+              "candidate_ms": 4.901
+            },
+            {
+              "rotation": 8,
+              "words": 3563520,
+              "control_ms": 4.947875,
+              "candidate_ms": 4.888792
+            },
+            {
+              "rotation": 9,
+              "words": 3563520,
+              "control_ms": 4.949208,
+              "candidate_ms": 4.902
+            },
+            {
+              "rotation": 10,
+              "words": 3563520,
+              "control_ms": 4.94675,
+              "candidate_ms": 4.887625
+            },
+            {
+              "rotation": 11,
+              "words": 3563520,
+              "control_ms": 4.948375,
+              "candidate_ms": 4.8965
+            }
+          ],
+          "median_control_ms": 4.9480835,
+          "median_candidate_ms": 4.891978999999999
+        },
+        {
+          "rows": 166,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 679936,
+              "control_ms": 1.089625,
+              "candidate_ms": 1.07775
+            },
+            {
+              "rotation": 1,
+              "words": 679936,
+              "control_ms": 1.090417,
+              "candidate_ms": 1.078833
+            },
+            {
+              "rotation": 2,
+              "words": 679936,
+              "control_ms": 1.088875,
+              "candidate_ms": 1.0775
+            },
+            {
+              "rotation": 3,
+              "words": 679936,
+              "control_ms": 1.091,
+              "candidate_ms": 1.077375
+            },
+            {
+              "rotation": 4,
+              "words": 679936,
+              "control_ms": 1.089958,
+              "candidate_ms": 1.078
+            },
+            {
+              "rotation": 5,
+              "words": 679936,
+              "control_ms": 1.08875,
+              "candidate_ms": 1.07825
+            },
+            {
+              "rotation": 6,
+              "words": 679936,
+              "control_ms": 1.089125,
+              "candidate_ms": 1.077542
+            },
+            {
+              "rotation": 7,
+              "words": 679936,
+              "control_ms": 1.088542,
+              "candidate_ms": 1.078083
+            },
+            {
+              "rotation": 8,
+              "words": 679936,
+              "control_ms": 1.089625,
+              "candidate_ms": 1.0775
+            },
+            {
+              "rotation": 9,
+              "words": 679936,
+              "control_ms": 1.09025,
+              "candidate_ms": 1.078292
+            },
+            {
+              "rotation": 10,
+              "words": 679936,
+              "control_ms": 1.088917,
+              "candidate_ms": 1.077833
+            },
+            {
+              "rotation": 11,
+              "words": 679936,
+              "control_ms": 1.089125,
+              "candidate_ms": 1.077667
+            }
+          ],
+          "median_control_ms": 1.089375,
+          "median_candidate_ms": 1.0777915
+        }
+      ]
+    },
+    "packed-eight": {
+      "schedule": "Pack four activations as above and use two independent four-row accumulators per output column and per weight bank. The eight-row launch loads each Q4 block once for both groups.",
+      "weights_absolute_offsets": {
+        "blk.0.attn_k.weight": 621388864,
+        "blk.0.attn_v.weight": 637622336
+      },
+      "sha256": {
+        "pair.metal": "99c0205cf7aab526851f87be0505fb7b4f3dd076b78ce7519fbe87bfb55c5cb7",
+        "replay.mm": "eb192be329630f76d301108976e3d6fe0fe11fd3340b60ab7ff76cd8545692fb",
+        "results.csv": "ed1d973e9fa7aae60c23e07d7c119c3efbdad6552eaab00c854c6a53fd07904c"
+      },
+      "shapes": [
+        {
+          "rows": 870,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 3563520,
+              "control_ms": 4.949458,
+              "candidate_ms": 4.270667
+            },
+            {
+              "rotation": 1,
+              "words": 3563520,
+              "control_ms": 4.948583,
+              "candidate_ms": 4.286625
+            },
+            {
+              "rotation": 2,
+              "words": 3563520,
+              "control_ms": 4.948625,
+              "candidate_ms": 4.267375
+            },
+            {
+              "rotation": 3,
+              "words": 3563520,
+              "control_ms": 4.9495,
+              "candidate_ms": 4.273
+            },
+            {
+              "rotation": 4,
+              "words": 3563520,
+              "control_ms": 4.9475,
+              "candidate_ms": 4.265625
+            },
+            {
+              "rotation": 5,
+              "words": 3563520,
+              "control_ms": 4.949625,
+              "candidate_ms": 4.274875
+            },
+            {
+              "rotation": 6,
+              "words": 3563520,
+              "control_ms": 4.946333,
+              "candidate_ms": 4.268125
+            },
+            {
+              "rotation": 7,
+              "words": 3563520,
+              "control_ms": 4.948333,
+              "candidate_ms": 4.276292
+            },
+            {
+              "rotation": 8,
+              "words": 3563520,
+              "control_ms": 4.948917,
+              "candidate_ms": 4.269
+            },
+            {
+              "rotation": 9,
+              "words": 3563520,
+              "control_ms": 4.947792,
+              "candidate_ms": 4.28475
+            },
+            {
+              "rotation": 10,
+              "words": 3563520,
+              "control_ms": 4.948667,
+              "candidate_ms": 4.267458
+            },
+            {
+              "rotation": 11,
+              "words": 3563520,
+              "control_ms": 4.94875,
+              "candidate_ms": 4.27475
+            }
+          ],
+          "median_control_ms": 4.948646,
+          "median_candidate_ms": 4.2718335
+        },
+        {
+          "rows": 166,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 679936,
+              "control_ms": 1.09,
+              "candidate_ms": 0.950458
+            },
+            {
+              "rotation": 1,
+              "words": 679936,
+              "control_ms": 1.088875,
+              "candidate_ms": 0.950333
+            },
+            {
+              "rotation": 2,
+              "words": 679936,
+              "control_ms": 1.090167,
+              "candidate_ms": 0.951875
+            },
+            {
+              "rotation": 3,
+              "words": 679936,
+              "control_ms": 1.089625,
+              "candidate_ms": 0.94975
+            },
+            {
+              "rotation": 4,
+              "words": 679936,
+              "control_ms": 1.089,
+              "candidate_ms": 0.952
+            },
+            {
+              "rotation": 5,
+              "words": 679936,
+              "control_ms": 1.091375,
+              "candidate_ms": 0.950583
+            },
+            {
+              "rotation": 6,
+              "words": 679936,
+              "control_ms": 1.088875,
+              "candidate_ms": 0.949792
+            },
+            {
+              "rotation": 7,
+              "words": 679936,
+              "control_ms": 1.091625,
+              "candidate_ms": 0.94975
+            },
+            {
+              "rotation": 8,
+              "words": 679936,
+              "control_ms": 1.089958,
+              "candidate_ms": 0.95075
+            },
+            {
+              "rotation": 9,
+              "words": 679936,
+              "control_ms": 1.089125,
+              "candidate_ms": 0.950625
+            },
+            {
+              "rotation": 10,
+              "words": 679936,
+              "control_ms": 1.08925,
+              "candidate_ms": 0.9525
+            },
+            {
+              "rotation": 11,
+              "words": 679936,
+              "control_ms": 1.089625,
+              "candidate_ms": 0.949625
+            }
+          ],
+          "median_control_ms": 1.089625,
+          "median_candidate_ms": 0.9505205
+        }
+      ]
+    },
+    "packed-coalesced": {
+      "schedule": "Use the eight-row schedule and stage both K/V weight buffers into block-major order before the projection. Benchmark includes both weight transposes and activation packing.",
+      "weights_absolute_offsets": {
+        "blk.0.attn_k.weight": 621388864,
+        "blk.0.attn_v.weight": 637622336
+      },
+      "sha256": {
+        "pair.metal": "2ae41b2eddd3a3010cbdd7d20592f5752a1a72eca7061a0d39ab7a7085d8c103",
+        "replay.mm": "1ead868da54d1c5e4110d212279eec77ebf2ce4c813f7a8ea655e78692d55299",
+        "results.csv": "56272a1af3d2cd3f1e175747878e2a28bc1089a59a39a438459482d7f155870e"
+      },
+      "shapes": [
+        {
+          "rows": 870,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 3563520,
+              "control_ms": 4.947875,
+              "candidate_ms": 4.332
+            },
+            {
+              "rotation": 1,
+              "words": 3563520,
+              "control_ms": 4.95075,
+              "candidate_ms": 4.363625
+            },
+            {
+              "rotation": 2,
+              "words": 3563520,
+              "control_ms": 4.948333,
+              "candidate_ms": 4.330625
+            },
+            {
+              "rotation": 3,
+              "words": 3563520,
+              "control_ms": 4.947875,
+              "candidate_ms": 4.348667
+            },
+            {
+              "rotation": 4,
+              "words": 3563520,
+              "control_ms": 4.947875,
+              "candidate_ms": 4.3315
+            },
+            {
+              "rotation": 5,
+              "words": 3563520,
+              "control_ms": 4.949125,
+              "candidate_ms": 4.355375
+            },
+            {
+              "rotation": 6,
+              "words": 3563520,
+              "control_ms": 4.948875,
+              "candidate_ms": 4.330625
+            },
+            {
+              "rotation": 7,
+              "words": 3563520,
+              "control_ms": 4.949833,
+              "candidate_ms": 4.353958
+            },
+            {
+              "rotation": 8,
+              "words": 3563520,
+              "control_ms": 4.947333,
+              "candidate_ms": 4.329875
+            },
+            {
+              "rotation": 9,
+              "words": 3563520,
+              "control_ms": 4.948375,
+              "candidate_ms": 4.359125
+            },
+            {
+              "rotation": 10,
+              "words": 3563520,
+              "control_ms": 4.947875,
+              "candidate_ms": 4.326375
+            },
+            {
+              "rotation": 11,
+              "words": 3563520,
+              "control_ms": 4.949833,
+              "candidate_ms": 4.353708
+            }
+          ],
+          "median_control_ms": 4.948354,
+          "median_candidate_ms": 4.3403335
+        },
+        {
+          "rows": 166,
+          "pairs": [
+            {
+              "rotation": 0,
+              "words": 679936,
+              "control_ms": 1.090375,
+              "candidate_ms": 1.004042
+            },
+            {
+              "rotation": 1,
+              "words": 679936,
+              "control_ms": 1.089917,
+              "candidate_ms": 1.005625
+            },
+            {
+              "rotation": 2,
+              "words": 679936,
+              "control_ms": 1.09025,
+              "candidate_ms": 1.004625
+            },
+            {
+              "rotation": 3,
+              "words": 679936,
+              "control_ms": 1.089125,
+              "candidate_ms": 1.005042
+            },
+            {
+              "rotation": 4,
+              "words": 679936,
+              "control_ms": 1.08875,
+              "candidate_ms": 1.005375
+            },
+            {
+              "rotation": 5,
+              "words": 679936,
+              "control_ms": 1.089417,
+              "candidate_ms": 1.004542
+            },
+            {
+              "rotation": 6,
+              "words": 679936,
+              "control_ms": 1.09,
+              "candidate_ms": 1.003458
+            },
+            {
+              "rotation": 7,
+              "words": 679936,
+              "control_ms": 1.089333,
+              "candidate_ms": 1.005083
+            },
+            {
+              "rotation": 8,
+              "words": 679936,
+              "control_ms": 1.09075,
+              "candidate_ms": 1.001458
+            },
+            {
+              "rotation": 9,
+              "words": 679936,
+              "control_ms": 1.090167,
+              "candidate_ms": 1.003375
+            },
+            {
+              "rotation": 10,
+              "words": 679936,
+              "control_ms": 1.090417,
+              "candidate_ms": 1.005375
+            },
+            {
+              "rotation": 11,
+              "words": 679936,
+              "control_ms": 1.091458,
+              "candidate_ms": 1.005083
+            }
+          ],
+          "median_control_ms": 1.0900835,
+          "median_candidate_ms": 1.0048335000000002
+        }
+      ]
+    }
+  },
+  "estimated_870_prefill_savings_ms": 16.920312500000012,
+  "decision": "The eight-row schedule has the best operator latency. Its isolated savings across the 25 observed K/V launches are about 17 ms, around 1.7% of the 870-row prefill. No product build or longer generation used this operator in this screen."
+}
