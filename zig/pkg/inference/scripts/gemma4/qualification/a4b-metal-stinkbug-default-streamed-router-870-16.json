@@ -1,0 +1,190 @@
+{
+  "scope": "Same-binary controls at 870/16 and the default 2 GiB envelope. Each screen used one untraced control and candidate plus a separate dispatch-observer run.",
+  "automatic_routing": {
+    "host": "Stinkbug",
+    "prompt_tokens": 870,
+    "output_tokens": 16,
+    "binary_and_fixture_sha256": {
+      "antfly": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+    },
+    "flags": {
+      "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+    },
+    "runs": [
+      {
+        "arm": "native",
+        "prefill_ms": 3068.0,
+        "decode_ms": 1928.0,
+        "fresh_s": 5.36172050004825,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-device",
+        "prefill_ms": 2075.0,
+        "decode_ms": 1986.0,
+        "fresh_s": 4.368124832981266,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-proof",
+        "prefill_ms": 2038.0,
+        "decode_ms": 1987.0,
+        "fresh_s": 4.28050954209175,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      }
+    ],
+    "verified_route_dispatches": 60,
+    "selected_view_dispatches": {
+      "q4_0_indexed_weight_views": 0,
+      "q4_0_paired_weight_views": 0
+    },
+    "package": {
+      "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+    },
+    "default_memory_limits": true,
+    "advance": true
+  },
+  "single_compute_encoder": {
+    "host": "Stinkbug",
+    "prompt_tokens": 870,
+    "output_tokens": 16,
+    "binary_and_fixture_sha256": {
+      "antfly": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+    },
+    "flags": {
+      "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+    },
+    "runs": [
+      {
+        "arm": "native",
+        "prefill_ms": 2126.0,
+        "decode_ms": 2073.0,
+        "fresh_s": 4.475780040957034,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-device",
+        "prefill_ms": 2133.0,
+        "decode_ms": 2071.0,
+        "fresh_s": 4.422496582963504,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-proof",
+        "prefill_ms": 2134.0,
+        "decode_ms": 2080.0,
+        "fresh_s": 4.456509749987163,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      }
+    ],
+    "verified_route_dispatches": 60,
+    "coalesced_routed_layers": 30,
+    "selected_view_dispatches": {
+      "q4_0_indexed_weight_views": 0,
+      "q4_0_paired_weight_views": 0
+    },
+    "package": {
+      "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+    },
+    "default_memory_limits": true,
+    "advance": false
+  },
+  "selected_expert_page_views": {
+    "host": "Stinkbug",
+    "prompt_tokens": 870,
+    "output_tokens": 16,
+    "binary_and_fixture_sha256": {
+      "antfly": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "llama-completion-replay": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+      "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "chat-long.txt": "8e9a8c74c14a5f3a5ba2684207b5c1324058c3b6683b184ba2ea61aa47525052"
+    },
+    "flags": {
+      "ANTFLY_INFERENCE_JSON_TOKEN_IDS": "1"
+    },
+    "runs": [
+      {
+        "arm": "native",
+        "prefill_ms": 2131.0,
+        "decode_ms": 2039.0,
+        "fresh_s": 8.307201334042475,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-device",
+        "prefill_ms": 2140.0,
+        "decode_ms": 2065.0,
+        "fresh_s": 4.432640791987069,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      },
+      {
+        "arm": "native-proof",
+        "prefill_ms": 2112.0,
+        "decode_ms": 2032.0,
+        "fresh_s": 4.389352291007526,
+        "reported_offload": null,
+        "residency": "streamed",
+        "frozen_prefix": 16,
+        "frozen_positions": 16,
+        "output_ids_sha256": "c1b1690641a585e6d6db332d8a5154a2a7bdd778a017184a88b4c33cc81e176f"
+      }
+    ],
+    "verified_route_dispatches": 60,
+    "selected_view_dispatches": {
+      "q4_0_indexed_weight_views": 450,
+      "q4_0_paired_weight_views": 450
+    },
+    "package": {
+      "sha256": "17aba2ba58b0638f6b7f38653b7ad7ea2b90363c318dd850a4d875d8d48aca59",
+      "compiler": "0.17.0",
+      "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+      "patch_sha256": "363ed51e32f36d58f8bc2f8823bd55afe2ab67a57dafedbe3acc6ff8a459e81b"
+    },
+    "default_memory_limits": true,
+    "advance": false
+  }
+}
