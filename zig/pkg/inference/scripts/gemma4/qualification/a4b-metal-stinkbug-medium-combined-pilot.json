@@ -1,0 +1,163 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "compiler": "0.17.0",
+    "path": "/Users/ajroetker/.local/share/antfly/nix-zig/d06d3fa9b871a8a9ef154cfd0076abaf81c00806/bin/zig",
+    "patch_sha256": [
+      "9ed563d432ad0180f304f10c04ecde582625dfb163cd7826b97554929616cc6f"
+    ]
+  },
+  "scope": "870 prompt tokens and frozen resident output. Twelve launches alternate order in three rotations. The grouped and combined arms both share prefill build data and group eight layers per command buffer. The combined arm substitutes the exact adjacent-row shader that skips fully masked score groups and precomputes value offsets. All arms use identical warm-file preparation and ordinary memory defaults.",
+  "runs": [
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.8061568749835715,
+      "prefill_ms": 1093,
+      "decode_ms": 459,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "grouped",
+      "cap": 32,
+      "fresh_s": 1.860040833009407,
+      "prefill_ms": 1006,
+      "decode_ms": 454,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "combined",
+      "cap": 32,
+      "fresh_s": 1.7648094590986148,
+      "prefill_ms": 975,
+      "decode_ms": 452,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": true
+    },
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.8697689999826252,
+      "prefill_ms": 1095,
+      "decode_ms": 463,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "combined",
+      "cap": 32,
+      "fresh_s": 1.8730557090602815,
+      "prefill_ms": 975,
+      "decode_ms": 459,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": true
+    },
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.9396142079494894,
+      "prefill_ms": 1096,
+      "decode_ms": 457,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "grouped",
+      "cap": 32,
+      "fresh_s": 1.7859653329942375,
+      "prefill_ms": 1007,
+      "decode_ms": 458,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.846500709070824,
+      "prefill_ms": 1094,
+      "decode_ms": 458,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "grouped",
+      "cap": 32,
+      "fresh_s": 1.801967625040561,
+      "prefill_ms": 1008,
+      "decode_ms": 456,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.840729417046532,
+      "prefill_ms": 1095,
+      "decode_ms": 464,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "combined",
+      "cap": 32,
+      "fresh_s": 1.8756175839807838,
+      "prefill_ms": 981,
+      "decode_ms": 459,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": true
+    },
+    {
+      "arm": "control",
+      "cap": 32,
+      "fresh_s": 1.8384033750044182,
+      "prefill_ms": 1095,
+      "decode_ms": 458,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "control",
+      "cap": 512,
+      "fresh_s": 8.207173292059451,
+      "prefill_ms": 1098,
+      "decode_ms": 6776,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "shaders_substituted": false
+    },
+    {
+      "arm": "combined",
+      "cap": 512,
+      "fresh_s": 8.071223582956009,
+      "prefill_ms": 980,
+      "decode_ms": 6772,
+      "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+      "output_sha256": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+      "shaders_substituted": true
+    }
+  ],
+  "median_prefill_ms": {
+    "control": 1095.0,
+    "grouped": 1007,
+    "combined": 975
+  },
+  "qualification_gate": {
+    "minimum_saving_fraction": 0.1,
+    "passed": true
+  }
+}
