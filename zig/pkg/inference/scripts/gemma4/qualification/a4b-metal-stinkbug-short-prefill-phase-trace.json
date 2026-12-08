@@ -1,0 +1,669 @@
+{
+  "host": "Stinkbug",
+  "package": {
+    "sha256": "c80bb77048d0fcf98d8ccaf91ce2da0ebff24170441917fb829f4d4b72e7d528",
+    "revision": "99e75b86f51690b1f4dbdc560afa8004fe089ac8",
+    "compiler": "0.17.0",
+    "compiler_revision": "d06d3fa9b871a8a9ef154cfd0076abaf81c00806"
+  },
+  "runs": [
+    {
+      "case": "short",
+      "arm": "host",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.6645204999949783,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 162,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 247,
+        "total": 409,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 246,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 409
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.600084,
+          "other": 3.1605079999999997,
+          "mixed": 22.669502000000005,
+          "normalization": 1.212958,
+          "attention": 1.018247,
+          "dense_q4": 17.512874,
+          "routing": 8.830458,
+          "routed_q4": 46.177499
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 64,
+        "gpu_buffer_union_ms": 102.43204142898321,
+        "gpu_buffer_gaps_ms": 135.10137528646737,
+        "trace_sha256": "332181c8cc02ff0a3fbf51bec4e1e3882832e19878b1775c33202f67f4df6b3f"
+      }
+    },
+    {
+      "case": "short",
+      "arm": "device",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.6036449579987675,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 159,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 223,
+        "total": 383,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 222,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 383
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.6020839999999998,
+          "other": 2.8237490000000016,
+          "mixed": 19.793252,
+          "normalization": 1.1068000000000005,
+          "attention": 0.9054579999999998,
+          "dense_q4": 15.629793000000001,
+          "routing": 8.933243999999993,
+          "routed_q4": 38.64771099999999
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 89.81995820067823,
+        "gpu_buffer_gaps_ms": 123.47779178526253,
+        "trace_sha256": "187a03968f92923226f13759b5576a83dc98662b49550f18f840d167d7b9f96e"
+      }
+    },
+    {
+      "case": "short",
+      "arm": "ordinary-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.48187362507451326,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 159,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 228,
+        "total": 388,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 228,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 388
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.601959,
+          "other": 2.6871680000000007,
+          "mixed": 35.007417,
+          "dense_q4": 2.8165849999999995,
+          "routing": 9.158893999999993,
+          "routed_q4": 40.12137299999999,
+          "normalization": 0.0054589999999999994
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 91.6907083010301,
+        "gpu_buffer_gaps_ms": 126.87591661233455,
+        "trace_sha256": "025e0848e5ad9f97e7488a057f749f08ea4d11a34bee8bfe5f27f14c8dd33408"
+      }
+    },
+    {
+      "case": "short",
+      "arm": "shared-eight-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.5219532089540735,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 195,
+        "total": 356,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 195,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 356
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.6041659999999998,
+          "other": 2.9071670000000003,
+          "mixed": 34.573622,
+          "dense_q4": 2.7885809999999998,
+          "routing": 8.941985999999998,
+          "routed_q4": 39.430785
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 7,
+        "gpu_buffer_union_ms": 93.5174582991749,
+        "gpu_buffer_gaps_ms": 92.36258338205516,
+        "trace_sha256": "c09d83ff8fce352c1bab27b01df4752b41afb3104cafc821109c37e9c27e7642"
+      }
+    },
+    {
+      "case": "short",
+      "arm": "host-shared-eight-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.49457329197321087,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "exact": true,
+      "timings": {
+        "load_model": 159,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 219,
+        "total": 379,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 219,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 379
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.608543,
+          "other": 1.66221,
+          "mixed": 75.994543,
+          "dense_q4": 2.745459,
+          "routing": 7.406831000000001
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 37,
+        "gpu_buffer_union_ms": 89.46174965240061,
+        "gpu_buffer_gaps_ms": 120.15525030437857,
+        "trace_sha256": "4581d97249236ac4a2245279ae9f77eaf22afd27bf148d3a64a214a34cbe91ab"
+      }
+    },
+    {
+      "case": "short",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 5.3348005410516635,
+      "prefill_ms": 105.45,
+      "decode_ms": 159.25,
+      "prompt_sha256": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+      "output_sha256": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-profile-control",
+      "cap": 1,
+      "prefill_ms": 106.8,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "case": "short",
+      "arm": "pinned-traced",
+      "cap": 1,
+      "prefill_ms": 73.22,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "diagnostic": {
+        "encoder_ms": {
+          "mixed": 34.29899999999999,
+          "dense_q4": 13.869960000000004,
+          "attention": 1.2629599999999996,
+          "other": 0.5737110000000001,
+          "routed_q4": 17.182877
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4"
+        ],
+        "last_dispatch": [
+          "kernel_get_rows_f32",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_moe_reduce_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_bin_fuse_f32_f32_f32_4",
+          "kernel_rms_norm_mul_add_f32_4",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_mul_mv_q6_k_f32",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4"
+        ],
+        "command_buffers": 2,
+        "gpu_buffer_union_ms": 68.98037495557219,
+        "gpu_buffer_gaps_ms": 0.00100000761449337,
+        "trace_sha256": "5adb4e69cde50ba932995ed23285c79aae974509a8621d93251c7067e8c915ea"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "host",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.5556690000230446,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 240,
+        "total": 401,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 240,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 401
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.617417,
+          "other": 3.025757000000002,
+          "mixed": 20.897751999999997,
+          "normalization": 1.169706,
+          "attention": 0.940128,
+          "dense_q4": 16.22362500000001,
+          "routing": 8.086544000000002,
+          "routed_q4": 42.929418
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 64,
+        "gpu_buffer_union_ms": 95.14100034721196,
+        "gpu_buffer_gaps_ms": 136.13749970681965,
+        "trace_sha256": "fb5a72afca1455954c93f55b82359c7421f32ba71d14b058bfdee73ed376a22f"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "device",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.5407159579917789,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 223,
+        "total": 384,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 223,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 384
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.6034169999999999,
+          "other": 2.7555890000000005,
+          "mixed": 19.147332999999996,
+          "normalization": 1.07308,
+          "attention": 0.882583,
+          "dense_q4": 15.187661000000006,
+          "routing": 8.77867,
+          "routed_q4": 38.726376000000016
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 88.66591705009341,
+        "gpu_buffer_gaps_ms": 125.32979133538902,
+        "trace_sha256": "6da39439cdf6ff2d2de811a5247271b6b745593a3649f479d73a844aa8ec7d1c"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "ordinary-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.5785754170501605,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 161,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 225,
+        "total": 387,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 225,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 387
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.603709,
+          "other": 2.6270450000000007,
+          "mixed": 34.37895699999999,
+          "dense_q4": 2.7057069999999985,
+          "routing": 8.767657,
+          "routed_q4": 38.6588,
+          "normalization": 0.005333
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 34,
+        "gpu_buffer_union_ms": 89.0309582464397,
+        "gpu_buffer_gaps_ms": 126.66516681201756,
+        "trace_sha256": "b382698afd8ede9c0409ad6a0fe87d9c7f1f11a6dad926e6be32ef6c84ed1530"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "shared-eight-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.5746209169737995,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 192,
+        "total": 353,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 192,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 353
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.605208,
+          "other": 2.8648749999999996,
+          "mixed": 34.525455,
+          "dense_q4": 2.7820000000000005,
+          "routing": 8.690540999999996,
+          "routed_q4": 38.621544000000014
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 7,
+        "gpu_buffer_union_ms": 92.52466668840498,
+        "gpu_buffer_gaps_ms": 90.36412497516721,
+        "trace_sha256": "5ea83ed07f245239c58cd01b5edf62e41dba4f34595a653208bfeeda121f8de4"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "host-shared-eight-encoders",
+      "cap": 1,
+      "code": 0,
+      "fresh_s": 0.4712813750375062,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "exact": true,
+      "timings": {
+        "load_model": 160,
+        "prompt_prep": 0,
+        "scheduler": 0,
+        "backend_setup": 0,
+        "decode_setup": 0,
+        "generate": 221,
+        "total": 381,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 0,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 220,
+        "decode_inner": 0,
+        "text_decode_inner": 0,
+        "total_inner": 381
+      },
+      "output_sha256": "2abc85fb8f3c6d081899bc8d5c08904e0a129a4c6099c4b0d1451cf2611713b0",
+      "common_prefix_tokens": 1,
+      "diagnostic": {
+        "encoder_ms": {
+          "q6_k": 1.6075829999999998,
+          "other": 1.6867099999999995,
+          "mixed": 76.634832,
+          "dense_q4": 2.7589569999999997,
+          "routing": 7.388959999999998
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "termite_q6_k_get_rows"
+        ],
+        "last_dispatch": [
+          "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1"
+        ],
+        "command_buffers": 37,
+        "gpu_buffer_union_ms": 90.122708119452,
+        "gpu_buffer_gaps_ms": 121.16166681516916,
+        "trace_sha256": "c1e7c9a812a4793a698d8b95bfcc50b398d0d96ee398b7812fbd8cd8d50583ed"
+      }
+    },
+    {
+      "case": "alternate-short",
+      "arm": "pinned-fixed",
+      "cap": 16,
+      "exact": true,
+      "fresh_s": 5.542594832950272,
+      "prefill_ms": 105.83,
+      "decode_ms": 159.9,
+      "prompt_sha256": "029fd5f9e7646f8edb15aeba856fc081c8cfd5dc67e32d24b50662600897d78b",
+      "output_sha256": "33281b1534004c8fdb32e36889a7ff118327eec6e1004f644a03c7e61283b979"
+    },
+    {
+      "case": "alternate-short",
+      "arm": "pinned-profile-control",
+      "cap": 1,
+      "prefill_ms": 112.81,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "case": "alternate-short",
+      "arm": "pinned-traced",
+      "cap": 1,
+      "prefill_ms": 72.19,
+      "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "diagnostic": {
+        "encoder_ms": {
+          "mixed": 33.86674,
+          "dense_q4": 13.491498000000004,
+          "attention": 1.2870399999999997,
+          "other": 0.5629160000000001,
+          "routed_q4": 16.693250000000003
+        },
+        "unsampled_encoders": {},
+        "first_dispatch": [
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4"
+        ],
+        "last_dispatch": [
+          "kernel_get_rows_f32",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_moe_reduce_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_bin_fuse_f32_f32_f32_4",
+          "kernel_rms_norm_mul_add_f32_4",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_mul_mv_q6_k_f32",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4"
+        ],
+        "command_buffers": 2,
+        "gpu_buffer_union_ms": 67.78549996670336,
+        "gpu_buffer_gaps_ms": 0.0012082746252417564,
+        "trace_sha256": "0b3fd17963ba1dbf9ca91c6d1a237a2e188037a357dfad5fda267a4071240d3a"
+      }
+    }
+  ],
+  "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "changed_words": [
+    "two \u2192 three",
+    "why \u2192 how"
+  ],
+  "pinned_profile_sha256": "9796703e0fa45cb8d60ef55f3f6ecfc832dcb5cb9abec8a576fd46b84a10d3e7",
+  "scope": "Stinkbug, M4 Max, 29 input tokens, warm weight files. Native and profiled llama.cpp traced one output token. The separate pinned replay checked all prompt IDs and replayed 16 frozen native output IDs. The profiler build and replay build have different executable hashes.",
+  "trace_boundaries": "Antfly timing spans the token embedding through the final Q6_K vocabulary projection. Pinned profiling has no warmup or decode and spans the first Metal compute command through the final Q6_K vocabulary projection. Encoder times group complete observed sets of dispatches. Intervals with multiple families stay mixed.",
+  "including_non_compute_buffers": {
+    "short": {
+      "host": {
+        "busy_ms": 102.96,
+        "idle_ms": 134.573,
+        "largest_idle_ms": 75.509
+      },
+      "shared-eight-encoders": {
+        "busy_ms": 93.555,
+        "idle_ms": 92.325,
+        "largest_idle_ms": 78.312
+      },
+      "pinned-traced": {
+        "busy_ms": 68.98,
+        "idle_ms": 0.001
+      }
+    },
+    "alternate-short": {
+      "host": {
+        "busy_ms": 95.664,
+        "idle_ms": 135.614,
+        "largest_idle_ms": 76.087
+      },
+      "shared-eight-encoders": {
+        "busy_ms": 92.563,
+        "idle_ms": 90.325,
+        "largest_idle_ms": 75.987
+      },
+      "pinned-traced": {
+        "busy_ms": 67.785,
+        "idle_ms": 0.001
+      }
+    }
+  },
+  "cpu_sample_scope": "Separate one-millisecond stack samples of each native process. Host routing included 41 samples in the selector\u2019s explicit frame flush, of which 40 were in Metal waitUntilCompleted. The device and eight-frame run included 68 samples in waitUntilCompleted across two observed call stacks. Pipeline catalog and creation occurred in a small number of samples. CPU stacks were not aligned to GPU trace timestamps, so they do not assign the layer-zero interval to a cause."
+}
