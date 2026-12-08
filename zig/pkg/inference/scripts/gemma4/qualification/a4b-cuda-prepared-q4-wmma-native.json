@@ -1,0 +1,285 @@
+{
+  "revision": "4df7f714dd39b468d17c2c106474980179de4ef8",
+  "compiler_revision": "d06d3fa9b871a8a9ef154cfd0076abaf81c00806",
+  "fatbin_sha256": "cf7a93873ca0965b1c5b54734ebba1192e2fcb54c9f1cb812849212f6c00335d",
+  "model_format": "Gemma 4 26B-A4B Q4_0 GGUF",
+  "explicit_resident_controls": {
+    "host": "Glowworm",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "earlier_package_sha256": "003a513d415ea851d31dc83359ff9cf41cb56a701b1e933b74c2b9cdc12671de",
+    "runs": [
+      {
+        "case": "alternate",
+        "cap": 32,
+        "arm": "control",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "options": {},
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 4,
+        "graph_counters": {},
+        "prefill_ms": 4766,
+        "decode_ms": 652,
+        "fresh_s": 7.762883105780929,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "alternate",
+        "cap": 32,
+        "arm": "prepared",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 4,
+        "graph_counters": {},
+        "prefill_ms": 4222,
+        "decode_ms": 650,
+        "fresh_s": 7.1660037487745285,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 32,
+        "arm": "prepared",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 32,
+        "graph_counters": {},
+        "prefill_ms": 4209,
+        "decode_ms": 654,
+        "fresh_s": 7.160037837922573,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 32,
+        "arm": "control",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "options": {},
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 32,
+        "graph_counters": {},
+        "prefill_ms": 4774,
+        "decode_ms": 651,
+        "fresh_s": 7.602180382236838,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "alternate",
+        "cap": 512,
+        "arm": "prepared",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 512,
+        "earlier_matching_prefix": 4,
+        "graph_counters": {},
+        "prefill_ms": 4231,
+        "decode_ms": 10841,
+        "fresh_s": 17.35445475205779,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 512,
+        "arm": "prepared",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 512,
+        "earlier_matching_prefix": 43,
+        "graph_counters": {},
+        "prefill_ms": 4230,
+        "decode_ms": 10800,
+        "fresh_s": 17.239584816154093,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      }
+    ]
+  },
+  "automatic_defaults": {
+    "host": "Glowworm",
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "case": "alternate",
+        "cap": 32,
+        "arm": "control",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "options": {},
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 4,
+        "graph_counters": {},
+        "prefill_ms": 4762,
+        "decode_ms": 651,
+        "fresh_s": 7.655341261066496,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "alternate",
+        "cap": 32,
+        "arm": "prepared",
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 4,
+        "graph_counters": {},
+        "prefill_ms": 4234,
+        "decode_ms": 651,
+        "fresh_s": 7.148951302282512,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 32,
+        "arm": "prepared",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 32,
+        "graph_counters": {},
+        "prefill_ms": 4243,
+        "decode_ms": 657,
+        "fresh_s": 7.201637519989163,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 32,
+        "arm": "control",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "options": {},
+        "current_matching_prefix": 32,
+        "earlier_matching_prefix": 32,
+        "graph_counters": {},
+        "prefill_ms": 4769,
+        "decode_ms": 653,
+        "fresh_s": 7.7091440530493855,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      },
+      {
+        "case": "original",
+        "cap": 512,
+        "arm": "prepared",
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+        "options": {
+          "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA": "1"
+        },
+        "current_matching_prefix": 512,
+        "earlier_matching_prefix": 43,
+        "graph_counters": {},
+        "prefill_ms": 4235,
+        "decode_ms": 10798,
+        "fresh_s": 17.219511311966926,
+        "flash_calls": 0,
+        "prefill_calls": 120
+      }
+    ],
+    "scope": "Automatic memory, cache admission, execution and prefill chunk policy. F16 cache and fixed request options."
+  },
+  "matched_history": {
+    "host": "Glowworm",
+    "native_package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+    "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "cache_dtype": "f16",
+    "protocol": "Warm the same GGUF immediately before each process. The native development CLI enables prepared Q4 and uses automatic execution, memory and chunk defaults. Pinned llama.cpp uses full CUDA offload, 512-row batches, flash attention and a replay of the complete frozen native output. Both consume identical prompt IDs with F16 KV. One trial per arm and prompt, in opposite orders.",
+    "runs": [
+      {
+        "case": "original",
+        "input_tokens": 3750,
+        "output_cap": 512,
+        "arm": "native",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 17.40075909998268,
+        "prefill_ms": 4260,
+        "decode_ms": 10812,
+        "load_ms": 1850,
+        "prefill_calls": 120,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+        "output_tokens": 512,
+        "history_prefix": 512
+      },
+      {
+        "case": "original",
+        "input_tokens": 3750,
+        "output_cap": 512,
+        "arm": "pinned-fixed",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 11.412304635625333,
+        "prefill_ms": 1199.39,
+        "decode_ms": 7113.31,
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "abfe3bc460dd024d86fcaf852ea51642a2132ebe2cdbce36582b47527f31d25a",
+        "output_tokens": 512,
+        "history_prefix": 512
+      },
+      {
+        "case": "alternate",
+        "input_tokens": 3750,
+        "output_cap": 512,
+        "arm": "pinned-fixed",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 11.438990820664912,
+        "prefill_ms": 1174.96,
+        "decode_ms": 7136.39,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+        "output_tokens": 512,
+        "history_prefix": 512
+      },
+      {
+        "case": "alternate",
+        "input_tokens": 3750,
+        "output_cap": 512,
+        "arm": "native",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 17.430799324065447,
+        "prefill_ms": 4224,
+        "decode_ms": 10831,
+        "load_ms": 1899,
+        "prefill_calls": 120,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "44a5351c9e815fbc33fedb1d4668da809bc6e5c77029e9e325aabff658535ef2",
+        "output_tokens": 512,
+        "history_prefix": 512
+      }
+    ]
+  }
+}
