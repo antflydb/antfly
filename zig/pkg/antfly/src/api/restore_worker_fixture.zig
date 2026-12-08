@@ -952,7 +952,11 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     defer svc.deinit();
     _ = try svc.ensureMetadataReplica(.{ .group_id = 1988, .replica_id = 1, .local_node_id = 1, .bootstrap_mode = .empty });
     try svc.campaignMetadataGroup();
-    try svc.runRound();
+    for (0..8) |_| {
+        try svc.runRound();
+        if (try svc.metadataIncarnation() != null) break;
+    }
+    try std.testing.expect(try svc.metadataIncarnation() != null);
     const source = override orelse http.StatusSource.fromMetadataService(&svc);
     fixture.source = source;
     var node_config = try Driver.nodeConfig(alloc);

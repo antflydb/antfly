@@ -50505,13 +50505,23 @@ pub const DB = struct {
         // Input buffers may be released as soon as the batch is committed.
         var entries: std.ArrayList(docstore_mod.KVPair) = .empty;
         defer entries.deinit(alloc);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
         var bytes: usize = 0;
-        while (try reader.next()) |entry| {
+        while (try reader.next()) |raw| {
+            var entry = raw;
+            if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
+                // Embedded namespace IDs carry constraint ownership, but
+                // the archive has no server metadata admission proof.
+                if (try context_dependency_store.unbindRestoredServerAudienceKeyAlloc(scratch.allocator(), entry.key, entry.value)) |rebound|
+                    entry.key = rebound;
+            }
             try entries.append(alloc, entry);
             bytes += entry.key.len + entry.value.len;
             if (bytes >= 1024 * 1024 or entries.items.len >= 1024) {
                 try store.putBatch(entries.items, &.{});
                 entries.clearRetainingCapacity();
+                _ = scratch.reset(.retain_capacity);
                 if (@hasDecl(@TypeOf(reader.*), "releaseBatch")) reader.releaseBatch();
                 bytes = 0;
             }
@@ -173506,6 +173516,83 @@ test "time series graph TTL reconstructs admitted lifetimes and validates before
     var expired = try graph.index.getCypherEdgesByTypesPageAt(a, "a", &.{"link"}, .out, null, limits, admitted + std.time.ns_per_hour);
     defer expired.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), expired.edges.len);
+}
+
+test "db embedded restore unbinds server audiences across encrypted Lite write batches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const lite = @import("../lite/backend.zig");
+    const keyring = @import("../../common/secret_keyring.zig");
+    const audience = context_dependency_store;
+    const prefix = audience.publication_audience_prefix ++ "archived-private-summary\x00\x00";
+    const count = 1025;
+    const Reader = struct {
+        next_id: u64 = 1,
+        used: usize = 0,
+        released: usize = 0,
+        buffers: [1024][prefix.len + audience.max_server_table_identity_len]u8 = undefined,
+
+        pub fn next(self: *@This()) !?docstore_mod.KVPair {
+            if (self.next_id > count) return null;
+            const buffer = &self.buffers[self.used];
+            self.used += 1;
+            @memcpy(buffer[0..prefix.len], prefix);
+            const identity = audience.formatServerTableIdentity(buffer[prefix.len..], self.next_id);
+            self.next_id += 1;
+            return .{ .key = buffer[0 .. prefix.len + identity.len], .value = "" };
+        }
+
+        pub fn releaseBatch(self: *@This()) void {
+            for (self.buffers[0..self.used]) |*buffer| @memset(buffer, 0);
+            self.used = 0;
+            self.released += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"restore","keys":[{"id":"restore","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(key_path);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/unpublished.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    var ring: keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+    {
+        var handle = try lite.Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .exclusive = true });
+        defer handle.deinit();
+        var opts: OpenOptions = .{};
+        try handle.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
+        var store = try docstore_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
+        defer store.close();
+        var reader: Reader = .{};
+        try DB.stageFreshEmbeddedStore(a, &store, &reader, .{ .table_id = 3, .shard_id = 3, .range_id = 3 });
+        try std.testing.expectEqual(2, reader.released);
+    }
+    const raw = try tmp.dir.readFileAlloc(io, "unpublished.aflite", a, .limited(32 * 1024 * 1024));
+    defer a.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "archived-private-summary") == null);
+
+    var handle = try lite.Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io, .read_only = true });
+    defer handle.deinit();
+    var opts: OpenOptions = .{};
+    try handle.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
+    var store = try docstore_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
+    defer store.close();
+    const unbound_prefix = prefix ++ "restore:unbound:";
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+    var item = try cursor.seekAtOrAfter(prefix);
+    var seen: usize = 0;
+    while (item) |row| : (item = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, prefix)) break;
+        try std.testing.expect(std.mem.startsWith(u8, row.key, unbound_prefix));
+        try std.testing.expectEqualStrings("", row.value);
+        seen += 1;
+    }
+    try std.testing.expectEqual(count, seen);
 }
 
 test "db restore staged pages preserve publication audiences across bounded pages and reopen" {

@@ -628,8 +628,11 @@ the stored producer catalog before replaying generated values. Repository
 and encrypted portable manifests provide any additional producer names
 omitted by older payloads. The unresolved entry is written into the
 unpublished generation and retained under the destination file or volume
-key. A historical native restore checks the stored catalog before repair.
-An identity-preserving replica seed retains its existing access records.
+key. A historical native restore checks the stored catalog before
+repair. Historical native and embedded database restores retain recorded
+server table IDs as unresolved when there is no verified mapping to the
+destination. Embedded import does this as it writes each batch. An
+identity-preserving replica seed retains its existing access records.
 
 The owner can return the union of recorded source identities for selected
 artifact names in one storage snapshot. A missing entry provides no

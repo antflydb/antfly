@@ -8980,6 +8980,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db restore snapshot recreates logical store for durable lsm primary backend",
             "db restore snapshot replays managed chunked dense embeddings",
             "db restore staged pages preserve publication audiences",
+            "db embedded restore unbinds server audiences across encrypted Lite write batches",
             "native restore backend configuration is resolved exactly once",
             "native restore filesystem publication rejects non-publishable storage capabilities",
         },
