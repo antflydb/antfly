@@ -1,0 +1,559 @@
+{
+  "operator_host": "Wolfspider, M4 Max",
+  "scope": "One captured input row projected through all 30 checkpoint router weight matrices per timed token. The first 16 rows of the captured normalized-input tensor supplied the check and rotated runtime inputs. These are captured expert-input activations, not captured router residuals. Row-major F32 weight matrices, original zero bias, no overlap with other GPU runs. All arms use MTLMathModeSafe.",
+  "checkpoint_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "captured_input_sha256": "e5102d51c8c814ca2bd2da5a2d16751be701b0bffd832b7b65490dbef51172ef",
+  "assets_sha256": {
+    "weights.f32": "6d2ddf253e87a0b82b3fbb69624101d8d682f4ad42662bf79b8365d29c74fff4",
+    "router.metal": "4df5665db88d3f06c964bb9c35ae5a7d8031dbd161a87764f4270d452a7afa8e",
+    "bench.mm": "ebdc9501d44a511838762cbef0abdeb5f444d4f8f5531cc5ac6edb73374fca49",
+    "stage.py": "753029dff4ac7b272ced32e0511372bbbc1fda27461aa5e3c820225c2aa0829f",
+    "substitute.mm": "0c3c02eb228a15fb9608f91cf41b3292e216c4ddf77c75fef951a15ebd324afd",
+    "substitute.metal": "3d9ea588cf65775800e63732b5f9093dcb258abacb4941c47c47d03084bb43a3",
+    "substitute.dylib": "a8422e2cc059ce317bd3be63edf4892ff4f975f60ca56c4e96cd3b2f5a509e97"
+  },
+  "operator_trials": [
+    {
+      "arm": "router_simd1",
+      "median_control_ms_per_token": 0.84381,
+      "median_candidate_ms_per_token": 0.8288279999999999,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.838786,
+          "candidate_ms_per_token": 0.778906
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.861594,
+          "candidate_ms_per_token": 0.832969
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.843245,
+          "candidate_ms_per_token": 0.815896
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.841641,
+          "candidate_ms_per_token": 0.829042
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.876531,
+          "candidate_ms_per_token": 0.828656
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.840052,
+          "candidate_ms_per_token": 0.828266
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.841922,
+          "candidate_ms_per_token": 0.860958
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.844375,
+          "candidate_ms_per_token": 0.829
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.852203,
+          "candidate_ms_per_token": 0.862688
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.844526,
+          "candidate_ms_per_token": 0.82638
+        }
+      ]
+    },
+    {
+      "arm": "router_simd2",
+      "median_control_ms_per_token": 0.848875,
+      "median_candidate_ms_per_token": 0.8297524999999999,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.840078,
+          "candidate_ms_per_token": 0.795708
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.848354,
+          "candidate_ms_per_token": 0.829818
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.848568,
+          "candidate_ms_per_token": 0.827214
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846719,
+          "candidate_ms_per_token": 0.826104
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.847359,
+          "candidate_ms_per_token": 0.830089
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849484,
+          "candidate_ms_per_token": 0.858797
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849182,
+          "candidate_ms_per_token": 0.835229
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.878271,
+          "candidate_ms_per_token": 0.8235
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.852807,
+          "candidate_ms_per_token": 0.834594
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.880135,
+          "candidate_ms_per_token": 0.829687
+        }
+      ]
+    },
+    {
+      "arm": "router_simd4",
+      "median_control_ms_per_token": 0.845859,
+      "median_candidate_ms_per_token": 0.8278075,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.804365,
+          "candidate_ms_per_token": 0.787552
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.845609,
+          "candidate_ms_per_token": 0.864005
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.845359,
+          "candidate_ms_per_token": 0.828448
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.877057,
+          "candidate_ms_per_token": 0.827625
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.843833,
+          "candidate_ms_per_token": 0.826828
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846109,
+          "candidate_ms_per_token": 0.826182
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.879849,
+          "candidate_ms_per_token": 0.821609
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.838245,
+          "candidate_ms_per_token": 0.82799
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.848443,
+          "candidate_ms_per_token": 0.870068
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.853484,
+          "candidate_ms_per_token": 0.833917
+        }
+      ]
+    },
+    {
+      "arm": "router_simd8",
+      "median_control_ms_per_token": 0.8497265,
+      "median_candidate_ms_per_token": 0.8245674999999999,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.806818,
+          "candidate_ms_per_token": 0.794797
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.845276,
+          "candidate_ms_per_token": 0.824224
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.891062,
+          "candidate_ms_per_token": 0.823542
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849828,
+          "candidate_ms_per_token": 0.823828
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849172,
+          "candidate_ms_per_token": 0.853167
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846703,
+          "candidate_ms_per_token": 0.824911
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.851953,
+          "candidate_ms_per_token": 0.821797
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849625,
+          "candidate_ms_per_token": 0.851026
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.85274,
+          "candidate_ms_per_token": 0.826953
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.892234,
+          "candidate_ms_per_token": 0.826672
+        }
+      ]
+    },
+    {
+      "arm": "router_simd2_unroll",
+      "median_control_ms_per_token": 0.8502419999999999,
+      "median_candidate_ms_per_token": 0.2762525,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.803307,
+          "candidate_ms_per_token": 0.26274
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846958,
+          "candidate_ms_per_token": 0.27551
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.874047,
+          "candidate_ms_per_token": 0.276385
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.850573,
+          "candidate_ms_per_token": 0.276734
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.849911,
+          "candidate_ms_per_token": 0.276151
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.842177,
+          "candidate_ms_per_token": 0.277422
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.881052,
+          "candidate_ms_per_token": 0.276354
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.841297,
+          "candidate_ms_per_token": 0.282734
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.854313,
+          "candidate_ms_per_token": 0.275484
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.878089,
+          "candidate_ms_per_token": 0.273057
+        }
+      ]
+    },
+    {
+      "arm": "router_simd4_unroll",
+      "median_control_ms_per_token": 0.8493855,
+      "median_candidate_ms_per_token": 0.277914,
+      "paired_samples": [
+        {
+          "repetition": 0,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.806328,
+          "candidate_ms_per_token": 0.263063
+        },
+        {
+          "repetition": 1,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.85,
+          "candidate_ms_per_token": 0.278172
+        },
+        {
+          "repetition": 2,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.886349,
+          "candidate_ms_per_token": 0.288813
+        },
+        {
+          "repetition": 3,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.851714,
+          "candidate_ms_per_token": 0.27188
+        },
+        {
+          "repetition": 4,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.845385,
+          "candidate_ms_per_token": 0.277875
+        },
+        {
+          "repetition": 5,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846479,
+          "candidate_ms_per_token": 0.274188
+        },
+        {
+          "repetition": 6,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.891401,
+          "candidate_ms_per_token": 0.277953
+        },
+        {
+          "repetition": 7,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.848771,
+          "candidate_ms_per_token": 0.278229
+        },
+        {
+          "repetition": 8,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.846266,
+          "candidate_ms_per_token": 0.278604
+        },
+        {
+          "repetition": 9,
+          "exact_words": 61440,
+          "control_ms_per_token": 0.879719,
+          "candidate_ms_per_token": 0.277188
+        }
+      ]
+    }
+  ],
+  "cli_scope": "Same prebuilt Nix Zig package, 870-token raw prompt, 128-token greedy continuation, resident model and F16 KV. Both arms load the same interposer and compile the same candidate at startup. The candidate replaces only the 2816x128 F32 router projection.",
+  "frozen_512_output_sha256_i32le": "7aba45306f5b8169ec4b6e05c78fb3b55caeec9b2fe928e8f9185afdf0098b65",
+  "prompt_sha256_i32le": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+  "frozen_prefix_pairs": {
+    "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "host": "Stinkbug",
+    "runs": [
+      {
+        "arm": "control",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.3126776249846444,
+        "prefill_ms": 1092,
+        "decode_ms": 1703,
+        "resident": true,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "simd2-unroll",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 2.9648387919878587,
+        "prefill_ms": 1090,
+        "decode_ms": 1625,
+        "resident": true,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "simd2-unroll",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 2.9670471251010895,
+        "prefill_ms": 1090,
+        "decode_ms": 1628,
+        "resident": true,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "control",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.0491433329880238,
+        "prefill_ms": 1091,
+        "decode_ms": 1707,
+        "resident": true,
+        "reached_dispatches": 3810
+      }
+    ]
+  },
+  "route_selection_pilots": {
+    "package_sha256": "438d37173c92ec05b6e28dbd8d670b0829fc391bb60f4e93d7d79b7d37840440",
+    "host": "Stinkbug",
+    "runs": [
+      {
+        "arm": "control",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.290327624999918,
+        "prefill_ms": 1092,
+        "decode_ms": 1706,
+        "resident": true,
+        "route_select_v2": false,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "simd2-unroll",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 2.97041658393573,
+        "prefill_ms": 1092,
+        "decode_ms": 1626,
+        "resident": true,
+        "route_select_v2": false,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "v2",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.0410798749653623,
+        "prefill_ms": 1092,
+        "decode_ms": 1703,
+        "resident": true,
+        "route_select_v2": true,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "simd2-unroll+v2",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 2.9686382500221953,
+        "prefill_ms": 1091,
+        "decode_ms": 1626,
+        "resident": true,
+        "route_select_v2": true,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "map",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.048577499925159,
+        "prefill_ms": 1093,
+        "decode_ms": 1704,
+        "resident": true,
+        "route_select_v2": false,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "simd2-unroll+map",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 2.9648475830908865,
+        "prefill_ms": 1093,
+        "decode_ms": 1624,
+        "resident": true,
+        "route_select_v2": false,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      },
+      {
+        "arm": "control",
+        "code": 0,
+        "exact": true,
+        "fresh_s": 3.045785624999553,
+        "prefill_ms": 1094,
+        "decode_ms": 1706,
+        "resident": true,
+        "route_select_v2": false,
+        "route_select_map_fold": false,
+        "reached_dispatches": 3810
+      }
+    ]
+  },
+  "native_source_validation": "The native shader body, apart from the kernel and parameter type names, matches the interposed shader. Nix Zig 0.17.0 at d06d3fa9b871a8a9ef154cfd0076abaf81c00806 built the staged Metal source into an arm64 Mach-O object on Wolfspider."
+}

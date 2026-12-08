@@ -2044,6 +2044,7 @@ typedef struct termite_metal_decode_runtime {
     // hand-written termite_apply_rms_norm_rows above stays the production path.
     id<MTLComputePipelineState> rms_norm_generated_pipeline;
     ANTFLY_METAL_PIPELINE_GROUP_17(ANTFLY_METAL_DECLARE_PIPELINE)
+    id<MTLComputePipelineState> linear_f32_simd2_unroll_pipeline;
     id<MTLComputePipelineState> linear_bf16_mm_pipeline;
     id<MTLComputePipelineState> linear_bf16_mm_vec4_pipeline;
     id<MTLComputePipelineState> bf16_gate_up_mm_pipeline;
@@ -12103,6 +12104,29 @@ static NSString *termite_metal_shader_source(void) {
            "    if (lane == 0u) output[row] = acc;\n"
            "}\n"
            // tile-codegen:end projection.direct.10 family
+           // Preserve scalar dot accumulation order while exposing four independent loads.
+           "kernel void linear_f32_simd2_unroll4_2816x128(device const float *input [[buffer(0)]],\n"
+           "                              device const float *weights [[buffer(1)]],\n"
+           "                              device const float *bias [[buffer(2)]],\n"
+           "                              device float *output [[buffer(3)]],\n"
+           "                              constant termite_metal_apply_linear_params &p [[buffer(4)]],\n"
+           "                              ushort lane [[thread_index_in_simdgroup]],\n"
+           "                              ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                              uint group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint row = group * 2 + sg;\n"
+           "    const device float *weight = weights + row * p.in_dim;\n"
+           "    float sum = lane == 0 ? bias[row] : 0.0f;\n"
+           "    uint i = lane;\n"
+           "    for (uint block = 0; block + 128 <= p.in_dim; block += 128, i += 128) {\n"
+           "        sum += input[i] * weight[i];\n"
+           "        sum += input[i + 32] * weight[i + 32];\n"
+           "        sum += input[i + 64] * weight[i + 64];\n"
+           "        sum += input[i + 96] * weight[i + 96];\n"
+           "    }\n"
+           "    for (; i < p.in_dim; i += 32) sum += input[i] * weight[i];\n"
+           "    for (ushort step = 16; step > 0; step >>= 1) sum += simd_shuffle_xor(sum, step);\n"
+           "    if (lane == 0) output[row] = sum;\n"
+           "}\n"
            // tile-codegen:begin quant_metal.dense_f16_1x family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_apply_linear_f16_1x(device const float *input [[buffer(0)]], device const half *weight [[buffer(1)]], device const float *bias [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_apply_linear_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.out_dim) return; termite_dense_scalar(input, weight, bias, output, p.in_dim, p.out_dim, 0u, gid);\n"
@@ -36950,6 +36974,13 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->precise_library = precise_library;
         runtime->precise_library_safe = precise_library_safe;
         runtime->apple_gpu_family = termite_metal_device_apple_gpu_family(device);
+        if (precise_library_safe && runtime->apple_gpu_family >= 9 &&
+            termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_LINEAR_F32_SIMD2_UNROLL"))) {
+            id<MTLComputePipelineState> pipeline = termite_metal_make_pipeline(
+                device, precise_library, @"linear_f32_simd2_unroll4_2816x128");
+            if (pipeline.threadExecutionWidth == 32u && pipeline.maxTotalThreadsPerThreadgroup >= 64u)
+                runtime->linear_f32_simd2_unroll_pipeline = pipeline;
+        }
         runtime->apple_simdgroup_device = termite_metal_apple_simdgroup_device(device);
         runtime->prefill_direct_kv_enabled = termite_metal_prefill_direct_kv_enabled_for_device(
             device,
@@ -37739,6 +37770,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_rms_norm_add_scale_sumsq_pipeline, antfly_metal_clear_index_linear_bf16_multi_row_tiled32_m16_pipeline - antfly_metal_clear_index_rms_norm_add_scale_sumsq_pipeline + 1u);
     runtime->linear_bf16_mm_pipeline = nil;
     runtime->linear_bf16_mm_vec4_pipeline = nil;
+    runtime->linear_f32_simd2_unroll_pipeline = nil;
     runtime->bf16_gate_up_mm_pipeline = nil;
     runtime->bf16_gate_up_mm_vec4_pipeline = nil;
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_linear_pair_reduce_pipeline, antfly_metal_clear_index_sample_topk_reduce_pipeline - antfly_metal_clear_index_linear_pair_reduce_pipeline + 1u);
@@ -53872,11 +53904,16 @@ static int termite_metal_encode_dense_linear_on_encoder(
     size_t lighton_rows = 1;
     id<MTLComputePipelineState> lighton_pipeline = use_bf16
         ? termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in_dim, out_dim, &lighton_rows) : nil;
+    const bool use_f32_simd2_unroll = !use_bf16 && !use_f16 && in_dim == 2816u && out_dim == 128u &&
+        runtime->linear_f32_simd2_unroll_pipeline != nil;
     if (lighton_pipeline != nil) pipeline = lighton_pipeline;
+    if (use_f32_simd2_unroll) pipeline = runtime->linear_f32_simd2_unroll_pipeline;
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     termite_metal_bind_four_buffers(encoder, input_buffer, input_offset, runtime->linear_weight_buffers[slot], 0, runtime->linear_bias_buffers[slot], 0, output_buffer, output_offset, &params, sizeof(params));
     if (lighton_pipeline != nil) {
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + lighton_rows - 1) / lighton_rows, 1, 1), MTLSizeMake(32, 1, 1));
+    } else if (use_f32_simd2_unroll) {
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(out_dim * 32u, 1, 1), MTLSizeMake(64, 1, 1));
     } else if (use_reduce) {
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(out_dim * 32u, 1, 1), MTLSizeMake(32, 1, 1));
     } else {
