@@ -59,8 +59,8 @@ pub const Progress = struct {
 
     pub fn jsonStringify(value: Progress, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
-        inline for (std.meta.fieldNames(Progress)) |name| {
-            if (!std.mem.eql(u8, name, "context_audiences") or value.context_audiences) {
+        inline for (comptime std.meta.fieldNames(Progress)) |name| {
+            if (!(comptime std.mem.eql(u8, name, "context_audiences")) or value.context_audiences) {
                 try stream.objectField(name);
                 try stream.write(@field(value, name));
             }
