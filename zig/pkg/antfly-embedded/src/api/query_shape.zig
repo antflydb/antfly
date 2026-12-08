@@ -557,38 +557,57 @@ const Lowering = struct {
     /// reaches; the executor runs it before fusion.
     fn lowerTraversals(self: *Lowering, traversals: ObjectMap) Error!void {
         var lowered = ObjectMap.empty;
-        var it = traversals.iterator();
-        while (it.next()) |entry| {
-            const config = entry.value_ptr.*;
-            const index = config.object.get("index") orelse return error.InvalidQueryRequest;
-            const start = config.object.get("start") orelse return error.InvalidQueryRequest;
-            if (start != .object) return error.InvalidQueryRequest;
-            const ref = start.object.get("result_ref") orelse return error.InvalidQueryRequest;
-            if (ref != .string or !std.mem.startsWith(u8, ref.string, "$retrievers.")) return error.InvalidQueryRequest;
-            const source = self.findRetriever(ref.string["$retrievers.".len..]) orelse return error.InvalidQueryRequest;
-            // Traversals start from text, vector or graph metric lists only, so
-            // the plan stays a single layer before fusion.
-            if (source.kind == .traverse) return error.UnsupportedQueryRequest;
-            const start_set = source.result_set orelse return error.UnsupportedQueryRequest;
-            var traverse = ObjectMap.empty;
-            var config_it = config.object.iterator();
-            while (config_it.next()) |field| {
-                if (std.mem.eql(u8, field.key_ptr.*, "index")) continue;
-                if (std.mem.eql(u8, field.key_ptr.*, "start")) {
-                    var selector = ObjectMap.empty;
-                    var start_it = start.object.iterator();
-                    while (start_it.next()) |member| try selector.put(self.arena, member.key_ptr.*, member.value_ptr.*);
-                    try selector.put(self.arena, "result_ref", .{ .string = start_set });
-                    try traverse.put(self.arena, "start", .{ .object = selector });
-                } else try traverse.put(self.arena, field.key_ptr.*, field.value_ptr.*);
+        // The executor runs traversals in wire order, so one that starts from
+        // another follows it. Emit in dependency order; a cycle never settles.
+        var emitted = std.StringArrayHashMapUnmanaged(void).empty;
+        while (emitted.count() < traversals.count()) {
+            const before = emitted.count();
+            var it = traversals.iterator();
+            while (it.next()) |entry| {
+                if (emitted.contains(entry.key_ptr.*)) continue;
+                const source_name = traversalSource(entry.value_ptr.*) orelse return error.InvalidQueryRequest;
+                if (traversals.contains(source_name) and !emitted.contains(source_name)) continue;
+                try self.lowerTraversal(&lowered, entry.key_ptr.*, entry.value_ptr.*);
+                try emitted.put(self.arena, entry.key_ptr.*, {});
             }
-            var spec = ObjectMap.empty;
-            try spec.put(self.arena, "index", index);
-            try spec.put(self.arena, "traverse", .{ .object = traverse });
-            try spec.put(self.arena, "start_set", .{ .string = start_set });
-            try lowered.put(self.arena, entry.key_ptr.*, .{ .object = spec });
+            if (emitted.count() == before) return error.InvalidQueryRequest;
         }
         try self.put(graph_retrievers_field, .{ .object = lowered });
+    }
+
+    fn traversalSource(config: Value) ?[]const u8 {
+        const start = config.object.get("start") orelse return null;
+        if (start != .object) return null;
+        const ref = start.object.get("result_ref") orelse return null;
+        if (ref != .string or !std.mem.startsWith(u8, ref.string, "$retrievers.")) return null;
+        return ref.string["$retrievers.".len..];
+    }
+
+    fn lowerTraversal(self: *Lowering, lowered: *ObjectMap, name: []const u8, config: Value) Error!void {
+        const index = config.object.get("index") orelse return error.InvalidQueryRequest;
+        const start = config.object.get("start") orelse return error.InvalidQueryRequest;
+        if (start != .object) return error.InvalidQueryRequest;
+        const ref = start.object.get("result_ref") orelse return error.InvalidQueryRequest;
+        if (ref != .string or !std.mem.startsWith(u8, ref.string, "$retrievers.")) return error.InvalidQueryRequest;
+        const source = self.findRetriever(ref.string["$retrievers.".len..]) orelse return error.InvalidQueryRequest;
+        const start_set = source.result_set orelse return error.UnsupportedQueryRequest;
+        var traverse = ObjectMap.empty;
+        var config_it = config.object.iterator();
+        while (config_it.next()) |field| {
+            if (std.mem.eql(u8, field.key_ptr.*, "index")) continue;
+            if (std.mem.eql(u8, field.key_ptr.*, "start")) {
+                var selector = ObjectMap.empty;
+                var start_it = start.object.iterator();
+                while (start_it.next()) |member| try selector.put(self.arena, member.key_ptr.*, member.value_ptr.*);
+                try selector.put(self.arena, "result_ref", .{ .string = start_set });
+                try traverse.put(self.arena, "start", .{ .object = selector });
+            } else try traverse.put(self.arena, field.key_ptr.*, field.value_ptr.*);
+        }
+        var spec = ObjectMap.empty;
+        try spec.put(self.arena, "index", index);
+        try spec.put(self.arena, "traverse", .{ .object = traverse });
+        try spec.put(self.arena, "start_set", .{ .string = start_set });
+        try lowered.put(self.arena, name, .{ .object = spec });
     }
 
     /// A retriever's own filter applies to its list only. With one retriever
@@ -1135,6 +1154,23 @@ test "api query contract shape lowers retriever filters to their own lists" {
     );
 }
 
+test "api query contract shape orders chained traversals and rejects cycles" {
+    try expectLowered(
+        \\{"retrievers":{
+        \\   "far":{"traverse":{"index":"g","start":{"result_ref":"$retrievers.near"},"max_depth":1}},
+        \\   "near":{"traverse":{"index":"g","start":{"result_ref":"$retrievers.text"},"max_depth":1}},
+        \\   "text":{"text":{"query":{"match_all":{}}}}}}
+    ,
+        \\{"full_text_search":{"match_all":{}},
+        \\ "_graph_retrievers":{
+        \\   "near":{"index":"g","traverse":{"start":{"result_ref":"$full_text_results"},"max_depth":1},"start_set":"$full_text_results"},
+        \\   "far":{"index":"g","traverse":{"start":{"result_ref":"$retriever_results.near"},"max_depth":1},"start_set":"$retriever_results.near"}}}
+    );
+    try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(std.testing.allocator,
+        \\{"retrievers":{"a":{"traverse":{"index":"g","start":{"result_ref":"$retrievers.b"}}},"b":{"traverse":{"index":"g","start":{"result_ref":"$retrievers.a"}}}}}
+    ));
+}
+
 test "api query contract shape lowers key prefix predicates" {
     try expectLowered(
         \\{"query":{"bool":{"filter":[{"prefix":{"field":"_id","value":"tenant:acme:"}},{"term":{"field":"status","value":"x"}}]}}}
@@ -1162,7 +1198,32 @@ test "api query contract shape rejects mixed and unsupported stages" {
     }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc, body));
     for ([_][]const u8{
         "{\"rerank\":[{\"model\":{}},{\"graph_metric\":{}}]}",
-        "{\"retrievers\":{\"t\":{\"text\":{\"query\":{\"match_all\":{}}}},\"g\":{\"traverse\":{\"index\":\"x\",\"start\":{\"result_ref\":\"$retrievers.t\"}}},\"h\":{\"traverse\":{\"index\":\"x\",\"start\":{\"result_ref\":\"$retrievers.g\"}}}}}",
         "{\"retrievers\":{\"a\":{\"semantic\":{\"index\":\"x\",\"text\":\"one\"}},\"b\":{\"semantic\":{\"index\":\"y\",\"text\":\"two\"}}}}",
     }) |body| try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc, body));
+}
+
+test "api query contract shape parses stage requests end to end" {
+    const contract = @import("query_contract.zig");
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"retrievers":{"first":{"text":{"query":{"match":{"field":"title","text":"alpha"}}}},"second":{"text":{"query":{"match":{"field":"title","text":"beta"}}}}},"fusion":{"weights":{"first":2,"second":1}},"limit":10}
+        ,
+        \\{"retrievers":{"first":{"text":{"query":{"match":{"field":"title","text":"alpha"}}},"filter":{"term":{"field":"title","value":"x"}}},"second":{"text":{"query":{"match":{"field":"title","text":"beta"}}}}},"limit":10}
+        ,
+        \\{"retrievers":{"text":{"text":{"query":{"match":{"field":"title","text":"alpha"}}}},"near":{"traverse":{"index":"g","start":{"result_ref":"$retrievers.text","limit":1},"edge_types":["cites"],"max_depth":2}}},"fusion":{"weights":{"text":1,"near":1}},"execution":{"timeout_ms":30000},"limit":10}
+    }) |body| {
+        var parsed = contract.parsePublicQueryRequest(alloc, null, "docs", body) catch |err| {
+            std.debug.print("stage request failed to parse ({s}): {s}\n", .{ @errorName(err), body });
+            return err;
+        };
+        defer parsed.deinit(alloc);
+        // Shards receive the same plan through the worker wire.
+        const wire = try @import("query_execution_contract.zig").encodeQueryRequest(alloc, parsed.req);
+        defer alloc.free(wire);
+        var worker = try contract.parseQueryRequest(alloc, null, "docs", wire);
+        defer worker.deinit(alloc);
+        try std.testing.expectEqual(parsed.req.full_text_queries.len, worker.req.full_text_queries.len);
+        try std.testing.expectEqual(parsed.req.list_filters.len, worker.req.list_filters.len);
+        try std.testing.expectEqual(parsed.req.graph_retrievers.len, worker.req.graph_retrievers.len);
+    }
 }

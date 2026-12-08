@@ -3167,7 +3167,15 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
         timeout_s=120.0,
         interval_s=0.5,
     )
-    assert fused is not None
+    if fused is None:
+        # Surface the response or error the wait loop discarded.
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            f"traversal retriever never fused reached documents: {detail}"
+        )
     ids = hit_ids(fused)
     assert ids[0] == "doc-a", ids
     # One hop scores 1/2 and two hops 1/3, so doc-b outranks doc-c.
@@ -3186,8 +3194,7 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
         "fusion": {"weights": {"first": 2, "second": 1}},
         "limit": 10,
     }
-    multi = _try_query_table(backup_api, table_name, multi_payload)
-    assert multi is not None
+    multi = backup_api.query_table(table_name, multi_payload)
     assert hit_ids(multi)[:2] == ["doc-a", "doc-b"], hit_ids(multi)
 
     # A retriever's own filter narrows only its list.
@@ -3203,8 +3210,7 @@ def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
         },
         "limit": 10,
     }
-    filtered = _try_query_table(backup_api, table_name, filtered_payload)
-    assert filtered is not None
+    filtered = backup_api.query_table(table_name, filtered_payload)
     assert hit_ids(filtered) == ["doc-b"], hit_ids(filtered)
 
     # `graph` and `$hits` are the stage spellings of `graph_queries` and

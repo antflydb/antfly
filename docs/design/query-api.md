@@ -632,8 +632,9 @@ Implemented:
 
 - `retrievers`: `text` (one or several lists, each with an optional index),
   `semantic` (one shared query text per request; per-index `k`), `graph_metric`, and
-  `traverse`, which runs before fusion from another retriever's list (shard-local,
-  1 / (1 + path distance)) and keeps the request's membership filter.
+  `traverse`, which runs before fusion from another retriever's list, including another
+  traversal (shard-local, 1 / (1 + path distance)), and keeps the request's membership
+  filter.
 - Per-retriever `filter` on text and semantic lists, resolved as the request filter AND
   the list filter; components with their own filter run unbatched.
 - `fusion`, `rerank` (graph metric, then model, then evaluate), `computed`, `post_filter`
@@ -655,7 +656,7 @@ Remaining:
   (`functions/expressions.zig`); executing them through `sql/decision_eval.zig`
   removes it. Inference nested inside another expression is rejected until then.
 - Rerank stage orders other than graph metric, then model, then evaluate.
-- A traversal that starts from another traversal, and traversals that cross shards.
+- Traversals that cross shards: each shard traverses from its own seeds.
 - `reachable` membership predicates and `similar` thresholds in `query`.
 - The typed search plan of "Shared IR": filters still travel as JSON strings and the
   stage order is still per path; `$hits` on a single-group fast path is the fused,

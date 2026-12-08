@@ -803,7 +803,8 @@ pub const ComposedComponentBatch = struct {
 // source list prevents native point membership and ordered top-K admission.
 fn namedTextComponentRequest(req: types.SearchRequest, name: []const u8, query: types.TextQuery) types.SearchRequest {
     var child = req;
-    child.index_name = name;
+    // A list without its own index uses the request's (default) text index.
+    if (name.len > 0) child.index_name = name;
     child.full_text = query;
     child.full_text_queries = &.{};
     return child;
@@ -1815,7 +1816,18 @@ fn appendGraphRetrieverSets(
         var graph_req = shared_req;
         graph_req.graph_retrievers = &.{};
         graph_req.clearGraphQueries();
-        var result = try search_graph(executor.ctx, alloc, graph_req, retriever.query, start.hits);
+        // The seeds arrive as `base_hits`; the seeded traversal reads them
+        // through the `$query_results` selector whatever list they came from.
+        var query = retriever.query;
+        switch (query.start_nodes) {
+            .result_ref => |selector| {
+                var seeded = selector;
+                seeded.ref = "$query_results";
+                query.start_nodes = .{ .result_ref = seeded };
+            },
+            else => {},
+        }
+        var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
         errdefer result.deinit();
         var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
         errdefer {

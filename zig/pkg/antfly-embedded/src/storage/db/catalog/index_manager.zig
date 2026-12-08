@@ -17843,12 +17843,12 @@ pub const IndexManager = struct {
     }
 
     pub fn textIndex(self: *IndexManager, name: ?[]const u8) ?*persistent_mod.PersistentIndex {
-        if (name) |index_name| {
+        if (name) |index_name| if (index_name.len > 0) {
             for (self.text_indexes.items) |*entry| {
                 if (std.mem.eql(u8, entry.config.name, index_name)) return &entry.persistent;
             }
             return null;
-        }
+        };
 
         if (self.text_indexes.items.len == 1) return &self.text_indexes.items[0].persistent;
         // Every table (and, since Antfly Lite creation provisions it too,
@@ -18066,9 +18066,11 @@ pub const IndexManager = struct {
     }
 
     pub fn textIndexEntry(self: *IndexManager, name: ?[]const u8) ?*TextIndex {
-        if (name) |index_name| {
+        // An empty name selects the default, as null does: named text lists
+        // without their own index carry "" through the wire.
+        if (name) |index_name| if (index_name.len > 0) {
             return self.textIndexEntryByName(index_name);
-        }
+        };
 
         if (self.text_indexes.items.len == 1) return &self.text_indexes.items[0];
         return self.textIndexEntryByName(full_text_index_defaults.default_full_text_index_name);
