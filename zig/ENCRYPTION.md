@@ -345,6 +345,21 @@ SecP384r1MLKEM1024. Check real KMS calls in CloudTrail under
 discovery and an endpoint's certificate chain require their own
 qualification. [AWS KMS hybrid TLS](https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html)
 
+After writing and verifying an archive with separate credentials, use the
+CloudTrail event IDs for its direct Antfly KMS `Encrypt` and `Decrypt`
+calls. The audit profile needs `cloudtrail:LookupEvents` in the KMS
+Region. Event History covers the last 90 days. The verifier checks the
+expected principals and key, the common
+Antfly envelope binding, and the TLS version and negotiated group. Its
+report includes the event IDs and negotiated groups. [CloudTrail event lookup](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  kms-tls --key-arn "$KMS_KEY_ARN" --tls-policy require_hybrid \
+  --writer-event-id "$WRAP_EVENT_ID" --writer-principal "$WRITER_PRINCIPAL_ARN" \
+  --recovery-event-id "$UNWRAP_EVENT_ID" --recovery-principal "$RECOVERY_PRINCIPAL_ARN"
+```
+
 The Python SDK recovery fixture exercised both wrapping and unwrapping.
 A TLS 1.2-only endpoint accepted compatibility mode and received no
 requests from the strict client.

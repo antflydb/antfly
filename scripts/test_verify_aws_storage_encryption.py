@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import unittest
 from unittest.mock import Mock
 
 from verify_aws_storage_encryption import (
     VerificationError,
+    verify_kms_tls,
     verify_node,
     verify_object,
     verify_restored_volume,
@@ -26,6 +28,109 @@ from verify_aws_storage_encryption import (
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
+        key = "arn:aws:kms:us-west-2:123456789012:key/example"
+        writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
+        recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
+
+        def event(operation, scope, group):
+            return {
+                "eventID": scope[0],
+                "eventSource": "kms.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": scope[1]},
+                "resources": [{"ARN": key}],
+                "requestParameters": {
+                    "encryptionAlgorithm": "SYMMETRIC_DEFAULT",
+                    "encryptionContext": {"antfly-envelope-v1": "a" * 64},
+                },
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        def page(record):
+            return {
+                "Events": [
+                    {
+                        "EventId": record["eventID"],
+                        "CloudTrailEvent": json.dumps(record),
+                    }
+                ],
+            }
+
+        wrap = event("Encrypt", writer, "SecP384r1MLKEM1024")
+        unwrap = event("Decrypt", recovery, "X25519MLKEM768")
+
+        def check(*pages, policy="require_hybrid"):
+            audit = Mock(side_effect=pages)
+            result = verify_kms_tls(audit, "us-west-2", key, writer, recovery, policy)
+            self.assertEqual(audit.call_count, 2)
+            for call, scope in zip(audit.call_args_list, (writer, recovery)):
+                self.assertEqual(
+                    call.args[:3],
+                    (
+                        "cloudtrail",
+                        "lookup-events",
+                        "--lookup-attributes",
+                    ),
+                )
+                self.assertEqual(
+                    json.loads(call.args[3]),
+                    [{"AttributeKey": "EventId", "AttributeValue": scope[0]}],
+                )
+                self.assertEqual(call.args[4:], ("--no-paginate",))
+            return result
+
+        result = check(page(wrap), page(unwrap))
+        self.assertEqual(result["wrap"]["key_exchange"], "SecP384r1MLKEM1024")
+        self.assertEqual(result["unwrap"]["key_exchange"], "X25519MLKEM768")
+        self.assertNotIn("a" * 64, json.dumps(result))
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(page(wrap), page(unwrap), policy="require_mlkem1024")
+        stronger_unwrap = event("Decrypt", recovery, "SecP384r1MLKEM1024")
+        check(page(wrap), page(stronger_unwrap), policy="require_mlkem1024")
+
+        for key_name, wrong in {
+            "eventSource": "s3.amazonaws.com",
+            "eventName": "Encrypt",
+            "eventType": "AwsServiceEvent",
+            "eventID": writer[0],
+            "awsRegion": "us-east-1",
+            "errorCode": "AccessDenied",
+            "resources": [{"ARN": "different-key"}],
+            "userIdentity": {"arn": writer[1]},
+            "requestParameters": {},
+            "tlsDetails": {},
+        }.items():
+            with self.subTest(field=key_name), self.assertRaises(VerificationError):
+                check(page(wrap), page({**unwrap, key_name: wrong}))
+        for tls in (
+            {"tlsVersion": "TLSv1.2", "keyExchange": "X25519MLKEM768"},
+            {"tlsVersion": "TLSv1.3", "keyExchange": "X25519"},
+        ):
+            with (
+                self.subTest(tls=tls),
+                self.assertRaisesRegex(VerificationError, "required hybrid TLS"),
+            ):
+                check(page(wrap), page({**unwrap, "tlsDetails": tls}))
+        service_call = {
+            **unwrap,
+            "userIdentity": {"arn": recovery[1], "invokedBy": "s3.amazonaws.com"},
+        }
+        with self.assertRaisesRegex(VerificationError, "expected direct KMS call"):
+            check(page(wrap), page(service_call))
+        with self.assertRaisesRegex(VerificationError, "different Antfly envelope"):
+            other_context = {
+                **unwrap["requestParameters"],
+                "encryptionContext": {"antfly-envelope-v1": "b" * 64},
+            }
+            check(page(wrap), page({**unwrap, "requestParameters": other_context}))
+        with self.assertRaisesRegex(
+            VerificationError, "expected one CloudTrail record"
+        ):
+            check(page(wrap), {"Events": []})
+
     def test_node_checks_each_disk_and_rechecks_attachment(self):
         attachments = {
             "Reservations": [

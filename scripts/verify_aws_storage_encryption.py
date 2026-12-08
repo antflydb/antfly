@@ -14,11 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify AWS storage encryption on nodes, restored EBS volumes and retained S3 objects."""
+"""Verify AWS storage encryption and hybrid TLS on KMS recovery calls."""
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -197,6 +198,75 @@ def verify_object(audit, recover, bucket, owner, key, version, bucket_key, objec
     return {"bucket": bucket, "version": pinned, "verified_recovery_bytes": 1}
 
 
+def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
+    groups = {
+        "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
+        "require_mlkem1024": {"SecP384r1MLKEM1024"},
+    }[tls_policy]
+
+    def verify_event(operation, event_id, principal):
+        label = f"KMS {operation} event"
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", event_id):
+            raise VerificationError(f"{label} requires a CloudTrail event ID")
+        result = audit(
+            "cloudtrail",
+            "lookup-events",
+            "--lookup-attributes",
+            json.dumps([{"AttributeKey": "EventId", "AttributeValue": event_id}]),
+            "--no-paginate",
+        )
+        events = result["Events"]
+        if len(events) != 1 or result.get("NextToken"):
+            raise VerificationError(f"expected one CloudTrail record for {label}")
+        event = json.loads(events[0]["CloudTrailEvent"])
+        identity = event.get("userIdentity") or {}
+        resources = event.get("resources") or []
+        if (
+            events[0].get("EventId") != event_id
+            or event.get("eventID") != event_id
+            or event.get("eventSource") != "kms.amazonaws.com"
+            or event.get("eventName") != operation
+            or event.get("awsRegion") != region
+            or event.get("eventType") != "AwsApiCall"
+            or "errorCode" in event
+            or "errorMessage" in event
+            or identity.get("arn") != principal
+            or "invokedBy" in identity
+            or not any(resource.get("ARN") == key_arn for resource in resources)
+        ):
+            raise VerificationError(
+                f"{label} differs from the expected direct KMS call"
+            )
+
+        parameters = event.get("requestParameters") or {}
+        context = parameters.get("encryptionContext") or {}
+        binding = context.get("antfly-envelope-v1")
+        if (
+            parameters.get("encryptionAlgorithm") != "SYMMETRIC_DEFAULT"
+            or not isinstance(binding, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", binding)
+        ):
+            raise VerificationError(f"{label} lacks a valid Antfly envelope binding")
+        tls = event.get("tlsDetails") or {}
+        group = tls.get("keyExchange")
+        if tls.get("tlsVersion") != "TLSv1.3" or group not in groups:
+            raise VerificationError(
+                f"{label} did not negotiate the required hybrid TLS"
+            )
+        return binding, {
+            "event_id": event_id,
+            "principal": principal,
+            "tls_version": tls["tlsVersion"],
+            "key_exchange": group,
+        }
+
+    wrapped, wrap = verify_event("Encrypt", *writer)
+    unwrapped, unwrap = verify_event("Decrypt", *recovery)
+    if wrapped != unwrapped:
+        raise VerificationError("KMS events name different Antfly envelope bindings")
+    return {"key_arn": key_arn, "wrap": wrap, "unwrap": unwrap}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--region", required=True)
@@ -244,6 +314,22 @@ def main():
         "--version-id",
         help="retained version to read (defaults to the current version)",
     )
+    kms_tls = modes.add_parser(
+        "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
+    )
+    for flag in (
+        "key-arn",
+        "writer-event-id",
+        "writer-principal",
+        "recovery-event-id",
+        "recovery-principal",
+    ):
+        kms_tls.add_argument("--" + flag, required=True)
+    kms_tls.add_argument(
+        "--tls-policy",
+        choices=("require_hybrid", "require_mlkem1024"),
+        default="require_hybrid",
+    )
     args = parser.parse_args()
 
     def audit(*operation):
@@ -261,6 +347,15 @@ def main():
                 args.snapshot_id,
                 args.snapshot_owner,
                 args.snapshot_key_arn,
+            )
+        elif args.mode == "kms-tls":
+            report = verify_kms_tls(
+                audit,
+                args.region,
+                args.key_arn,
+                (args.writer_event_id, args.writer_principal),
+                (args.recovery_event_id, args.recovery_principal),
+                args.tls_policy,
             )
         else:
 
