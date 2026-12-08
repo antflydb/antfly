@@ -1,0 +1,156 @@
+{
+  "host": "Stinkbug",
+  "backend": "Metal",
+  "cache_dtype": "f16",
+  "outputs": 1,
+  "prompt_file_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "binary_sha256": "9796703e0fa45cb8d60ef55f3f6ecfc832dcb5cb9abec8a576fd46b84a10d3e7",
+  "observer_sha256": "c6c97058c963c5e196117b5d392325fdb155d274f2b02613c5298b0d9ae01552",
+  "runs": [
+    {
+      "batch": 512,
+      "traced": false,
+      "prefill_ms": 2949.37,
+      "output_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "batch": 512,
+      "traced": true,
+      "prefill_ms": 2966.91,
+      "output_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "diagnostic": {
+        "encoder_ms": {
+          "mixed": 1676.2303829999973,
+          "dense_q4": 899.2070270000004,
+          "attention": 320.86695400000013,
+          "other": 45.884541000000006,
+          "routed_q4": 0.23020799999999997
+        },
+        "unsampled_encoders": {},
+        "dispatch_counts": {
+          "kernel_bin_fuse_f32_f32_f32": 488,
+          "kernel_rms_norm_mul_f32_4": 1928,
+          "kernel_mul_mm_q4_0_f32": 1616,
+          "kernel_rms_norm_f32_4": 240,
+          "kernel_rope_neox_f32": 480,
+          "kernel_set_rows_f32_i64_f16": 480,
+          "kernel_flash_attn_ext_blk": 240,
+          "kernel_flash_attn_ext_f16_dk256_dv256": 200,
+          "kernel_rms_norm_mul_add_f32_4": 480,
+          "kernel_bin_fuse_f32_f32_f32_4": 480,
+          "kernel_mul_mm_f32_f32": 232,
+          "kernel_topk_moe_f32": 240,
+          "kernel_mul_mm_id_map0_ne20_8": 464,
+          "kernel_mul_mm_id_zero": 464,
+          "kernel_mul_mm_id_q4_0_f32": 464,
+          "kernel_geglu_f32": 480,
+          "kernel_repeat_f32": 240,
+          "kernel_get_rows_f32": 256,
+          "kernel_moe_reduce_f32": 240,
+          "kernel_flash_attn_ext_f16_dk512_dv512": 40,
+          "kernel_mul_mv_f32_f32_4": 8,
+          "kernel_mul_mv_q4_0_f32": 24,
+          "kernel_mul_mv_id_q4_0_f32": 16,
+          "kernel_mul_mv_q6_K_f32": 8,
+          "kernel_unary_f32_f32_4": 24
+        },
+        "first_dispatch": [
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4"
+        ],
+        "last_dispatch": [
+          "kernel_get_rows_f32",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_moe_reduce_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_bin_fuse_f32_f32_f32_4",
+          "kernel_rms_norm_mul_add_f32_4",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_mul_mv_q6_k_f32",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4"
+        ],
+        "command_buffers": 16,
+        "gpu_buffer_union_ms": 2956.7415000637993,
+        "gpu_buffer_gaps_ms": 4.709291621111333,
+        "trace_sha256": "954ca344b6be37b493ff8061a6e577bf821942bc90dc2baa61bedf9d01d022fb"
+      }
+    },
+    {
+      "batch": 896,
+      "traced": false,
+      "prefill_ms": 2858.77,
+      "output_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a"
+    },
+    {
+      "batch": 896,
+      "traced": true,
+      "prefill_ms": 2867.11,
+      "output_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+      "diagnostic": {
+        "encoder_ms": {
+          "mixed": 1587.3744429999992,
+          "dense_q4": 893.6058049999998,
+          "attention": 317.5067149999998,
+          "other": 48.09254100000001,
+          "routed_q4": 0.14470899999999998
+        },
+        "unsampled_encoders": {},
+        "dispatch_counts": {
+          "kernel_bin_fuse_f32_f32_f32": 305,
+          "kernel_rms_norm_mul_f32_4": 1205,
+          "kernel_mul_mm_q4_0_f32": 1010,
+          "kernel_rms_norm_f32_4": 150,
+          "kernel_rope_neox_f32": 300,
+          "kernel_set_rows_f32_i64_f16": 300,
+          "kernel_flash_attn_ext_blk": 150,
+          "kernel_flash_attn_ext_f16_dk256_dv256": 125,
+          "kernel_rms_norm_mul_add_f32_4": 300,
+          "kernel_bin_fuse_f32_f32_f32_4": 300,
+          "kernel_mul_mm_f32_f32": 145,
+          "kernel_topk_moe_f32": 150,
+          "kernel_mul_mm_id_map0_ne20_8": 290,
+          "kernel_mul_mm_id_zero": 290,
+          "kernel_mul_mm_id_q4_0_f32": 290,
+          "kernel_geglu_f32": 300,
+          "kernel_repeat_f32": 150,
+          "kernel_get_rows_f32": 160,
+          "kernel_moe_reduce_f32": 150,
+          "kernel_flash_attn_ext_f16_dk512_dv512": 25,
+          "kernel_mul_mv_f32_f32_4": 5,
+          "kernel_mul_mv_q4_0_f32": 15,
+          "kernel_mul_mv_id_q4_0_f32": 10,
+          "kernel_mul_mv_q6_K_f32": 5,
+          "kernel_unary_f32_f32_4": 15
+        },
+        "first_dispatch": [
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4"
+        ],
+        "last_dispatch": [
+          "kernel_get_rows_f32",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_moe_reduce_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_bin_fuse_f32_f32_f32_4",
+          "kernel_rms_norm_mul_add_f32_4",
+          "kernel_bin_fuse_f32_f32_f32",
+          "kernel_rms_norm_mul_f32_4",
+          "kernel_mul_mv_q6_k_f32",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4",
+          "kernel_unary_f32_f32_4"
+        ],
+        "command_buffers": 10,
+        "gpu_buffer_union_ms": 2855.37266661413,
+        "gpu_buffer_gaps_ms": 3.6395833594724536,
+        "trace_sha256": "bff9500822da6ad031f62535bbd575c94691fff94dcb72376f0dc30d15f6fc31"
+      }
+    }
+  ],
+  "scope": "One native Metal pinned-profiler run and one observer run per batch size, all with 3,750 input tokens, F16 KV, full Metal offload and one output. The output text hash matched across all four launches. Timing is diagnostic. The profiler binary differs from the fixed-history comparator. Mixed encoder spans are reported without apportioning their time to individual dispatches."
+}
