@@ -9527,12 +9527,26 @@ fn rebuildOversizedLeafAsSubtree(
 // rows (including their row chunks) cannot supply exact split vectors.
 fn copyExactSplitVectors(self: anytype, txn: anytype, leaf: *const types.Node, out: []f32, options: anytype) !bool {
     if (try loadAppendedLeafVectorsFromNonQuantizedPayload(self, txn, leaf, out, options)) return true;
-    if (!usesNonQuantizedPayload(leaf)) return false;
-    var exact = (try loadQuantizedReadHandle(self, txn, leaf.id, true, leaf.members.len, isNotFoundGeneric)) orelse return false;
-    defer exact.deinit(self.alloc);
-    switch (exact.ptr().*) {
+    if (usesNonQuantizedPayload(leaf)) {
+        var exact = (try loadQuantizedReadHandle(self, txn, leaf.id, true, leaf.members.len, isNotFoundGeneric)) orelse return false;
+        defer exact.deinit(self.alloc);
+        return copyExactSplitSet(self.config.dims, leaf.members.len, exact.ptr(), out);
+    }
+
+    var cached = (try borrowSearchCachedQuantizedHandle(self, txn, leaf.id)) orelse return false;
+    defer cached.deinit(self.alloc);
+    if (cached.ptr().* != .nonquant) return false;
+    // An immutable native row takes precedence over the shared cache.
+    // Only consult it when the cache could actually supply exact values.
+    if (try loadNativeQuantizedReadView(self, txn, leaf.id, false, leaf.members.len)) |native|
+        return copyExactSplitSet(self.config.dims, leaf.members.len, &native, out);
+    return copyExactSplitSet(self.config.dims, leaf.members.len, cached.ptr(), out);
+}
+
+fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.QuantizedSet, out: []f32) bool {
+    switch (value.*) {
         .nonquant => |*set| {
-            if (set.vectors.dims != self.config.dims or set.vectors.count != leaf.members.len or set.vectors.data.len != out.len) return false;
+            if (set.vectors.dims != dims or set.vectors.count != count or set.vectors.data.len != out.len) return false;
             @memcpy(out, set.vectors.data);
             return true;
         },
