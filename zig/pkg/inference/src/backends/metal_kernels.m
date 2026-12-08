@@ -10975,6 +10975,13 @@ static NSString *termite_metal_shader_source(void) {
            "                                          constant uint4 &shape [[buffer(5)]],\n"
            "                                          uint expert [[thread_position_in_grid]]) {\n"
            "    const ExpertRun run = runs[expert];\n"
+           "    // Zero selects an indexed-only directory. All sorted routes then have a\n"
+           "    // fixed dispatch position, regardless of the occupancy of their expert.\n"
+           "    if (shape.w == 0u) {\n"
+           "        for (uint row = 0; row < run.count; ++row)\n"
+           "            short_rows[run.start + row] = uint2(run.start + row, expert);\n"
+           "        return;\n"
+           "    }\n"
            "    device uint *plane = planes + 8u * expert;\n"
            "    plane[0] = run.count;\n"
            "    plane[1] = run.count ? shape.x : 0;\n"
@@ -57724,6 +57731,9 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
     id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle, scale = (__bridge id<MTLBuffer>)scale_handle;
     id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_handle;
     const size_t token_bytes = rows * 2816 * sizeof(float), routes = rows * 8;
+    // Match the resident host path's indexed accumulation for every route in
+    // a short batch, even when one expert has enough rows for a matrix tile.
+    const bool indexed_only = termite_metal_batch_resident_experts(runtime, routes, 2816, 704);
     if (input_offset > input.length || token_bytes > input.length - input_offset ||
         out_offset > out.length ||
         token_bytes > out.length - out_offset || scale_offset > scale.length ||
@@ -57768,7 +57778,7 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
             return -5;
     }
     bool paired_matrix = false;
-    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
+    if (!indexed_only && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
         runtime->device.maxThreadgroupMemoryLength >= 12288) {
         if (!runtime->routed_prefill_pipelines[PairedMatrix])
             runtime->routed_prefill_pipelines[PairedMatrix] =
@@ -57841,7 +57851,7 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
       else
           [e endEncoding];
     };
-    uint32_t shape[4] = {(uint32_t)rows, 128, 8, 32}, projection[4] = {2816, 704, (uint32_t)routes, 8};
+    uint32_t shape[4] = {(uint32_t)rows, 128, 8, 32}, projection[4] = {2816, 704, (uint32_t)routes, indexed_only ? 0u : 8u};
     const MTLSize group = MTLSizeMake(128, 1, 1);
     // Each stage reads the preceding stage's buffers on this frame.
     id<MTLComputeCommandEncoder> e = begin();
@@ -57889,16 +57899,18 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
     [e setBytes:projection length:16 atIndex:5];
     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
     end(e);
-    e = begin();
-    if (!e)
-        return -10;
-    [e setComputePipelineState:runtime->routed_prefill_pipelines[Dimensions]];
-    [e setBuffer:arena offset:pos[GatePlane] atIndex:0];
-    [e setBuffer:arena offset:pos[DownPlane] atIndex:1];
-    [e setBuffer:arena offset:pos[Grid] atIndex:2];
-    [e setBuffer:arena offset:pos[DownGrid] atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
-    end(e);
+    if (!indexed_only) {
+        e = begin();
+        if (!e)
+            return -10;
+        [e setComputePipelineState:runtime->routed_prefill_pipelines[Dimensions]];
+        [e setBuffer:arena offset:pos[GatePlane] atIndex:0];
+        [e setBuffer:arena offset:pos[DownPlane] atIndex:1];
+        [e setBuffer:arena offset:pos[Grid] atIndex:2];
+        [e setBuffer:arena offset:pos[DownGrid] atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+        end(e);
+    }
     e = begin();
     if (!e)
         return -10;
@@ -57934,7 +57946,7 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
         }
         id<MTLBuffer> x = grouped_input ? gate : input, y = i == 2 ? down : (i == 1 ? up : gate);
         const size_t xo = grouped_input ? 0 : input_offset, grid = pos[grouped_input ? DownGrid : Grid];
-        if (!(paired_matrix && i == 1)) {
+        if (!indexed_only && !(paired_matrix && i == 1)) {
             e = begin();
             if (!e)
                 return -10;
@@ -57990,9 +58002,15 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
             [e setBytes:&p length:sizeof(p) atIndex:4];
             [e setBuffer:arena offset:pos[Forward] atIndex:5];
         }
-        [e dispatchThreadgroupsWithIndirectBuffer:arena
-                             indirectBufferOffset:grid + 12
-                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (indexed_only) {
+            const size_t columns = grouped_input ? 2816 : 704;
+            [e dispatchThreadgroups:MTLSizeMake(columns / 8, routes, 1)
+                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [e dispatchThreadgroupsWithIndirectBuffer:arena
+                                 indirectBufferOffset:grid + 12
+                                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
         end(e);
     }
     e = begin();

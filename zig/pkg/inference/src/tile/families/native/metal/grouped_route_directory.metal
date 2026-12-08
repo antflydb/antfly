@@ -120,6 +120,13 @@ kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(
                                           constant uint4 &shape [[buffer(5)]],
                                           uint expert [[thread_position_in_grid]]) {
     const ExpertRun run = runs[expert];
+    // Zero selects an indexed-only directory. All sorted routes then have a
+    // fixed dispatch position, regardless of the occupancy of their expert.
+    if (shape.w == 0u) {
+        for (uint row = 0; row < run.count; ++row)
+            short_rows[run.start + row] = uint2(run.start + row, expert);
+        return;
+    }
     device uint *plane = planes + 8u * expert;
     plane[0] = run.count;
     plane[1] = run.count ? shape.x : 0;
