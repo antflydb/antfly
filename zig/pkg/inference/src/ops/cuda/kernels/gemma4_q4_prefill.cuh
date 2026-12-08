@@ -216,58 +216,100 @@ extern "C" __global__ void antfly_pack_q4_hmma_bf16_rows_transpose_n16(__nv_bflo
     }
 }
 
-// Fill the next shared operand tile while the warps consume the current one.
-// Commit and wait per thread, then publish across warps before switching tiles.
-extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f32(float* output, const __nv_bfloat16* input,
-    const __nv_bfloat16* weight, unsigned rows, unsigned width, unsigned columns) {
+// Fill the next operand tile while each warp updates its output fragments.
+template<unsigned RowTiles, unsigned ColTiles>
+static __device__ __forceinline__ void project_prepared_bf16_wmma_async(float *output, const __nv_bfloat16 *input,
+    const __nv_bfloat16 *weight, unsigned rows, unsigned width, unsigned columns) {
     using namespace nvcuda::wmma;
-    constexpr unsigned M = 32, N = 64, K = 32, threads = 256, chunk = 8;
-    const unsigned tid = threadIdx.x, warp = tid / 32;
+    constexpr unsigned M = RowTiles * 32u, N = ColTiles * 64u, K = 32u;
+    constexpr unsigned threads = 256u, copy_elements = 8u;
+    const unsigned tid = threadIdx.x, warp = tid / 32u;
     const unsigned mb = blockIdx.y * M, nb = blockIdx.x * N;
-    const unsigned row = mb + (warp % 2) * 16, col = nb + (warp / 2) * 16;
-    const unsigned padded_rows = (rows + 15) / 16 * 16;
-    __shared__ __align__(32) __nv_bfloat16 A[2][M * K], B[2][K * N];
-    auto copy_async = [](void* destination, const void* source, bool present) {
-        const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(destination));
+    const unsigned warp_row = (warp % 2u) * 16u;
+    const unsigned warp_col = (warp / 2u) * 16u;
+    const unsigned padded_rows = (rows + 15u) / 16u * 16u;
+    __shared__ __align__(32) __nv_bfloat16 staged_a[2][M * K], staged_b[2][K * N];
+
+    auto copy_async = [](void *destination, const void *source, bool present) {
+        const unsigned address = static_cast<unsigned>(__cvta_generic_to_shared(destination));
         const unsigned bytes = present ? 16u : 0u;
         asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
-            :: "r"(addr), "l"(source), "r"(bytes) : "memory");
+                     :: "r"(address), "l"(source), "r"(bytes) : "memory");
     };
     auto stage = [&](unsigned k, unsigned index) {
-        for (unsigned i = tid * chunk; i < M * K; i += threads * chunk) {
+        for (unsigned i = tid * copy_elements; i < M * K; i += threads * copy_elements) {
             const unsigned token = mb + i / K, position = k + i % K;
             const bool present = token < padded_rows && position < width;
-            copy_async(A[index] + i, present ? input + token * width + position : input, present);
+            copy_async(staged_a[index] + i, present ? input + token * width + position : input, present);
         }
-        for (unsigned i = tid * chunk; i < K * N; i += threads * chunk) {
+        for (unsigned i = tid * copy_elements; i < K * N; i += threads * copy_elements) {
             const unsigned position = k + i / N, feature = nb + i % N;
             const bool present = position < width && feature < columns;
-            copy_async(B[index] + i, present ? weight + position * columns + feature : weight, present);
+            copy_async(staged_b[index] + i, present ? weight + position * columns + feature : weight, present);
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    fragment<accumulator,16,16,16,float> accum;
-    fill_fragment(accum, 0.0f);
-    stage(0,0);
+
+    fragment<accumulator,16,16,16,float> accum[RowTiles][ColTiles];
+    #pragma unroll
+    for (unsigned m = 0; m < RowTiles; ++m) {
+        #pragma unroll
+        for (unsigned n = 0; n < ColTiles; ++n)
+            fill_fragment(accum[m][n], 0.0f);
+    }
+    stage(0, 0);
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     unsigned index = 0;
     for (unsigned k = 0; k < width; k += K) {
-        if (k + K < width) stage(k + K, 1 - index);
+        if (k + K < width) stage(k + K, 1u - index);
         #pragma unroll
-        for (unsigned step = 0; step < K; step += 16) {
-            fragment<matrix_a,16,16,16,__nv_bfloat16,row_major> a;
-            fragment<matrix_b,16,16,16,__nv_bfloat16,row_major> b;
-            load_matrix_sync(a, A[index] + (row - mb) * K + step, K);
-            load_matrix_sync(b, B[index] + step * N + col - nb, N);
-            mma_sync(accum, a, b, accum);
+        for (unsigned step = 0; step < K; step += 16u) {
+            fragment<matrix_a,16,16,16,__nv_bfloat16,row_major> a[RowTiles];
+            fragment<matrix_b,16,16,16,__nv_bfloat16,row_major> b[ColTiles];
+            #pragma unroll
+            for (unsigned m = 0; m < RowTiles; ++m)
+                load_matrix_sync(a[m], staged_a[index] + (warp_row + m * 32u) * K + step, K);
+            #pragma unroll
+            for (unsigned n = 0; n < ColTiles; ++n)
+                load_matrix_sync(b[n], staged_b[index] + step * N + warp_col + n * 64u, N);
+            #pragma unroll
+            for (unsigned m = 0; m < RowTiles; ++m) {
+                #pragma unroll
+                for (unsigned n = 0; n < ColTiles; ++n)
+                    mma_sync(accum[m][n], a[m], b[n], accum[m][n]);
+            }
         }
         if (k + K < width) {
             asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         }
-        index = 1 - index;
+        index = 1u - index;
     }
-    publish_prepared_bf16_wmma_f32(output, rows, columns, row, col, tid, warp, accum);
+    #pragma unroll
+    for (unsigned m = 0; m < RowTiles; ++m) {
+        #pragma unroll
+        for (unsigned n = 0; n < ColTiles; ++n) {
+            publish_prepared_bf16_wmma_f32(output, rows, columns,
+                mb + warp_row + m * 32u, nb + warp_col + n * 64u, tid, warp, accum[m][n]);
+            if constexpr (RowTiles * ColTiles > 1) __syncwarp();
+        }
+    }
+}
+
+extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f32(
+    float* output, const __nv_bfloat16* input, const __nv_bfloat16* weight,
+    unsigned rows, unsigned width, unsigned columns
+) {
+    project_prepared_bf16_wmma_async<1, 1>(output, input, weight, rows, width, columns);
+}
+
+// Share each loaded A or B fragment across two chronological FP32 chains.
+// Each warp owns a 2x2 grid of independent 16x16 output fragments.
+extern "C" __global__ void antfly_linear_prepared_bf16_wmma_m64_n128_k32_async_f32(
+    float* output, const __nv_bfloat16* input, const __nv_bfloat16* weight,
+    unsigned rows, unsigned width, unsigned columns
+) {
+    project_prepared_bf16_wmma_async<2, 2>(output, input, weight, rows, width, columns);
 }
 #endif

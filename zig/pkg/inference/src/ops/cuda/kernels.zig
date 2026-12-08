@@ -2953,6 +2953,7 @@ pub const KernelModule = struct {
     linear_prepared_bf16_wmma_k16_f32: driver_mod.CUfunction = null,
     linear_prepared_bf16_wmma_m32_n64_k32_f32: driver_mod.CUfunction = null,
     linear_prepared_bf16_wmma_m32_n64_k32_async_f32: driver_mod.CUfunction = null,
+    linear_prepared_bf16_wmma_m64_n128_k32_async_f32: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
     spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
@@ -3158,6 +3159,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_k16_f32")) return "antfly_linear_prepared_bf16_wmma_k16_f32";
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m32_n64_k32_f32")) return "antfly_linear_prepared_bf16_wmma_m32_n64_k32_f32";
         if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m32_n64_k32_async_f32")) return "antfly_linear_prepared_bf16_wmma_m32_n64_k32_async_f32";
+        if (std.mem.eql(u8, field, "linear_prepared_bf16_wmma_m64_n128_k32_async_f32")) return "antfly_linear_prepared_bf16_wmma_m64_n128_k32_async_f32";
         if (std.mem.eql(u8, field, "linear_q4_0_bf16_staged")) return "antfly_linear_q4_0_bf16_staged";
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_argmax_rows_stage1_tile8_e2b")) return quant_kernel_compiler.first_e2b_cuda_q4_0_q8_1_argmax_kernel_id;
         if (std.mem.eql(u8, field, "linear_q6_k_q8_1_argmax_generated_k2560")) return quant_kernel_compiler.first_cuda_q6_k_q8_1_argmax_k2560_kernel_id;
@@ -13222,10 +13224,19 @@ pub const KernelModule = struct {
         }
     };
 
-    pub const PreparedQ4WmmaSchedule = enum { direct, tiled, overlapped };
+    pub const PreparedQ4WmmaSchedule = enum {
+        direct,
+        tiled,
+        overlapped,
+        wide_overlapped,
+
+        fn transposedWeights(self: PreparedQ4WmmaSchedule) bool {
+            return self == .overlapped or self == .wide_overlapped;
+        }
+    };
 
     fn preparedQ4WeightPack(self: *const KernelModule, schedule: PreparedQ4WmmaSchedule) driver_mod.CUfunction {
-        return if (schedule == .overlapped) self.pack_q4_hmma_bf16_rows_transpose_n16 else self.pack_q4_hmma_bf16_rows;
+        return if (schedule.transposedWeights()) self.pack_q4_hmma_bf16_rows_transpose_n16 else self.pack_q4_hmma_bf16_rows;
     }
 
     fn preparedQ4WmmaProjection(self: *const KernelModule, schedule: PreparedQ4WmmaSchedule) driver_mod.CUfunction {
@@ -13233,6 +13244,7 @@ pub const KernelModule = struct {
             .direct => self.linear_prepared_bf16_wmma_k16_f32,
             .tiled => self.linear_prepared_bf16_wmma_m32_n64_k32_f32,
             .overlapped => self.linear_prepared_bf16_wmma_m32_n64_k32_async_f32,
+            .wide_overlapped => self.linear_prepared_bf16_wmma_m64_n128_k32_async_f32,
         };
     }
 
@@ -13274,14 +13286,17 @@ pub const KernelModule = struct {
         var weight_params = launch_abi.addresses(.{ &weight_bf16, &packed_ptr, &k, &n });
         var input_params = launch_abi.addresses(.{ &input_bf16, &input_ptr, &r, &pad, &k });
         var project_params = launch_abi.addresses(.{ &dst_ptr, &input_bf16, &weight_bf16, &r, &k, &n });
-        if (schedule == .overlapped) {
+        if (schedule.transposedWeights()) {
             try launch2d(pack_weight, ctx, columns / 16, width / 32, q_tc_hmma_threads, &weight_params);
         } else {
             try launch1d(pack_weight, ctx, weights, &weight_params);
         }
         try launch1d(pack_input, ctx, layout.padded_rows * width, &input_params);
-        const tile_rows: usize = if (schedule == .direct) q_tc_hmma_rows else 32;
-        const tile_columns: usize = if (schedule == .direct) q_tc_hmma_cols else 64;
+        const tile_rows, const tile_columns = switch (schedule) {
+            .direct => .{ @as(usize, q_tc_hmma_rows), @as(usize, q_tc_hmma_cols) },
+            .tiled, .overlapped => .{ @as(usize, 32), @as(usize, 64) },
+            .wide_overlapped => .{ @as(usize, 64), @as(usize, 128) },
+        };
         try launch2d(project, ctx, (columns + tile_columns - 1) / tile_columns, (rows + tile_rows - 1) / tile_rows, q_tc_hmma_threads, &project_params);
     }
 

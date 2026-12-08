@@ -28356,7 +28356,10 @@ fn tryPreparedQ4Wmma(
         "ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_ASYNC",
         direct_selection == null and platform.env.getenv("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_TILED") == null,
     );
-    const schedule: kernels_mod.KernelModule.PreparedQ4WmmaSchedule = if (overlap and self.kernels.hasPreparedQ4Wmma(.overlapped))
+    const wide_overlap = overlap and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREPARED_Q4_WMMA_WIDE_ASYNC");
+    const schedule: kernels_mod.KernelModule.PreparedQ4WmmaSchedule = if (wide_overlap and self.kernels.hasPreparedQ4Wmma(.wide_overlapped))
+        .wide_overlapped
+    else if (overlap and self.kernels.hasPreparedQ4Wmma(.overlapped))
         .overlapped
     else if (tiled)
         .tiled
