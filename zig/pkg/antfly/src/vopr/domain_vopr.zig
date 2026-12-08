@@ -1017,6 +1017,9 @@ pub fn replayDistributedTransactionToTrace(allocator: Allocator, artifact: *cons
 }
 pub const transaction_occ = @import("transaction_occ.zig");
 
+pub fn replayServerlessPublicationToTrace(allocator: Allocator, artifact: *const vopr.trace.Trace, writer: *std.Io.Writer) !vopr.trace.Trace {
+    return @import("serverless_publication.zig").replayToTrace(allocator, artifact, writer);
+}
 pub fn recordDataPlane(allocator: Allocator, seed: u64) !vopr.trace.Trace {
     return record(DataPlaneScenario, allocator, seed, 16);
 }
@@ -1057,6 +1060,8 @@ pub fn replayKnown(allocator: Allocator, artifact: *const vopr.trace.Trace) !vop
         return vopr.replay.exact(ha_lease_handoff.Scenario, allocator, artifact);
     if (std.mem.eql(u8, artifact.header.scenario, ha_lease_handoff.ColonyWaitScenario.name))
         return vopr.replay.exact(ha_lease_handoff.ColonyWaitScenario, allocator, artifact);
+    if (std.mem.eql(u8, artifact.header.scenario, @import("serverless_publication.zig").Scenario.name))
+        return vopr.replay.exact(@import("serverless_publication.zig").Scenario, allocator, artifact);
     return error.UnsupportedDomainScenario;
 }
 
@@ -1074,6 +1079,7 @@ pub const Kind = enum {
     placement_evidence,
     ha_handoff,
     ha_handoff_colony_wait,
+    serverless_publication,
 
     pub fn cliName(self: Kind) []const u8 {
         return switch (self) {
@@ -1090,6 +1096,7 @@ pub const Kind = enum {
             .transaction_occ => "transaction-occ",
             .node_drain => "node-drain",
             .placement_evidence => "placement-evidence",
+            .serverless_publication => "serverless-publication",
         };
     }
 
@@ -1108,6 +1115,7 @@ pub const Kind = enum {
             .transaction_occ => @import("transaction_occ.zig").Scenario,
             .node_drain => @import("node_drain.zig").Scenario,
             .placement_evidence => @import("placement_evidence.zig").Scenario,
+            .serverless_publication => @import("serverless_publication.zig").Scenario,
         };
     }
 
@@ -1135,6 +1143,7 @@ pub const Kind = enum {
             .transaction_occ => @import("transaction_occ.zig").Scenario.transition_budget,
             .node_drain => 24,
             .placement_evidence => 20,
+            .serverless_publication => 1024,
         };
     }
 };
@@ -1168,6 +1177,7 @@ pub fn recordNamed(allocator: Allocator, cli_name: []const u8, seed: u64) !vopr.
         .transaction_occ => record(@import("transaction_occ.zig").Scenario, allocator, seed, @import("transaction_occ.zig").Scenario.transition_budget),
         .node_drain => record(@import("node_drain.zig").Scenario, allocator, seed, 24),
         .placement_evidence => record(@import("placement_evidence.zig").Scenario, allocator, seed, 20),
+        .serverless_publication => record(@import("serverless_publication.zig").Scenario, allocator, seed, 1024),
     };
 }
 
@@ -1223,6 +1233,7 @@ pub fn runKnownWithChoicesAndRecorder(
         .transaction_occ => runWithChoices(@import("transaction_occ.zig").Scenario, allocator, artifact, source, recorder),
         .node_drain => runWithChoices(@import("node_drain.zig").Scenario, allocator, artifact, source, recorder),
         .placement_evidence => runWithChoices(@import("placement_evidence.zig").Scenario, allocator, artifact, source, recorder),
+        .serverless_publication => runWithChoices(@import("serverless_publication.zig").Scenario, allocator, artifact, source, recorder),
     };
 }
 
@@ -1241,6 +1252,7 @@ pub fn reduceKnown(allocator: Allocator, artifact: *const vopr.trace.Trace, targ
         .transaction_occ => vopr.reducer.reduce(@import("transaction_occ.zig").Scenario, allocator, artifact, target, config),
         .node_drain => vopr.reducer.reduce(@import("node_drain.zig").Scenario, allocator, artifact, target, config),
         .placement_evidence => vopr.reducer.reduce(@import("placement_evidence.zig").Scenario, allocator, artifact, target, config),
+        .serverless_publication => vopr.reducer.reduce(@import("serverless_publication.zig").Scenario, allocator, artifact, target, config),
     };
 }
 

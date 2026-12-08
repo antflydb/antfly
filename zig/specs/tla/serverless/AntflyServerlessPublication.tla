@@ -49,11 +49,13 @@
                                manifests (deleteRetiredCandidate)
                                                     -> Vac* actions
     manifest/object_store.zig  deleteRetiredCandidate (token < cutoff, not HEAD,
-                               compareAndDelete)                 -> VacDeleteManifests
+                               compareAndDelete)                 -> VacDeleteManifest
     manifest/read_lease.zig    acquireAt: publish pin, THEN check the floor;
                                protects() grace                  -> RPinStep/RCheckStep
     query/runtime.zig          openHeadSession / openVersionSession
                                                     -> RReadHead/RReadManifest
+    catalog/service.zig        enrichmentCompletionAlloc pins HEAD through
+                               read_lease.Cache.acquire          -> FactsPin
 
   WHAT IT CHECKS
     Q1 HeadManifestDurable, AdoptableManifestDurable: HEAD, and any manifest
@@ -87,11 +89,15 @@
       safety does not depend on time (fencing is token + revision).
     - Burned fencing tokens (reserveFencingToken before a lost CAS) are gaps
       only; a token is allocated on a successful acquire.
-    - The vacuum barrier's acquire+release is one write; keep_latest_versions=1,
-      so lineage is {HEAD}; LIST is folded into VacMark; manifest deletion is
-      one atomic step per run.
-    - One publication per lease; WAL, enrichment, compaction, graph page DAGs
-      and builder source protection (GraphSourceProtection) are omitted.
+    - keep_latest_versions=1, so lineage is {HEAD}. The barrier is acquire
+      then release (VacBarrierPut, VacBarrierRelease); LIST is its own step
+      right after the HEAD read (VacList); manifests are deleted one version
+      at a time (VacDeleteManifest).
+    - One publication per lease (compaction takes its own lease, so it is
+      another attempt); checkpoint renewals are Heartbeat; a build that ends
+      before its manifest (nothing to publish, HeadChanged, lost renewal) is
+      Abandon. WAL, enrichment, graph page DAGs and builder source protection
+      (GraphSourceProtection) are omitted.
     - Each attempt uploads one scoped artifact; a manifest may carry forward the
       base manifest's refs (shared artifacts).
     - Ambiguous (late) lease replies and recordMatches read-back are not modeled.
@@ -100,13 +106,16 @@
     - IncludeAdminHeadPublish (FALSE in positive checks) adds the unfenced
       HttpHandler.handlePublishHead path (compareAndSwapHead without a fence,
       allowed whenever the HEAD record is released).
-    - ReaderPinsSnapshot=FALSE models openVersionSession for manifests without
-      document_facts / paged graph roots: no pin, no floor check.
+    - OtherPinners (FALSE under FairSpec, where an unfair re-pin cycle would
+      starve collection) adds FactsPin: catalog pins from worker processes.
+    - ReaderPinsSnapshot=FALSE lets each read skip the pin, as
+      openVersionSession does for manifests without document_facts / paged
+      graph roots (no pin, no floor check). acquireAt's early floor check
+      before the pin is RPreCheck.
 
   BOUNDS: Pubs={p1,p2}; MaxAttempts publisher acquisitions (= artifacts = max
   manifest version); MaxBarriers vacuum runs; tokens <= MaxAttempts+MaxBarriers.
-  positive (2,1) 387k states; liveness (2,2) 35k; heavy-runs (2,2) 1.2M;
-  heavy-attempts (3,1) 19.2M states, ~5 min.
+  positive (2,1) 1.25M states; see the cfgs for the other sections.
 
   CHECKS (from zig/: bash ../scripts/tla-check.sh run <id>)
     AntflyServerlessPublication            safety, positive
@@ -120,28 +129,14 @@
   builder.zig "serverless publication advances past a conflicting orphan
   manifest"; serverless workflow/object-store VOPR covers publish + HEAD CAS.
 
-  TRACE EVENT VOCABULARY (simulator export -> action; fields)
-    lease_acquire_read{proc}                     -> AcqRead / VacBarrierRead
-    lease_acquire{proc,token,head,ok}             -> AcqPut / VacBarrierPut
-    artifact_put{attempt,scope_token}             -> Upload
-    manifest_put{attempt,version,parent,token}    -> PutManifest
-    lease_renew{proc,token,ok}                    -> Prepare / LateRenew
-    head_cas_read{proc,expected,token,outcome}    -> CasRead
-    head_cas{proc,expected,version,token,ok}      -> CasPut / CasApply
-    lease_release{proc,token}                     -> Release
-    lease_expired{token}                          -> LeaseExpire
-    crash{proc}                                   -> Crash / VacCrash
-    gc_head_read{head}                            -> VacReadHead
-    gc_floor{floor}                               -> VacAdvanceFloor
-    gc_pins_read{versions}                        -> VacReadPins
-    gc_mark{retained,candidates,prune}            -> VacMark
-    artifact_delete{attempt}                      -> VacDeleteArtifact
-    manifest_delete{versions,candidates}          -> VacDeleteManifests
-    reader_head{version} / reader_manifest{version,attempt}
-                                                  -> RReadHead / RReadManifest
-    read_pin{version} / read_floor_check{version,floor,ok}
-                                                  -> RPinStep / RCheckStep
-    read_pin_expired{version}                     -> PinExpire
+  TRACE CONFORMANCE: TraceAntflyServerlessPublication.tla validates real
+    histories of the VOPR scenario "serverless-publication-race"
+    (vopr/serverless_publication.zig: production publishers, retention and
+    reader over one object store, crash and lease-expiry faults) exported
+    with `vopr tla --domain serverless`. Event vocabulary and its mapping to
+    these actions are in that module's header. Run:
+    make tla-conformance SCENARIO=serverless-publication DOMAIN=serverless
+      TRACE_MODEL_CONFORMANCE=TraceAntflyServerlessPublication
 *)
 
 EXTENDS Naturals, FiniteSets, TLC
@@ -159,6 +154,8 @@ CONSTANTS
     VacuumMayCrash,
     VacuumOnDemand,
     IncludeAdminHeadPublish,
+    BarrierMayExpire,
+    OtherPinners,
     \* Code mutants.
     BuggyManifestBeforeArtifacts,
     BuggySkipFenceCheck,
@@ -175,7 +172,8 @@ ASSUME MaxAttempts \in Nat \ {0} /\ MaxBarriers \in Nat
 ASSUME \A b \in {StoreAtomicConditionalPut, StoreReadAfterWrite,
                  HeadEtagCoversLeaseFields, ReaderStopsBeforePinExpiry,
                  ReaderPinsSnapshot, VacuumMayCrash, VacuumOnDemand,
-                 IncludeAdminHeadPublish} : b \in BOOLEAN
+                 IncludeAdminHeadPublish, BarrierMayExpire,
+                 OtherPinners} : b \in BOOLEAN
 
 Pubs == {"p1", "p2"}
 Vac == "vac"
@@ -188,7 +186,8 @@ Toks == 0..MaxTok
 
 PubPcs == {"idle", "acq", "upload", "manifest", "prepare", "casread", "renew",
            "casput", "casapply", "release"}
-VacPcs == {"idle", "barrier", "head", "floor", "pins", "mark", "sweep", "manifests"}
+VacPcs == {"idle", "barrier", "vrelease", "head", "list", "floor", "pins", "mark",
+           "sweep", "manifests"}
 ReaderPcs == {"idle", "gothead", "pin", "check", "reading"}
 
 NoM == [att |-> 0, tok |-> 0, parent |-> 0, refs |-> {}]
@@ -207,7 +206,7 @@ VARIABLES
     floor,      \* MANIFEST_GC_FLOOR
     pins,       \* READ_PINS/<version> with a live deadline
     rpc, rv, ratt, rrefs,
-    vpc, vT, vhead, vkept, vretained, vdel, vcands, vprune, vbarriers,
+    vpc, vT, vhead, vlisted, vkept, vretained, vdel, vcands, vprune, vbarriers,
     commitLog,  \* history: successful HEAD CAS records
     adopted,    \* history: attempts that became HEAD
     collected,  \* history: attempts deleted as retired candidates
@@ -217,7 +216,7 @@ leaseVars == <<rec, snap, nextTok>>
 pubVars == <<pc, ptok, patt, pbase, pver, nextAtt>>
 storeVars == <<art, ascope, mv, floor, pins>>
 readerVars == <<rpc, rv, ratt, rrefs>>
-vacVars == <<vpc, vT, vhead, vkept, vretained, vdel, vcands, vprune, vbarriers>>
+vacVars == <<vpc, vT, vhead, vlisted, vkept, vretained, vdel, vcands, vprune, vbarriers>>
 ghostVars == <<commitLog, adopted, collected, disturbed>>
 vars == <<leaseVars, pubVars, storeVars, readerVars, vacVars, ghostVars>>
 
@@ -249,7 +248,7 @@ Init ==
     /\ floor = 0
     /\ pins = {}
     /\ rpc = "idle" /\ rv = 0 /\ ratt = 0 /\ rrefs = {}
-    /\ vpc = "idle" /\ vT = 0 /\ vhead = 0 /\ vkept = {} /\ vretained = {}
+    /\ vpc = "idle" /\ vT = 0 /\ vhead = 0 /\ vlisted = {} /\ vkept = {} /\ vretained = {}
     /\ vdel = {} /\ vcands = {} /\ vprune = {} /\ vbarriers = 0
     /\ commitLog = {}
     /\ adopted = {}
@@ -268,6 +267,11 @@ ResetPub(p) ==
     /\ pbase' = [pbase EXCEPT ![p] = 0]
     /\ pver' = [pver EXCEPT ![p] = 0]
 
+\* acquire also derives expires_at from an earlier clock read, so a new lease
+\* may land already expired after time passed (an expiry folded into the
+\* acquisition). The vacuum barrier only where BarrierMayExpire.
+AcqExpired(o) == IF o = Vac /\ ~BarrierMayExpire THEN {FALSE} ELSE BOOLEAN
+
 \* ObjectWorkLeaseStore.acquire: read the record; only a released or expired
 \* lease may be taken.
 AcqRead(p) ==
@@ -285,8 +289,10 @@ AcqPut(p) ==
     /\ IF snap[p] /\ nextAtt < MaxAttempts   \* second conjunct: model bound only
          THEN LET t == nextTok + 1
                   a == nextAtt + 1
-              IN /\ Write([head |-> rec.head, owner |-> p, tok |-> t,
-                           released |-> FALSE, expired |-> FALSE])
+              IN /\ \E e \in AcqExpired(p) :
+                      /\ Write([head |-> rec.head, owner |-> p, tok |-> t,
+                                released |-> FALSE, expired |-> e])
+                      /\ disturbed' = IF e THEN disturbed \cup {a} ELSE disturbed
                  /\ nextTok' = t
                  /\ nextAtt' = a
                  /\ ptok' = [ptok EXCEPT ![p] = t]
@@ -295,8 +301,10 @@ AcqPut(p) ==
                  /\ ascope' = [ascope EXCEPT ![a] = t]
                  /\ SetPc(p, IF BuggyManifestBeforeArtifacts THEN "manifest" ELSE "upload")
          ELSE /\ SetPc(p, "idle")
-              /\ UNCHANGED <<rec, snap, nextTok, nextAtt, ptok, patt, pbase, ascope>>
-    /\ UNCHANGED <<pver, art, mv, floor, pins, readerVars, vacVars, ghostVars>>
+              /\ UNCHANGED <<rec, snap, nextTok, nextAtt, ptok, patt, pbase, ascope,
+                             disturbed>>
+    /\ UNCHANGED <<pver, art, mv, floor, pins, readerVars, vacVars, commitLog,
+                   adopted, collected>>
 
 \* Scoped artifact upload (may land after a sweep: "late upload").
 Upload(p) ==
@@ -327,7 +335,15 @@ PutManifest(p) ==
     /\ UNCHANGED <<leaseVars, ptok, patt, pbase, nextAtt, art, ascope, floor,
                    pins, readerVars, vacVars, ghostVars>>
 
-RenewWrite == Write([rec EXCEPT !.expired = FALSE])
+\* ObjectWorkLeaseStore.renew computes expires_at from a clock read taken
+\* before its HEAD read and compareAndPut; if the old deadline passes in
+\* between, the renewal lands already expired (never fresher than "now").
+\* A renewal whose bytes equal the stored record (same expires_at: the clock
+\* did not move since the last write) leaves the content-derived revision
+\* unchanged, so it is a no-op for every conditional writer.
+RenewWrite ==
+    \/ \E e \in {FALSE, rec.expired} : Write([rec EXCEPT !.expired = e])
+    \/ UNCHANGED <<rec, snap>>
 
 \* HeldLease.preparePublication renews before the fenced CAS reads HEAD.
 Prepare(p) ==
@@ -397,6 +413,24 @@ Release(p) ==
     /\ ResetPub(p)
     /\ UNCHANGED <<nextTok, nextAtt, storeVars, readerVars, vacVars, ghostVars>>
 
+\* HeldLease.renewIfNeeded at a build checkpoint (guard.check, uploadFence,
+\* cancellation checkpoints): renew the exact owner/token. Not part of
+\* PubStep, so fairness never forces it.
+Heartbeat(p) ==
+    /\ pc[p] \in {"upload", "manifest", "prepare"}
+    /\ Holder(p)
+    /\ RenewWrite
+    /\ UNCHANGED <<nextTok, pubVars, storeVars, readerVars, vacVars, ghostVars>>
+
+\* The build ends before its manifest: nothing left to publish (another
+\* publisher won after buildStatus), HeadChanged at build start, a lost
+\* renewal (WorkLeaseLost) or a missing base. The deferred release follows.
+Abandon(p) ==
+    /\ pc[p] \in {"upload", "manifest"}
+    /\ SetPc(p, "release")
+    /\ UNCHANGED <<leaseVars, ptok, patt, pbase, pver, nextAtt, storeVars,
+                   readerVars, vacVars, ghostVars>>
+
 Crash(p) ==
     /\ pc[p] # "idle"
     /\ ResetPub(p)
@@ -408,6 +442,9 @@ Crash(p) ==
 LeaseExpire ==
     /\ ~rec.released
     /\ ~rec.expired
+    \* Liveness sections assume the vacuum releases its barrier within the
+    \* barrier TTL (30 s); safety sections let it expire.
+    /\ BarrierMayExpire \/ rec.owner # Vac
     /\ rec' = [rec EXCEPT !.expired = TRUE]
     /\ disturbed' = disturbed \cup
          {patt[q] : q \in {r \in Pubs : pc[r] # "idle" /\ ptok[r] = rec.tok /\ patt[r] # 0}}
@@ -447,7 +484,9 @@ RReadManifest ==
     /\ IF Present(rv)
          THEN /\ ratt' = mv[rv].att
               /\ rrefs' = mv[rv].refs
-              /\ rpc' = IF ReaderPinsSnapshot THEN "pin" ELSE "reading"
+              \* openVersionSession pins only manifests with document_facts or
+              \* paged graph roots; ReaderPinsSnapshot=TRUE assumes every one does.
+              /\ rpc' \in IF ReaderPinsSnapshot THEN {"pin"} ELSE {"pin", "reading"}
               /\ UNCHANGED rv
          ELSE ResetReader
     /\ UNCHANGED <<leaseVars, pubVars, storeVars, vacVars, ghostVars>>
@@ -463,6 +502,14 @@ RPinStep ==
               /\ rpc' = "check"
               /\ UNCHANGED <<rv, ratt, rrefs>>
     /\ UNCHANGED <<leaseVars, pubVars, art, ascope, mv, floor, vacVars, ghostVars>>
+
+\* acquireAt also checks the floor before publishing the pin (early exit).
+RPreCheck ==
+    /\ rpc = "pin"
+    /\ ~BuggyFloorCheckBeforePin
+    /\ rv < floor
+    /\ ResetReader
+    /\ UNCHANGED <<leaseVars, pubVars, storeVars, vacVars, ghostVars>>
 
 RCheckStep ==
     /\ rpc = "check"
@@ -487,11 +534,21 @@ PinExpire(v) ==
     /\ UNCHANGED <<leaseVars, pubVars, art, ascope, mv, floor, readerVars,
                    vacVars, ghostVars>>
 
+\* Another pinner (catalog enrichmentCompletionAlloc in a worker process, via
+\* read_lease.Cache.acquire): acquireAt's floor check, then the pin write.
+\* Its later reads are not modeled; it only adds a pin.
+FactsPin(v) ==
+    /\ OtherPinners
+    /\ ~(v < floor)
+    /\ pins' = pins \cup {v}
+    /\ UNCHANGED <<leaseVars, pubVars, art, ascope, mv, floor, readerVars,
+                   vacVars, ghostVars>>
+
 -----------------------------------------------------------------------------
 (* Vacuum (retention Pruner.pruneNamespaceAdmitted) *)
 
 ResetVac ==
-    /\ vpc' = "idle" /\ vT' = 0 /\ vhead' = 0 /\ vkept' = {} /\ vretained' = {}
+    /\ vpc' = "idle" /\ vT' = 0 /\ vhead' = 0 /\ vlisted' = {} /\ vkept' = {} /\ vretained' = {}
     /\ vdel' = {} /\ vcands' = {} /\ vprune' = {}
 
 \* Artifact a is garbage: present, unreachable from HEAD, a reader, a live
@@ -511,24 +568,37 @@ VacBarrierRead ==
     /\ VacuumOnDemand => \E a \in Atts : Orphan(a)
     /\ vpc' = "barrier"
     /\ snap' = [snap EXCEPT ![Vac] = TRUE]
-    /\ UNCHANGED <<rec, nextTok, vT, vhead, vkept, vretained, vdel, vcands,
+    /\ UNCHANGED <<rec, nextTok, vT, vhead, vlisted, vkept, vretained, vdel, vcands,
                    vprune, vbarriers, pubVars, storeVars, readerVars, ghostVars>>
 
-\* acquireHeld + release: retired_before = the barrier token.
+\* acquireHeld: retired_before = the barrier token.
 VacBarrierPut ==
     /\ vpc = "barrier"
     /\ IF snap[Vac]
          THEN LET t == nextTok + 1 IN
-              /\ Write([head |-> rec.head, owner |-> Vac, tok |-> t,
-                        released |-> TRUE, expired |-> FALSE])
+              /\ \E e \in AcqExpired(Vac) :
+                   Write([head |-> rec.head, owner |-> Vac, tok |-> t,
+                          released |-> FALSE, expired |-> e])
               /\ nextTok' = t
               /\ vT' = t
               /\ vbarriers' = vbarriers + 1
-              /\ vpc' = "head"
-              /\ UNCHANGED <<vhead, vkept, vretained, vdel, vcands, vprune>>
+              /\ vpc' = "vrelease"
+              /\ UNCHANGED <<vhead, vlisted, vkept, vretained, vdel, vcands, vprune>>
          ELSE /\ ResetVac
               /\ UNCHANGED <<rec, snap, nextTok, vbarriers>>
     /\ UNCHANGED <<pubVars, storeVars, readerVars, ghostVars>>
+
+\* barrier.release() right away; a takeover in between (expiry) makes the
+\* release fail and the pass ends (WorkLeaseLost).
+VacBarrierRelease ==
+    /\ vpc = "vrelease"
+    /\ IF rec.owner = Vac /\ rec.tok = vT /\ ~rec.released
+         THEN /\ Write([rec EXCEPT !.released = TRUE, !.expired = FALSE])
+              /\ vpc' = "head"
+              /\ UNCHANGED <<vT, vhead, vlisted, vkept, vretained, vdel, vcands, vprune>>
+         ELSE /\ ResetVac
+              /\ UNCHANGED <<rec, snap>>
+    /\ UNCHANGED <<nextTok, vbarriers, pubVars, storeVars, readerVars, ghostVars>>
 
 PastHeads == {0} \cup {c.ver : c \in commitLog}
 
@@ -539,9 +609,18 @@ VacReadHead ==
          IF h < floor \/ (h # 0 /\ ~Present(h))
            THEN ResetVac /\ UNCHANGED vbarriers
            ELSE /\ vhead' = h
-                /\ vpc' = "floor"
-                /\ UNCHANGED <<vT, vkept, vretained, vdel, vcands, vprune, vbarriers>>
+                /\ vpc' = "list"
+                /\ UNCHANGED <<vT, vlisted, vkept, vretained, vdel, vcands, vprune, vbarriers>>
     /\ UNCHANGED <<leaseVars, pubVars, storeVars, readerVars, ghostVars>>
+
+\* listVersionsAlloc right after the HEAD read: the snapshot every later
+\* retention decision iterates.
+VacList ==
+    /\ vpc = "list"
+    /\ vlisted' = Listed
+    /\ vpc' = "floor"
+    /\ UNCHANGED <<vT, vhead, vkept, vretained, vdel, vcands, vprune, vbarriers,
+                   leaseVars, pubVars, storeVars, readerVars, ghostVars>>
 
 \* Commit the retirement floor before reading any pin.
 VacAdvanceFloor ==
@@ -549,7 +628,7 @@ VacAdvanceFloor ==
     /\ vkept' = IF vhead = 0 THEN {} ELSE {vhead}
     /\ floor' = IF vhead > floor THEN vhead ELSE floor
     /\ vpc' = "pins"
-    /\ UNCHANGED <<vT, vhead, vretained, vdel, vcands, vprune, vbarriers,
+    /\ UNCHANGED <<vT, vhead, vlisted, vretained, vdel, vcands, vprune, vbarriers,
                    leaseVars, pubVars, art, ascope, mv, pins, readerVars, ghostVars>>
 
 VacReadPins ==
@@ -557,25 +636,26 @@ VacReadPins ==
     /\ vkept' = IF BuggyVacuumIgnoresPins THEN vkept
                 ELSE vkept \cup {v \in pins : v <= vhead}
     /\ vpc' = "mark"
-    /\ UNCHANGED <<vT, vhead, vretained, vdel, vcands, vprune, vbarriers,
+    /\ UNCHANGED <<vT, vhead, vlisted, vretained, vdel, vcands, vprune, vbarriers,
                    leaseVars, pubVars, storeVars, readerVars, ghostVars>>
 
 \* Mark: kept versions and above-HEAD candidates of newer (unretired) tokens
 \* are roots; old versions and retired candidates are pruned.
 VacMark ==
     /\ vpc = "mark"
-    /\ LET cands == {v \in Listed : v > vhead /\
+    /\ LET snap0 == vlisted \cap Listed
+           cands == {v \in snap0 : v > vhead /\
                          (BuggyCollectUnfencedCandidates \/ mv[v].tok < vT)}
-           keepVers == (vkept \cap Listed) \cup {v \in Listed : v > vhead /\ v \notin cands}
+           keepVers == (vkept \cap snap0) \cup {v \in snap0 : v > vhead /\ v \notin cands}
            retained == UNION {mv[v].refs : v \in keepVers}
-           oldVers == {v \in Listed : v <= vhead /\ v \notin vkept}
+           oldVers == {v \in snap0 : v <= vhead /\ v \notin vkept}
            pruned == UNION {mv[v].refs : v \in oldVers \cup cands}
        IN /\ vretained' = retained
           /\ vdel' = IF BuggyIgnoreRetained THEN pruned ELSE pruned \ retained
           /\ vcands' = cands
           /\ vprune' = oldVers
     /\ vpc' = "sweep"
-    /\ UNCHANGED <<vT, vhead, vkept, vbarriers, leaseVars, pubVars, storeVars,
+    /\ UNCHANGED <<vT, vhead, vlisted, vkept, vbarriers, leaseVars, pubVars, storeVars,
                    readerVars, ghostVars>>
 
 Deletable(a) ==
@@ -594,21 +674,33 @@ VacSweepDone ==
     /\ vpc = "sweep"
     /\ ~\E a \in Atts : art[a] = "present" /\ Deletable(a)
     /\ vpc' = "manifests"
-    /\ UNCHANGED <<vT, vhead, vkept, vretained, vdel, vcands, vprune, vbarriers,
+    /\ UNCHANGED <<vT, vhead, vlisted, vkept, vretained, vdel, vcands, vprune, vbarriers,
                    leaseVars, pubVars, storeVars, readerVars, ghostVars>>
 
-\* deleteVersion for old versions; deleteRetiredCandidate (re-read token,
-\* refuse HEAD, compareAndDelete) for candidates.
-VacDeleteManifests ==
+\* One version at a time, in listing order: deleteVersion for old versions;
+\* deleteRetiredCandidate (re-read token, refuse HEAD, compareAndDelete)
+\* for candidates.
+DropCand(v) == v \in vcands /\ Present(v) /\ rec.head # v /\
+               (BuggyCollectUnfencedCandidates \/ mv[v].tok < vT)
+DropOld(v) == v \in vprune /\ Present(v)
+
+VacDeleteManifest(v) ==
     /\ vpc = "manifests"
-    /\ LET dropCand == {v \in vcands : Present(v) /\ rec.head # v /\
-                          (BuggyCollectUnfencedCandidates \/ mv[v].tok < vT)}
-           drop == {v \in vprune : Present(v)} \cup dropCand
-       IN /\ mv' = [v \in Vers |-> IF v \in drop THEN NoM ELSE mv[v]]
-          /\ collected' = collected \cup {mv[v].att : v \in dropCand}
+    /\ DropOld(v) \/ DropCand(v)
+    /\ \A w \in vprune \cup vcands : w < v => ~(DropOld(w) \/ DropCand(w))
+    /\ mv' = [mv EXCEPT ![v] = NoM]
+    /\ collected' = IF DropCand(v) THEN collected \cup {mv[v].att} ELSE collected
+    /\ vprune' = vprune \ {v}
+    /\ vcands' = vcands \ {v}
+    /\ UNCHANGED <<vpc, vT, vhead, vlisted, vkept, vretained, vdel, vbarriers,
+                   leaseVars, pubVars, art, ascope, floor, pins, readerVars,
+                   commitLog, adopted, disturbed>>
+
+VacManifestsDone ==
+    /\ vpc = "manifests"
+    /\ ~\E v \in Vers : DropOld(v) \/ DropCand(v)
     /\ ResetVac
-    /\ UNCHANGED <<vbarriers, leaseVars, pubVars, art, ascope, floor, pins,
-                   readerVars, commitLog, adopted, disturbed>>
+    /\ UNCHANGED <<vbarriers, leaseVars, pubVars, storeVars, readerVars, ghostVars>>
 
 VacCrash ==
     /\ VacuumMayCrash
@@ -623,20 +715,23 @@ PubStep(p) ==
     \/ CasRead(p) \/ LateRenew(p) \/ CasPut(p) \/ CasApply(p) \/ Release(p)
 
 VacStep ==
-    \/ VacBarrierRead \/ VacBarrierPut \/ VacReadHead \/ VacAdvanceFloor
-    \/ VacReadPins \/ VacMark \/ VacSweepDone \/ VacDeleteManifests
+    \/ VacBarrierRead \/ VacBarrierPut \/ VacBarrierRelease \/ VacReadHead
+    \/ VacList \/ VacAdvanceFloor \/ VacReadPins \/ VacMark \/ VacSweepDone
+    \/ \E v \in Vers : VacDeleteManifest(v)
+    \/ VacManifestsDone
     \/ \E a \in Atts : VacDeleteArtifact(a)
 
-ReaderStep == RReadHead \/ RReadManifest \/ RPinStep \/ RCheckStep \/ RClose
+ReaderStep == RReadHead \/ RReadManifest \/ RPreCheck \/ RPinStep \/ RCheckStep \/ RClose
 
 Next ==
-    \/ \E p \in Pubs : PubStep(p) \/ Crash(p)
+    \/ \E p \in Pubs : PubStep(p) \/ Heartbeat(p) \/ Abandon(p) \/ Crash(p)
     \/ LeaseExpire
     \/ AdminPublish
     \/ VacStep
     \/ VacCrash
     \/ ReaderStep
     \/ \E v \in Vers : PinExpire(v)
+    \/ \E v \in Vers : FactsPin(v)
 
 Spec == Init /\ [][Next]_vars
 
@@ -667,6 +762,7 @@ TypeOK ==
     /\ rpc \in ReaderPcs /\ rv \in 0..MaxAttempts /\ ratt \in 0..MaxAttempts
     /\ rrefs \subseteq Atts
     /\ vpc \in VacPcs /\ vT \in Toks /\ vhead \in 0..MaxAttempts
+    /\ vlisted \subseteq Vers
     /\ vkept \subseteq Vers /\ vretained \subseteq Atts /\ vdel \subseteq Atts
     /\ vcands \subseteq Vers /\ vprune \subseteq Vers /\ vbarriers \in 0..MaxBarriers
     /\ adopted \subseteq Atts /\ collected \subseteq Atts /\ disturbed \subseteq Atts

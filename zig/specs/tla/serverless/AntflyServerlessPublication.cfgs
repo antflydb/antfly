@@ -20,6 +20,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -59,6 +61,8 @@ CONSTANTS
     VacuumMayCrash = FALSE
     VacuumOnDemand = TRUE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -94,6 +98,8 @@ CONSTANTS
     VacuumMayCrash = FALSE
     VacuumOnDemand = TRUE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -128,6 +134,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -166,6 +174,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -204,6 +214,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = TRUE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -235,6 +247,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -266,6 +280,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -297,6 +313,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -328,6 +346,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = TRUE
     BuggyManifestOverwrite = FALSE
@@ -359,6 +379,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = TRUE
@@ -390,6 +412,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -421,6 +445,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -452,6 +478,8 @@ CONSTANTS
     VacuumMayCrash = FALSE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -483,6 +511,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -514,6 +544,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -545,6 +577,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -576,6 +610,8 @@ CONSTANTS
     VacuumMayCrash = FALSE
     VacuumOnDemand = TRUE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -609,6 +645,8 @@ CONSTANTS
     VacuumMayCrash = FALSE
     VacuumOnDemand = TRUE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = FALSE
+    OtherPinners = FALSE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -642,6 +680,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = TRUE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE
@@ -674,6 +714,8 @@ CONSTANTS
     VacuumMayCrash = TRUE
     VacuumOnDemand = FALSE
     IncludeAdminHeadPublish = FALSE
+    BarrierMayExpire = TRUE
+    OtherPinners = TRUE
     BuggyManifestBeforeArtifacts = FALSE
     BuggySkipFenceCheck = FALSE
     BuggyManifestOverwrite = FALSE

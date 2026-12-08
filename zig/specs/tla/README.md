@@ -162,7 +162,8 @@ which should be narrowed or given `expect=`.
    [Trace conformance](#trace-conformance). The same runner checks
    `metadata/TraceAntflyPlacementReadiness.tla` (domain `placement`) and
    `metadata/TraceAntflyNodeDrainLifecycle.tla` (domain `drain`), and
-   `raft/TraceAntflyRaftReadyPipeline.tla` (domain `raft-ready`). No hand-written fixtures are checked
+   `raft/TraceAntflyRaftReadyPipeline.tla` (domain `raft-ready`), and
+   `serverless/TraceAntflyServerlessPublication.tla` (domain `serverless`). No hand-written fixtures are checked
    in as implementation evidence.
 
 Model headers state their correspondence tier: trace-backed (layer 3),
@@ -271,6 +272,7 @@ Wired today:
 | `metadata-vopr` Raft group (`vopr tla --domain raft`) | `SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance VOPR_RUN_ARGS="--transitions 64"` | `TraceetcdraftConformance.tla` (labels and network duplicates over `Traceetcdraft.tla`) |
 | `placement-evidence` (production `mergeHealthyGroupStatuses` over generated store reports), `metadata` | `SCENARIO=placement-evidence DOMAIN=placement TRACE_MODEL_CONFORMANCE=TraceAntflyPlacementReadiness` | `metadata/TraceAntflyPlacementReadiness.tla` |
 | `node-drain` (commands through the production `RaftApplyStore`) | `SCENARIO=node-drain DOMAIN=drain TRACE_MODEL_CONFORMANCE=TraceAntflyNodeDrainLifecycle` | `metadata/TraceAntflyNodeDrainLifecycle.tla` |
+| `serverless-publication` (production publishers, retention and a reader over a simulated object store) | `SCENARIO=serverless-publication DOMAIN=serverless TRACE_MODEL_CONFORMANCE=TraceAntflyServerlessPublication` | `serverless/TraceAntflyServerlessPublication.tla` |
 
 Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
 The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
