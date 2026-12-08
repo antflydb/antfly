@@ -435,3 +435,5 @@ Four interleaved ReleaseSafe trials per load compared the queue prototype with t
 | 16 | +39.4% | +44.6% | −76.9% | −79.4% |
 
 At sixteen clients the queue prototype sustained median rates of 227 inserts/s and 240 updates/s. The paired Raft fixture handled 1,111 inserts/s and 1,114 updates/s. The prototype checked cancellation with the queue mutex held during the final handoff. The code revision moves that callback outside the mutex. The throughput results above are for the prototype.
+
+The revised queue passed process crash recovery and mixed-version native voting and cold recovery against the earlier QuePaxa executable. A four-pair repeat on the revised code recovered all 3,456 documents across 36 trials. At eight clients the median matched throughput gains were 26.0% for inserts and 24.6% for updates, with p99 down 76.8% and 69.8%. At sixteen clients throughput rose 10.6% and 35.4%, with p99 down 61.6% and 75.4%. The single-client throughput changes were +8.5% and +56.8% in the repeat, compared with −8.7% and −1.8% in the prototype run. [Revised queue results and executable digests](results/native-rows-local-write-queue-revised-macos-arm64.jsonl)
