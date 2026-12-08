@@ -59,7 +59,7 @@ pub const Host = struct {
     }
 
     pub fn readSource(self: *Host) reader_mod.ReadSource {
-        return .{ .ptr = self, .lookup_fn = lookup, .query_fn = query, .request_fn = request, .scan_fn = scan, .edges_fn = edges, .artifacts_fn = artifacts };
+        return .{ .ptr = self, .lookup_fn = lookup, .query_fn = query, .request_fn = request, .scan_fn = scan, .edges_fn = edges, .artifacts_fn = artifacts, .artifact_inputs_fn = artifactInputs };
     }
 
     pub fn topology(self: *Host) Topology {
@@ -143,17 +143,18 @@ pub const Host = struct {
 
     fn artifacts(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
         const self: *Host = @ptrCast(@alignCast(ptr));
-        const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .key = key, .names = names }, .{});
-        defer alloc.free(encoded);
-        return self.call.call(alloc, .artifacts, encoded);
+        return self.readArtifacts(alloc, .artifacts, table_id, key, names);
     }
 
-    pub fn captureArtifactInputs(self: *Host, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) !std.json.Parsed(wire.CapturedArtifactInputs) {
+    fn artifactInputs(ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8 {
+        const self: *Host = @ptrCast(@alignCast(ptr));
+        return self.readArtifacts(alloc, .artifact_inputs, table_id, key, names);
+    }
+
+    fn readArtifacts(self: *Host, alloc: Allocator, op: Op, table_id: []const u8, key: []const u8, names: []const []const u8) ![]u8 {
         const encoded = try std.json.Stringify.valueAlloc(alloc, .{ .table = table_id, .key = key, .names = names }, .{});
         defer alloc.free(encoded);
-        const response = try self.call.call(alloc, .artifact_inputs, encoded);
-        defer alloc.free(response);
-        return std.json.parseFromSlice(wire.CapturedArtifactInputs, alloc, response, .{ .allocate = .alloc_always });
+        return self.call.call(alloc, op, encoded);
     }
 
     fn fetchTopology(ptr: *anyopaque, alloc: Allocator) anyerror![]u8 {
@@ -239,11 +240,15 @@ test "json host adapter round trips pages and lookups" {
     try std.testing.expectEqualStrings("n2", edges[0].neighbor);
     const values = try source.artifacts_fn(source.ptr, alloc, "srv:2", "n1", &.{"tag"});
     defer alloc.free(values);
-    var capture = try host.captureArtifactInputs(alloc, "srv:2", "n1", &.{"tag"});
-    defer capture.deinit();
-    try std.testing.expectEqualStrings(values, capture.value.values_json);
-    try std.testing.expectEqualStrings("srv:3", capture.value.inherited_source_table_ids[0]);
-    try std.testing.expect(capture.value.complete);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var remote: reader_mod.RemoteReader = .{ .source = source, .own_table_id = "srv:2" };
+    defer remote.deinit();
+    const qualified = remote.readerWithArtifactInputs();
+    const capture = try qualified.artifact_inputs_fn.?(qualified.ptr, arena.allocator(), "", "n1", &.{"tag"});
+    try std.testing.expectEqualStrings(values, capture.values_json);
+    try std.testing.expectEqualStrings("srv:3", capture.inherited_source_table_ids[0]);
+    try std.testing.expect(capture.complete);
     try std.testing.expectEqualStrings("{\"tag\":\"x\"}", values);
     const topo = try host.topology().fetch(alloc);
     defer alloc.free(topo);

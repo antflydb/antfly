@@ -81,11 +81,7 @@ pub const ReadRequest = struct {
     max_depth: u32 = 8,
 };
 
-pub const CapturedArtifactInputs = struct {
-    values_json: []const u8,
-    inherited_source_table_ids: []const []const u8,
-    complete: bool,
-};
+pub const CapturedArtifactInputs = resolution.CapturedArtifactInputs;
 
 pub const ArtifactProjectionEvidence = union(enum) {
     ordinary: [32]u8,

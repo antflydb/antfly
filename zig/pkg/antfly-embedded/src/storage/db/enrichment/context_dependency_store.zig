@@ -86,6 +86,7 @@ pub const restored_audience_identity_prefix = "restore:";
 /// This producer was restored without historical access records. A later
 /// publication cannot establish which source data entered the older index.
 pub const missing_restored_audience = restored_audience_identity_prefix ++ "missing";
+pub const incomplete_inherited_audience = restored_audience_identity_prefix ++ "inherited";
 
 pub fn isUnqualifiedRestoredAudience(identity: []const u8) bool {
     return std.mem.startsWith(u8, identity, restored_audience_identity_prefix);
