@@ -1051,7 +1051,10 @@ stored SQL, live binding and parameter descriptors. If the prepared
 resource expires or its owner becomes unavailable, prepare the same
 statement again with the same scope and descriptors. The new resource can
 resolve the existing ticket while the Raft receipt is retained. Prepared
-and one-shot HTTP tickets use separate input encodings.
+and one-shot HTTP tickets use separate input encodings. The six-process
+relational test resolved the original receipt through a replacement
+prepared resource. The same test exercised pgwire against a new data
+leader and checked that a revoked writer could no longer observe a receipt.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are
