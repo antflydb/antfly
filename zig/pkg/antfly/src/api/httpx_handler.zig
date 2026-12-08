@@ -4921,7 +4921,7 @@ pub const AntflyApiHandler = struct {
             try ctx.setHeader(wire.raft_mutation_outcome_header, wire.raft_mutation_outcome_unknown);
             const receipt = operations.executeWrite(self.api_server.cfg.managed_point_write, ctx.allocator, body, context) catch |err| {
                 const outcome = switch (err) {
-                    error.VersionConflict, error.UniqueConstraintViolation => wire.raft_mutation_outcome_committed,
+                    error.VersionConflict, error.UniqueConstraintViolation, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => wire.raft_mutation_outcome_committed,
                     error.ManagedWriteOutcomeUnknown => wire.raft_mutation_outcome_unknown,
                     else => wire.raft_mutation_outcome_not_proposed,
                 };
@@ -4950,7 +4950,7 @@ pub const AntflyApiHandler = struct {
             error.InvalidCatalogMutation, error.InvalidCatalogName, error.InvalidManagedRowCommand, error.InvalidProtectedRow, error.InvalidProtectedDocumentKey, error.ProtectedFieldRequired, error.UnsupportedProtectedDocument, error.InvalidBatchRequest => 400,
             error.ProtectedFieldTooLarge => 413,
             error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.CatalogRoutingUnavailable, error.CatalogPublicationProofPending, error.ManagedPrimaryKeyPolicyUnavailable => 503,
-            error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired => 409,
+            error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged, error.VersionConflict, error.UniqueConstraintViolation, error.TableTopologyProtocolUpgradeRequired, error.ManagedOperationIdConflict, error.ManagedOperationIdExpired => 409,
             error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout, error.ManagedWriteOutcomeUnknown => 504,
             else => return err,
         };

@@ -499,6 +499,8 @@ pub fn describe(err: anyerror) Diagnostic {
         error.SqlSerializationFailure => .{ .code = "40001", .message = "Could not serialize access due to concurrent update.", .retryable = false },
         error.CatalogGenerationChanged, error.PreparedGenerationChanged, error.GenerationRetired, error.IntegrityCatalogChanged => .{ .code = "40001", .message = "The table or policy definition changed before the statement could complete.", .hint = "Prepare the statement again against the current schema and policies.", .retryable = true },
         error.SqlWriteConflict, error.PreparedReadSetChanged, error.VersionConflict, error.IntentConflict => .{ .code = "40001", .message = "The mutation conflicted with a concurrent change and was not committed.", .hint = "Read the current rows before retrying the complete statement.", .retryable = true },
+        error.ManagedOperationIdConflict => .{ .code = "22023", .message = "The operation ID belongs to a different write.", .retryable = false },
+        error.ManagedOperationIdExpired => .{ .code = "22023", .message = "The operation ID is outside the retained Raft window.", .retryable = false },
         error.SqlLockNotAvailable => .{ .code = "55P03", .message = "The requested SQL lock is held by another transaction.", .hint = "Wait for the competing transaction or use SKIP LOCKED where appropriate.", .retryable = false },
         error.FileBusy, error.WouldBlock => .{ .code = "55P03", .message = "The database resource is temporarily locked.", .hint = "Retry the complete statement after the competing operation finishes.", .retryable = true },
         // These identities are assigned only at a commit boundary that has

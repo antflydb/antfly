@@ -484,7 +484,10 @@ pub const ManagedFileOwner = struct {
         if (!command.conditional) return self.dispatchRows(command, .{ .authorize = token });
         const mutations = try self.conditionalRows(command);
         defer self.fields.alloc.free(mutations);
-        try self.selected.owner.relational.authorizeCommittedConditional(token, mutations);
+        if (command.operation) |operation|
+            try self.selected.owner.relational.authorizeTrackedConditional(token, mutations, operation)
+        else
+            try self.selected.owner.relational.authorizeCommittedConditional(token, mutations);
     }
 
     pub fn appliedReceipt(self: *ManagedFileOwner) !?AppliedReceipt {
@@ -529,7 +532,10 @@ pub const ManagedFileOwner = struct {
         }
         const mutations = try self.conditionalRows(command);
         defer self.fields.alloc.free(mutations);
-        const outcome = try self.selected.owner.relational.applyCommittedConditional(position, digest, mutations, durable_applied);
+        const outcome = if (command.operation) |operation|
+            try self.selected.owner.relational.applyTrackedConditional(position, digest, mutations, durable_applied, operation)
+        else
+            try self.selected.owner.relational.applyCommittedConditional(position, digest, mutations, durable_applied);
         return .{ .digest = digest, .outcome = switch (outcome) {
             .applied => .applied,
             .version_conflict => .version_conflict,
@@ -773,13 +779,11 @@ pub fn requireProjectionEntry(entry: raft.Entry) !void {
     if (entry.entry_type == .normal) {
         if (entry.data.len == 0) return;
         if (std.mem.startsWith(u8, entry.data, "del:") and entry.data.len > 4 and
-            !std.mem.eql(u8, entry.data[4..], Replica.activation_key) and
-            !std.mem.eql(u8, entry.data[4..], Replica.reaffirmation_key)) return;
+            !Replica.reservedActivationKey(entry.data[4..])) return;
         if (std.mem.startsWith(u8, entry.data, "put:")) {
             if (std.mem.indexOfScalar(u8, entry.data[4..], '=')) |key_len| {
                 const key = entry.data[4..][0..key_len];
-                if (key.len != 0 and !std.mem.eql(u8, key, Replica.activation_key) and
-                    !std.mem.eql(u8, key, Replica.reaffirmation_key)) return;
+                if (key.len != 0 and !Replica.reservedActivationKey(key)) return;
             }
         }
     }
@@ -792,6 +796,8 @@ pub const Replica = struct {
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
     const reaffirmation_key = "\x00managed/conditional-reaffirm";
     const reaffirmation_put_prefix = "put:" ++ reaffirmation_key ++ "=";
+    const operation_activation_key = "\x00managed/operation-receipts";
+    const operation_activation_put_prefix = "put:" ++ operation_activation_key ++ "=";
     pub const PeerIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
 
     placement: StoragePlacement,
@@ -804,6 +810,13 @@ pub const Replica = struct {
     admitted_activation_term: ?u64 = null,
     row_activation: ?ProjectedActivation = null,
     row_reaffirmation: ?u64 = null,
+    row_operation_activation: ?u64 = null,
+
+    fn reservedActivationKey(key: []const u8) bool {
+        return std.mem.eql(u8, key, activation_key) or
+            std.mem.eql(u8, key, reaffirmation_key) or
+            std.mem.eql(u8, key, operation_activation_key);
+    }
 
     pub fn conditionalActivationIndex(self: *const Replica) ?u64 {
         const activation = self.row_activation orelse return null;
@@ -1050,6 +1063,9 @@ pub const Replica = struct {
         const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
         const command = try row_log.decodeBounded(entry.data, scope.bounds orelse return error.ManagedPrimaryKeyPolicyUnavailable);
         try command.requireOwner(scope.cohort_digest, scope.kind);
+        if (command.operation) |operation| {
+            if (entry.index != 0 and operation.observed_index >= entry.index) return error.InvalidManagedApplyIdentity;
+        }
     }
 
     fn verifyActivation(self: *const Replica, activation: row_log.Activation, term: u64) !void {
@@ -1065,6 +1081,7 @@ pub const Replica = struct {
     pub fn restoreRowState(self: *Replica) !void {
         self.row_activation = null;
         self.row_reaffirmation = null;
+        self.row_operation_activation = null;
         const scope = self.row_scope orelse return;
         const a = self.cohort.?.alloc;
         const group = self.placement.record.group_id;
@@ -1097,27 +1114,48 @@ pub const Replica = struct {
         if (scope.kind != .relational) return;
         const applied_entries = retained_entries[0..@intCast(projected_index)];
         const reaffirmation = try self.projectedActivation(a, group, reaffirmation_key, applied_entries);
+        const operation_activation = try self.projectedActivation(a, group, operation_activation_key, applied_entries);
         const activation = (try self.projectedActivation(a, group, activation_key, applied_entries)) orelse {
-            if (reaffirmation != null) return error.InvalidManagedApplyIdentity;
+            if (reaffirmation != null or operation_activation != null) return error.InvalidManagedApplyIdentity;
             return requireLegacyRowEncoding(applied_entries);
         };
-        if (activation.protocol == .reaffirmed_wal) return error.InvalidManagedApplyIdentity;
+        if (activation.protocol != .legacy and activation.protocol != .protected_wal) return error.InvalidManagedApplyIdentity;
         try requireLegacyRowEncoding(applied_entries[0..@intCast(activation.index - 1)]);
         if (reaffirmation) |proof| {
             if (activation.protocol != .legacy or proof.protocol != .reaffirmed_wal or proof.index <= activation.index)
                 return error.InvalidManagedApplyIdentity;
         }
+        if (operation_activation) |proof| {
+            const conditional_cut = if (activation.protocol == .legacy)
+                (reaffirmation orelse return error.InvalidManagedApplyIdentity).index
+            else
+                activation.index;
+            if (proof.protocol != .operation_wal or proof.index <= conditional_cut) return error.InvalidManagedApplyIdentity;
+        }
         // The first committed reaffirmation must be represented in the
         // projection, even if a later leader submitted another valid proof.
-        if (self.wal.row_decoder_floor == .reaffirmed) {
+        if (self.wal.row_decoder_floor == .reaffirmed or self.wal.row_decoder_floor == .operation) {
             for (applied_entries[@intCast(activation.index)..]) |entry| {
                 if (!row_log.Activation.isReaffirmation(entry.data)) continue;
                 if (reaffirmation == null or entry.index != reaffirmation.?.index) return error.InvalidManagedApplyIdentity;
                 break;
             }
         }
+        if (self.wal.row_decoder_floor == .operation) {
+            var first_operation_proof: ?u64 = null;
+            for (applied_entries[@intCast(activation.index)..]) |entry| {
+                if (row_log.hasOperation(entry.data)) {
+                    if (first_operation_proof == null) return error.InvalidManagedApplyIdentity;
+                } else if (row_log.Activation.isOperationActivation(entry.data) and first_operation_proof == null) {
+                    if (operation_activation == null or operation_activation.?.index != entry.index)
+                        return error.InvalidManagedApplyIdentity;
+                    first_operation_proof = entry.index;
+                }
+            }
+        }
         self.row_activation = .{ .index = activation.index, .protocol = activation.protocol };
         self.row_reaffirmation = if (reaffirmation) |proof| proof.index else null;
+        self.row_operation_activation = if (operation_activation) |proof| proof.index else null;
     }
 
     const ProjectedActivation = struct { index: u64, protocol: row_log.Activation.Protocol };
@@ -1208,15 +1246,27 @@ pub const Replica = struct {
                 if (entry.entry_type != .normal or ctx.proposed_entries.len != 1) return error.Forbidden;
                 const term = self.admitted_activation_term orelse return error.Forbidden;
                 const proof = try row_log.Activation.decode(entry.data);
-                if (self.conditionalActivationIndex() != null or proof.challenge.protocol != self.conditionalActivationProtocol())
-                    return error.TableTopologyProtocolUpgradeRequired;
+                if (proof.challenge.protocol == .operation_wal) {
+                    const conditional = self.conditionalActivationIndex() orelse return error.TableTopologyProtocolUpgradeRequired;
+                    if (self.row_operation_activation != null) return error.TableTopologyProtocolUpgradeRequired;
+                    if (conditional > ctx.applied_index) return error.ReadUnavailable;
+                } else {
+                    if (self.conditionalActivationIndex() != null or proof.challenge.protocol != self.conditionalActivationProtocol())
+                        return error.TableTopologyProtocolUpgradeRequired;
+                }
                 try self.verifyActivation(proof, term);
                 continue;
             }
             try self.requireEntry(entry);
             if (row_log.hasConditions(entry.data)) {
                 const activation = self.conditionalActivationIndex() orelse return error.TableTopologyProtocolUpgradeRequired;
-                if (activation > ctx.applied_index) return error.TableTopologyProtocolUpgradeRequired;
+                if (activation > ctx.applied_index) return error.ReadUnavailable;
+            }
+            if (row_log.hasOperation(entry.data)) {
+                const cut = self.row_operation_activation orelse return error.TableTopologyProtocolUpgradeRequired;
+                if (cut > ctx.applied_index) return error.ReadUnavailable;
+                const command = try row_log.decode(entry.data);
+                if (command.operation.?.observed_index > ctx.applied_index) return error.ReadUnavailable;
             }
             if (!row_log.looksLike(entry.data)) continue;
             const expected = self.admitted_row_digest orelse return error.Forbidden;
@@ -1250,6 +1300,7 @@ pub const Replica = struct {
         var native: usize = 0;
         var activation = self.row_activation;
         var reaffirmation = self.row_reaffirmation;
+        var operation_activation = self.row_operation_activation;
         var projected_proofs: usize = 0;
         if (entries.len == 0 or entries[entries.len - 1].index != batch.commit_index) return error.InvalidCommittedEntriesEncoding;
         for (entries, 0..) |entry, i| {
@@ -1260,9 +1311,21 @@ pub const Replica = struct {
             const activation_index = if (activation) |current| current.index else entry.index;
             if (row_log.hasConditions(entry.data) and activation_index >= entry.index)
                 return error.TableTopologyProtocolUpgradeRequired;
+            if (row_log.hasOperation(entry.data) and (operation_activation orelse entry.index) >= entry.index)
+                return error.TableTopologyProtocolUpgradeRequired;
             if (row_log.Activation.hasPrefix(entry.data)) {
                 const proof = try row_log.Activation.decode(entry.data);
-                if (proof.challenge.protocol == .reaffirmed_wal) {
+                if (proof.challenge.protocol == .operation_wal) {
+                    const conditional_cut = if (activation != null and activation.?.protocol == .legacy)
+                        reaffirmation orelse return error.InvalidManagedApplyIdentity
+                    else if (activation != null)
+                        activation.?.index
+                    else
+                        return error.InvalidManagedApplyIdentity;
+                    if (entry.index <= conditional_cut) return error.InvalidManagedApplyIdentity;
+                    if (operation_activation == null) operation_activation = entry.index;
+                    if (operation_activation.? == entry.index) projected_proofs += 1;
+                } else if (proof.challenge.protocol == .reaffirmed_wal) {
                     if (activation == null or activation.?.protocol != .legacy or entry.index <= activation_index)
                         return error.InvalidManagedApplyIdentity;
                     if (reaffirmation == null) reaffirmation = entry.index;
@@ -1283,7 +1346,7 @@ pub const Replica = struct {
         const Digest = std.crypto.hash.Blake3;
         const redacted = try a.alloc([row_log.Projection.max_encoded_bytes]u8, native);
         defer a.free(redacted);
-        const max_projected_proof_bytes = @max(activation_put_prefix.len, reaffirmation_put_prefix.len) + 8 + row_log.Activation.max_encoded_bytes;
+        const max_projected_proof_bytes = @max(activation_put_prefix.len, reaffirmation_put_prefix.len, operation_activation_put_prefix.len) + 8 + row_log.Activation.max_encoded_bytes;
         const projected_activations = try a.alloc([max_projected_proof_bytes]u8, projected_proofs);
         defer a.free(projected_activations);
         var next_proof: usize = 0;
@@ -1297,6 +1360,8 @@ pub const Replica = struct {
                 activation_put_prefix
             else if (reaffirmation != null and reaffirmation.? == entry.index)
                 reaffirmation_put_prefix
+            else if (operation_activation != null and operation_activation.? == entry.index)
+                operation_activation_put_prefix
             else
                 null;
             if (prefix) |put| {
@@ -1327,6 +1392,7 @@ pub const Replica = struct {
         try self.applyProjection(.{ .group_id = batch.group_id, .commit_index = batch.commit_index, .entries_bytes = bytes });
         self.row_activation = activation;
         self.row_reaffirmation = reaffirmation;
+        self.row_operation_activation = operation_activation;
     }
 
     fn applyProjection(self: *Replica, batch: state_machine.ApplyBatch) !void {

@@ -191,7 +191,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "sha256",
         )
 
-        def write(*, delete_stale=False, expected_conflict=None):
+        def write(*, delete_stale=False, expected_conflict=None, operation=None):
             payload = {
                 "principal": "enrollment_fixture",
                 "roles": [f"$antfly.sql.role:{role}"],
@@ -205,6 +205,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 "access": "write",
                 "expires": int(time.time()) + 30,
             }
+            if operation is not None:
+                payload["managed_principal_instance"] = operation["principal"]
             encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(
                 b"="
             )
@@ -221,24 +223,31 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 + encoded,
                 "sha256",
             ).hex()
+            request = {
+                "lookup": lookup,
+                "expected": route["range"],
+                "grant": f"m1:{encoded.decode()}:{mac}",
+                "condition": {"version": 1} if delete_stale else {"absent": {}},
+                "row": None
+                if delete_stale
+                else {
+                    "json": json.dumps({"visits": visits}),
+                    "private_base64": base64.b64encode(notes).decode(),
+                },
+            }
+            if operation is not None:
+                request["lookup"] = {
+                    **lookup,
+                    "key_hex": (key + "-tracked").encode().hex(),
+                }
+                request["operation"] = operation
             for url in route["data_urls"]:
                 if url is None:
                     continue
                 response = requests.post(
                     url + "/internal/v1/managed/point-write-v1",
                     headers=internal_service_headers(),
-                    json={
-                        "lookup": lookup,
-                        "expected": route["range"],
-                        "grant": f"m1:{encoded.decode()}:{mac}",
-                        "condition": {"version": 1} if delete_stale else {"absent": {}},
-                        "row": None
-                        if delete_stale
-                        else {
-                            "json": json.dumps({"visits": visits}),
-                            "private_base64": base64.b64encode(notes).decode(),
-                        },
-                    },
+                    json=request,
                     timeout=5,
                 )
                 outcome = response.headers.get("X-Antfly-Raft-Mutation-Outcome")
@@ -263,6 +272,30 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         ), self.debug_logs()
         assert wait_until(
             lambda: write(delete_stale=True, expected_conflict="VersionConflict"),
+            timeout_s=20,
+        ), self.debug_logs()
+        operation = {
+            "observed_index": receipt["index"],
+            "principal": list(secrets.token_bytes(16)),
+            "id": list(secrets.token_bytes(16)),
+            "intent_digest": list(
+                hashlib.sha256(b"enrollment tracked insert").digest()
+            ),
+        }
+        tracked = wait_until(lambda: write(operation=operation), timeout_s=20)
+        assert tracked is not None, self.debug_logs()
+        # The retry uses the original absence predicate after that row exists.
+        repeated = wait_until(lambda: write(operation=operation), timeout_s=20)
+        assert repeated is not None, self.debug_logs()
+        assert repeated[1]["index"] > tracked[1]["index"] > receipt["index"]
+        different = {
+            **operation,
+            "intent_digest": list(hashlib.sha256(b"different tracked insert").digest()),
+        }
+        assert wait_until(
+            lambda: write(
+                operation=different, expected_conflict="ManagedOperationIdConflict"
+            ),
             timeout_s=20,
         ), self.debug_logs()
         return self.data_api_urls.index(url + "/db/v1")

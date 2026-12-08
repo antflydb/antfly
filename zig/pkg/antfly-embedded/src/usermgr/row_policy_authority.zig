@@ -149,6 +149,7 @@ pub const PinnedRoles = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
 };
 
@@ -161,6 +162,7 @@ pub const Payload = struct {
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
+    managed_principal_instance: ?[16]u8 = null,
     auth_revision: u64,
     table_id: u64,
     table: []const u8,
@@ -172,6 +174,20 @@ pub const Payload = struct {
     purpose: Purpose = .ordinary,
 
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
+        if (self.managed_principal_instance) |instance| return writer.write(.{
+            .principal = self.principal,
+            .roles = self.roles,
+            .sql_roles = self.sql_roles,
+            .managed_principal_instance = instance,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+        });
         if (self.partition != null) return writer.write(.{ .partition = self.partition, .principal = self.principal, .policy_principal = self.policy_principal, .setting_principal = self.setting_principal, .roles = self.roles, .sql_roles = self.sql_roles, .auth_revision = self.auth_revision, .table_id = self.table_id, .table = self.table, .database = self.database, .policy_generation = self.policy_generation, .catalog_epoch = self.catalog_epoch, .access = self.access, .expires = self.expires, .purpose = self.purpose });
         if (self.sql_roles.len != 0) return writer.write(.{
             .principal = self.principal,
@@ -259,6 +275,10 @@ pub fn sign(
         return error.InvalidRowPolicyPrincipal;
     for (pinned.roles) |role| if (!validName(role)) return error.InvalidRowPolicyPrincipal;
     if (!validRoleClaims(pinned.roles, pinned.sql_roles)) return error.InvalidRowPolicyPrincipal;
+    if (pinned.managed_principal_instance) |instance| {
+        if (!validManagedPrincipal(instance, scope, pinned.sql_roles) or
+            pinned.policy_principal != null or pinned.setting_principal != null) return error.InvalidRowPolicyPrincipal;
+    }
     if (pinned.policy_principal) |principal| {
         if (!validName(principal) or scope.access != .read) return error.InvalidRowPolicyPrincipal;
     }
@@ -270,6 +290,7 @@ pub fn sign(
         .setting_principal = pinned.setting_principal,
         .roles = pinned.roles,
         .sql_roles = pinned.sql_roles,
+        .managed_principal_instance = pinned.managed_principal_instance,
         .auth_revision = pinned.auth_revision,
         .table_id = scope.table_id,
         .table = scope.table,
@@ -366,10 +387,19 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
         return error.Forbidden;
     for (value.roles) |role| if (!validName(role)) return error.Forbidden;
     if (!validRoleClaims(value.roles, value.sql_roles)) return error.Forbidden;
+    if (value.managed_principal_instance) |instance| {
+        if (!validManagedPrincipal(instance, scope, value.sql_roles) or
+            value.purpose != .ordinary or value.policy_principal != null or value.setting_principal != null) return error.Forbidden;
+    }
     if (value.policy_principal) |principal| {
         if (!validName(principal) or value.access != .read) return error.Forbidden;
     }
     if (value.setting_principal) |principal| if (!validName(principal)) return error.Forbidden;
+}
+
+fn validManagedPrincipal(instance: [16]u8, scope: Scope, sql_roles: []const []const u8) bool {
+    return scope.managed_table != null and scope.partition == null and scope.purpose == .ordinary and
+        scope.access == .write and sql_roles.len != 0 and !std.mem.allEqual(u8, &instance, 0);
 }
 
 fn validRoleClaims(roles: []const []const u8, instances: []const []const u8) bool {

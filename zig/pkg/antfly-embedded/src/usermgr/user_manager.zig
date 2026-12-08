@@ -1822,6 +1822,7 @@ pub const UserManager = struct {
     };
 
     pub const ManagedSqlGrant = struct {
+        include_principal_instance: bool = false,
         revision: u64,
         required_role: []const u8,
         decrypt_role: ?[]const u8 = null,
@@ -1887,6 +1888,7 @@ pub const UserManager = struct {
             .principal = username,
             .roles = aliases[0..count],
             .sql_roles = role_ids[0..count],
+            .managed_principal_instance = if (managed.include_principal_instance) delegation.principal_instance else null,
             .auth_revision = managed.revision,
         }, scope, now_seconds);
     }

@@ -943,8 +943,11 @@ its Raft-position receipt. The key uses the caller's observed Raft position,
 principal instance and operation ID. The value records the logical intent
 digest, original committed position and terminal outcome. The owner retains
 the result for up to 65,536 ordered positions and reclaims expired records
-in bounded batches. SQL admission, quorum outcome lookup and the Raft
-wire format still need to carry this identity.
+in bounded batches. The managed data route binds the principal instance to
+the signed write grant. It enables the new encrypted Raft command only
+after receiving a capability proof from every voter and persisting the
+new WAL format fence. Public SQL admission and quorum outcome lookup
+still need to carry this identity.
 
 Cluster pgwire supports autocommit managed
 `CREATE TABLE` when durable SQL sessions and the managed grant key are

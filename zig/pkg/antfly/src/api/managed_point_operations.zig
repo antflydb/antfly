@@ -84,6 +84,7 @@ pub const WriteRequest = struct {
     /// Published document mutations committed in one range and one Raft entry.
     rows: ?[]const DocumentMutation = null,
     condition: ?row_log.Condition = null,
+    operation: ?row_log.Operation = null,
 
     pub fn jsonStringify(self: WriteRequest, writer: anytype) !void {
         try writer.beginObject();
@@ -102,6 +103,10 @@ pub const WriteRequest = struct {
         if (self.condition) |condition| {
             try writer.objectField("condition");
             try writer.write(condition);
+        }
+        if (self.operation) |operation| {
+            try writer.objectField("operation");
+            try writer.write(operation);
         }
         try writer.endObject();
     }
@@ -150,6 +155,10 @@ pub fn executeWrite(port: ?WritePort, a: std.mem.Allocator, body: []const u8, co
         }
     }
     try validateBinding(input.lookup, input.expected, input.grant);
+    if (input.operation) |operation| {
+        if (input.condition == null or input.rows != null or !input.lookup.require_serving) return error.InvalidCatalogMutation;
+        operation.validate() catch return error.InvalidCatalogMutation;
+    }
     const write = port orelse return error.ReadUnavailable;
     var key_buf: [birth.PointRouteRequest.max_key_bytes]u8 = undefined;
     const anchor = try input.lookup.key(&key_buf);

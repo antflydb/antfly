@@ -60,6 +60,10 @@ pub const Client = struct {
             if (request.condition != null and response.status == 409 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed)) {
                 if (std.mem.eql(u8, response.body, @errorName(error.VersionConflict))) return error.VersionConflict;
                 if (std.mem.eql(u8, response.body, @errorName(error.UniqueConstraintViolation))) return error.UniqueConstraintViolation;
+                if (request.operation != null) {
+                    if (std.mem.eql(u8, response.body, @errorName(error.ManagedOperationIdConflict))) return error.ManagedOperationIdConflict;
+                    if (std.mem.eql(u8, response.body, @errorName(error.ManagedOperationIdExpired))) return error.ManagedOperationIdExpired;
+                }
             }
             if (!std.mem.eql(u8, status, outcome.raft_mutation_outcome_not_proposed)) return error.ManagedWriteOutcomeUnknown;
             if (request.condition != null and response.status == 409 and

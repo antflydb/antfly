@@ -28,8 +28,10 @@ pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
 pub const row_reaffirmation_path = "/raft/v2/managed-cohort/conditional-row-reaffirmation";
+pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
 const row_activation_request_domain = "antfly/raft/cohort/conditional-request/v2";
 const row_reaffirmation_request_domain = "antfly/raft/cohort/conditional-request/v3";
+const row_operation_request_domain = "antfly/raft/cohort/conditional-request/v4";
 const media_type = "application/octet-stream";
 const Token = [32]u8;
 const Signature = [64]u8;
@@ -139,6 +141,7 @@ pub const Router = struct {
 pub fn rowActivationProtocol(path: []const u8) ?RowActivation.Protocol {
     if (std.mem.eql(u8, path, row_activation_path)) return .protected_wal;
     if (std.mem.eql(u8, path, row_reaffirmation_path)) return .reaffirmed_wal;
+    if (std.mem.eql(u8, path, row_operation_path)) return .operation_wal;
     return null;
 }
 
@@ -146,6 +149,7 @@ fn rowActivationDomain(protocol: RowActivation.Protocol) !*const [row_activation
     return switch (protocol) {
         .protected_wal => row_activation_request_domain,
         .reaffirmed_wal => row_reaffirmation_request_domain,
+        .operation_wal => row_operation_request_domain,
         .legacy => error.TableTopologyProtocolUpgradeRequired,
     };
 }
@@ -407,7 +411,12 @@ pub const Link = struct {
     /// authenticated to the exact enrolled root and shares one read deadline.
     pub fn collectRowActivation(self: *Link, a: std.mem.Allocator, term: u64, deadline_ns: i96, protocol: RowActivation.Protocol) ![]u8 {
         const domain = try rowActivationDomain(protocol);
-        const path = if (protocol == .reaffirmed_wal) row_reaffirmation_path else row_activation_path;
+        const path = switch (protocol) {
+            .protected_wal => row_activation_path,
+            .reaffirmed_wal => row_reaffirmation_path,
+            .operation_wal => row_operation_path,
+            .legacy => return error.TableTopologyProtocolUpgradeRequired,
+        };
         var nonce: Token = undefined;
         try self.io.randomSecure(&nonce);
         const challenge: RowActivation.Challenge = .{ .cohort_digest = self.commitment, .term = term, .nonce = nonce, .protocol = protocol };
@@ -581,13 +590,17 @@ test "managed cohort activation requires a valid response from every voter" {
         router: *Router,
         supports_activation: bool = true,
         supports_reaffirmation: bool = false,
+        supports_operation_receipts: bool = false,
         corrupt_signature: bool = false,
 
         fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (!self.supports_activation) return response(alloc, 404, "");
             var incoming = request;
-            if (std.mem.eql(u8, request.uri, "https://voter.invalid" ++ row_reaffirmation_path)) {
+            if (std.mem.eql(u8, request.uri, "https://voter.invalid" ++ row_operation_path)) {
+                if (!self.supports_operation_receipts) return response(alloc, 404, "");
+                incoming.uri = row_operation_path;
+            } else if (std.mem.eql(u8, request.uri, "https://voter.invalid" ++ row_reaffirmation_path)) {
                 if (!self.supports_reaffirmation) return response(alloc, 404, "");
                 incoming.uri = row_reaffirmation_path;
             } else {
@@ -644,6 +657,13 @@ test "managed cohort activation requires a valid response from every voter" {
     const decoded = try RowActivation.decode(renewed);
     try std.testing.expectEqual(RowActivation.Protocol.reaffirmed_wal, decoded.challenge.protocol);
     try decoded.verify(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key });
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .operation_wal));
+    fixture.supports_operation_receipts = true;
+    const enabled = try leader.collectRowActivation(a, 8, deadline, .operation_wal);
+    defer a.free(enabled);
+    const operation_proof = try RowActivation.decode(enabled);
+    try std.testing.expectEqual(RowActivation.Protocol.operation_wal, operation_proof.challenge.protocol);
+    try operation_proof.verify(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key });
     fixture.supports_activation = false;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .protected_wal));
     fixture.supports_activation = true;

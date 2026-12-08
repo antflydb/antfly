@@ -1329,6 +1329,8 @@ pub const Detail = enum(c_int) {
     unsupported_protected_document = 1237,
     protected_field_too_large = 1238,
     managed_primary_key_policy_unavailable = 1239,
+    managed_operation_id_conflict = 1240,
+    managed_operation_id_expired = 1241,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2401,6 +2403,8 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
+        error.ManagedOperationIdConflict => status(.conflict, .managed_operation_id_conflict),
+        error.ManagedOperationIdExpired => status(.conflict, .managed_operation_id_expired),
         error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
         error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
         error.InvalidManagedRowCommand => status(.invalid_argument, .invalid_managed_row_command),
@@ -3756,6 +3760,8 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
+        .managed_operation_id_conflict => "ManagedOperationIdConflict",
+        .managed_operation_id_expired => "ManagedOperationIdExpired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
         .invalid_managed_row_command => "InvalidManagedRowCommand",
@@ -4361,6 +4367,8 @@ test "managed point errors preserve conflicts and ambiguous outcomes across call
         .{ error.VersionConflict, Code.conflict },
         .{ error.UniqueConstraintViolation, Code.conflict },
         .{ error.ManagedWriteOutcomeUnknown, Code.unavailable },
+        .{ error.ManagedOperationIdConflict, Code.conflict },
+        .{ error.ManagedOperationIdExpired, Code.conflict },
         .{ error.InvalidManagedApplyIdentity, Code.conflict },
         .{ error.ManagedRowOutsideRange, Code.conflict },
         .{ error.InvalidManagedRowCommand, Code.invalid_argument },

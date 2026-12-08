@@ -16,9 +16,11 @@
 //! Ordered row commands for a single enrolled managed Raft cohort.
 const std = @import("std");
 const ByteRange = @import("antfly_local_sources").storage_byte_range.ByteRange;
+pub const Operation = @import("antfly_local_sources").storage_managed_operation.Operation;
 
 const magic = "AFMLROW1";
 const conditional_magic = "AFMLROW2";
+const tracked_magic = "AFMLROW3";
 const header_len = magic.len + 32 + 8 + 1 + 2;
 const mutation_header_len = 2 + 4 + 4;
 const condition_len = 1 + 8;
@@ -37,15 +39,17 @@ pub const Activation = struct {
     const magic_bytes = "AFMLACT2";
     const legacy_magic_bytes = "AFMLACT1";
     const reaffirmed_magic_bytes = "AFMLACT3";
+    const operation_magic_bytes = "AFMLACT4";
     const transcript_domain = "antfly/managed-conditional-row-decoder/v2";
     const legacy_transcript_domain = "antfly/managed-conditional-row-decoder/v1";
     const reaffirmed_transcript_domain = "antfly/managed-conditional-row-decoder/v3";
+    const operation_transcript_domain = "antfly/managed-conditional-row-decoder/v4";
     const transcript_len = transcript_domain.len + 32 + 8 + 32;
     const header_bytes = magic_bytes.len + 32 + 8 + 32 + 1;
     const signature_bytes = 64;
     pub const max_voters = std.math.maxInt(u8);
     pub const max_encoded_bytes = header_bytes + @as(usize, max_voters) * signature_bytes;
-    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal };
+    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal };
 
     pub const Challenge = struct {
         cohort_digest: [32]u8,
@@ -61,6 +65,7 @@ pub const Activation = struct {
                 .legacy => legacy_transcript_domain.*,
                 .protected_wal => transcript_domain.*,
                 .reaffirmed_wal => reaffirmed_transcript_domain.*,
+                .operation_wal => operation_transcript_domain.*,
             };
             self.write(output[transcript_domain.len..][0..72]);
             return output;
@@ -77,11 +82,15 @@ pub const Activation = struct {
     signatures: []const [signature_bytes]u8,
 
     pub fn hasPrefix(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes);
+        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes) or isOperationActivation(bytes);
     }
 
     pub fn isReaffirmation(bytes: []const u8) bool {
         return std.mem.startsWith(u8, bytes, reaffirmed_magic_bytes);
+    }
+
+    pub fn isOperationActivation(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, operation_magic_bytes);
     }
 
     pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
@@ -92,6 +101,7 @@ pub const Activation = struct {
             .legacy => legacy_magic_bytes.*,
             .protected_wal => magic_bytes.*,
             .reaffirmed_wal => reaffirmed_magic_bytes.*,
+            .operation_wal => operation_magic_bytes.*,
         };
         self.challenge.write(output[magic_bytes.len..][0..72]);
         output[header_bytes - 1] = @intCast(self.signatures.len);
@@ -109,7 +119,14 @@ pub const Activation = struct {
                 .cohort_digest = body[0..32].*,
                 .term = std.mem.readInt(u64, body[32..40], .big),
                 .nonce = body[40..72].*,
-                .protocol = if (isReaffirmation(bytes)) .reaffirmed_wal else if (std.mem.startsWith(u8, bytes, legacy_magic_bytes)) .legacy else .protected_wal,
+                .protocol = if (isOperationActivation(bytes))
+                    .operation_wal
+                else if (isReaffirmation(bytes))
+                    .reaffirmed_wal
+                else if (std.mem.startsWith(u8, bytes, legacy_magic_bytes))
+                    .legacy
+                else
+                    .protected_wal,
             },
             .signatures = std.mem.bytesAsSlice([signature_bytes]u8, bytes[header_bytes..]),
         };
@@ -191,6 +208,7 @@ pub const Command = struct {
     count: u16,
     encoded_rows: []const u8,
     conditional: bool,
+    operation: ?Operation = null,
 
     pub fn iterator(self: Command) Iterator {
         return .{ .bytes = self.encoded_rows, .count = self.count, .conditional = self.conditional };
@@ -252,7 +270,11 @@ pub fn looksLike(bytes: []const u8) bool {
 }
 
 pub fn hasConditions(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, conditional_magic);
+    return std.mem.startsWith(u8, bytes, conditional_magic) or hasOperation(bytes);
+}
+
+pub fn hasOperation(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, tracked_magic);
 }
 
 pub fn decode(bytes: []const u8) !Command {
@@ -268,7 +290,17 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
     if (conditional and kind != .relational) return error.InvalidManagedRowCommand;
     const count = std.mem.readInt(u16, bytes[header_len - 2 ..][0..2], .big);
     if (time <= 0 or count == 0 or count > max_rows or std.mem.allEqual(u8, &binding, 0)) return error.InvalidManagedRowCommand;
-    const result: Command = .{ .cohort_digest = binding, .committed_at_ns = time, .kind = kind, .count = count, .encoded_rows = bytes[header_len..], .conditional = conditional };
+    const row_start = header_len + if (hasOperation(bytes)) Operation.wire_len else @as(usize, 0);
+    if (bytes.len < row_start) return error.InvalidManagedRowCommand;
+    const result: Command = .{
+        .cohort_digest = binding,
+        .committed_at_ns = time,
+        .kind = kind,
+        .count = count,
+        .encoded_rows = bytes[row_start..],
+        .conditional = conditional,
+        .operation = if (hasOperation(bytes)) try Operation.decode(bytes[header_len..][0..Operation.wire_len]) else null,
+    };
     var rows = result.iterator();
     while (try rows.next()) |row| {
         if (row.key[0] == 0 or (kind == .document and row.private.len != 0)) return error.InvalidManagedRowCommand;
@@ -278,10 +310,16 @@ pub fn decodeBounded(bytes: []const u8, bounds: ?ByteRange) !Command {
 }
 
 pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows: []const Row) ![]u8 {
+    return encodeWithOperation(a, digest, time, kind, rows, null);
+}
+
+pub fn encodeWithOperation(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows: []const Row, operation: ?Operation) ![]u8 {
     if (rows.len == 0 or rows.len > max_rows) return error.InvalidManagedRowCommand;
     const conditional = rows[0].condition != null;
+    if (operation != null and !conditional) return error.InvalidManagedRowCommand;
     const prefix_len = mutation_header_len + if (conditional) condition_len else @as(usize, 0);
-    var size: usize = header_len;
+    const row_start = header_len + if (operation != null) Operation.wire_len else @as(usize, 0);
+    var size = row_start;
     for (rows) |row| {
         if ((row.condition != null) != conditional) return error.InvalidManagedRowCommand;
         const json_len = if (row.json) |json| json.len else 0;
@@ -295,12 +333,13 @@ pub fn encode(a: std.mem.Allocator, digest: [32]u8, time: i64, kind: Kind, rows:
         std.crypto.secureZero(u8, output);
         a.free(output);
     }
-    @memcpy(output[0..magic.len], if (conditional) conditional_magic else magic);
+    @memcpy(output[0..magic.len], if (operation != null) tracked_magic else if (conditional) conditional_magic else magic);
     output[magic.len..][0..32].* = digest;
     std.mem.writeInt(i64, output[magic.len + 32 ..][0..8], time, .big);
     output[header_len - 3] = @backingInt(kind);
     std.mem.writeInt(u16, output[header_len - 2 ..][0..2], @intCast(rows.len), .big);
-    var next = output[header_len..];
+    if (operation) |tracked| tracked.encode(output[header_len..][0..Operation.wire_len]);
+    var next = output[row_start..];
     for (rows) |row| {
         const json = row.json orelse "";
         std.mem.writeInt(u16, next[0..2], @intCast(row.key.len), .big);
@@ -394,6 +433,26 @@ test "managed row projections preserve legacy digests and conditional outcomes" 
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Projection.decode(&buffer));
 }
 
+test "managed tracked row commands bind the principal and logical operation" {
+    const a = std.testing.allocator;
+    const operation: Operation = .{ .observed_index = 900, .principal = @splat(4), .id = @splat(3), .intent_digest = @splat(6) };
+    const rows: []const Row = &.{.{ .key = "r", .json = "{}", .private = "\x00\xff", .condition = .absent }};
+    const bytes = try encodeWithOperation(a, @splat(5), 60, .relational, rows, operation);
+    defer a.free(bytes);
+    try std.testing.expect(hasOperation(bytes));
+    const command = try decode(bytes);
+    try std.testing.expect(command.conditional);
+    try std.testing.expectEqualDeep(operation, command.operation.?);
+    var decoded_rows = command.iterator();
+    try std.testing.expectEqualDeep(rows[0], (try decoded_rows.next()).?);
+    try std.testing.expectError(error.InvalidManagedRowCommand, decode(bytes[0 .. header_len + Operation.wire_len - 1]));
+    var missing_principal = operation;
+    missing_principal.principal = @splat(0);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, encodeWithOperation(a, @splat(5), 60, .relational, rows, missing_principal));
+    try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, @splat(5), 60, .document, rows, operation));
+    try std.testing.expectError(error.InvalidManagedRowCommand, encodeWithOperation(a, @splat(5), 60, .relational, &.{.{ .key = "r", .json = "{}" }}, operation));
+}
+
 test "managed conditional decoder activation requires every enrolled voter in the elected term" {
     const a = std.testing.allocator;
     const Ed25519 = std.crypto.sign.Ed25519;
@@ -431,6 +490,15 @@ test "managed conditional decoder activation requires every enrolled voter in th
     try (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters);
     @memcpy(renewed[0..Activation.magic_bytes.len], Activation.magic_bytes);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters));
+    upgrade.protocol = .operation_wal;
+    const operation_transcript = try upgrade.transcript();
+    const operation_signatures = [_][64]u8{ (try first.sign(&operation_transcript, null)).toBytes(), (try second.sign(&operation_transcript, null)).toBytes() };
+    const tracked = try (Activation{ .challenge = upgrade, .signatures = &operation_signatures }).encode(a);
+    defer a.free(tracked);
+    try std.testing.expect(Activation.isOperationActivation(tracked));
+    try (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters);
+    @memcpy(tracked[0..Activation.magic_bytes.len], Activation.reaffirmed_magic_bytes);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, 20, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(@splat(5), challenge.term, &voters));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, voters[0..1]));

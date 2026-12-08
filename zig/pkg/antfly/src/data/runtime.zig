@@ -5169,7 +5169,7 @@ pub const ManagedRaftRanges = struct {
         conditional: bool,
     };
 
-    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool) !PendingWrite {
+    fn beginPointWrite(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, operation: ?@import("managed_row_log.zig").Operation) !PendingWrite {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const group = route.range.group_id;
@@ -5180,7 +5180,7 @@ pub const ManagedRaftRanges = struct {
         var digest: [32]u8 = undefined;
         const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
         if (document_batch and scope.kind != .document) return error.InvalidManagedApplyIdentity;
-        self.proposeMountedRows(mount, token, rows, &index, &digest) catch |err| {
+        self.proposeMountedRows(mount, token, rows, &index, &digest, operation) catch |err| {
             if (index == null) return err;
             // Local append already assigned a position. Replication can
             // still succeed even if the proposing call returned an error.
@@ -5204,20 +5204,32 @@ pub const ManagedRaftRanges = struct {
         return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
     }
 
-    fn activateConditionalRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, deadline: i96, context: antfly.public_api.operation.RequestContext) !void {
+    const RowActivationStage = enum {
+        conditional,
+        operation_receipts,
+
+        fn pendingProtocol(stage: RowActivationStage, replica: *const @import("managed_replica.zig").Replica) ?@import("managed_row_log.zig").Activation.Protocol {
+            return switch (stage) {
+                .conditional => if (replica.conditionalActivationIndex() != null) null else replica.conditionalActivationProtocol(),
+                .operation_receipts => if (replica.row_operation_activation != null) null else .operation_wal,
+            };
+        }
+    };
+
+    fn activateConditionalRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, deadline: i96, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation, stage: RowActivationStage) !void {
         const group = route.range.group_id;
         const retained = acquire: {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             const mount = self.mounts.get(group) orelse return error.UnknownGroup;
             try requirePointMount(mount, route);
-            if (mount.host.replica.conditionalActivationIndex() != null) return;
+            const protocol = stage.pendingProtocol(&mount.host.replica) orelse return;
             if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
             if (mount.activating_conditional_rows) return error.ReadUnavailable;
             const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
             const scope = mount.host.replica.row_scope orelse return error.InvalidManagedApplyIdentity;
             for (rows) |row| try mount.host.replica.requireRowKey(row.key);
-            const preview = try @import("managed_row_log.zig").encode(self.alloc, scope.cohort_digest, 1, scope.kind, rows);
+            const preview = try @import("managed_row_log.zig").encodeWithOperation(self.alloc, scope.cohort_digest, 1, scope.kind, rows, operation);
             defer {
                 std.crypto.secureZero(u8, preview);
                 self.alloc.free(preview);
@@ -5226,7 +5238,7 @@ pub const ManagedRaftRanges = struct {
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
             mount.activating_conditional_rows = true;
             mount.readers += 1;
-            break :acquire .{ .mount = mount, .term = status.hard.current_term, .protocol = mount.host.replica.conditionalActivationProtocol() };
+            break :acquire .{ .mount = mount, .term = status.hard.current_term, .protocol = protocol };
         };
         defer {
             self.mutex.lockUncancelable(self.io);
@@ -5248,8 +5260,8 @@ pub const ManagedRaftRanges = struct {
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return error.DeadlineExceeded;
             const mount = self.mounts.get(group) orelse return error.NotLeader;
             if (mount != retained.mount) return error.NotLeader;
-            if (mount.host.replica.conditionalActivationIndex() != null) return;
-            if (mount.host.replica.conditionalActivationProtocol() != retained.protocol) return error.ReadUnavailable;
+            const protocol = stage.pendingProtocol(&mount.host.replica) orelse return;
+            if (protocol != retained.protocol) return error.ReadUnavailable;
             const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
             if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             var accepted: ?u64 = null;
@@ -5267,7 +5279,7 @@ pub const ManagedRaftRanges = struct {
                 defer self.mutex.unlock(self.io);
                 const mount = self.mounts.get(group) orelse return error.NotLeader;
                 if (mount != retained.mount) return error.NotLeader;
-                if (mount.host.replica.conditionalActivationIndex() != null) return;
+                if (stage.pendingProtocol(&mount.host.replica) == null) return;
                 const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
                 if (!mount.host.raft.host.isLocalLeader(group) or status.hard.current_term != retained.term) return error.NotLeader;
             }
@@ -5277,13 +5289,19 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn writePointRows(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        return self.writePointRowsWithOperation(route, token, rows, document_batch, context, null);
+    }
+
+    fn writePointRowsWithOperation(self: *ManagedRaftRanges, route: PointRoute, token: []const u8, rows: []const @import("managed_row_log.zig").Row, document_batch: bool, context: antfly.public_api.operation.RequestContext, operation: ?@import("managed_row_log.zig").Operation) !@import("../api/managed_point_operations.zig").WriteReceipt {
+        if (rows.len == 0 or (operation != null and (document_batch or rows[0].condition == null))) return error.InvalidCatalogMutation;
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
         const timeout = @min(try context.remainingTimeoutMs() orelse 1000, 1000);
         const deadline = now + @as(i96, timeout) * std.time.ns_per_ms;
         try context.ensureActive();
-        if (rows.len > 0 and rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context);
+        if (rows[0].condition != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .conditional);
+        if (operation != null) try self.activateConditionalRows(route, token, rows, deadline, context, operation, .operation_receipts);
         try context.ensureActive();
-        const pending = try self.beginPointWrite(route, token, rows, document_batch);
+        const pending = try self.beginPointWrite(route, token, rows, document_batch, operation);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             context.ensureActive() catch return error.ManagedWriteOutcomeUnknown;
             if (self.pollPointWrite(pending) catch return error.ManagedWriteOutcomeUnknown) |outcome| return switch (outcome) {
@@ -5304,7 +5322,7 @@ pub const ManagedRaftRanges = struct {
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(route.range.group_id) orelse return error.UnknownGroup;
         try requirePointMount(mount, route);
-        try self.proposeMountedRows(mount, token, rows, accepted_index, null);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null);
     }
 
     /// Local Raft ingress for an already resolved managed range. The grant
@@ -5315,10 +5333,10 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(group) orelse return error.UnknownGroup;
-        try self.proposeMountedRows(mount, token, rows, accepted_index, null);
+        try self.proposeMountedRows(mount, token, rows, accepted_index, null, null);
     }
 
-    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8) !void {
+    fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8, operation: ?@import("managed_row_log.zig").Operation) !void {
         const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
         const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -5326,7 +5344,7 @@ pub const ManagedRaftRanges = struct {
         const scope = replica.row_scope orelse return error.InvalidManagedApplyIdentity;
         for (rows) |row| try replica.requireRowKey(row.key);
         const time = std.math.cast(i64, platform_time.realtimeNs()) orelse return error.InvalidManagedRowCommand;
-        const bytes = try @import("managed_row_log.zig").encode(self.alloc, scope.cohort_digest, time, scope.kind, rows);
+        const bytes = try @import("managed_row_log.zig").encodeWithOperation(self.alloc, scope.cohort_digest, time, scope.kind, rows, operation);
         defer {
             std.crypto.secureZero(u8, bytes);
             self.alloc.free(bytes);
@@ -9872,7 +9890,7 @@ pub const DataServer = struct {
             return error.InvalidCatalogMutation;
         var selected = try resolveManagedPoint(source, a, request.lookup, request.expected, context);
         defer selected.deinit();
-        return ranges.writePointRows(selected.value.?, request.grant, rows, document_batch, context);
+        return ranges.writePointRowsWithOperation(selected.value.?, request.grant, rows, document_batch, context, request.operation);
     }
 
     const point_catalog = @import("../metadata/managed_table_birth.zig");

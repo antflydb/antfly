@@ -335,6 +335,7 @@ const State = struct {
         revision: u64,
         epoch: u64,
         expires: i64,
+        principal_instance: ?[16]u8 = null,
 
         pub fn check(self: Grant, state: *State) !void {
             const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
@@ -360,7 +361,13 @@ const State = struct {
             return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(grants, p.decrypt_role))) return error.Forbidden;
-        const grant: Grant = .{ .access = access, .revision = user.auth_revision, .epoch = user.catalog_epoch, .expires = user.expires };
+        const grant: Grant = .{
+            .access = access,
+            .revision = user.auth_revision,
+            .epoch = user.catalog_epoch,
+            .expires = user.expires,
+            .principal_instance = user.managed_principal_instance,
+        };
         try grant.check(self);
         return grant;
     }
@@ -1034,7 +1041,7 @@ pub const Table = opaque {
     }
 
     pub fn authorizeCommitted(self: *Table, token: []const u8, mutations: []const Mutation) !void {
-        try authorizeCommittedMutations(self.state(), token, mutations);
+        try authorizeCommittedMutations(self.state(), token, mutations, null);
     }
 
     /// Apply an already authorized Raft entry through a managed file owner.
@@ -1371,7 +1378,7 @@ pub const ColumnTable = opaque {
     }
 
     pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
-        try authorizeCommittedMutations(self.table().state(), token, mutations);
+        try authorizeCommittedMutations(self.table().state(), token, mutations, null);
     }
 
     pub fn applyCommitted(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
@@ -1433,36 +1440,18 @@ pub const ColumnTable = opaque {
     const operation_key_prefix = "\x00\x00__metadata__:managed-operation/";
     const OutcomeKey = [outcome_key_prefix.len + 8]u8;
     const OutcomeValue = [8 + 32 + 1]u8;
-    const OperationKey = [operation_key_prefix.len + 8 + 16 + 16]u8;
+    const OperationKey = [operation_key_prefix.len + Operation.identity_len]u8;
     const OperationValue = [32 + 8 + 8 + 1]u8;
     const max_pruned_outcomes = 32;
 
-    pub const Operation = struct {
-        /// Confirmed Raft cut supplied with the client-generated identity.
-        /// A cohort's expiry window is measured in ordered positions.
-        observed_index: u64,
-        principal: [16]u8,
-        id: [16]u8,
-        /// The logical request excludes the transient preimage and term.
-        intent_digest: [32]u8,
+    pub const Operation = @import("../managed_operation.zig").Operation;
 
-        pub const retention_positions: u64 = 64 * 1024;
-
-        pub fn validate(self: Operation) !void {
-            if (std.mem.allEqual(u8, &self.principal, 0) or std.mem.allEqual(u8, &self.id, 0) or
-                std.mem.allEqual(u8, &self.intent_digest, 0)) return error.InvalidManagedApplyIdentity;
-        }
-
-        fn key(self: Operation) OperationKey {
-            var result: OperationKey = undefined;
-            @memcpy(result[0..operation_key_prefix.len], operation_key_prefix);
-            const suffix = result[operation_key_prefix.len..];
-            std.mem.writeInt(u64, suffix[0..8], self.observed_index, .big);
-            suffix[8..24].* = self.principal;
-            suffix[24..40].* = self.id;
-            return result;
-        }
-    };
+    fn operationKey(operation: Operation) OperationKey {
+        var result: OperationKey = undefined;
+        @memcpy(result[0..operation_key_prefix.len], operation_key_prefix);
+        operation.writeIdentity(result[operation_key_prefix.len..]);
+        return result;
+    }
 
     pub const OperationResult = union(enum) {
         unknown,
@@ -1495,7 +1484,7 @@ pub const ColumnTable = opaque {
     fn readOperation(read: anytype, operation: Operation, through: u64) !OperationResult {
         if (through < operation.observed_index) return error.InvalidManagedApplyIdentity;
         if (through - operation.observed_index >= Operation.retention_positions) return .expired;
-        const key = operation.key();
+        const key = operationKey(operation);
         const raw = read.get(&key) catch |err| switch (err) {
             error.NotFound => return .unknown,
             else => return err,
@@ -1539,7 +1528,13 @@ pub const ColumnTable = opaque {
     }
 
     pub fn authorizeCommittedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation) !void {
-        try authorizeCommittedMutations(self.table().state(), token, mutations);
+        try authorizeCommittedMutations(self.table().state(), token, mutations, null);
+        for (mutations) |mutation| _ = try mutation.versionPredicate();
+    }
+
+    pub fn authorizeTrackedConditional(self: *ColumnTable, token: []const u8, mutations: []const ConditionalMutation, operation: Operation) !void {
+        try operation.validate();
+        try authorizeCommittedMutations(self.table().state(), token, mutations, operation.principal);
         for (mutations) |mutation| _ = try mutation.versionPredicate();
     }
 
@@ -1657,7 +1652,7 @@ pub const ColumnTable = opaque {
         var operation_value: OperationValue = undefined;
         if (operation) |identified| {
             if (retried == null) {
-                operation_key = identified.key();
+                operation_key = operationKey(identified);
                 operation_value[0..32].* = identified.intent_digest;
                 std.mem.writeInt(u64, operation_value[32..40], position.term, .big);
                 std.mem.writeInt(u64, operation_value[40..48], position.index, .big);
@@ -2001,10 +1996,14 @@ fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
     return .{ .writes = writes, .deletes = deletes };
 }
 
-fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype) !void {
+fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype, principal: ?[16]u8) !void {
     if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
     if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
     const grant = try s.admit(token, .write, false);
+    if (principal) |expected| {
+        const actual = grant.principal_instance orelse return error.Forbidden;
+        if (!std.crypto.timing_safe.eql([16]u8, actual, expected)) return error.Forbidden;
+    }
     _ = try validateMutationLimits(s, mutations);
     for (mutations) |mutation| {
         const payload = mutation.payload() orelse continue;
@@ -2646,6 +2645,20 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             .private_value = marker,
             .condition = .absent,
         }};
+        var tracked_roles: roles.PinnedRoles = .{
+            .principal = "alice",
+            .roles = &.{alias ++ wr},
+            .sql_roles = &.{wr},
+            .auth_revision = 7,
+        };
+        const ordinary_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
+        try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(ordinary_grant, mutation, tracked));
+        tracked_roles.managed_principal_instance = tracked.principal;
+        const tracked_grant = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, tracked_roles, replica_cfg.policy.principalScope(.write), now);
+        try reopened.authorizeTrackedConditional(tracked_grant, mutation, tracked);
+        var different_principal = tracked;
+        different_principal.principal[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, reopened.authorizeTrackedConditional(tracked_grant, mutation, different_principal));
         try std.testing.expect((try reopened.operationResult(tracked, 13)) == .unknown);
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyTrackedConditional(inserted, @splat(14), mutation, 3, tracked));
         reopened.close();
@@ -2691,7 +2704,7 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 const state = owner.table().state();
                 var read = try state.connection.db.core.store.beginReadTxn();
                 defer read.abort();
-                const retired_key = tracked.key();
+                const retired_key = ColumnTable.operationKey(tracked);
                 try std.testing.expectError(error.NotFound, read.get(&retired_key));
             }
             const last = (try owner.appliedReceipt()).?;
