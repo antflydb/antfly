@@ -90,5 +90,35 @@
       "frozen_positions": 512,
       "output_ids_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
     }
-  ]
+  ],
+  "alternate_prompt_screen": {
+    "host": "Stinkbug",
+    "prompt_tokens": 3750,
+    "hashes": {
+      "antfly": "c9c105beaabaf779571cbac156b85338d8e2af7588bf930e24700b0ee8b618c0",
+      "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "prompt.txt": "20c0de0ebe798316c05f6163089ed0b8ffa9f29d57743305abbe4dfbcaa58cdf"
+    },
+    "short_runs": [
+      {
+        "arm": "16-control",
+        "prefill_ms": 15449,
+        "decode_ms": 2034,
+        "fresh_s": 17.789241833030246,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "748e6360514083ffbdb273ec6cd2658f4b1aa899762077067d4c65c5e047cb77",
+        "model_memory_mib": 2048
+      },
+      {
+        "arm": "16-candidate",
+        "prefill_ms": 8636,
+        "decode_ms": 2111,
+        "fresh_s": 10.986505583045073,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "model_memory_mib": 2048
+      }
+    ],
+    "advance": false
+  }
 }

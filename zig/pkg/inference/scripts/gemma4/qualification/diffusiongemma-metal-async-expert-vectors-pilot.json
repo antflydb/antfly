@@ -81,5 +81,6 @@
     }
   ],
   "advance": false,
-  "fixture": "DiffusionGemma Paris short text, local Metal run with the Wolfspider-built package"
+  "fixture": "DiffusionGemma Paris short text",
+  "host": "Wolfspider"
 }
