@@ -886,7 +886,10 @@ failover run rejected replay by the successor's independent local
 account and recovered the unchanged installation through metadata
 after the original node restarted. A separate steady run enrolled a
 protected relational table using the durable identities of three SQL
-roles and replayed its receipt after publication.
+roles and replayed its receipt after publication. After the admitting data
+voter stopped, a prepared SQL query recovered the committed private
+`bytea` from a surviving voter while the original process was offline.
+The admitting process then restarted from its existing replica files.
 The two document runs also exercised the public batch and lookup APIs.
 They checked write authorization, rejected artifact seeds before creating a
 row, and verified redacted and decrypting reads shared the same version.

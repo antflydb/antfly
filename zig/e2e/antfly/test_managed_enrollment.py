@@ -158,7 +158,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         response.raise_for_status()
         return response.json()
 
-    def seed_relational_row(self, table: str, key: str, visits: int, notes: bytes):
+    def seed_relational_row(
+        self, table: str, key: str, visits: int, notes: bytes
+    ) -> int:
         """Use the fixture's separate grant key to seed a row through Raft."""
         lookup = {
             "target": {"table": table},
@@ -241,13 +243,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     continue
                 response.raise_for_status()
                 assert outcome == "committed-v1"
-                return response.json()
+                return url, response.json()
             return None
 
-        receipt = wait_until(write, timeout_s=20, interval_s=0.25)
-        assert receipt and receipt["term"] > 0 and receipt["index"] > 0, (
-            self.debug_logs()
-        )
+        committed = wait_until(write, timeout_s=20, interval_s=0.25)
+        assert committed is not None, self.debug_logs()
+        url, receipt = committed
+        assert receipt["term"] > 0 and receipt["index"] > 0
+        return self.data_api_urls.index(url + "/db/v1")
 
     def exercise_document_access(self, roles: tuple[str, ...], notes: str) -> None:
         api = self.data_api_urls[0]
@@ -535,7 +538,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         )
         response.raise_for_status()
         notes = b"protected-note\x00\xff" + secrets.token_bytes(8)
-        cluster.seed_relational_row("enrolled_records", "visit-1", 7, notes)
+        data_writer = cluster.seed_relational_row(
+            "enrolled_records", "visit-1", 7, notes
+        )
         public_query = "SELECT visits FROM enrolled_records WHERE _id = 'visit-1'"
         private_query = "SELECT notes FROM enrolled_records WHERE _id = 'visit-1'"
 
@@ -543,7 +548,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             def run():
                 try:
                     return conn.execute(query, params, prepare=prepare)
-                except psycopg.errors.InsufficientResources as error:
+                except psycopg.errors.TooManyConnections as error:
                     if (
                         json.loads(error.diag.message_detail or "{}").get("retryable")
                         is not True
@@ -582,6 +587,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert select(
                 reader_conn, prepared_query, ("visit-1",), prepare=True
             ).fetchall() == [(notes,)]
+            committed_writer = cluster.data_procs[data_writer]
+            committed_writer.kill()
+            committed_writer.wait(timeout=10)
+            # The same prepared statement must serve the committed value from
+            # another enrolled voter while the admitting process is offline.
+            assert select(
+                reader_conn, prepared_query, ("visit-1",), prepare=True
+            ).fetchall() == [(notes,)]
+            assert select(reader_conn, public_query).fetchall() == [(7,)]
+            cluster.restart_crashed_node(metadata=False, index=data_writer)
             assert (
                 admin_conn.execute(
                     f"REVOKE {role_names[2]} FROM {reader}"
