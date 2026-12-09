@@ -93,8 +93,14 @@ for (const backend of ["wasm", "webgpu"]) {
           const transcript = await client.transcribe({ audio });
           const prompted = await client.transcribe({ audio, prompt: "Glossary: fox, dog." });
           await expectInvalid({ audio, prompt: 5 }, /prompt/i);
-          // Three prompt tokens and the slot opener leave fewer positions than an unprompted call.
-          await expectInvalid({ audio, prompt: "fox", max_tokens: config.max_target_positions - 4 }, /max_tokens/i);
+          await expectInvalid({ audio, prompt: "fox <|endoftext|>" }, /control/i);
+          // " fox" is one token; with the slot opener it takes two of the positions left after the start tokens.
+          let unprompted = 0;
+          try { await client.transcribe({ audio, max_tokens: config.max_target_positions }); }
+          catch (error) { unprompted = Number(/and (\d+)$/.exec(error.message)?.[1]); }
+          if (!(unprompted > 2)) throw Error("Could not read the unprompted token bound");
+          await client.transcribe({ audio, prompt: "fox", max_tokens: unprompted - 2 });
+          await expectInvalid({ audio, prompt: "fox", max_tokens: unprompted - 1 }, /max_tokens/i);
           await expectInvalid({ audio: new Blob() }, /empty|audio/i);
           await expectInvalid({ audio: new Uint8Array([1, 2, 3]) }, /decode|audio/i);
           await expectInvalid({ audio: longWave() }, /30|duration|long/i);

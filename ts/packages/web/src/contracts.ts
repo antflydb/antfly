@@ -467,7 +467,8 @@ export type EmbeddingResponse = {
  * `prompt` is text the model treats as preceding the audio: earlier transcript,
  * or names and terms to expect. It biases spelling and style and is not
  * returned. Only its last tokens are used, up to half the target positions
- * less one (223 for OpenAI checkpoints), and they count against `max_tokens`'s bound. */
+ * less one (223 for OpenAI checkpoints), and they count against `max_tokens`'s bound.
+ * Control tokens written out in it, such as `<|endoftext|>`, are an invalid request. */
 export type TranscribeRequest = {
   audio: Blob | ArrayBuffer | Uint8Array;
   max_tokens?: number;

@@ -96,13 +96,15 @@ function whisperControls(config, tokenizer) {
     throw new Error('Whisper requires valid start, EOS and no-timestamps tokens and room after the prompt; check config.json and tokenizer.json');
   }
   const suppressed = new Set([...(config.suppress_tokens ?? []), ...prefix]);
-  for (const token of added) if (token?.special || /^<\|.*\|>$/.test(token?.content)) suppressed.add(token.id);
+  // suppress_tokens also lists ordinary text the model should not write, so controls are kept apart.
+  const control = new Set([...prefix, ...eos]);
+  for (const token of added) if (token?.special || /^<\|.*\|>$/.test(token?.content)) { suppressed.add(token.id); control.add(token.id); }
   // EOS remains valid before any text, even when listed in begin_suppress_tokens.
   for (const id of eos) suppressed.delete(id);
   const beginSuppressed = new Set((config.begin_suppress_tokens ?? []).filter(id => !eos.has(id)));
   // Opens the previous-text slot that a transcription prompt fills; absent from some checkpoints.
   const startOfPrev = added.find(token => token?.content === '<|startofprev|>')?.id;
-  return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1, startOfPrev: valid(startOfPrev) ? startOfPrev : undefined };
+  return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1, control, startOfPrev: valid(startOfPrev) ? startOfPrev : undefined };
 }
 
 export async function inspectWhisperBundle(files, config, precision, signal, descriptor) {
