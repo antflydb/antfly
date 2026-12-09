@@ -9257,7 +9257,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (self.quiescing) return error.Canceled;
         if (self.mutex.opening_group == group_id) {
             if (controls.point_request) |point| if (self.opening_lookup) |opening| {
-                if (!self.publicationPendingLocked(group_id, table_name) and
+                const current = self.catalog_observations.get(group_id);
+                if (current != null and opening.observation.eql(current.?) and
+                    !self.publicationPendingLocked(group_id, table_name) and
                     opening.matches(group_id, table_name, raw_descriptor, controls.catalog_observation) and opening.users.load(.acquire) < 8)
                 {
                     _ = opening.users.fetchAdd(1, .monotonic);
@@ -10909,9 +10911,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         else
             self.acquireWithControls(group_id, table_name, controls) catch |err| {
                 if (err != error.OpeningPointReadCompleted) return err;
-                if (!point.found) return null;
-                defer point.response.deinit();
+                defer if (point.found) point.response.deinit();
                 try controls.check();
+                if (!point.found) return null;
                 return .{ .json = try alloc.dupe(u8, point.response.bytes()), .version = point.response.version() };
             };
         defer lease.deinit();
