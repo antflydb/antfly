@@ -4055,12 +4055,22 @@ pub const ProvisionedKernelOwnerSource = struct {
         retain_cold_owner: bool,
     ) !?table_write_source.LocalStructuralReconcileObservation {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        const trace = db_types.write_stall_trace;
+        const trace_id = if (trace.enabled()) trace.nextId() else null;
+        const report = struct {
+            fn phase(id: ?u64, group: u64, name: []const u8) void {
+                if (id) |n| std.log.info("antfly_stall_owner_reconcile id={d} group={d} phase={s} at_ns={d}", .{ n, group, name, platform_time.monotonicNs() });
+            }
+        }.phase;
+        defer report(trace_id, group_id, "returned");
+        report(trace_id, group_id, "descriptor");
         if (repair_options.cancelled()) return error.Canceled;
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
         var descriptor = try self.loadDescriptorWithDeadline(self.alloc, group_id, table_name, repair_options.admission_deadline_ns);
         defer descriptor.deinit(self.alloc);
         if (repair_options.cancelled()) return error.Canceled;
         if (repair_options.yield_check) |check| if (check.requested()) return .{ .result = .{ .state = .busy } };
+        report(trace_id, group_id, "acquire");
         const configured = if (advance_index_repair)
             self.tryAcquireConfiguredRepair(group_id, table_name, descriptor.view(), target_index_name)
         else
@@ -4076,9 +4086,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (retain_cold_owner) .resident else .transient,
             descriptor.readControls(.{}),
         )) orelse return .{ .result = .{ .state = .busy } };
-        defer lease.deinit();
+        defer {
+            report(trace_id, group_id, "release");
+            lease.deinit();
+        }
         errdefer lease.requestTransientRetirement();
 
+        report(trace_id, group_id, "configure");
         var result = if (configured) |ready| ready.result else lease.owner().reconcile(
             table_name,
             descriptor.schema_json,
@@ -4103,6 +4117,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // while reading status or advancing repair, but let queries share it.
         if (lease.exclusive) lease.downgrade();
         if (advance_repair) {
+            report(trace_id, group_id, "advance_repair");
             var controls = RepairControlsBridge{ .options = repair_options };
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
             const added = result.indexes_added;
@@ -4121,6 +4136,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 result.state = .busy;
             }
         }
+        report(trace_id, group_id, "runtime_status");
         var response = lease.owner().runtimeStatusJson(table_name) catch |err| switch (err) {
             // Runtime status is deliberately best effort and returns busy
             // rather than waiting behind a concurrent Raft apply writer. The
