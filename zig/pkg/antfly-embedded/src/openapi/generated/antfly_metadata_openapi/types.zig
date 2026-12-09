@@ -697,6 +697,8 @@ pub const AggregationRange = struct {
 
 pub const AggregationRequest = struct {
     type: AggregationType,
+    /// Relation a top-level aggregation reads, like a CTE name: `$matches` (default for field aggregations), every document the request matches; `$candidates` (default and only choice for `_computed.<name>` aggregations), the candidate window the rerank stages and `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the nodes a graph operation returned in this table. Every aggregation type works over every relation.
+    from: ?[]const u8 = null,
     /// Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
     field: ?[]const u8 = null,
     /// Selection mode for a cardinality aggregation. `auto` (default) uses a materialized HyperLogLog sketch when one applies and is current, else falls back to an exact distinct scan. `exact` always scans. `approximate` requires a sketch and errors if none applies. Ignored for other types.
@@ -743,6 +745,7 @@ pub const AggregationRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "type", "type", false },
+        .{ "from", "from", true },
         .{ "field", "field", true },
         .{ "mode", "mode", true },
         .{ "fields", "fields", true },
@@ -778,6 +781,10 @@ pub const AggregationRequest = struct {
         try jw.beginObject();
         try jw.objectField("type");
         try jw.write(self.type);
+        if (self.from) |value| {
+            try jw.objectField("from");
+            try jw.write(value);
+        }
         if (self.field) |value| {
             try jw.objectField("field");
             try jw.write(value);
@@ -5569,7 +5576,7 @@ pub const GlobalStatefulQueryRequest = struct {
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
-    /// Ordered stages over the fused candidates, each at most once. A `graph_metric` blend, when present, comes first; a `model` cross-encoder and an `evaluate` stage then run in the order given. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
     rerank: ?[]const QueryRerankStage = null,
     /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
     computed: ?std.json.Value = null,
@@ -10059,7 +10066,7 @@ pub const QueryRequest = struct {
     /// Named ranked sources. Each retriever produces one ranked list; with several, `fusion` combines them. When retrievers are present, `query` decides membership only and never scores. Replaces `full_text_search`, `full_text_index`, `semantic_search`, `embeddings`, `indexes`, `embedding_template`, `search_effort`, `distance_under`, `distance_over` and `graph_metric`, which remain accepted as aliases through v0.4 but may not be combined with `retrievers`. Graph operations reference a retriever's list as `$retrievers.<name>`.
     retrievers: ?std.json.ArrayHashMap(QueryRetriever) = null,
     fusion: ?QueryFusion = null,
-    /// Ordered stages over the fused candidates, each at most once. A `graph_metric` blend, when present, comes first; a `model` cross-encoder and an `evaluate` stage then run in the order given. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
+    /// Ordered stages over the fused candidates, each at most once, run in the order given: a `graph_metric` blend, a `model` cross-encoder and an `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the candidate window of `evaluate`.
     rerank: ?[]const QueryRerankStage = null,
     /// Named computed values returned in `_computed`, in the `select` grammar (ProjectionExpression). Pure expressions run after paging. Inference calls (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional arguments of the SQL functions, for example `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"}, {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values that `post_filter`, `order_by` or an aggregation reference run over the candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path `_computed.<name>`. Replaces `select` and `evaluate.compute`.
     computed: ?std.json.Value = null,
@@ -10722,7 +10729,7 @@ pub const QueryRetriever = struct {
     text: ?TextRetriever = null,
     semantic: ?SemanticRetriever = null,
     graph_metric: ?antfly_indexes_openapi.GraphMetricQuery = null,
-    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. Runs on each shard from that shard's seeds.
+    /// Ranked traversal: GraphTraversal fields plus `index`. `start` must be `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever, including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop count for unweighted traversals, and the list fuses with the others. Nodes keep the request's `query` membership filter; nodes in other tables are dropped. On a multi-shard table the coordinator runs it across every shard from the global list and fuses once.
     traverse: ?std.json.Value = null,
     /// Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
     filter: ?std.json.Value = null,

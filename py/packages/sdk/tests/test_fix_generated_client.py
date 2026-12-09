@@ -5,6 +5,7 @@ import pytest
 from fix_generated_client import (
     EMBED_REQUEST,
     FILES,
+    KEYWORD_ONLY_FIELDS,
     NDJSON_HEADER,
     NDJSON_RESPONSE,
     RELATIONAL_QUERY,
@@ -83,6 +84,9 @@ def write_generated_files(root: Path, signature_count: int) -> None:
         "            return data\n\n"
         "        input_ = _parse_input_(src_dict['input'])\n"
     )
+
+    for model, fields in KEYWORD_ONLY_FIELDS.items():
+        (root / f"models/{model}.py").write_text("".join(f"    {name}: str | Unset = UNSET\n" for name in fields))
 
 
 def test_required_ndjson_body_is_not_made_optional(tmp_path: Path) -> None:

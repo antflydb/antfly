@@ -149,7 +149,7 @@ antfly query --table wikipedia \
 
 `field` names the document text the reranker scores; use `template` instead when the text spans several fields. `candidate_count` is the scoring window and `limit` is what comes back: Antfly retrieves a bounded window from each shard, keeps the globally best `candidate_count` hits, makes one batched reranker call at the coordinator, and applies `offset` and `limit` after that. Set `candidate_count` to at least `offset + limit`, usually 50 to 100. The window is capped at 1,000 (200 on Vertex), and an oversized request returns `422 reranker_candidate_limit_exceeded` before any work starts. `hits.total` still reports the retrieval match count.
 
-For grouped queries, include `"text"` in `hierarchy.group_by.matches.fields` and set `reranker.field` to `"text"` to score each group from its highest-ranked match. For a fixed chunker on an embeddings index, set `chunker.store_chunks` to `true` to retain the passage text. If that match has no usable value for the field, Antfly tries the group itself. A reranker template always renders against the group. Hits with no text or media keep their retrieval score and position while the reranker reorders the other hits. A score-based pruner considers only hits with a model score.
+For grouped queries, include `"text"` in `hierarchy.group_by.matches.fields` and set the `model` stage's `field` to `"text"` to score each group from its highest-ranked match. For a fixed chunker on an embeddings index, set `chunker.store_chunks` to `true` to retain the passage text. If that match has no usable value for the field, Antfly tries the group itself. A reranker template always renders against the group. Hits with no text or media keep their retrieval score and position while the reranker reorders the other hits. A score-based pruner considers only hits with a model score.
 
 The reranker providers that execute are `antfly`, `cohere`, and `vertex`. With `antfly`, `model` may be omitted and the runtime picks a model from its reranker directory; set it when more than one reranker is installed. A larger window improves recall and costs latency, and on a hosted provider, money.
 
@@ -179,15 +179,14 @@ antfly query --table wikipedia \
 
 ### 5. Show Why a Hit Matched
 
-Add `highlight` to any query that carries `full_text_search` (or named
-full-text queries) and every hit carries `_highlights`: a map from field name to
+Add `highlight` to any query with a `text` retriever and every hit carries `_highlights`: a map from field name to
 fragments of the stored value, each with byte-offset spans marking the text the
 query matched. Highlights come from the unprojected document, so a `fields`
 projection that leaves the highlighted field out of `_source` does not hide it.
 
 ```json
 {
-  "full_text_search": {"match": "g3we", "field": "sku._substring"},
+  "retrievers": {"sku": {"text": {"query": {"match": {"field": "sku._substring", "text": "g3we"}}}}},
   "highlight": {"fields": ["sku", "title"], "fragment_size": 120, "max_fragments": 2},
   "limit": 10
 }

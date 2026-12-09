@@ -2441,6 +2441,14 @@ pub const SearchRequest = struct {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
 
+    pub fn relationAggregationsNeedWindow(self: @This()) bool {
+        return self.relation_aggregation_sources.candidates or self.relation_aggregation_sources.fused;
+    }
+
+    pub fn relationAggregationsNeedLists(self: @This()) bool {
+        return self.relation_aggregation_sources.retrievers;
+    }
+
     /// Private authoritative metadata assertion. Zero means no active masking;
     /// a nonzero value must match the installed policy before reading data.
     index_alias_fences: []const IndexAliasFence = &.{},
@@ -2594,6 +2602,11 @@ pub const SearchRequest = struct {
     /// Internal: a shard returns its fused union with per-list scores so the
     /// coordinator can fuse every shard's lists once (`_fusion_union`).
     fusion_union: bool = false,
+    /// Coordinator only, never on the shard wire: aggregations over a named
+    /// relation (`aggregations.<name>.from`), as the `_relation_aggregations`
+    /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
+    relation_aggregations_json: []const u8 = "",
+    relation_aggregation_sources: RelationAggregationSources = .{},
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2780,6 +2793,8 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "reranker",
     "rerank_order",
     "fusion_union",
+    "relation_aggregations_json",
+    "relation_aggregation_sources",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3095,9 +3110,13 @@ pub const RerankStage = enum { graph_metric, model, evaluate };
 /// stage present; otherwise the coordinator applies it at its position.
 pub const RerankOrder = struct {
     stages: [3]RerankStage = .{ .graph_metric, .model, .evaluate },
+    /// Coordinator only, never on the wire: retrieval fused globally, so a
+    /// leading graph metric blend runs after fusion at the coordinator
+    /// instead of inside each shard's retrieval.
+    graph_metric_at_coordinator: bool = false,
 
     pub fn isDefault(self: RerankOrder) bool {
-        return std.meta.eql(self, RerankOrder{});
+        return std.meta.eql(self.stages, (RerankOrder{}).stages);
     }
 
     /// Parses a comma-separated stage list ("evaluate,model"); stages left
@@ -3146,6 +3165,7 @@ pub const RerankOrder = struct {
 
     /// Whether retrieval applies the graph metric blend (it is first).
     pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
+        if (self.graph_metric_at_coordinator) return false;
         var buf: [3]RerankStage = undefined;
         const stages = self.present(req, &buf);
         return stages.len == 0 or stages[0] == .graph_metric;
@@ -3800,6 +3820,35 @@ pub const SearchResult = struct {
     graph_results: []GraphSearchResult = &.{},
     graph_metric_results: []GraphMetricResult = &.{},
     graph_metric_rerank_status: ?GraphMetricStatus = null,
+    /// Coordinator only: the members of relations that aggregations read
+    /// (`SearchRequest.relation_aggregations_json`), captured where each
+    /// relation exists, before later stages narrow the hits.
+    relation_members: []RelationMembers = &.{},
+
+    pub fn relationMembers(self: *const SearchResult, name: []const u8) ?[]const []const u8 {
+        for (self.relation_members) |members| if (std.mem.eql(u8, members.name, name)) return members.ids;
+        return null;
+    }
+
+    /// Records a relation's member ids once; the first capture wins.
+    pub fn recordRelationMembers(self: *SearchResult, name: []const u8, hits: []const SearchHit) !void {
+        if (self.relationMembers(name) != null) return;
+        const ids = try self.alloc.alloc([]u8, hits.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (ids[0..initialized]) |id| self.alloc.free(id);
+            self.alloc.free(ids);
+        }
+        for (hits, ids) |hit, *id| {
+            id.* = try self.alloc.dupe(u8, hit.id);
+            initialized += 1;
+        }
+        const owned_name = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned_name);
+        const grown = try self.alloc.realloc(self.relation_members, self.relation_members.len + 1);
+        grown[grown.len - 1] = .{ .name = owned_name, .ids = ids };
+        self.relation_members = grown;
+    }
 
     /// Clone all profile strings in one allocation. Reflection keeps future
     /// string fields in the ownership contract without a second field list.
@@ -3841,7 +3890,26 @@ pub const SearchResult = struct {
         if (self.graph_metric_results.len > 0) self.alloc.free(self.graph_metric_results);
         if (self.graph_metric_rerank_status) |*status| status.deinit(self.alloc);
         if (self.shard_identity_read_generations.len > 0) self.alloc.free(self.shard_identity_read_generations);
+        for (self.relation_members) |members| members.deinit(self.alloc);
+        if (self.relation_members.len > 0) self.alloc.free(self.relation_members);
         self.* = undefined;
+    }
+};
+
+pub const RelationAggregationSources = packed struct {
+    candidates: bool = false,
+    fused: bool = false,
+    retrievers: bool = false,
+};
+
+pub const RelationMembers = struct {
+    name: []u8,
+    ids: [][]u8,
+
+    pub fn deinit(self: RelationMembers, alloc: Allocator) void {
+        alloc.free(self.name);
+        for (self.ids) |id| alloc.free(id);
+        alloc.free(self.ids);
     }
 };
 
@@ -6566,6 +6634,10 @@ test "rerank orders parse, list present stages and place the graph metric blend"
     alone.evaluation_limit = 0;
     try std.testing.expect(order.graphMetricInRetrieval(alone));
     try std.testing.expect((RerankOrder{}).graphMetricInRetrieval(both));
+    // After global fusion the coordinator runs a leading blend itself.
+    const deferred: RerankOrder = .{ .graph_metric_at_coordinator = true };
+    try std.testing.expect(deferred.isDefault());
+    try std.testing.expect(!deferred.graphMetricInRetrieval(alone));
     const text = try order.writeAlloc(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));

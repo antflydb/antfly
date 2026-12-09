@@ -69,6 +69,14 @@ class AggregationRequest:
             - Bucketing: terms, range, date_range, histogram, date_histogram
             - Geo: geohash_grid, geo_distance
             - Analytics: significant_terms
+        from_ (str | Unset): Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default and only choice for `_computed.<name>`
+            aggregations), the candidate window the rerank stages and `post_filter`
+            see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field (str | Unset): Field to aggregate on. Required unless `fields` is supplied for a multi-field terms
             aggregation.
         mode (CardinalityMode | Unset): Exact-vs-approximate selection for a cardinality aggregation:
@@ -121,6 +129,7 @@ class AggregationRequest:
     """
 
     type_: AggregationType
+    from_: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     field: str | Unset = UNSET
     mode: CardinalityMode | Unset = UNSET
     fields: list[str] | Unset = UNSET
@@ -214,6 +223,8 @@ class AggregationRequest:
         from ..models.wildcard_query import WildcardQuery
 
         type_ = self.type_.value
+
+        from_ = self.from_
 
         field = self.field
 
@@ -365,6 +376,8 @@ class AggregationRequest:
                 "type": type_,
             }
         )
+        if from_ is not UNSET:
+            field_dict["from"] = from_
         if field is not UNSET:
             field_dict["field"] = field
         if mode is not UNSET:
@@ -454,6 +467,8 @@ class AggregationRequest:
 
         d = dict(src_dict)
         type_ = AggregationType(d.pop("type"))
+
+        from_ = d.pop("from", UNSET)
 
         field = d.pop("field", UNSET)
 
@@ -862,6 +877,7 @@ class AggregationRequest:
 
         aggregation_request = cls(
             type_=type_,
+            from_=from_,
             field=field,
             mode=mode,
             fields=fields,

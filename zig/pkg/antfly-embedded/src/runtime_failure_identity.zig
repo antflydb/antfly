@@ -418,6 +418,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_query, .err = error.InvalidQueryRequest },
     .{ .status = .unsupported_query, .err = error.UnsupportedQueryRequest },
     .{ .status = .unsupported_exact_sort, .err = error.UnsupportedExactSort },
+    .{ .status = .unsupported_hierarchy_grouping, .err = error.UnsupportedHierarchyGrouping },
     .{ .status = .index_not_found, .err = error.IndexNotFound },
     .{ .status = .index_rebuilding, .err = error.IndexRebuilding },
     .{ .status = .incomplete_published_snapshot, .err = error.IncompletePublishedSnapshot },

@@ -122,11 +122,10 @@ class QueryRequest:
              Example: {'title_and_body': {'text': {'query': {'match': {'field': 'body', 'text': 'raft snapshots'}}}},
             'body_vectors': {'semantic': {'index': 'body_embedding', 'text': 'raft snapshots', 'k': 100}}}.
         fusion (QueryFusion | Unset): Combines retriever lists; replaces `merge_config`.
-        rerank (list[QueryRerankStage] | Unset): Ordered stages over the fused candidates, each at most once. A
-            `graph_metric` blend, when present, comes first; a `model`
-            cross-encoder and an `evaluate` stage then run in the order given.
-            Replaces `graph_metric_rerank`, `reranker` and the candidate window of
-            `evaluate`.
+        rerank (list[QueryRerankStage] | Unset): Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
         computed (QueryRequestComputed | Unset): Named computed values returned in `_computed`, in the `select` grammar
             (ProjectionExpression). Pure expressions run after paging. Inference calls
             (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
