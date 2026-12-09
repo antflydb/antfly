@@ -129,7 +129,7 @@ class AggregationRequest:
     """
 
     type_: AggregationType
-    from_: str | Unset = UNSET
+    from_: str | Unset = _attrs_field(default=UNSET, kw_only=True)
     field: str | Unset = UNSET
     mode: CardinalityMode | Unset = UNSET
     fields: list[str] | Unset = UNSET

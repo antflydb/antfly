@@ -275,6 +275,7 @@ def _create_domain_table(api, name, num_shards):
                         "body": {"type": "string", "x-antfly-types": ["text"]},
                         "key": {"type": "string", "x-antfly-types": ["keyword"]},
                         "status": {"type": "string", "x-antfly-types": ["keyword"]},
+                        "price": {"type": "number"},
                     },
                 }
             }
@@ -300,6 +301,7 @@ def _create_domain_table(api, name, num_shards):
                     + "filler words here"
                 ),
                 "key": _domain_key(i),
+                "price": i,
                 "status": "active" if i % 2 == 0 else "inactive",
                 "_embeddings": {"va": va, "vb": vb},
             }
@@ -583,6 +585,26 @@ def test_aggregations_read_named_relations(stateful_api, num_shards):
         for bucket in response["aggregations"]["statuses"]["buckets"]
     }
     assert sum(statuses.values()) == _DOMAIN_LIMIT, statuses
+    ranged = stateful_api.query_table(
+        name,
+        {
+            "query": {"match_all": {}},
+            "limit": 2,
+            "aggregations": {
+                "range": {
+                    "from": "$hits",
+                    "type": "range",
+                    "field": "price",
+                    "ranges": [{"name": "page_range", "from": 0, "to": 1000}],
+                },
+            },
+        },
+    )["responses"][0]
+    assert ranged.get("status", 200) == 200, ranged
+    bucket = ranged["aggregations"]["range"]["buckets"][0]
+    assert bucket["key"] == "page_range"
+    assert bucket["from"] == 0
+    assert bucket["to"] == 1000
 
     # A query filter narrows every relation; `$matches` is the default.
     filtered = stateful_api.query_table(
@@ -636,3 +658,50 @@ def test_highlighted_and_text_filtered_fusion_matches_one_shard(stateful_api):
     for hit in sharded:
         if int(hit["_id"].split(":")[1]) in _TEXT_IDS:
             assert hit.get("_highlights", {}).get("body"), hit
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_relation_aggregations_preserve_a_single_retriever_page(
+    stateful_api, num_shards
+):
+    name = f"relation_single_{num_shards}_{time.time_ns()}"
+    _create_domain_table(stateful_api, name, num_shards)
+    query = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}}
+        },
+        "fields": ["key"],
+        "offset": 1,
+        "limit": 2,
+    }
+
+    def run(body):
+        response = stateful_api.query_table(name, body)["responses"][0]
+        assert response.get("status", 200) == 200, response
+        return response
+
+    baseline = run(query)
+    observed = run(
+        dict(
+            query,
+            aggregations={
+                key: {"type": "terms", "field": "key", "from": relation}
+                for key, relation in {
+                    "list": "$retrievers.text",
+                    "fused": "$fused",
+                    "candidates": "$candidates",
+                    "page": "$hits",
+                }.items()
+            },
+        )
+    )
+
+    assert observed["hits"] == baseline["hits"]
+    page = {hit["_id"] for hit in baseline["hits"]["hits"]}
+    first_three = {
+        hit["_id"] for hit in run(dict(query, offset=0, limit=3))["hits"]["hits"]
+    }
+    assert _bucket_keys(observed, "page") == page
+    for name in ("list", "fused", "candidates"):
+        assert _bucket_keys(observed, name) == first_three

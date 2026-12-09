@@ -49,7 +49,7 @@ class ExtractionObject:
     """
 
     model: str | Unset = UNSET
-    extraction_provenance: ExtractionProvenance | Unset = UNSET
+    extraction_provenance: ExtractionProvenance | Unset = _attrs_field(default=UNSET, kw_only=True)
     probability_source: ExtractionObjectProbabilitySource | Unset = UNSET
     unaligned_mentions: int | Unset = UNSET
     id: str | Unset = UNSET

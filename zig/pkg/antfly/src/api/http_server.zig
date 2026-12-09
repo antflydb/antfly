@@ -18518,6 +18518,8 @@ pub const ApiHttpServer = struct {
         if (request.fusion != null) return error.UnsupportedQueryRequest;
         if (request.rerank != null) return error.UnsupportedQueryRequest;
         if (request.graph != null) return error.UnsupportedQueryRequest;
+        if (request.post_filter != null) return error.UnsupportedQueryRequest;
+        if (request.computed != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {

@@ -74,10 +74,10 @@ class InferenceReadResult:
     native_text: str | Unset = UNSET
     notes: str | Unset = UNSET
     status: InferenceReadResultStatus | Unset = UNSET
-    model: None | str | Unset = UNSET
-    reader_attribution: InferenceReaderAttribution | None | Unset = UNSET
-    base_reader_attribution: InferenceReaderAttribution | None | Unset = UNSET
-    reader_evidence: list[InferenceReaderEvidence] | Unset = UNSET
+    model: None | str | Unset = _attrs_field(default=UNSET, kw_only=True)
+    reader_attribution: InferenceReaderAttribution | None | Unset = _attrs_field(default=UNSET, kw_only=True)
+    base_reader_attribution: InferenceReaderAttribution | None | Unset = _attrs_field(default=UNSET, kw_only=True)
+    reader_evidence: list[InferenceReaderEvidence] | Unset = _attrs_field(default=UNSET, kw_only=True)
     origin: InferenceReadResultOrigin | Unset = UNSET
     coordinate_space: str | Unset = UNSET
     transform: InferenceReadResultTransform | Unset = UNSET

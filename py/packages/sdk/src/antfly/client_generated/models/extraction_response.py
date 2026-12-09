@@ -36,7 +36,7 @@ class ExtractionResponse:
     object_: ExtractionResponseObject
     model: str
     data: list[ExtractionObject]
-    model_attribution: ExtractionModelAttribution | Unset = UNSET
+    model_attribution: ExtractionModelAttribution | Unset = _attrs_field(default=UNSET, kw_only=True)
     schema_version: ExtractionSchemaVersion | Unset = UNSET
     usage: ExtractionResponseUsage | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)

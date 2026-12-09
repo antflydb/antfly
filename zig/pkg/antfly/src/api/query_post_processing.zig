@@ -67,18 +67,19 @@ pub const GraphMetricScoreReader = struct {
     ctx: *anyopaque,
     /// Returns one score per id, null when the node has none; also the
     /// published generation the scores came from.
-    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, ids: []const []const u8) anyerror!GraphMetricScores,
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8) anyerror!GraphMetricScores,
 };
 
 pub const RelationAggregationReader = struct {
     ctx: *anyopaque,
     /// Runs `aggregations_json` over the documents `ids` names.
-    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
 };
 
 pub const GraphMetricScores = struct {
     scores: []?f64,
     published_generation: u64 = 0,
+    status: ?db_mod.types.GraphMetricStatus = null,
 };
 
 pub fn applyQueryPostProcessing(
@@ -101,17 +102,18 @@ pub fn applyHitPostProcessing(
     meta: *query_api.QueryResponseMeta,
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !void {
-    if (req.evaluation_graph) return;
     // The rerank stages in the request's order; a graph metric blend that
     // comes first already ran inside retrieval, unless retrieval fused
     // globally and left it to the coordinator.
     var stage_buf: [3]db_mod.types.RerankStage = undefined;
-    var stages = req.rerank_order.present(req, &stage_buf);
-    if (stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(req)) stages = stages[1..];
+    var hit_req = req;
+    if (req.evaluation_graph) hit_req.evaluation_limit = 0;
+    var stages = req.rerank_order.present(hit_req, &stage_buf);
+    if (stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req)) stages = stages[1..];
     // Relations aggregations read: the fused window as retrieval returned it,
     // and the candidates `post_filter` and paging narrow.
-    const records = req.relation_aggregations_json.len > 0;
-    if (records) try result.recordRelationMembers("$fused_results", result.hits);
+    const relations = req.relation_aggregation_sources;
+    if (relations.fused) try result.recordRelationMembers("$fused_results", result.hits);
     const keeps_window = req.relationAggregationsNeedWindow();
     if (stages.len == 0 and !keeps_window and (req.pruner == null or result.hits.len == 0)) return;
     const query_eval = @import("antfly_local_sources").functions_query_eval;
@@ -128,7 +130,7 @@ pub fn applyHitPostProcessing(
                 candidate_count = result.hits.len;
             },
             .evaluate => {
-                if (records) try result.recordRelationMembers("$candidates", result.hits);
+                if (relations.candidates) try result.recordRelationMembers("$candidates", result.hits);
                 if (last) {
                     // Evaluation pages its own output and reports the window.
                     try query_eval.apply(alloc, req, result, meta, runtime_cfg);
@@ -142,7 +144,7 @@ pub fn applyHitPostProcessing(
             },
         }
     }
-    if (records) try result.recordRelationMembers("$candidates", result.hits);
+    if (relations.candidates) try result.recordRelationMembers("$candidates", result.hits);
     const pruned_count = pruneSearchHitPrefix(req, result.hits[0..@min(candidate_count, result.hits.len)]).len;
     try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
 }
@@ -161,8 +163,9 @@ fn applyGraphMetricStage(
     const ids = try alloc.alloc([]const u8, result.hits.len);
     defer alloc.free(ids);
     for (result.hits, ids) |hit, *id| id.* = hit.id;
-    const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, ids);
-    defer alloc.free(read.scores);
+    var read = try reader.read(reader.ctx, result.alloc, runtime_cfg.source_table, req, result, ids);
+    defer result.alloc.free(read.scores);
+    errdefer if (read.status) |*status| status.deinit(result.alloc);
     const blend = db_mod.graph_metric_rerank;
     const selected = try blend.selectPageAlloc(alloc, result.hits, read.scores, .{
         .base_weight = rerank.base_weight,
@@ -171,12 +174,16 @@ fn applyGraphMetricStage(
     }, 0, @intCast(result.hits.len));
     defer alloc.free(selected);
     const reordered = try result.alloc.alloc(db_mod.types.SearchHit, selected.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (reordered[0..initialized]) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
+        result.alloc.free(reordered);
+    }
     for (selected, reordered) |selection, *out| {
         var hit = result.hits[selection.original_index];
         const index_name = try result.alloc.dupe(u8, rerank.index_name);
         errdefer result.alloc.free(index_name);
         const metric_name = try result.alloc.dupe(u8, rerank.metric_name);
-        if (hit.score_details) |*old| old.deinit(result.alloc);
         hit.score_details = .{
             .index_name = index_name,
             .metric_name = metric_name,
@@ -191,11 +198,15 @@ fn applyGraphMetricStage(
         };
         hit.score = selection.final_score;
         out.* = hit;
+        initialized += 1;
     }
+    for (result.hits) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
     // Every hit is selected (the window is the whole result), so the moved
     // hits own all the memory the old slice held.
     result.alloc.free(result.hits);
     result.hits = reordered;
+    if (result.graph_metric_rerank_status) |*status| status.deinit(result.alloc);
+    result.graph_metric_rerank_status = read.status;
 }
 
 /// Evaluate graph bindings only after their named graph results exist.
@@ -240,7 +251,7 @@ pub fn applyRelationAggregations(
     for (groups.keys(), groups.values()) |from, aggregations| {
         const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
         const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
-        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, ids, aggregations_json);
+        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
         errdefer db_mod.aggregations.deinitResults(alloc, read);
         const combined = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, meta.aggregation_results.len + read.len);
         @memcpy(combined[0..meta.aggregation_results.len], meta.aggregation_results);

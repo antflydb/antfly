@@ -2440,24 +2440,12 @@ pub const SearchRequest = struct {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
 
-    /// An aggregation reads a relation the coordinator only sees inside the
-    /// candidate window (`$candidates`, `$fused`, a retriever's list), so
-    /// retrieval keeps that window instead of the page.
     pub fn relationAggregationsNeedWindow(self: @This()) bool {
-        const json = self.relation_aggregations_json;
-        return std.mem.indexOf(u8, json, "\"$candidates\"") != null or
-            std.mem.indexOf(u8, json, "\"$fused_results\"") != null or
-            self.relationAggregationsNeedLists();
+        return self.relation_aggregation_sources.candidates or self.relation_aggregation_sources.fused;
     }
 
-    /// An aggregation reads one retriever's list, which only the
-    /// coordinator's fusion keeps whole.
     pub fn relationAggregationsNeedLists(self: @This()) bool {
-        const json = self.relation_aggregations_json;
-        inline for (.{ "\"$full_text_results", "\"$embeddings_results\"", "\"$aknn_results.", "\"$retriever_results." }) |prefix| {
-            if (std.mem.indexOf(u8, json, prefix) != null) return true;
-        }
-        return false;
+        return self.relation_aggregation_sources.retrievers;
     }
 
     /// Private authoritative metadata assertion. Zero means no active masking;
@@ -2617,6 +2605,7 @@ pub const SearchRequest = struct {
     /// relation (`aggregations.<name>.from`), as the `_relation_aggregations`
     /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
     relation_aggregations_json: []const u8 = "",
+    relation_aggregation_sources: RelationAggregationSources = .{},
     pruner: ?fusion_mod.Pruner = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
@@ -2804,6 +2793,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "rerank_order",
     "fusion_union",
     "relation_aggregations_json",
+    "relation_aggregation_sources",
     "reranker_query_text",
     "inference_binding",
     "pruner",
@@ -3903,6 +3893,12 @@ pub const SearchResult = struct {
         if (self.relation_members.len > 0) self.alloc.free(self.relation_members);
         self.* = undefined;
     }
+};
+
+pub const RelationAggregationSources = packed struct {
+    candidates: bool = false,
+    fused: bool = false,
+    retrievers: bool = false,
 };
 
 pub const RelationMembers = struct {

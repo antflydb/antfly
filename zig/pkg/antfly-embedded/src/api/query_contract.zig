@@ -3426,7 +3426,7 @@ fn parseQueryRequestWithDeadlineCore(
         req.graph_query_transport = try captureGraphQueryTransportAlloc(alloc, effective_body, req.graph_queries);
     }
     if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
-    if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body);
+    if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
     if (req.list_filters.len > 0) {
         const old_list_filters = req.list_filters;
         const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
@@ -5933,6 +5933,9 @@ fn parseSingleAggregationRequestAlloc(
     name: []const u8,
     aggregation: metadata_openapi.AggregationRequest,
 ) anyerror!aggregations_mod.SearchAggregationRequest {
+    if (aggregation.from) |from| {
+        if (!std.mem.eql(u8, from, "$matches")) return error.UnsupportedQueryRequest;
+    }
     const ranges = try alloc.alloc(aggregations_mod.NumericRangeRequest, if (aggregation.ranges) |ranges_value| ranges_value.len else 0);
     errdefer alloc.free(ranges);
     if (aggregation.ranges) |ranges_value| {
@@ -6194,11 +6197,25 @@ fn buildAggregationResults(
         };
     }
 
+    const RelationRequests = std.json.ArrayHashMap(struct {
+        from: []const u8,
+        aggregation: metadata_openapi.AggregationRequest,
+    });
+    var relation_request_map: ?std.json.Parsed(RelationRequests) = null;
+    defer if (relation_request_map) |*parsed| parsed.deinit();
+    if (req.relation_aggregations_json.len > 0) {
+        relation_request_map = try std.json.parseFromSlice(
+            RelationRequests,
+            alloc,
+            req.relation_aggregations_json,
+            .{},
+        );
+    }
+
     for (results) |result| {
-        const request = if (parsed_request_map) |*parsed|
-            parsed.value.map.get(result.name)
-        else
-            null;
+        const ordinary = if (parsed_request_map) |*parsed| parsed.value.map.get(result.name) else null;
+        const relation = if (relation_request_map) |*parsed| parsed.value.map.get(result.name) else null;
+        const request = if (relation) |entry| entry.aggregation else ordinary;
         try out.map.put(alloc, result.name, try toOpenApiAggregationResult(alloc, request, result));
     }
     return out;
@@ -11863,7 +11880,7 @@ const max_relation_aggregations = 32;
 /// Parses `_relation_aggregations`: `{name: {"from": <result set>,
 /// "aggregation": {...}}}`. Each aggregation parses as an ordinary one; the
 /// coordinator runs it over the named relation's members.
-fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8) ![]const u8 {
+fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8, sources: *db_mod.types.RelationAggregationSources) ![]const u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const relations = parsed.value.object.get(query_shape.relation_aggregations_field) orelse return error.InvalidQueryRequest;
@@ -11871,7 +11888,22 @@ fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8) ![
     for (relations.object.values()) |relation| {
         if (relation != .object or relation.object.count() != 2) return error.InvalidQueryRequest;
         const from = relation.object.get("from") orelse return error.InvalidQueryRequest;
-        if (from != .string or !std.mem.startsWith(u8, from.string, "$")) return error.InvalidQueryRequest;
+        if (from != .string) return error.InvalidQueryRequest;
+        const ref = from.string;
+        if (std.mem.eql(u8, ref, "$candidates")) {
+            sources.candidates = true;
+        } else if (std.mem.eql(u8, ref, "$fused_results")) {
+            sources.fused = true;
+        } else if (std.mem.eql(u8, ref, "$full_text_results") or
+            std.mem.eql(u8, ref, "$embeddings_results") or
+            std.mem.startsWith(u8, ref, "$full_text_results.") or
+            std.mem.startsWith(u8, ref, "$aknn_results.") or
+            std.mem.startsWith(u8, ref, "$retriever_results."))
+        {
+            sources.retrievers = true;
+        } else if (!std.mem.eql(u8, ref, "$query_results") and !std.mem.startsWith(u8, ref, "$graph_results.")) {
+            return error.InvalidQueryRequest;
+        }
         const aggregation = relation.object.get("aggregation") orelse return error.InvalidQueryRequest;
         if (aggregation != .object) return error.InvalidQueryRequest;
     }

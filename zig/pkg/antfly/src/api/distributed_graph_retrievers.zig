@@ -498,7 +498,18 @@ pub fn executeCoordinatorFusion(
         });
     }
 
-    var base = try graph_exec.fuseNamedSets(alloc, graphRetrieverFusionRequest(req), named_sets.items, .{
+    const fusion_req = graphRetrieverFusionRequest(req);
+    // Storage preserves the raw scores of a single list. Observing that list
+    // for an aggregation must not turn its results into reciprocal ranks.
+    const single_list = named_sets.items.len == 1 and req.graph_retrievers.len == 0;
+    var base = if (single_list) single: {
+        var set = named_sets.items[0];
+        set.total_hits = merged.total_hits;
+        set.total_hits_relation = merged.total_hits_relation;
+        const start = @min(@as(usize, fusion_req.offset), set.hits.len);
+        set.hits = set.hits[start..][0..@min(fusion_req.limit, set.hits.len - start)];
+        break :single try graph_exec.cloneNamedSetAsResult(alloc, set, req.include_stored or req.fields.len > 0);
+    } else try graph_exec.fuseNamedSets(alloc, fusion_req, named_sets.items, .{
         .ctx = null,
         .load_projected_document = unusedLoadProjectedDocument,
     });
@@ -506,11 +517,12 @@ pub fn executeCoordinatorFusion(
     base.identity_read_generation = merged.identity_read_generation;
     base.shard_identity_read_generations = try alloc.dupe(db_mod.types.ShardIdentityReadGeneration, merged.shard_identity_read_generations);
 
-    // The owning shard loaded bodies and highlights for every union hit; the
-    // fused hits take theirs.
+    // The union and fused result share the caller's allocator. Move selected
+    // payloads and their receipts instead of cloning large stored documents.
     const wants_bodies = req.include_stored or req.fields.len > 0;
-    if (wants_bodies or req.highlight != null) {
-        var by_member: std.HashMapUnmanaged(member_identity.Identity, *const db_mod.types.SearchHit, member_identity.Context, std.hash_map.default_max_load_percentage) = .empty;
+    if (!single_list and (wants_bodies or req.highlight != null)) {
+        std.debug.assert(merged.alloc.ptr == alloc.ptr and merged.alloc.vtable == alloc.vtable);
+        var by_member: std.HashMapUnmanaged(member_identity.Identity, *db_mod.types.SearchHit, member_identity.Context, std.hash_map.default_max_load_percentage) = .empty;
         for (merged.hits) |*hit| try by_member.put(arena, member_identity.Identity.fromHit(hit.*), hit);
         var missing = false;
         for (base.hits) |*hit| {
@@ -518,10 +530,22 @@ pub fn executeCoordinatorFusion(
                 missing = true;
                 continue;
             };
-            if (wants_bodies) if (source.stored_data) |body| {
-                hit.stored_data = try alloc.dupe(u8, body);
-            };
-            hit.highlights = try db_mod.types.cloneHighlights(alloc, source.highlights);
+            if (wants_bodies) {
+                hit.stored_data = source.stored_data;
+                source.stored_data = null;
+                hit.finalized_source = source.finalized_source;
+                source.finalized_source = null;
+                hit.source_value = source.source_value;
+                source.source_value = null;
+                hit.column_source = source.column_source;
+                source.column_source = null;
+                hit.computed_json = source.computed_json;
+                source.computed_json = null;
+                hit.computed_receipt = source.computed_receipt;
+                source.computed_receipt = null;
+            }
+            hit.highlights = source.highlights;
+            source.highlights = &.{};
         }
         if (missing and wants_bodies) try hydrateFinalPage(alloc, fanout, group_ids, table_name, req, consistency, &base);
     }
@@ -540,9 +564,7 @@ fn recordFusionRelations(req: db_mod.types.SearchRequest, named_sets: []const gr
     defer parsed.deinit();
     for (parsed.value.object.values()) |relation| {
         const from = relation.object.get("from").?.string;
-        if (std.mem.eql(u8, from, "$fused_results")) {
-            try base.recordRelationMembers(from, base.hits);
-        } else if (graph_exec.findNamedSetByRef(named_sets, from)) |set| {
+        if (graph_exec.findNamedSetByRef(named_sets, from)) |set| {
             try base.recordRelationMembers(from, set.hits);
         }
     }
