@@ -1,0 +1,904 @@
+{
+  "scope": "Single Nsight Systems trace per engine on identical 29 input and 64 output IDs. Kernel intervals from after the first vocabulary kernel to the end of the last vocabulary kernel, covering 63 token strides. Kernel timing sums and traced wall times are diagnostic.",
+  "runs": [
+    {
+      "arm": "native",
+      "code": 0,
+      "fresh_s": 5.50269235484302,
+      "prefill_ms": 117,
+      "decode_ms": 815,
+      "load_ms": 2093,
+      "exact_prompt": true,
+      "exact_output": true,
+      "first_diff": null,
+      "graph_replays": 60
+    },
+    {
+      "arm": "pinned-2",
+      "code": 0,
+      "fresh_s": 6.492248462047428,
+      "prefill_ms": 306.03,
+      "decode_ms": 825.56,
+      "exact_prompt": true,
+      "exact_output": true,
+      "graph_replays": null
+    }
+  ],
+  "decode": {
+    "native": {
+      "anchor_heads": 64,
+      "output_stride_intervals": 63,
+      "first_to_last_head_end_ms": 815.194816,
+      "recorded_gpu_kernel_ms": 789.406272,
+      "families": [
+        {
+          "kernel": "antfly_linear_q4_0_q8_1_f32_tile2_w8",
+          "launches": 8190,
+          "gpu_ms": 178.980032
+        },
+        {
+          "kernel": "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b",
+          "launches": 63,
+          "gpu_ms": 171.00688
+        },
+        {
+          "kernel": "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32",
+          "launches": 1890,
+          "gpu_ms": 159.556832
+        },
+        {
+          "kernel": "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4",
+          "launches": 1575,
+          "gpu_ms": 94.464416
+        },
+        {
+          "kernel": "antfly_routed_down_q4_0_q8_1_f32_tile2_w2",
+          "launches": 1890,
+          "gpu_ms": 82.684992
+        },
+        {
+          "kernel": "antfly_paged_value_f16_warp_prefix",
+          "launches": 1890,
+          "gpu_ms": 17.171808
+        },
+        {
+          "kernel": "antfly_linear_f32_tree_k2816",
+          "launches": 1890,
+          "gpu_ms": 13.793184
+        },
+        {
+          "kernel": "termite_quantize_f32_q8_1_rows",
+          "launches": 13608,
+          "gpu_ms": 12.071072
+        },
+        {
+          "kernel": "termite_rms_norm_heads_rope_decode_scalars_f32",
+          "launches": 3600,
+          "gpu_ms": 9.459616
+        },
+        {
+          "kernel": "antfly_paged_score_f16_hd256_warp_per_key",
+          "launches": 1575,
+          "gpu_ms": 8.347136
+        },
+        {
+          "kernel": "antfly_top8_f32_warp_128",
+          "launches": 1890,
+          "gpu_ms": 6.409344
+        },
+        {
+          "kernel": "antfly_parallel_ffn_post_residual_f32_register_2816",
+          "launches": 1890,
+          "gpu_ms": 4.325152
+        },
+        {
+          "kernel": "antfly_paged_score_f16_hd512_warp_per_key",
+          "launches": 315,
+          "gpu_ms": 4.294304
+        },
+        {
+          "kernel": "termite_kv_write_suffix_turboquant_f32",
+          "launches": 1890,
+          "gpu_ms": 4.089664
+        },
+        {
+          "kernel": "termite_argmax_reduce_rows_pairs_f32_w16",
+          "launches": 63,
+          "gpu_ms": 3.565024
+        },
+        {
+          "kernel": "antfly_rms_norm_triple_f32_register_2816",
+          "launches": 1890,
+          "gpu_ms": 3.498272
+        },
+        {
+          "kernel": "antfly_rms_norm_add_f32_register_2816",
+          "launches": 1890,
+          "gpu_ms": 2.725152
+        },
+        {
+          "kernel": "antfly_rms_norm_f32_register_2816",
+          "launches": 1953,
+          "gpu_ms": 2.598016
+        },
+        {
+          "kernel": "termite_rms_norm_bare_f32",
+          "launches": 1890,
+          "gpu_ms": 2.489088
+        },
+        {
+          "kernel": "termite_binary_scalar_f32",
+          "launches": 1890,
+          "gpu_ms": 2.061216
+        },
+        {
+          "kernel": "termite_activation_multiply_f32",
+          "launches": 1890,
+          "gpu_ms": 1.919104
+        },
+        {
+          "kernel": "termite_gemma4_a4b_combine_rows_f32",
+          "launches": 1890,
+          "gpu_ms": 1.915072
+        },
+        {
+          "kernel": "termite_copy_u8",
+          "launches": 1800,
+          "gpu_ms": 1.28192
+        },
+        {
+          "kernel": "termite_rms_norm_heads_rope_f32",
+          "launches": 180,
+          "gpu_ms": 0.53632
+        },
+        {
+          "kernel": "termite_embedding_lookup_i32_q6_k_f32",
+          "launches": 63,
+          "gpu_ms": 0.09552
+        },
+        {
+          "kernel": "termite_decode_scalars_advance",
+          "launches": 60,
+          "gpu_ms": 0.067136
+        }
+      ],
+      "pinned_matvec_geometries": []
+    },
+    "pinned": {
+      "anchor_heads": 64,
+      "output_stride_intervals": 63,
+      "first_to_last_head_end_ms": 839.6752,
+      "recorded_gpu_kernel_ms": 958.286886,
+      "families": [
+        {
+          "kernel": "mul_mat_vec_q",
+          "launches": 16758,
+          "gpu_ms": 738.763952
+        },
+        {
+          "kernel": "quantize_q8_1",
+          "launches": 16758,
+          "gpu_ms": 60.953184
+        },
+        {
+          "kernel": "rms_norm_f32",
+          "launches": 17073,
+          "gpu_ms": 59.81344
+        },
+        {
+          "kernel": "k_bin_bcast",
+          "launches": 5796,
+          "gpu_ms": 21.825407
+        },
+        {
+          "kernel": "mul_mat_vec_f",
+          "launches": 1890,
+          "gpu_ms": 20.737504
+        },
+        {
+          "kernel": "flash_attn_ext_vec",
+          "launches": 1575,
+          "gpu_ms": 20.112992
+        },
+        {
+          "kernel": "rms_norm_mul_rope_f32",
+          "launches": 3780,
+          "gpu_ms": 8.630528
+        },
+        {
+          "kernel": "k_set_rows",
+          "launches": 3780,
+          "gpu_ms": 6.229056
+        },
+        {
+          "kernel": "flash_attn_ext_f16",
+          "launches": 315,
+          "gpu_ms": 5.441982
+        },
+        {
+          "kernel": "topk_moe_cuda",
+          "launches": 1890,
+          "gpu_ms": 5.43184
+        },
+        {
+          "kernel": "unary_gated_op_kernel",
+          "launches": 3780,
+          "gpu_ms": 3.538976
+        },
+        {
+          "kernel": "k_get_rows_float",
+          "launches": 2016,
+          "gpu_ms": 3.183584
+        },
+        {
+          "kernel": "moe_weighted_reduction_f32",
+          "launches": 1890,
+          "gpu_ms": 2.848473
+        },
+        {
+          "kernel": "flash_attn_stream_k_fixup_uniform",
+          "launches": 315,
+          "gpu_ms": 0.42048
+        },
+        {
+          "kernel": "softcap_f32",
+          "launches": 63,
+          "gpu_ms": 0.355488
+        }
+      ],
+      "pinned_matvec_geometries": [
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)14, (int)1, (bool)0, (bool)0, (bool)1>, grid=262144/1/1",
+          "launches": 63,
+          "gpu_ms": 188.441184
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)0>, grid=1408/8/1",
+          "launches": 1890,
+          "gpu_ms": 161.825787
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=2816/1/1",
+          "launches": 3780,
+          "gpu_ms": 112.294386
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)1, (bool)0>, grid=704/8/1",
+          "launches": 1890,
+          "gpu_ms": 81.998364
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=2112/1/1",
+          "launches": 3780,
+          "gpu_ms": 62.382295
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=4096/1/1",
+          "launches": 1575,
+          "gpu_ms": 55.665597
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=2048/1/1",
+          "launches": 3150,
+          "gpu_ms": 52.992276
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=8192/1/1",
+          "launches": 315,
+          "gpu_ms": 19.79696
+        },
+        {
+          "kernel": "void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)1>, grid=1024/1/1",
+          "launches": 315,
+          "gpu_ms": 3.367103
+        }
+      ]
+    }
+  },
+  "sustained_graph_cadence": {
+    "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+    "runs": [
+      {
+        "arm": "native",
+        "code": 0,
+        "fresh_s": 11.36638348782435,
+        "prefill_ms": 117,
+        "decode_ms": 7007,
+        "load_ms": 2115,
+        "exact_prompt": true,
+        "exact_output": true,
+        "first_diff": null,
+        "graph_replays": 508
+      },
+      {
+        "arm": "pinned-0",
+        "code": 0,
+        "fresh_s": 11.619922140147537,
+        "prefill_ms": 305.82,
+        "decode_ms": 6462.96,
+        "exact_prompt": true,
+        "exact_output": true,
+        "graph_replays": null
+      }
+    ],
+    "scope": "One exact 29/512 trace per engine, 250 ms CUPTI flush and graph-level tracing. The CUDA API launch stream contains 508 native launches and 3,048 pinned launches. Using one native or six consecutive pinned launches gives 507 host-clock graph intervals per engine. No complete GPU kernel stream in either report.",
+    "graph_cadence": {
+      "native": {
+        "cuda_graph_launches": 508,
+        "launches_per_cadence_interval": 1,
+        "measured_intervals": 507,
+        "native_clock_total_ms": 6944.201632,
+        "windows": {
+          "first_64": {
+            "median_ms": 12.704208000000001,
+            "mean_ms": 12.72223475,
+            "p95_ms": 13.062016
+          },
+          "middle_64": {
+            "median_ms": 13.669888,
+            "mean_ms": 13.69102775,
+            "p95_ms": 14.16472
+          },
+          "last_64": {
+            "median_ms": 14.630711999999999,
+            "mean_ms": 14.691341,
+            "p95_ms": 15.266048
+          }
+        }
+      },
+      "pinned": {
+        "cuda_graph_launches": 3048,
+        "launches_per_cadence_interval": 6,
+        "measured_intervals": 507,
+        "native_clock_total_ms": 6531.750416,
+        "windows": {
+          "first_64": {
+            "median_ms": 12.770872,
+            "mean_ms": 12.99555775,
+            "p95_ms": 14.463536
+          },
+          "middle_64": {
+            "median_ms": 12.788152,
+            "mean_ms": 13.0913975,
+            "p95_ms": 13.419824
+          },
+          "last_64": {
+            "median_ms": 12.919272,
+            "mean_ms": 13.19874575,
+            "p95_ms": 13.47728
+          }
+        }
+      }
+    }
+  },
+  "bounded_node_captures": {
+    "method": "Capture 16 graph launches per process in Nsight node mode using the profiler API from a driver observer. Each SQLITE export records GPU activity separately; a window with zero kernel records is unavailable. Time values are GPU kernel durations, normalized per captured graph launch where reported.",
+    "actual_frozen_29_512_history": {
+      "report": {
+        "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+        "runs": [
+          {
+            "arm": "native-32-47",
+            "code": 0,
+            "fresh_s": 11.399342657066882,
+            "prefill_ms": 116,
+            "decode_ms": 8268,
+            "load_ms": 2048,
+            "exact_prompt": true,
+            "exact_output": true,
+            "first_diff": null,
+            "graph_replays": 508
+          },
+          {
+            "arm": "native-240-255",
+            "code": 0,
+            "fresh_s": 11.321760677732527,
+            "prefill_ms": 116,
+            "decode_ms": 8198,
+            "load_ms": 2060,
+            "exact_prompt": true,
+            "exact_output": true,
+            "first_diff": null,
+            "graph_replays": 508
+          },
+          {
+            "arm": "native-480-495",
+            "code": 0,
+            "fresh_s": 11.123951321933419,
+            "prefill_ms": 118,
+            "decode_ms": 8154,
+            "load_ms": 1951,
+            "exact_prompt": true,
+            "exact_output": true,
+            "first_diff": null,
+            "graph_replays": 508
+          }
+        ]
+      },
+      "windows": [
+        {
+          "capture": "native-240-255",
+          "total_launches": 0,
+          "families": {},
+          "kernels": {}
+        },
+        {
+          "capture": "native-32-47",
+          "total_launches": 14655,
+          "families": {
+            "dense_q4": {
+              "launches": 2480,
+              "total_ns": 70022400
+            },
+            "vocab": {
+              "launches": 16,
+              "total_ns": 43589376
+            },
+            "gate_up": {
+              "launches": 480,
+              "total_ns": 40937920
+            },
+            "down": {
+              "launches": 480,
+              "total_ns": 21219520
+            },
+            "ordered_values": {
+              "launches": 480,
+              "total_ns": 5114336
+            },
+            "other": {
+              "launches": 10239,
+              "total_ns": 18693728
+            },
+            "scores": {
+              "launches": 480,
+              "total_ns": 3357760
+            }
+          },
+          "kernels": {
+            "antfly_linear_q4_0_q8_1_f32_tile2_w8": {
+              "launches": 2080,
+              "total_ns": 45730144
+            },
+            "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b": {
+              "launches": 16,
+              "total_ns": 43589376
+            },
+            "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32": {
+              "launches": 480,
+              "total_ns": 40937920
+            },
+            "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4": {
+              "launches": 400,
+              "total_ns": 24292256
+            },
+            "antfly_routed_down_q4_0_q8_1_f32_tile2_w2": {
+              "launches": 480,
+              "total_ns": 21219520
+            },
+            "antfly_paged_value_f16_warp_prefix": {
+              "launches": 480,
+              "total_ns": 5114336
+            },
+            "antfly_linear_f32_tree_k2816": {
+              "launches": 480,
+              "total_ns": 3540064
+            },
+            "termite_quantize_f32_q8_1_rows": {
+              "launches": 3456,
+              "total_ns": 3050592
+            },
+            "termite_rms_norm_heads_rope_decode_scalars_f32": {
+              "launches": 960,
+              "total_ns": 2550400
+            },
+            "antfly_paged_score_f16_hd256_warp_per_key": {
+              "launches": 400,
+              "total_ns": 2229184
+            },
+            "antfly_top8_f32_warp_128": {
+              "launches": 480,
+              "total_ns": 1620512
+            },
+            "antfly_paged_score_f16_hd512_warp_per_key": {
+              "launches": 80,
+              "total_ns": 1128576
+            },
+            "antfly_parallel_ffn_post_residual_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 1103232
+            },
+            "termite_kv_write_suffix_turboquant_f32": {
+              "launches": 480,
+              "total_ns": 1083616
+            },
+            "termite_argmax_reduce_rows_pairs_f32_w16": {
+              "launches": 16,
+              "total_ns": 931232
+            },
+            "antfly_rms_norm_triple_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 909888
+            },
+            "antfly_rms_norm_add_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 706976
+            },
+            "antfly_rms_norm_f32_register_2816": {
+              "launches": 496,
+              "total_ns": 663968
+            },
+            "termite_rms_norm_bare_f32": {
+              "launches": 480,
+              "total_ns": 637600
+            },
+            "termite_binary_scalar_f32": {
+              "launches": 480,
+              "total_ns": 546912
+            },
+            "termite_gemma4_a4b_combine_rows_f32": {
+              "launches": 480,
+              "total_ns": 486144
+            },
+            "termite_activation_multiply_f32": {
+              "launches": 480,
+              "total_ns": 481888
+            },
+            "termite_copy_u8": {
+              "launches": 480,
+              "total_ns": 339392
+            },
+            "termite_embedding_lookup_i32_q6_k_f32": {
+              "launches": 15,
+              "total_ns": 21728
+            },
+            "termite_decode_scalars_advance": {
+              "launches": 16,
+              "total_ns": 19584
+            }
+          }
+        },
+        {
+          "capture": "native-480-495",
+          "total_launches": 0,
+          "families": {},
+          "kernels": {}
+        }
+      ]
+    },
+    "controlled_context": {
+      "report": {
+        "package_sha256": "452c70481bfd5668ec6dc28bcdb9746cbdbfe7be0fe7cb4de5e16fc7b31f5b0b",
+        "runs": [
+          {
+            "arm": "native-context-30",
+            "code": 0,
+            "fresh_s": 4.89671365916729,
+            "prefill_ms": 143,
+            "decode_ms": 1626,
+            "load_ms": 2079,
+            "exact_prompt": null,
+            "exact_output": null,
+            "first_diff": null,
+            "graph_replays": 28,
+            "prompt_tokens": 59,
+            "output_tokens": 32
+          },
+          {
+            "arm": "native-context-238",
+            "code": 0,
+            "fresh_s": 5.085237096063793,
+            "prefill_ms": 461,
+            "decode_ms": 1686,
+            "load_ms": 2075,
+            "exact_prompt": null,
+            "exact_output": null,
+            "first_diff": null,
+            "graph_replays": 28,
+            "prompt_tokens": 267,
+            "output_tokens": 32
+          },
+          {
+            "arm": "native-context-478",
+            "code": 0,
+            "fresh_s": 5.382323378231376,
+            "prefill_ms": 656,
+            "decode_ms": 1617,
+            "load_ms": 2044,
+            "exact_prompt": null,
+            "exact_output": null,
+            "first_diff": null,
+            "graph_replays": 28,
+            "prompt_tokens": 507,
+            "output_tokens": 32
+          }
+        ]
+      },
+      "windows": [
+        {
+          "capture": "native-context-238",
+          "total_launches": 14655,
+          "families": {
+            "dense_q4": {
+              "launches": 2480,
+              "total_ns": 70208768
+            },
+            "vocab": {
+              "launches": 16,
+              "total_ns": 43367040
+            },
+            "gate_up": {
+              "launches": 480,
+              "total_ns": 40541408
+            },
+            "down": {
+              "launches": 480,
+              "total_ns": 21146176
+            },
+            "ordered_values": {
+              "launches": 480,
+              "total_ns": 18086624
+            },
+            "scores": {
+              "launches": 480,
+              "total_ns": 5744608
+            },
+            "other": {
+              "launches": 10239,
+              "total_ns": 18642688
+            }
+          },
+          "kernels": {
+            "antfly_linear_q4_0_q8_1_f32_tile2_w8": {
+              "launches": 2080,
+              "total_ns": 45939104
+            },
+            "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b": {
+              "launches": 16,
+              "total_ns": 43367040
+            },
+            "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32": {
+              "launches": 480,
+              "total_ns": 40541408
+            },
+            "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4": {
+              "launches": 400,
+              "total_ns": 24269664
+            },
+            "antfly_routed_down_q4_0_q8_1_f32_tile2_w2": {
+              "launches": 480,
+              "total_ns": 21146176
+            },
+            "antfly_paged_value_f16_warp_prefix": {
+              "launches": 480,
+              "total_ns": 18086624
+            },
+            "antfly_paged_score_f16_hd256_warp_per_key": {
+              "launches": 400,
+              "total_ns": 3954208
+            },
+            "antfly_linear_f32_tree_k2816": {
+              "launches": 480,
+              "total_ns": 3604448
+            },
+            "termite_quantize_f32_q8_1_rows": {
+              "launches": 3456,
+              "total_ns": 3026080
+            },
+            "termite_rms_norm_heads_rope_decode_scalars_f32": {
+              "launches": 960,
+              "total_ns": 2550912
+            },
+            "antfly_paged_score_f16_hd512_warp_per_key": {
+              "launches": 80,
+              "total_ns": 1790400
+            },
+            "antfly_top8_f32_warp_128": {
+              "launches": 480,
+              "total_ns": 1633280
+            },
+            "termite_kv_write_suffix_turboquant_f32": {
+              "launches": 480,
+              "total_ns": 1081728
+            },
+            "antfly_parallel_ffn_post_residual_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 1079744
+            },
+            "antfly_rms_norm_triple_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 918464
+            },
+            "termite_argmax_reduce_rows_pairs_f32_w16": {
+              "launches": 16,
+              "total_ns": 854912
+            },
+            "antfly_rms_norm_add_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 722048
+            },
+            "antfly_rms_norm_f32_register_2816": {
+              "launches": 496,
+              "total_ns": 663712
+            },
+            "termite_rms_norm_bare_f32": {
+              "launches": 480,
+              "total_ns": 632576
+            },
+            "termite_binary_scalar_f32": {
+              "launches": 480,
+              "total_ns": 532960
+            },
+            "termite_gemma4_a4b_combine_rows_f32": {
+              "launches": 480,
+              "total_ns": 484640
+            },
+            "termite_activation_multiply_f32": {
+              "launches": 480,
+              "total_ns": 484320
+            },
+            "termite_copy_u8": {
+              "launches": 480,
+              "total_ns": 332448
+            },
+            "termite_embedding_lookup_i32_q6_k_f32": {
+              "launches": 15,
+              "total_ns": 21568
+            },
+            "termite_decode_scalars_advance": {
+              "launches": 16,
+              "total_ns": 18848
+            }
+          }
+        },
+        {
+          "capture": "native-context-30",
+          "total_launches": 14655,
+          "families": {
+            "dense_q4": {
+              "launches": 2480,
+              "total_ns": 70432224
+            },
+            "vocab": {
+              "launches": 16,
+              "total_ns": 43536832
+            },
+            "gate_up": {
+              "launches": 480,
+              "total_ns": 40779488
+            },
+            "down": {
+              "launches": 480,
+              "total_ns": 21350624
+            },
+            "ordered_values": {
+              "launches": 480,
+              "total_ns": 5393408
+            },
+            "other": {
+              "launches": 10239,
+              "total_ns": 19102496
+            },
+            "scores": {
+              "launches": 480,
+              "total_ns": 3396832
+            }
+          },
+          "kernels": {
+            "antfly_linear_q4_0_q8_1_f32_tile2_w8": {
+              "launches": 2080,
+              "total_ns": 45970880
+            },
+            "termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b": {
+              "launches": 16,
+              "total_ns": 43536832
+            },
+            "termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32": {
+              "launches": 480,
+              "total_ns": 40779488
+            },
+            "antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4": {
+              "launches": 400,
+              "total_ns": 24461344
+            },
+            "antfly_routed_down_q4_0_q8_1_f32_tile2_w2": {
+              "launches": 480,
+              "total_ns": 21350624
+            },
+            "antfly_paged_value_f16_warp_prefix": {
+              "launches": 480,
+              "total_ns": 5393408
+            },
+            "antfly_linear_f32_tree_k2816": {
+              "launches": 480,
+              "total_ns": 3637408
+            },
+            "termite_quantize_f32_q8_1_rows": {
+              "launches": 3456,
+              "total_ns": 3145120
+            },
+            "termite_rms_norm_heads_rope_decode_scalars_f32": {
+              "launches": 960,
+              "total_ns": 2585888
+            },
+            "antfly_paged_score_f16_hd256_warp_per_key": {
+              "launches": 400,
+              "total_ns": 2267424
+            },
+            "antfly_top8_f32_warp_128": {
+              "launches": 480,
+              "total_ns": 1662336
+            },
+            "antfly_paged_score_f16_hd512_warp_per_key": {
+              "launches": 80,
+              "total_ns": 1129408
+            },
+            "antfly_parallel_ffn_post_residual_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 1109760
+            },
+            "termite_kv_write_suffix_turboquant_f32": {
+              "launches": 480,
+              "total_ns": 1090144
+            },
+            "termite_argmax_reduce_rows_pairs_f32_w16": {
+              "launches": 16,
+              "total_ns": 961184
+            },
+            "antfly_rms_norm_triple_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 912416
+            },
+            "antfly_rms_norm_add_f32_register_2816": {
+              "launches": 480,
+              "total_ns": 713536
+            },
+            "antfly_rms_norm_f32_register_2816": {
+              "launches": 496,
+              "total_ns": 696448
+            },
+            "termite_rms_norm_bare_f32": {
+              "launches": 480,
+              "total_ns": 646848
+            },
+            "termite_binary_scalar_f32": {
+              "launches": 480,
+              "total_ns": 547648
+            },
+            "termite_gemma4_a4b_combine_rows_f32": {
+              "launches": 480,
+              "total_ns": 521664
+            },
+            "termite_activation_multiply_f32": {
+              "launches": 480,
+              "total_ns": 467424
+            },
+            "termite_copy_u8": {
+              "launches": 480,
+              "total_ns": 358240
+            },
+            "termite_embedding_lookup_i32_q6_k_f32": {
+              "launches": 15,
+              "total_ns": 27328
+            },
+            "termite_decode_scalars_advance": {
+              "launches": 16,
+              "total_ns": 19104
+            }
+          }
+        },
+        {
+          "capture": "native-context-478",
+          "total_launches": 0,
+          "families": {},
+          "kernels": {}
+        }
+      ]
+    },
+    "controlled_context_method": "Append copies of the tokenization-stable string space+a to the 29-token fixture, use a 32-output cap, and trace the first 16 graph launches with the same 544-token KV allocation. This isolates how ordered attention scales with occupied KV length. The extra prompt tokens change the history, so these are separate timing controls.",
+    "remote_reproduction": [
+      "goal-current-cuda-node-ranges/run-range.py",
+      "goal-current-cuda-node-context/run-context.py"
+    ]
+  }
+}

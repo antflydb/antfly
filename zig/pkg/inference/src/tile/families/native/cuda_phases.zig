@@ -79,6 +79,12 @@ pub const attention = .{
     .paged_key_visibility =
     \\        unsigned int key_pos = kv_position_offset + ki;
     ++ "        bool valid = " ++ CausalWindow.native("query_pos", "key_pos", "sliding_window") ++ ";\n" ++
+        \\        if (key_pos > query_pos && attn_or_mask != nullptr) {
+        \\            const unsigned long long index = static_cast<unsigned long long>(query_pos) * total_sequence_len + key_pos;
+        \\            valid = index < mask_len && attn_or_mask[index] != 0u;
+        \\        }
+        \\
+    ++
         \\        unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         \\        if (physical_token == 0xffffffffu) valid = false;
         \\        const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;

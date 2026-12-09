@@ -499,7 +499,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         const WarmContext = if (build_options.enable_cuda) cuda_context.CudaContext else void;
         var pending_context: ?std.Io.Future(?WarmContext) = null;
         if (comptime build_options.enable_cuda) {
-            if (opts.backend == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT")) {
+            const host = @import("builtin").target;
+            const overlap_default = host.os.tag == .linux and host.cpu.arch == .aarch64 and
+                opts.raw_prompt and std.mem.endsWith(u8, opts.model_dir, ".gguf");
+            if (opts.backend == .cuda and platform.env.getenvBoolDefault(
+                "ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT",
+                overlap_default,
+            )) {
                 pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
             }
         }
@@ -560,7 +566,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
-    const prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
+    var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
         allocator,
         opts.model_dir,
         &messages,
@@ -605,6 +611,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         @intCast(@max(opts.max_tokens, 1)),
         if (draft_model != null and opts.speculation_policy != .off and opts.speculative_k > 0) 1 else 0,
     );
+
+    try prompt_media_admission.accountVisibility(prompt_tokens);
 
     if (opts.print_chat_template_status) {
         print("chat_template={}\n", .{apply_chat_template});
@@ -768,8 +776,27 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const budget_limits = try session_factory.resolveBudgetLimitsForSessions(budget_sessions[0..budget_session_count], automatic_limits, try budgetOverrideLimits(opts));
     var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
-    var media_budget_credit = try @import("pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_media_admission));
+    const media_host_bytes = if (prompt_media_admission.unified_video_visibility)
+        prompt_media_admission.host_scratch_bytes
+    else
+        generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_media_admission);
+    var media_budget_credit = try @import("pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, media_host_bytes);
     defer media_budget_credit.deinit();
+    const media_backend_bytes = if (prompt_media_admission.unified_video_visibility) prompt_media_admission.backend_scratch_bytes else 0;
+    const media_device_reservation: runtime.tier.memory.Estimate = .{
+        .prompt_tokens = 0,
+        .retained_tokens = 0,
+        .kv_bytes = 0,
+        .kv_tier = .backend,
+        .scratch_bytes = media_backend_bytes,
+        .scratch_tier = .backend,
+    };
+    try run_budget.reserveEstimate(media_device_reservation);
+    defer run_budget.releaseEstimate(media_device_reservation);
+    const media_amounts: runtime.tier.memory.AdmissionAmounts = .{
+        .host_scratch_bytes = media_host_bytes,
+        .backend_scratch_bytes = media_backend_bytes,
+    };
     const preparation_budget = run_budget;
     print("budget: host={d}MiB backend={d}MiB combined={d}MiB\n", .{
         budget_limits.host_limit_bytes / (1024 * 1024),
@@ -881,7 +908,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         budget_max_tokens,
         &config.prefill_chunk_size,
         &run_budget,
-        media_budget_credit.bytes,
+        media_amounts,
     );
     defer generation_resources.release();
 
@@ -953,7 +980,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             budget_max_tokens,
             &config.prefill_chunk_size,
             &run_budget,
-            media_budget_credit.bytes,
+            media_amounts,
         );
     }
 
@@ -6743,6 +6770,12 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
+    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/a4b_feature_flags.zig").resident_decode_request and
+        !allow_swa_ring and prompt_ids.len > prefill_chunk_size and
+        platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV"))
+        std.math.add(usize, prompt_ids.len, configured_max_tokens) catch 0
+    else
+        0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
     debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
@@ -6762,6 +6795,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .attention_mode = .paged_prefill,
                 .max_inflight_tokens = if (allow_swa_ring) prefill_chunk_size else 0,
                 .allow_swa_ring = allow_swa_ring,
+                .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
                 .kv_only = chunk_end < prompt_ids.len,
                 .force_host_logits = forcePrefillHostLogits(),
                 .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
@@ -6787,6 +6821,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .token_id = all_token_ids.items[all_token_ids.items.len - 1],
                 .position = all_token_ids.items.len - 1,
                 .attention_mode = .paged_decode,
+                .continuation = .{ .remaining_tokens = max_tokens - generated },
             });
             break :blk @intCast(greedy.token_id);
         } else if (generated != 0 and use_sample_decode) blk: {
@@ -6795,6 +6830,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
                     .token_id = all_token_ids.items[all_token_ids.items.len - 1],
                     .position = all_token_ids.items.len - 1,
                     .attention_mode = .paged_decode,
+                    .continuation = .{ .remaining_tokens = max_tokens - generated },
                 },
                 .sampling = sampling_config,
                 .token_history = all_token_ids.items,
@@ -8274,7 +8310,7 @@ fn acquireCliGenerationResources(
     max_tokens: usize,
     chunk: *usize,
     budget: *runtime.tier.memory.RunBudget,
-    media_host_bytes: usize,
+    media_amounts: runtime.tier.memory.AdmissionAmounts,
 ) !model_manager_mod.GenerationAdmissionLease {
     const memory = runtime.tier.memory;
     // Preserve fixed request reservations (including media) when a busy
@@ -8293,7 +8329,7 @@ fn acquireCliGenerationResources(
                 },
             };
         }
-        requests[0].resources.amounts = try requests[0].resources.amounts.merge(.{ .host_scratch_bytes = media_host_bytes });
+        requests[0].resources.amounts = try requests[0].resources.amounts.merge(media_amounts);
         return manager.acquireGenerationResources(requests[0..components.len]) catch |err| {
             if (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded) return err;
             if (chunk.* <= 32) return err;
@@ -8404,7 +8440,7 @@ const DiffusionMediaInputs = struct {
     backend_bytes: usize = 0,
     workspace_bytes: usize = 0,
 
-    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8, cuda: bool) !void {
+    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8, backend: @import("pipelines/diffusion_media.zig").ProjectionBackend) !void {
         self.projector = try Projector.ProjectorStore.openDiffusion(allocator, path);
         const sizes = try @import("pipelines/diffusion_media.zig").projectorMemory(self.projector.?);
         self.host_bytes = sizes.host;
@@ -8415,7 +8451,7 @@ const DiffusionMediaInputs = struct {
             self.video = bytes;
             self.video_allowance = try video.promptAllowance(allocator, bytes, .{}, null);
             self.host_bytes +|= bytes.len;
-            const plan = try @import("pipelines/diffusion_media.zig").videoPlan(self.projector.?, cuda);
+            const plan = try @import("pipelines/diffusion_media.zig").videoPlan(self.projector.?, backend);
             self.workspace_bytes +|= plan.workspace;
             self.host_bytes +|= plan.host;
         }
@@ -8423,7 +8459,7 @@ const DiffusionMediaInputs = struct {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
             self.bytes[self.count] = data;
             self.count += 1;
-            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, cuda);
+            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, backend);
             self.rows[self.count - 1] = plan.tokens;
             self.host_bytes +|= plan.host;
             self.workspace_bytes +|= plan.workspace;
@@ -8484,13 +8520,19 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     defer loaded.deinit(allocator);
     const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
     trace("end", "tokenizer");
+    const gguf = try @import("models/tensor_store.zig").GgufStore.initAbsolute(allocator, artifact_path);
+    const store = gguf.tensorStore();
+    defer store.deinit();
+    store.preserveFileCacheOnDeinit();
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    const source_profile = if (backend == .metal) source_arithmetic.select(store) else null;
     var media_inputs = DiffusionMediaInputs{};
     defer media_inputs.deinit(allocator);
     var parts: [9]generation.Message.ContentPart = undefined;
     if (opts.image_count != 0 or opts.video_path != null) {
         const projector_path = manifest.gguf_projector_path orelse return error.MissingProjector;
         try construction.verifyPath(projector_path);
-        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path, backend == .cuda);
+        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path, if (backend == .cuda) .cuda else if (source_profile != null) .metal_mps else .metal);
         for (0..media_inputs.count) |i| parts[i] = .{ .image = i };
         parts[media_inputs.count] = .{ .text = opts.prompt };
     }
@@ -8505,10 +8547,6 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     };
     defer allocator.free(rendered);
     trace("begin", "gguf");
-    const gguf = try @import("models/tensor_store.zig").GgufStore.initAbsolute(allocator, artifact_path);
-    const store = gguf.tensorStore();
-    defer store.deinit();
-    store.preserveFileCacheOnDeinit();
     try construction.finish();
     const cfg = try @import("architectures/model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
     const limit: usize = @intCast(@max(0, opts.max_tokens));
@@ -8527,8 +8565,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
-    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
-    if (backend == .metal and source_arithmetic.configuredPath() != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
+    if (source_profile != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
     try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
     trace("end", "gguf");
     if (backend == .cuda) {
@@ -8598,7 +8635,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 return error.MemoryBudgetExceeded;
             }
             trace("end", "admission");
-            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
+            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget, source_profile);
         }
     } else if (comptime build_options.enable_metal) {
         var budget = try admitDiffusionText(plan, opts, 0, true);
@@ -8606,7 +8643,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
         defer compute.deinit();
-        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
+        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget, source_profile);
     }
     return error.UnsupportedBackend;
 }
@@ -8665,10 +8702,10 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     return budget;
 }
 
-fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget) !void {
+fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget, source_profile: ?@import("architectures/diffusion_gemma_mps_reference.zig").Configuration) !void {
     const diffusion = @import("pipelines/block_diffusion.zig");
     const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
-    var provider = if (cb.kind() == .metal) try source_arithmetic.Provider.openConfigured(allocator) else null;
+    var provider = try source_arithmetic.Provider.openConfigured(allocator, source_profile);
     defer if (provider) |*loaded| loaded.close();
     if (provider) |*loaded| try loaded.activate();
     const projection_start = platform.time.monotonicNs();
@@ -9067,6 +9104,7 @@ fn printUsage() void {
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
+        \\  --a4b-decode-frame-stage INDEX groups local Metal layers into one decode command frame. Repeat to select additional stages.
         \\  --a4b-device-kv-stage INDEX keeps FP16 KV on Metal for a noninitial text, image, or video stage. Repeat to select additional stages.
         \\  --trace-shard-boundaries records per-stage relay traffic and worker timings for a distributed request.
         \\  --share-media-prompt lets suffix workers consume the first worker's expanded media prompt. --suffix-device-kv keeps KV on Metal for a 1:29 media split.

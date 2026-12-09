@@ -322,6 +322,11 @@ def worker_boundary_timings(log_path, decode_frames=None):
         r"a4b_boundary seq=(?P<seq>\d+) rows=\d+ prefill=(?P<prefill>[01]) "
         r"input_wait_ns=(?P<input_wait_ns>\d+) compute_readback_ns=(?P<compute_readback_ns>\d+) write_ns=(?P<write_ns>\d+)"
     )
+    # Host intervals preserve asynchronous GPU execution. A later readback can
+    # include device work submitted by forwardA4bStage.
+    detail = re.compile(
+        r"input_setup_ns=(?P<input_setup_ns>\d+) forward_call_ns=(?P<forward_call_ns>\d+) output_prepare_ns=(?P<output_prepare_ns>\d+)"
+    )
     phases = {}
     with log_path.open(errors="replace") as log:
         for line in log:
@@ -337,12 +342,34 @@ def worker_boundary_timings(log_path, decode_frames=None):
             frame = None
             if decode_frames is not None and phase == "decode":
                 frame = decode_frames.setdefault(int(match["seq"]), {})
-            for name in ("input_wait_ns", "compute_readback_ns", "write_ns"):
-                cost = int(match[name])
-                totals[name] += cost
+            intervals = {
+                name: int(match[name])
+                for name in ("input_wait_ns", "compute_readback_ns", "write_ns")
+            }
+            if extra := detail.search(line, match.end()):
+                intervals.update(
+                    {name: int(value) for name, value in extra.groupdict().items()}
+                )
+            for name, cost in intervals.items():
+                totals[name] = totals.get(name, 0) + cost
                 if frame is not None:
                     frame[name] = cost
     return phases or None
+
+
+def decode_boundary_percentiles(frames):
+    """Report nearest-rank latencies from complete per-hop decode samples."""
+    complete = [frame for frame in frames if "outside_compute_readback_ns" in frame]
+    percentiles = {}
+    for name in ("round_trip_ns", "compute_readback_ns", "outside_compute_readback_ns"):
+        values = sorted(frame[name] for frame in complete)
+        if values:
+            percentiles[name] = {
+                "p50": values[math.ceil(0.50 * len(values)) - 1],
+                "p95": values[math.ceil(0.95 * len(values)) - 1],
+                "max": values[-1],
+            }
+    return percentiles
 
 
 async def benchmark(args):
@@ -360,13 +387,25 @@ async def benchmark(args):
         or any(not 0 < index < len(args.worker) for index in device_kv_stages)
     ):
         raise ValueError("device KV requires distinct noninitial stage indices")
-    streamed = {}
-    for index, budget in getattr(args, "streamed_stage", None) or []:
-        if index in streamed or not 0 <= index < len(args.worker) or budget < 1:
-            raise ValueError(
-                "streamed stage needs a unique zero-based index and positive MiB budget"
-            )
-        streamed[index] = budget
+    decode_frame_stages = getattr(args, "a4b_decode_frame_stage", None) or []
+    if len(set(decode_frame_stages)) != len(decode_frame_stages) or any(
+        not 0 <= index < len(args.worker) for index in decode_frame_stages
+    ):
+        raise ValueError("decode frames require distinct valid stage indices")
+    residency = [("resident", args.budget_mb) for _ in args.worker]
+    assigned_stages = set()
+    for mode in ("streamed", "resident"):
+        for index, budget in getattr(args, mode + "_stage", None) or []:
+            if (
+                index in assigned_stages
+                or not 0 <= index < len(args.worker)
+                or budget < 1
+            ):
+                raise ValueError(
+                    "stage residency needs a unique zero-based index and positive MiB budget"
+                )
+            assigned_stages.add(index)
+            residency[index] = (mode, budget)
     memory_limits = [
         {
             name: getattr(args, name)
@@ -449,7 +488,7 @@ async def benchmark(args):
                 "ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH",
                 "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
             ]
-            if idx in streamed:
+            if residency[idx][0] == "streamed":
                 residency_env = [arg for name in resident_flags for arg in ("-u", name)]
             else:
                 residency_env = [f"{name}=1" for name in resident_flags]
@@ -458,6 +497,11 @@ async def benchmark(args):
                 "-u",
                 "ANTFLY_INFERENCE_SERVER_URL",
                 *residency_env,
+                *(
+                    ["ANTFLY_METAL_ENABLE_A4B_STAGE_DECODE_FRAME=1"]
+                    if idx in decode_frame_stages
+                    else []
+                ),
                 *(
                     ["ANTFLY_A4B_REUSE_DECODE_READBACK=1"]
                     if getattr(args, "reuse_decode_readback", False)
@@ -494,9 +538,9 @@ async def benchmark(args):
                 "--temperature",
                 "0",
                 "--a4b-residency-mode",
-                "streamed" if idx in streamed else "resident",
+                residency[idx][0],
                 "--a4b-memory-budget-mb",
-                str(streamed.get(idx, args.budget_mb)),
+                str(residency[idx][1]),
                 "--max-tokens",
                 str(args.tokens),
                 "--a4b-pipeline-stage",
@@ -646,15 +690,65 @@ async def benchmark(args):
             # Only the coordinator clock is used for round trips. Worker input
             # wait overlaps the previous stages and is reported independently.
             response["shard_decode_frames"] = []
+            response["shard_decode_round_trip_summary"] = []
             for frames in decode_frames:
                 rows = []
+                paired = dict(
+                    frames=0,
+                    round_trip_ns=0,
+                    compute_readback_ns=0,
+                    outside_compute_readback_ns=0,
+                )
                 for position, frame in sorted(frames.items()):
                     sent = frame.pop("sent_ns", None)
                     received = frame.pop("received_ns", None)
                     if sent is not None and received is not None:
-                        frame["round_trip_ns"] = received - sent
+                        round_trip = received - sent
+                        frame["round_trip_ns"] = round_trip
+                        compute = frame.get("compute_readback_ns")
+                        if compute is not None and compute <= round_trip:
+                            # This interval includes transport and coordinator
+                            # scheduling. Worker input waits span other hops.
+                            outside = round_trip - compute
+                            frame["outside_compute_readback_ns"] = outside
+                            paired["frames"] += 1
+                            paired["round_trip_ns"] += round_trip
+                            paired["compute_readback_ns"] += compute
+                            paired["outside_compute_readback_ns"] += outside
                     rows.append({"position": position, **frame})
                 response["shard_decode_frames"].append(rows)
+                paired["percentiles"] = decode_boundary_percentiles(rows)
+                response["shard_decode_round_trip_summary"].append(paired)
+            # A sharded decode step starts after the coordinator returns the
+            # previous token. The single worker can compute its next token
+            # while the coordinator is still reading the previous one.
+            decode_wall_ns = round((finished - first_token) * 1e9)
+            decode_compute_ns = 0
+            complete_compute = True
+            for phase, frames in zip(traffic, decode_frames):
+                count = phase["decode"]["frames"]
+                observed = [
+                    frames.get(position, {}).get("compute_readback_ns")
+                    for position in range(prompt_len + 1, prompt_len + count + 1)
+                ]
+                if any(sample is None for sample in observed):
+                    complete_compute = False
+                    break
+                decode_compute_ns += sum(observed)
+            split_available = (
+                len(workers) > 1
+                and complete_compute
+                and decode_compute_ns <= decode_wall_ns
+            )
+            response["shard_decode_wall_breakdown"] = {
+                "wall_ns": decode_wall_ns,
+                "worker_compute_readback_ns": (
+                    decode_compute_ns if complete_compute else None
+                ),
+                "outside_worker_compute_readback_ns": (
+                    decode_wall_ns - decode_compute_ns if split_available else None
+                ),
+            }
         return {
             **response,
             "workers": args.worker,
@@ -662,8 +756,8 @@ async def benchmark(args):
             "stage_memory_limits_mib": memory_limits,
             "stage_residency": [
                 {
-                    "mode": "streamed" if i in streamed else "resident",
-                    "budget_mb": streamed.get(i, args.budget_mb),
+                    "mode": residency[i][0],
+                    "budget_mb": residency[i][1],
                 }
                 for i in range(len(workers))
             ],
@@ -673,6 +767,7 @@ async def benchmark(args):
             "media_sha256": media_digest,
             "share_media_prompt": share_media_prompt,
             "suffix_device_kv": suffix_device_kv,
+            "decode_frame_stages": decode_frame_stages,
             "reuse_decode_readback": getattr(args, "reuse_decode_readback", False),
             "text_device_kv_stages": [] if media else device_kv_stages,
             "media_device_kv_stages": device_kv_stages if media else [],
@@ -726,6 +821,11 @@ def run_on_selected_worker(args):
     ]
     with tempfile.TemporaryDirectory() as tmp:
         args.out_dir = Path(tmp)
+        delegated_host_keys = globals().get("_delegated_host_keys")
+        if delegated_host_keys is not None:
+            host_keys = args.out_dir / "relay-known-hosts"
+            host_keys.write_bytes(delegated_host_keys)
+            args.worker_known_hosts = host_keys
         try:
             result = asyncio.run(
                 asyncio.wait_for(benchmark(args), timeout=args.timeout)
@@ -739,21 +839,34 @@ def run_on_selected_worker(args):
             # Preserve worker stderr on failed requests, too.
             with zipfile.ZipFile(sys.stdout.buffer, "w") as receipt:
                 for path in sorted(args.out_dir.iterdir()):
-                    receipt.write(path, path.name)
+                    if path.name != "relay-known-hosts":
+                        receipt.write(path, path.name)
 
 
 def delegate(args):
     host = args.worker[args.coordinator_worker][0]
     # Feed the exact caller-side coordinator to Python over the authenticated
     # connection. The worker needs no installed coordinator or shared directory.
-    command = on_host(
-        host,
-        ["python3", "-", "--return-worker-logs", *sys.argv[1:]],
-        args.worker_known_hosts,
-    )
     started = time.monotonic()
     source = globals().get("_embedded_source")
     code = source.encode() if source is not None else Path(__file__).read_bytes()
+    interpreter = ["python3", "-"]
+    if args.worker_known_hosts is not None:
+        # The caller verifies the relay using its local file. The relay needs
+        # the same trust entries under its own filesystem path.
+        host_keys = Path(args.worker_known_hosts).read_bytes()
+        bootstrap = (
+            "import sys\n"
+            "_delegated_host_keys = bytes.fromhex(sys.stdin.buffer.readline().decode('ascii'))\n"
+            "exec(compile(sys.stdin.buffer.read(), '<a4b coordinator>', 'exec'))\n"
+        )
+        interpreter = ["python3", "-c", bootstrap]
+        code = host_keys.hex().encode("ascii") + b"\n" + code
+    command = on_host(
+        host,
+        [*interpreter, "--return-worker-logs", *sys.argv[1:]],
+        args.worker_known_hosts,
+    )
     with tempfile.TemporaryFile() as response:
         completed = subprocess.run(
             command,
@@ -803,6 +916,28 @@ def add_media_stage_options(parser):
     )
 
 
+def add_resident_stage_option(parser):
+    parser.add_argument(
+        "--resident-stage",
+        nargs=2,
+        type=int,
+        action="append",
+        default=[],
+        metavar=("INDEX", "MIB"),
+        help="Set the resident weight budget for one worker",
+    )
+
+
+def add_decode_frame_option(parser):
+    parser.add_argument(
+        "--a4b-decode-frame-stage",
+        action="append",
+        type=int,
+        metavar="INDEX",
+        help="Group local Metal layers into one decode command frame on this stage (repeatable)",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -825,7 +960,7 @@ def main():
     parser.add_argument(
         "--worker-known-hosts",
         metavar="FILE",
-        help="Verify worker SSH keys against this file on the machine running the relay",
+        help="Verify SSH host keys with this file, also when the relay runs remotely",
     )
     parser.add_argument(
         "--return-worker-logs", action="store_true", help=argparse.SUPPRESS
@@ -838,6 +973,7 @@ def main():
     )
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--budget-mb", type=int, default=14500)
+    add_resident_stage_option(parser)
     parser.add_argument(
         "--streamed-stage",
         action="append",
@@ -878,6 +1014,7 @@ def main():
         help="Use device KV on this noninitial Metal stage (repeatable)",
     )
     add_media_stage_options(parser)
+    add_decode_frame_option(parser)
     parser.add_argument("--timeout", type=float)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument(
@@ -1002,6 +1139,7 @@ def public_generate(argv):
         "--a4b-residency-mode", choices=("resident",), default="resident"
     )
     parser.add_argument("--a4b-memory-budget-mb", type=int, default=14500)
+    add_resident_stage_option(parser)
     parser.add_argument(
         "--streamed-stage", nargs=2, type=int, action="append", default=[]
     )
@@ -1022,6 +1160,7 @@ def public_generate(argv):
         help="Buffer one prefill activation frame per relay link",
     )
     add_media_stage_options(parser)
+    add_decode_frame_option(parser)
     add_memory_limits(parser)
     parser.add_argument(
         "--trace-shard-boundaries",
@@ -1112,10 +1251,13 @@ def public_generate(argv):
         )
     for index in opts.a4b_device_kv_stage or []:
         run.extend(["--a4b-device-kv-stage", str(index)])
+    for index in opts.a4b_decode_frame_stage or []:
+        run.extend(["--a4b-decode-frame-stage", str(index)])
     for stage, pool, budget in opts.stage_memory_limit:
         run.extend(["--stage-memory-limit", stage, pool, budget])
-    for index, budget in opts.streamed_stage:
-        run.extend(["--streamed-stage", str(index), str(budget)])
+    for mode in ("streamed", "resident"):
+        for index, budget in getattr(opts, mode + "_stage"):
+            run.extend(["--" + mode + "-stage", str(index), str(budget)])
     for key in (
         "coordinator_worker",
         "worker_known_hosts",

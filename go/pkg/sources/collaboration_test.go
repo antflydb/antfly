@@ -124,6 +124,7 @@ func TestWorkspaceGmailAttachmentsRevisionAndAccountScope(t *testing.T) {
 }
 
 func TestWorkspaceCalendarLinksRecurrenceAndRevocation(t *testing.T) {
+	eventReads := 0
 	role := "reader"
 	status := "confirmed"
 	etag := "v1"
@@ -136,6 +137,7 @@ func TestWorkspaceCalendarLinksRecurrenceAndRevocation(t *testing.T) {
 			require.Equal(t, "false", r.URL.Query().Get("singleEvents"))
 			return 200, map[string]any{"items": []any{map[string]any{"id": "event1", "status": status}}}
 		case "/calendar/calendars/alice@example.com/events/event1":
+			eventReads++
 			return 200, map[string]any{"id": "event1", "etag": etag, "status": status, "summary": "Budget planning", "description": `<a href="https://drive.google.com/file/d/file1/view">Plan</a>`, "htmlLink": "https://calendar.google.com/calendar/event?eid=event1", "iCalUID": "shared@example.com", "recurrence": []string{"RRULE:FREQ=WEEKLY"}, "start": map[string]any{"dateTime": "2026-10-27T10:00:00-07:00", "timeZone": "America/Los_Angeles"}, "attachments": []any{map[string]any{"fileId": "file2", "title": "Meeting notes"}}}
 		default:
 			t.Errorf("unexpected request %s", r.URL)
@@ -143,11 +145,19 @@ func TestWorkspaceCalendarLinksRecurrenceAndRevocation(t *testing.T) {
 		}
 	})
 	r := Request{Mode: ImportModeSource, SourceNamespace: "job/id", Config: SourceConfig(`{"resource":"calendar","calendar_ids":["primary"]}`)}
+	c.Cache = &FileAcquisitionCache{Directory: t.TempDir()}
 	inv, err := c.Enumerate(t.Context(), r)
 	require.NoError(t, err)
 	require.Len(t, inv.Objects, 1)
 	require.Equal(t, "shared@example.com", inv.Objects[0].Metadata["ical_uid"])
 	require.Len(t, inv.Objects[0].Metadata["related_resources"], 2)
+	resumed := c.newAcquisition()
+	resumed.Cache = c.Cache
+	next, err := resumed.Enumerate(t.Context(), r)
+	require.NoError(t, err)
+	require.Equal(t, 1, eventReads)
+	require.Equal(t, inv.Objects[0].Revision, next.Objects[0].Revision)
+	require.Equal(t, inv.SourceRevision, next.SourceRevision)
 	_, err = c.Read(t.Context(), r, inv.Objects[0])
 	require.NoError(t, err)
 	etag = "v2"
@@ -156,6 +166,7 @@ func TestWorkspaceCalendarLinksRecurrenceAndRevocation(t *testing.T) {
 	role = "freeBusyReader"
 	require.Error(t, c.ValidateAbsentSources(t.Context(), r, []string{inv.Objects[0].ID}))
 	role = "reader"
+	c.Cache = nil
 	status = "cancelled"
 	require.NoError(t, c.ValidateAbsentSources(t.Context(), r, []string{inv.Objects[0].ID}))
 }

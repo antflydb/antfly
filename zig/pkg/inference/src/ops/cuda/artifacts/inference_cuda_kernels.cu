@@ -2564,6 +2564,11 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, cons
                                                              unsigned first_query, unsigned rows) {
     sdpa_f32_hd72_scores<1>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q32k32(float *scores, const float *query, const float *key,
+                                                                unsigned sequence, unsigned heads, unsigned head_dim,
+                                                                unsigned first_query, unsigned rows) {
+    sdpa_f32_hd72_scores<4>(scores, query, key, sequence, heads, head_dim, first_query, rows);
+}
 extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, const float *query, const float *key,
                                                              unsigned sequence, unsigned heads, unsigned head_dim,
                                                              unsigned first_query, unsigned rows) {
@@ -5173,6 +5178,89 @@ extern "C" __global__ void antfly_paged_score_f16_hd256_warp_per_key(ANTFLY_GQA_
 extern "C" __global__ void antfly_paged_score_f16_hd512_warp_per_key(ANTFLY_GQA_SCORE_PARAMS) {
     antfly_paged_score_f16_warp_per_key<512>(ANTFLY_GQA_SCORE_ARGS);
 }
+
+template<unsigned Count, typename Element>
+struct alignas(Count * sizeof(Element)) antfly_score_vector { Element data[Count]; };
+
+// A lane owns a consecutive vector within a 32-column dot. Each warp covers
+// all Width columns. The register and subwarp folds reproduce the two trees
+// in antfly_paged_score_f16_warp_per_key, including each F32 rounding point.
+template<unsigned Width, unsigned Heads, unsigned Vector>
+__device__ __forceinline__ void antfly_score_f16_contiguous_vector(ANTFLY_GQA_SCORE_PARAMS) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    if (!kv_seq_len || query_position_offset < kv_position_offset) return;
+    unsigned begin = 0, end = 0;
+    ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+        kv_position_offset, sliding_window, begin, end)
+
+    constexpr unsigned groups = Width / 32;
+    constexpr unsigned lanes = 32 / groups;
+    constexpr unsigned vectors = groups / Vector;
+    const unsigned tiles = (score_capacity + 7) / 8;
+    const unsigned head = blockIdx.x / tiles * Heads;
+    const unsigned offset = blockIdx.x % tiles * 8 + threadIdx.x / 32;
+    if (end > physical_token_capacity || offset >= end - begin || end - begin > score_capacity) return;
+
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned base = lane / lanes * 32 + lane % lanes * Vector;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const half* key = (const half*)(k + size_t(offset + begin) * key_row_bytes) + kv_head * Width;
+    float products[Heads][vectors][Vector];
+    #pragma unroll
+    for (unsigned a = 0; a < vectors; ++a) {
+        const unsigned col = base + a * lanes * Vector;
+        auto keys = *reinterpret_cast<const antfly_score_vector<Vector, half>*>(key + col);
+        #pragma unroll
+        for (unsigned h = 0; h < Heads; ++h) {
+            auto queries = *reinterpret_cast<const antfly_score_vector<Vector, float>*>(q + (head + h) * Width + col);
+            #pragma unroll
+            for (unsigned v = 0; v < Vector; ++v)
+                products[h][a][v] = __fmul_rn(queries.data[v], __half2float(keys.data[v]));
+        }
+    }
+    #pragma unroll
+    for (unsigned h = 0; h < Heads; ++h) {
+        #pragma unroll
+        for (unsigned step = vectors / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned a = 0; a < step; ++a) {
+                #pragma unroll
+                for (unsigned v = 0; v < Vector; ++v)
+                    products[h][a][v] = __fadd_rn(products[h][a][v], products[h][a + step][v]);
+            }
+        }
+        #pragma unroll
+        for (unsigned step = lanes / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned v = 0; v < Vector; ++v) {
+                float peer = __shfl_down_sync(0xffffffffu, products[h][0][v], step, lanes);
+                products[h][0][v] = __fadd_rn(products[h][0][v], peer);
+            }
+        }
+        #pragma unroll
+        for (unsigned step = Vector / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned v = 0; v < step; ++v)
+                products[h][0][v] = __fadd_rn(products[h][0][v], products[h][0][v + step]);
+        }
+        float dot = products[h][0][0];
+        #pragma unroll
+        for (unsigned step = 16; step >= lanes; step /= 2)
+            dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, step));
+        float scale;
+        asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"((float)head_dim));
+        if (!lane) scores[(head + h) * score_capacity + offset] = __fmul_rn(dot, scale);
+    }
+}
+
+extern "C" __global__ void antfly_contiguous_score_f16_hd256_vec2(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_score_f16_contiguous_vector<256, 1, 2>(ANTFLY_GQA_SCORE_ARGS);
+}
+extern "C" __global__ void antfly_contiguous_score_f16_hd512_pair_vec8(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_score_f16_contiguous_vector<512, 2, 8>(ANTFLY_GQA_SCORE_ARGS);
+}
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -5230,6 +5318,142 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
         }
     }
     dst[head * head_dim + column] = denominator > 0 ? sum / denominator : 0;
+}
+
+// Both schedules prefetch 32 chronological F16 rows and preserve the same F32
+// recurrence. The two-column schedule converts each pair at prefetch
+// time. The four-column schedule retains the packed eight-byte load until use.
+template<bool Rescale>
+__device__ __forceinline__ void antfly_accumulate_value_pair(float2 value, float beta, float alpha, float* sum) {
+    sum[0] = __fmaf_rn(beta, value.x, Rescale ? __fmul_rn(sum[0], alpha) : sum[0]);
+    sum[1] = __fmaf_rn(beta, value.y, Rescale ? __fmul_rn(sum[1], alpha) : sum[1]);
+}
+
+template<unsigned Columns> struct antfly_contiguous_value_load;
+
+template<> struct antfly_contiguous_value_load<2> {
+    using Type = float2;
+    __device__ static __forceinline__ Type read(const half* value, bool valid) {
+        return valid ? __half22float2(*reinterpret_cast<const half2*>(value)) : make_float2(0, 0);
+    }
+    template<bool Rescale>
+    __device__ static __forceinline__ void accumulate(Type value, float beta, float alpha, float* sum) {
+        antfly_accumulate_value_pair<Rescale>(value, beta, alpha, sum);
+    }
+};
+
+template<> struct antfly_contiguous_value_load<4> {
+    struct alignas(8) Type { half2 low, high; };
+    __device__ static __forceinline__ Type read(const half* value, bool valid) {
+        return valid ? *reinterpret_cast<const Type*>(value) : Type{};
+    }
+    template<bool Rescale>
+    __device__ static __forceinline__ void accumulate(Type value, float beta, float alpha, float* sum) {
+        antfly_accumulate_value_pair<Rescale>(__half22float2(value.low), beta, alpha, sum);
+        antfly_accumulate_value_pair<Rescale>(__half22float2(value.high), beta, alpha, sum + 2);
+    }
+};
+
+// Full 32-key tiles can issue every value load unconditionally. The final
+// partial tile masks each load and accumulation. Both apply keys in order.
+template<unsigned Columns, bool Full>
+__device__ __forceinline__ void antfly_value_contiguous_tile(
+    unsigned begin, unsigned base, unsigned count, unsigned lane, const float* head_scores,
+    const unsigned char* v, unsigned value_row_bytes, unsigned head_offset,
+    float& maximum, float& denominator, float (&sum)[Columns]) {
+    constexpr float floor = -3.402823466e+38f;
+    const bool valid = Full || lane < count;
+    const float score = valid ? head_scores[base + lane - begin] : floor;
+    const bool raised = __any_sync(0xffffffffu, score > maximum);
+    if (!raised && isfinite(maximum)) {
+        const float beta = valid ? expf(score - maximum) : 0.0f;
+        typename antfly_contiguous_value_load<Columns>::Type values[32];
+        float betas[32];
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            betas[j] = __shfl_sync(0xffffffffu, beta, j);
+            const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+            values[j] = antfly_contiguous_value_load<Columns>::read(value, Full || j < count);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            if (Full || j < count) {
+                antfly_contiguous_value_load<Columns>::template accumulate<false>(values[j], betas[j], 1.0f, sum);
+                denominator = __fadd_rn(denominator, betas[j]);
+            }
+        }
+    } else {
+        const float peak = antfly_gqa_warp_prefix_max(fmaxf(maximum, score));
+        const float previous = __shfl_up_sync(0xffffffffu, peak, 1);
+        const float alpha = valid ? expf((lane ? previous : maximum) - peak) : 1.0f;
+        const float beta = valid ? expf(score - peak) : 0.0f;
+        maximum = __shfl_sync(0xffffffffu, peak, 31);
+        typename antfly_contiguous_value_load<Columns>::Type values[32];
+        float alphas[32], betas[32];
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            alphas[j] = __shfl_sync(0xffffffffu, alpha, j);
+            betas[j] = __shfl_sync(0xffffffffu, beta, j);
+            const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+            values[j] = antfly_contiguous_value_load<Columns>::read(value, Full || j < count);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 32; ++j) {
+            if (Full || j < count) {
+                antfly_contiguous_value_load<Columns>::template accumulate<true>(values[j], betas[j], alphas[j], sum);
+                denominator = __fmaf_rn(denominator, alphas[j], betas[j]);
+            }
+        }
+    }
+}
+
+template<unsigned Columns, bool SeparateFullTiles = false>
+__device__ __forceinline__ void antfly_value_contiguous_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    const unsigned columns = Columns * blockDim.x;
+    if (head_dim % columns || block_count != 0 || (value_row_bytes & 7u) != 0) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned column = blockIdx.x % tiles * columns + Columns * threadIdx.x;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const unsigned lane = threadIdx.x % 32;
+    unsigned begin = 0, end = 0;
+    if (kv_seq_len && query_position_offset >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+            kv_position_offset, sliding_window, begin, end)
+    }
+    if (end - begin > score_capacity || end > physical_token_capacity) return;
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    const unsigned head_offset = kv_head * head_dim + column;
+    const float* head_scores = scores + size_t(head) * score_capacity;
+    unsigned base = begin;
+    if constexpr (SeparateFullTiles) {
+        for (; end - base >= 32; base += 32)
+            antfly_value_contiguous_tile<Columns, true>(begin, base, 32, lane, head_scores, v,
+                value_row_bytes, head_offset, maximum, denominator, sum);
+    }
+    for (; base < end; base += 32)
+        antfly_value_contiguous_tile<Columns, false>(begin, base, min(32u, end - base), lane,
+            head_scores, v, value_row_bytes, head_offset, maximum, denominator, sum);
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i)
+        dst[head * head_dim + column + i] = denominator > 0 ? sum[i] / denominator : 0;
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_pair2_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<2>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<4>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<4, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif
 // The long-prefix SM121 schedule shares the paged score and serial value
@@ -5947,7 +6171,7 @@ static __device__ bool validate_launch(
             bool supported_heads = num_kv_heads == kKvHeads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
             // On GB10 the 64-row schedule accepts either physical KV stride.
-            if constexpr (Flash && kHeads == 8u && kKvHeads == 2u) {
+            if constexpr (Flash && kKvHeads == 2u && (kHeads == 8u || (kHeads == 16u && HeadDim == 512 && SlidingWindow == 0))) {
                 supported_heads |= num_kv_heads == 1u;
             }
 #endif
@@ -5974,7 +6198,9 @@ static __device__ bool validate_launch(
             }
             if (error == kStatusOk && sliding_window != static_cast<unsigned>(SlidingWindow)) {
                 error = kStatusUnsupportedPolicy;
-            } else if (error == kStatusOk && (mask_len != 0u || bias_mode != 0u || format != 2u ||
+            } else if (error == kStatusOk && ((mask_len != 0u &&
+                !(Flash && kHeads == 16u && kKvHeads == 8u && HeadDim == 256 && SlidingWindow == 1024 &&
+                  static_cast<unsigned long long>(total_sequence_len) * total_sequence_len == mask_len)) || bias_mode != 0u || format != 2u ||
                 value_format != 2u || decode_scalars != nullptr)) {
                 error = kStatusUnsupportedPolicy;
             } else if (error == kStatusOk && (key_row_bytes != num_kv_heads * static_cast<unsigned>(HeadDim) * sizeof(half) ||
@@ -6055,6 +6281,7 @@ static __device__ __forceinline__ void accumulate_half_product(const unsigned (&
 
 template <int HeadDim, int SlidingWindow>
 static __device__ void flash_prefill_body(
+    const unsigned char* visibility,
     float* dst,
     const float* q,
     const unsigned char* k,
@@ -6127,7 +6354,9 @@ static __device__ void flash_prefill_body(
         __syncthreads();
         const unsigned first_pos = query_position_offset + tile_begin;
         const unsigned begin = SlidingWindow && first_pos + 1u > SlidingWindow ? first_pos + 1u - SlidingWindow : 0u;
-        const unsigned end = min(kv_seq_len, first_pos + valid_rows);
+        constexpr bool supports_visibility = kHeads == 16u && kKvHeads == 8u && HeadDim == 256 && SlidingWindow == 1024;
+        const bool masked = supports_visibility && mask_len != 0u && visibility != nullptr;
+        const unsigned end = masked ? kv_seq_len : min(kv_seq_len, first_pos + valid_rows);
         for (unsigned key_begin = begin / 16u * 16u; key_begin < end; key_begin += 16u) {
             if (tid < 16u) physical[tid] = key_begin + tid < kv_seq_len ? physical_token(key_begin + tid, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
             __syncthreads();
@@ -6185,9 +6414,11 @@ static __device__ void flash_prefill_body(
                     for (unsigned c = 0; c < 4u; ++c) {
                         const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
                         const unsigned token = key_begin + column;
-                        visible[c] = row < valid_rows && token <= pos && token < kv_seq_len &&
-                            (kHeads != 16u || physical[column] != kInvalidToken) &&
-                            (!SlidingWindow || pos - token < SlidingWindow);
+                        const bool causal = token <= pos && (!SlidingWindow || pos - token < SlidingWindow);
+                        const bool in_bounds = row < valid_rows && token < kv_seq_len &&
+                            (kHeads != 16u || physical[column] != kInvalidToken);
+                        visible[c] = in_bounds && (causal || (masked && token > pos &&
+                            visibility[static_cast<size_t>(pos) * total_sequence_len + token] != 0u));
                         value[c] = scores[c / 2u][r * 2u + c % 2u] * rsqrtf(float(HeadDim));
                         maximum = fmaxf(maximum, visible[c] ? value[c] : kNegativeInfinity);
                     }
@@ -6324,26 +6555,18 @@ static __device__ void flash_prefill_body(
     }
     __syncthreads();
 
-    unsigned union_begin = kv_seq_len;
-    unsigned union_end = 0u;
-    if (tid == 0u) {
-        for (unsigned row = 0u; row < valid_rows; ++row) {
-            if (row_begin[row] < row_end[row]) {
-                if (row_begin[row] < union_begin) union_begin = row_begin[row];
-                if (row_end[row] > union_end) union_end = row_end[row];
-            }
-        }
-        if (union_end == 0u) union_begin = 0u;
-        row_alpha[0] = static_cast<float>(union_begin);
-        row_beta[0] = static_cast<float>(union_end);
-    }
-    __syncthreads();
-    // Both values are <= UINT32_MAX and exact in F32 for the supported model
-    // context.  Reuse two metadata slots only until the first score tile.
-    union_begin = static_cast<unsigned>(row_alpha[0]);
-    union_end = static_cast<unsigned>(row_beta[0]);
-    const unsigned first_key_tile = (union_begin / kKeyTile) * kKeyTile;
-    const unsigned final_key_tile = ceil_div_u32(union_end, kKeyTile) * kKeyTile;
+    // Contiguous queries have monotone window bounds. Select the first query
+    // at or after the key offset, since preceding rows have no causal keys.
+    const unsigned first_query = query_position_offset + tile_query_begin;
+    const unsigned last_query = first_query + valid_rows - 1u;
+    const unsigned first_visible_query = first_query < kv_position_offset ? kv_position_offset : first_query;
+    const VisibleRange first = visible_range(
+        first_visible_query, kv_seq_len, kv_position_offset, SlidingWindow);
+    const VisibleRange last = visible_range(
+        last_query, kv_seq_len, kv_position_offset, SlidingWindow);
+    const bool empty = first_visible_query > last_query || first.begin == first.end;
+    const unsigned first_key_tile = (first.begin / kKeyTile) * kKeyTile;
+    const unsigned final_key_tile = empty ? first_key_tile : ceil_div_u32(last.end, kKeyTile) * kKeyTile;
 
     constexpr unsigned kOutputTiles = HeadDim / 16u;
     constexpr unsigned kFragmentsPerWarp = kOutputTiles / kWarps;
@@ -6823,12 +7046,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -6991,12 +7213,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7160,12 +7381,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7329,12 +7549,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7497,12 +7716,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7666,12 +7884,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -9156,7 +9373,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUD
     extern __shared__ float parallel_scores[];
     unsigned int parallel_score_bytes;
     asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(parallel_score_bytes));
-    if (parallel_score_bytes != 0u) {
+    if (parallel_score_bytes != 0u && mask_len == 0u) {
         unsigned int key_start = 0u, key_end = 0u;
     if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
         ANTFLY_CAUSAL_KEY_WINDOW(unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
@@ -9227,6 +9444,10 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUD
 
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
+        if (key_pos > query_pos && attn_or_mask != nullptr) {
+            const unsigned long long index = static_cast<unsigned long long>(query_pos) * total_sequence_len + key_pos;
+            valid = index < mask_len && attn_or_mask[index] != 0u;
+        }
         unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
@@ -9270,6 +9491,10 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUD
     float acc = 0.0f;
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
+        if (key_pos > query_pos && attn_or_mask != nullptr) {
+            const unsigned long long index = static_cast<unsigned long long>(query_pos) * total_sequence_len + key_pos;
+            valid = index < mask_len && attn_or_mask[index] != 0u;
+        }
         unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;

@@ -1,0 +1,837 @@
+{
+  "workload": "Wolfspider with two 3,750-token frozen prompts, each generating 32 frozen output IDs. One short process per arm and prompt. Files were read before each launch. The first control showed a larger start-to-exit time.",
+  "screen_gate_prefill_fraction": 0.1,
+  "build": "Nix Zig 0.17.0 ReleaseFast, 31/31 build steps succeeded",
+  "runs": [
+    {
+      "case": "original",
+      "pair": 0,
+      "arm": "control",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3510,
+      "decode_ms": 429,
+      "fresh_s": 9.908012666972354,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": false
+    },
+    {
+      "case": "original",
+      "pair": 0,
+      "arm": "attention",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3488,
+      "decode_ms": 428,
+      "fresh_s": 6.7500745840370655,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": false
+    },
+    {
+      "case": "original",
+      "pair": 0,
+      "arm": "activation",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3515,
+      "decode_ms": 430,
+      "fresh_s": 4.265024000080302,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": true
+    },
+    {
+      "case": "original",
+      "pair": 0,
+      "arm": "combined",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3446,
+      "decode_ms": 429,
+      "fresh_s": 4.260199541924521,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": true
+    },
+    {
+      "case": "alternate",
+      "pair": 0,
+      "arm": "control",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3484,
+      "decode_ms": 430,
+      "fresh_s": 4.231372500071302,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": false
+    },
+    {
+      "case": "alternate",
+      "pair": 0,
+      "arm": "attention",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3482,
+      "decode_ms": 422,
+      "fresh_s": 4.255473541095853,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": false
+    },
+    {
+      "case": "alternate",
+      "pair": 0,
+      "arm": "activation",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3437,
+      "decode_ms": 431,
+      "fresh_s": 4.264029000187293,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": true
+    },
+    {
+      "case": "alternate",
+      "pair": 0,
+      "arm": "combined",
+      "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+      "prefill_ms": 3431,
+      "decode_ms": 426,
+      "fresh_s": 4.250264582922682,
+      "exact_prompt": true,
+      "exact_output": true,
+      "packed_activation": true
+    }
+  ],
+  "pinned_short_control": {
+    "scope": "One alternating paired launch per Wolfspider prompt. llama.cpp logged exactly the same prompt and consumed all 32 frozen Antfly output IDs.",
+    "llama_completion_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "runs": [
+      {
+        "case": "original",
+        "arm": "native",
+        "fresh_s": 4.355288458056748,
+        "prefill_ms": 3498,
+        "decode_ms": 428,
+        "exact_native_prompt_and_output": true
+      },
+      {
+        "case": "original",
+        "arm": "pinned",
+        "fresh_s": 4.42799058300443,
+        "prefill_ms": 3105.39,
+        "decode_ms": 327.25,
+        "consumed_native_replay": true
+      },
+      {
+        "case": "alternate",
+        "arm": "pinned",
+        "fresh_s": 4.4175647920928895,
+        "prefill_ms": 3103.21,
+        "decode_ms": 330.75,
+        "consumed_native_replay": true
+      },
+      {
+        "case": "alternate",
+        "arm": "native",
+        "fresh_s": 4.252392916940153,
+        "prefill_ms": 3486,
+        "decode_ms": 429,
+        "exact_native_prompt_and_output": true
+      }
+    ]
+  },
+  "stinkbug_medium": {
+    "host": "Stinkbug",
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 6.771205666940659,
+        "prefill_ms": 1147,
+        "decode_ms": 464,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": false,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1"
+        }
+      },
+      {
+        "arm": "attention",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 3.996399665949866,
+        "prefill_ms": 1095,
+        "decode_ms": 466,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": false,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ORDERED_HD256_PREFILL": "1"
+        }
+      },
+      {
+        "arm": "activation",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.9082123750122264,
+        "prefill_ms": 1188,
+        "decode_ms": 465,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1"
+        }
+      },
+      {
+        "arm": "combined",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.7847410829272121,
+        "prefill_ms": 1083,
+        "decode_ms": 465,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ORDERED_HD256_PREFILL": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1"
+        }
+      }
+    ],
+    "screen_eligible": []
+  },
+  "spiderbeetle_streamed": {
+    "host": "Spiderbeetle",
+    "memory_budget_mib": 2048,
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "trace": true,
+        "fresh_s": 37.037776,
+        "prefill_ms": 19238,
+        "decode_ms": 11774,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 0,
+        "mapped_batches": 0,
+        "hits": 0,
+        "misses": 0,
+        "upload_bytes": 0,
+        "pack_ns": 0,
+        "directory_ns": 0,
+        "upload_ns": 0,
+        "route_select_ns": 0,
+        "slot_prepare_ns": 0,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 0,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120673500,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52957776,
+            "embedding": 67715724,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 49174371,
+            "attention": 23397794,
+            "ffn": 25720699,
+            "ple": 0,
+            "tail": 55878,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "direct",
+        "trace": true,
+        "fresh_s": 39.281893041,
+        "prefill_ms": 16046,
+        "decode_ms": 22702,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 930,
+        "mapped_batches": 928,
+        "hits": 2844,
+        "misses": 4596,
+        "upload_bytes": 15436677120,
+        "pack_ns": 14384239000,
+        "directory_ns": 2693000,
+        "upload_ns": 23753000,
+        "route_select_ns": 7423299000,
+        "slot_prepare_ns": 1671000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 930,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120648875,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52944170,
+            "embedding": 67704705,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 42355122,
+            "attention": 21260175,
+            "ffn": 21056926,
+            "ple": 0,
+            "tail": 38021,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "trace": true,
+        "fresh_s": 36.92944041599999,
+        "prefill_ms": 15105,
+        "decode_ms": 21286,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 930,
+        "mapped_batches": 928,
+        "hits": 2844,
+        "misses": 4596,
+        "upload_bytes": 15436677120,
+        "pack_ns": 13514680000,
+        "directory_ns": 2515000,
+        "upload_ns": 19938000,
+        "route_select_ns": 6934409000,
+        "slot_prepare_ns": 1460000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 930,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120778125,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 53132943,
+            "embedding": 67645182,
+            "other": 0
+          },
+          "decode": {
+            "frames": 8,
+            "gpu": 37008288,
+            "attention": 17294864,
+            "ffn": 19673981,
+            "ple": 0,
+            "tail": 39443,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ]
+  },
+  "spiderbeetle_slot_timeline": {
+    "host": "Spiderbeetle",
+    "memory_budget_mib": 2048,
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "runs": [
+      {
+        "arm": "direct",
+        "trace": true,
+        "fresh_s": 27.168829167,
+        "prefill_ms": 16180,
+        "decode_ms": 10678,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 7804112000,
+        "directory_ns": 1943000,
+        "upload_ns": 12638000,
+        "route_select_ns": 2466086000,
+        "slot_prepare_ns": 982000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 120797999,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52982799,
+            "embedding": 67815200,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 8749707,
+            "attention": 4177391,
+            "ffn": 4564878,
+            "ple": 0,
+            "tail": 7438,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      },
+      {
+        "arm": "ordered",
+        "trace": true,
+        "fresh_s": 27.872560292,
+        "prefill_ms": 17245,
+        "decode_ms": 10074,
+        "exact_prompt": true,
+        "exact_output": true,
+        "layers": 240,
+        "mapped_batches": 240,
+        "hits": 585,
+        "misses": 1335,
+        "upload_bytes": 4483891200,
+        "pack_ns": 7352846000,
+        "directory_ns": 2312000,
+        "upload_ns": 11533000,
+        "route_select_ns": 2337633000,
+        "slot_prepare_ns": 1415000,
+        "standalone_projection_gpu_ns": 0,
+        "shared_frame_projections": 240,
+        "device_frame_metrics": {
+          "scope": "runtime_frame",
+          "enabled": 1,
+          "supported": 1,
+          "complete": 1,
+          "samples": 0,
+          "failures": 0,
+          "prefill": {
+            "frames": 1,
+            "gpu": 127391625,
+            "attention": 0,
+            "ffn": 0,
+            "ple": 0,
+            "tail": 52961003,
+            "embedding": 74430622,
+            "other": 0
+          },
+          "decode": {
+            "frames": 2,
+            "gpu": 30936541,
+            "attention": 15368428,
+            "ffn": 15539042,
+            "ple": 0,
+            "tail": 29071,
+            "embedding": 0,
+            "other": 0
+          }
+        }
+      }
+    ],
+    "cap": 9,
+    "scope": "Observer timings across the first slot command start to last slot command end. Active time is the union of all observed GPU command buffers overlapping that window. Gaps can include host staging, synchronization, and other unobserved activity.",
+    "gpu_gaps": [
+      {
+        "arm": "direct",
+        "trace_sha256": "aba22f68eb9ba2a78b6743fe3f4156c760c9e362a5dac50abdae315b6a12d091",
+        "observed_buffers": 1314,
+        "slot_buffers": 240,
+        "overlapping_buffers": 275,
+        "union_spans": 275,
+        "window_s": 10.648737583309412,
+        "tracked_gpu_active_s": 1.8125979988835752,
+        "between_tracked_gpu_buffers_s": 8.836139584425837
+      },
+      {
+        "arm": "ordered",
+        "trace_sha256": "4e96ba9b562c80291b2aa05c31c36a7a6d85dfdd4cdb52a6224f038c47002ea5",
+        "observed_buffers": 1314,
+        "slot_buffers": 240,
+        "overlapping_buffers": 275,
+        "union_spans": 275,
+        "window_s": 9.8961835000664,
+        "tracked_gpu_active_s": 1.7913608704693615,
+        "between_tracked_gpu_buffers_s": 8.104822629597038
+      }
+    ]
+  },
+  "m4_max_four_value_pack_replay": {
+    "scope": "Standalone generated Metal activation pack. The correctness fixture covers short runs and complete or partial matrix tiles. The timing control uses all-tiled output on synthetic route rows, with 704 activations per row, and excludes down projection. After one untimed verification, six scalar/four-value rotations ran in opposite orders. Medians exclude the first two measured rotations per shape to reduce clock ramp effects. Each sample divides GPU command-buffer elapsed time by 12 dispatches. All timing arms matched the scalar packed words exactly.",
+    "device": "Apple M4 Max",
+    "correctness": {
+      "short_f32_words": 4928,
+      "packed_f16_words": 47168,
+      "projected_f32_words": 188672
+    },
+    "timings_gpu_us_per_dispatch": {
+      "1328": {
+        "four": [
+          56.326,
+          56.74,
+          56.208,
+          58.92,
+          56.344,
+          56.59
+        ],
+        "scalar": [
+          77.33,
+          77.302,
+          76.861,
+          76.59,
+          77.233,
+          77.292
+        ]
+      },
+      "6960": {
+        "four": [
+          323.229,
+          123.479,
+          128.26,
+          114.083,
+          115.948,
+          112.052
+        ],
+        "scalar": [
+          364.104,
+          420.344,
+          124.868,
+          121.562,
+          131.896,
+          119.726
+        ]
+      },
+      "7168": {
+        "four": [
+          255.774,
+          158.521,
+          139.951,
+          136.597,
+          134.674,
+          134.448
+        ],
+        "scalar": [
+          427.229,
+          374.448,
+          134.448,
+          131.792,
+          159.187,
+          132.493
+        ]
+      }
+    },
+    "medians_after_two_warmup_rotations_us": {
+      "1328": {
+        "four": 56.467,
+        "scalar": 77.047
+      },
+      "6960": {
+        "four": 115.0155,
+        "scalar": 123.215
+      },
+      "7168": {
+        "four": 135.6355,
+        "scalar": 133.47050000000002
+      }
+    },
+    "full_package_screen": false
+  },
+  "routed_pair_fused_activation_screen": {
+    "device": "Apple M4 Max",
+    "scope": "Parameterized synthetic 870-token MoE input. 128 expert runs of 44, 45 or 64 routed rows, 2,816 inputs producing 704 activations per route. Uses the native generated Q4_0 projection kernels, with a separate offline pair epilogue that computes the same GELU scalar in the accumulator fragments. Timing includes both projections and activation. Cache-warm six rotations after one exact warmup. Only the matrix portion is measured.",
+    "exact_fp32_words_each": 4899840,
+    "medians_ms": {
+      "paired_separate_activation": 6.188750000000001,
+      "paired_fused_activation": 6.009208,
+      "individual": 6.174250000000001
+    },
+    "runs_ms": {
+      "paired_separate_activation": [
+        6.203,
+        6.111708,
+        6.282,
+        6.1745,
+        6.233083,
+        6.155208
+      ],
+      "paired_fused_activation": [
+        5.980208,
+        5.996708,
+        6.024875,
+        5.976458,
+        6.021708,
+        6.02875
+      ],
+      "individual": [
+        6.175708,
+        6.172792,
+        6.17275,
+        6.271125,
+        6.218833,
+        6.170292
+      ]
+    }
+  },
+  "routed_decode_indexed_gate_activation_screen": {
+    "scope": "Standalone Metal fixture with one input row, eight routed experts and 128 expert strides. Staged gate timing includes the separate activation. Each result used 25 warmups and 160 measured iterations. Variants that failed the numerical check did not enter timing.",
+    "shape_specialization": [
+      {
+        "variant": "dynamic",
+        "columns_per_simdgroup": null,
+        "status": 0,
+        "exact": true,
+        "staged_gate_us": 141.3894,
+        "fused_gate_us": 154.478581,
+        "staged_down_us": 104.223469,
+        "fused_down_us": 112.595319
+      },
+      {
+        "variant": "static",
+        "columns_per_simdgroup": null,
+        "status": 0,
+        "exact": true,
+        "staged_gate_us": 145.290069,
+        "fused_gate_us": 147.531575,
+        "staged_down_us": 108.65,
+        "fused_down_us": 114.105987
+      }
+    ],
+    "column_tiles": [
+      {
+        "variant": "static",
+        "columns_per_simdgroup": 2,
+        "status": -8,
+        "exact": false,
+        "staged_gate_us": null,
+        "fused_gate_us": null,
+        "staged_down_us": null,
+        "fused_down_us": null
+      },
+      {
+        "variant": "static",
+        "columns_per_simdgroup": 8,
+        "status": 0,
+        "exact": true,
+        "staged_gate_us": 141.318819,
+        "fused_gate_us": 161.944031,
+        "staged_down_us": 102.954875,
+        "fused_down_us": 113.9664
+      },
+      {
+        "variant": "static",
+        "columns_per_simdgroup": 4,
+        "status": 0,
+        "exact": true,
+        "staged_gate_us": 141.699038,
+        "fused_gate_us": 146.9701,
+        "staged_down_us": 104.37915,
+        "fused_down_us": 115.011488
+      },
+      {
+        "variant": "static",
+        "columns_per_simdgroup": 8,
+        "status": 0,
+        "exact": true,
+        "staged_gate_us": 142.850575,
+        "fused_gate_us": 162.227375,
+        "staged_down_us": 105.960712,
+        "fused_down_us": 115.156
+      },
+      {
+        "variant": "static",
+        "columns_per_simdgroup": 2,
+        "status": -8,
+        "exact": false,
+        "staged_gate_us": null,
+        "fused_gate_us": null,
+        "staged_down_us": null,
+        "fused_down_us": null
+      }
+    ],
+    "selection": "Keep staged gate/up activation and staged down reduction for decode."
+  },
+  "stinkbug_paired_activation": {
+    "host": "Stinkbug",
+    "package_sha256": "3c13a711810117d69cc24ffd19eb383bbcd25d68b85bbe8eb1c0bd9398f3d5a3",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "runs": [
+      {
+        "arm": "ordinary",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.869753000093624,
+        "prefill_ms": 1147,
+        "decode_ms": 463,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": false,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1"
+        }
+      },
+      {
+        "arm": "activation",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.8562239590100944,
+        "prefill_ms": 1135,
+        "decode_ms": 466,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1"
+        }
+      },
+      {
+        "arm": "activation_four",
+        "round": 0,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.8555420419434085,
+        "prefill_ms": 1132,
+        "decode_ms": 466,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION_FOUR": "1"
+        }
+      },
+      {
+        "arm": "activation_four",
+        "round": 1,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.8548085420625284,
+        "prefill_ms": 1131,
+        "decode_ms": 465,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION_FOUR": "1"
+        }
+      },
+      {
+        "arm": "activation",
+        "round": 1,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.8524248340399936,
+        "prefill_ms": 1130,
+        "decode_ms": 467,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": true,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION": "1"
+        }
+      },
+      {
+        "arm": "ordinary",
+        "round": 1,
+        "cap": 32,
+        "code": 0,
+        "fresh_s": 1.861036750022322,
+        "prefill_ms": 1142,
+        "decode_ms": 465,
+        "exact_prompt": true,
+        "exact_output": true,
+        "packed_activation": false,
+        "flags": {
+          "ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES": "1",
+          "ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS": "1",
+          "ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS": "1"
+        }
+      }
+    ],
+    "minimum_gain_ms": 100,
+    "advance": []
+  }
+}
