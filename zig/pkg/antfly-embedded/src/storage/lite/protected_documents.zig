@@ -108,7 +108,10 @@ fn signEnrollment(secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
 const enrollmentTag = key_policy.ManagedFileProof.tagFor;
 
 fn bindingForOwner(policy: Policy, description: []const u8, issuer: []const u8, schema: ?[]const u8, replica: ?Replica) ![32]u8 {
-    const base = key_policy.managedTablePolicyDigest(description, issuer, schema);
+    return bindOwnerPolicy(policy, key_policy.managedTablePolicyDigest(description, issuer, schema), replica);
+}
+
+fn bindOwnerPolicy(policy: Policy, base: [32]u8, replica: ?Replica) ![32]u8 {
     if (replica) |owner| {
         if (policy.proof_binding == null) return error.InvalidProtectedFieldPolicy;
         return owner.bindFile(policy.table_id, policy.id, base);
@@ -233,6 +236,7 @@ const State = struct {
     arena: std.heap.ArenaAllocator,
     config: Config,
     file_keys: FileKeys,
+    policy_digest: [32]u8 = undefined,
     connection: db.Connection = undefined,
     field_id: [64]u8 = undefined,
     frozen: std.atomic.Value(bool) = .init(false),
@@ -269,7 +273,8 @@ const State = struct {
             state.schema_bytes = try scratch.dupe(u8, bytes);
         }
         if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
-        state.file_keys.binding = try bindingForOwner(cfg.policy, description, cfg.issuer, schema, cfg.replica);
+        state.policy_digest = key_policy.managedTablePolicyDigest(description, cfg.issuer, schema);
+        state.file_keys.binding = try bindOwnerPolicy(cfg.policy, state.policy_digest, cfg.replica);
         if (cfg.enrollment == .reserved) {
             if (cfg.enrolled_file_id != null) return error.InvalidProtectedFieldPolicy;
             const reserved = cfg.enrollment.reserved;
@@ -818,9 +823,276 @@ pub const Table = opaque {
     pub const FenceMode = enum { install, verify, release };
     const rekey_fence = "\x00antfly/protected-field/source-fence/v1";
     const rekey_checkpoint = "\x00antfly/protected-field/rekey-progress/v1";
+    const replica_import_checkpoint = "\x00antfly/protected-field/replica-import-progress/v1";
     // The checkpoint is stored only in the encrypted successor. Its cursor
     // is the exact binary row identity, including embedded zero bytes.
     const progress_header = 16 + 16 + 8 + 1;
+    const replica_rows_magic = "AFLTR001";
+
+    fn replicaRowsManifest(owner: *const State, receipt: ?db_types.OrderedApplyReceipt) [56]u8 {
+        const pos: db_types.OrderedApplyReceipt = receipt orelse .{ .term = 0, .index = 0 };
+        var manifest: [56]u8 = undefined;
+        manifest[0..8].* = replica_rows_magic.*;
+        manifest[8..40].* = owner.policy_digest;
+        std.mem.writeInt(u64, manifest[40..48], pos.term, .little);
+        std.mem.writeInt(u64, manifest[48..56], pos.index, .little);
+        return manifest;
+    }
+
+    fn replicaProofBytes(proof: ?ColumnTable.OutcomeProof) [34]u8 {
+        var bytes: [34]u8 = @splat(0);
+        if (proof) |value| {
+            bytes[0] = 1;
+            bytes[1..33].* = value.digest;
+            bytes[33] = @backingInt(value.outcome);
+        }
+        return bytes;
+    }
+
+    /// Emit the logical primary rows into a scoped authenticated stream.
+    /// Only the fresh stream key is wrapped for transfer. The donor's file
+    /// and field data keys stay in its native owner.
+    pub fn exportReplicaRows(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, output: *std.Io.Writer) !void {
+        const source = self.state();
+        try requireOperator(source.config.signing_secret, operator_secret);
+        if (source.config.replica == null or source.config.enrollment != .confirmed or db.openModeCanWrite(source.connection.open_mode))
+            return error.InvalidProtectedFieldPolicy;
+        const receipt = try self.replicaArchiveReceipt();
+        const position = if (receipt) |covered| covered.position else null;
+        if (!std.meta.eql(position, expected)) return error.SourceFileChanged;
+        var manifest: [90]u8 = undefined;
+        manifest[0..56].* = replicaRowsManifest(source, expected);
+        manifest[56..90].* = replicaProofBytes(if (receipt) |covered| covered.proof else null);
+        const codec = @import("../encrypted_backup.zig");
+        var sealer = try codec.Sealer.initScoped(source.alloc, source.io, provider, identity, &manifest, output);
+        defer sealer.deinit(source.alloc);
+        const out = &sealer.interface;
+        var last: [1024]u8 = undefined;
+        var after: []const u8 = "";
+        const limit: u32 = 128;
+        while (true) {
+            var page = try source.connection.db.scan(source.alloc, after, "", .{ .resume_from_key = after.len != 0, .limit = limit });
+            defer page.deinit(source.alloc);
+            for (page.hashes) |entry| try writeReplicaRow(source, entry.id, out);
+            if (page.hashes.len < limit) break;
+            const key = page.hashes[page.hashes.len - 1].id;
+            @memcpy(last[0..key.len], key);
+            after = last[0..key.len];
+        }
+        try out.writeInt(u32, 0, .little);
+        if (source.schema_bytes != null and expected != null) {
+            try ColumnTable.writeReplicaMarkers(source, ColumnTable.outcome_key_prefix, expected.?, out);
+            try ColumnTable.writeReplicaMarkers(source, ColumnTable.operation_key_prefix, expected.?, out);
+        }
+        try sealer.finish();
+    }
+
+    /// Open the captured encrypted inode on a private staging lane. Row
+    /// streaming reads a stable receipt even as the live file advances.
+    pub fn exportReplicaCheckpoint(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, destination: []const u8) !void {
+        const source = self.state();
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(source.alloc, source.io, parent);
+        defer staging.deinit();
+        try self.copyReplicaArchiveSnapshot(operator_secret, staging.path, expected);
+        const checkpoint = try openWithSchema(source.alloc, source.io, staging.path, source.config, true, source.schema_bytes);
+        defer checkpoint.close();
+        const output = try std.Io.Dir.cwd().createFile(source.io, destination, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer std.Io.Dir.cwd().deleteFile(source.io, destination) catch {};
+        defer output.close(source.io);
+        var buffer: [32 * 1024]u8 = undefined;
+        var stream = output.writer(source.io, &buffer);
+        try checkpoint.exportReplicaRows(operator_secret, expected, provider, identity, &stream.interface);
+        try stream.end();
+        try output.sync(source.io);
+    }
+
+    /// Import to an empty private enrollment. A caller discards the staged
+    /// file after any failure and publishes the completed checkpoint with its
+    /// matching projection through the Raft owner.
+    pub fn importReplicaRows(self: *Table, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64) !u64 {
+        const target = self.state();
+        const a = target.alloc;
+        try requireOperator(target.config.signing_secret, operator_secret);
+        if (target.config.replica == null or target.config.enrollment != .confirmed or
+            !db.openModeCanWrite(target.connection.open_mode) or target.frozen.load(.acquire)) return error.InvalidProtectedFieldPolicy;
+        if (try self.orderedApplyReceipt() != null) return error.InvalidManagedApplyIdentity;
+        {
+            var first = try target.connection.db.scan(a, "", "", .{ .limit = 1 });
+            defer first.deinit(a);
+            if (first.hashes.len != 0) return error.InvalidManagedApplyIdentity;
+        }
+        const codec = @import("../encrypted_backup.zig");
+        var opener = try codec.Opener.initScoped(a, provider, input, identity, max_plaintext_bytes);
+        defer opener.deinit(a);
+        const header = replicaRowsManifest(target, expected);
+        const manifest = opener.manifest.bytes;
+        if (manifest.len != header.len + 34 or !std.mem.eql(u8, manifest[0..header.len], &header)) return error.InvalidManagedApplyIdentity;
+        var reader: ReplicaRowsReader = .{ .opener = &opener };
+        var pending: RekeyBatch = .{ .alloc = a, .target = target };
+        defer pending.deinit();
+        var key: [1024]u8 = undefined;
+        var last: [1024]u8 = undefined;
+        var last_len: usize = 0;
+        var rows: u64 = 0;
+        while (true) {
+            const size = try reader.int(u32);
+            if (size == 0) break;
+            if (size > key.len) return error.InvalidProtectedDocumentKey;
+            const row = key[0..size];
+            try reader.read(row);
+            try checkRow(row);
+            if (std.mem.order(u8, last[0..last_len], row) != .lt) return error.CorruptInput;
+            try readReplicaRow(&reader, &pending, row);
+            @memcpy(last[0..row.len], row);
+            last_len = row.len;
+            rows = try std.math.add(u64, rows, 1);
+        }
+        try pending.flush();
+        if (target.schema_bytes != null and expected != null) {
+            try ColumnTable.readReplicaMarkers(target, ColumnTable.outcome_key_prefix, expected.?, &reader);
+            try ColumnTable.readReplicaMarkers(target, ColumnTable.operation_key_prefix, expected.?, &reader);
+        }
+        if (reader.pending.len != 0 or try opener.nextFrame() != null) return error.CorruptInput;
+        const proof = if (target.schema_bytes != null and expected != null) present: {
+            var read = try target.connection.db.core.store.beginReadTxn();
+            defer read.abort();
+            break :present try ColumnTable.readOutcomeProof(&read, &ColumnTable.outcomeKey(expected.?.index), expected.?.term);
+        } else null;
+        if (!std.mem.eql(u8, manifest[header.len..], &replicaProofBytes(proof))) return error.InvalidManagedApplyIdentity;
+        try target.connection.db.sync(true);
+        if (expected) |receipt| try recordImportedPosition(target, receipt);
+        return rows;
+    }
+
+    /// Build a private successor for this confirmed enrollment. Keep the
+    /// file ID expected by metadata and generate fresh file and field keys.
+    /// The caller coordinates publication with the matching Raft projection.
+    pub fn stageReplicaCheckpoint(self: *Table, operator_secret: []const u8, expected: ?ColumnTable.AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
+        const owner = self.state();
+        try requireOperator(owner.config.signing_secret, operator_secret);
+        if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        const file_id = owner.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const commitment = try key_policy.ManagedFileExpectation.init(operator_secret, owner.file_keys.binding, file_id);
+        var provision_config = owner.config;
+        provision_config.enrolled_file_id = null;
+        provision_config.enrollment = .{ .reserved = .{
+            .file_id = file_id,
+            .tag = enrollmentTag(.reservation, operator_secret, owner.file_keys.binding, file_id),
+            .installed_digest = commitment.installed_digest,
+        } };
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(owner.alloc, owner.io, parent);
+        defer staging.deinit();
+        {
+            const target = try createWithSchema(owner.alloc, owner.io, staging.path, provision_config, owner.schema_bytes);
+            defer target.close();
+            const position = if (expected) |receipt| receipt.position else null;
+            _ = try target.importReplicaRows(operator_secret, position, provider, identity, input, max_plaintext_bytes);
+        }
+        {
+            const target = try openWithSchema(owner.alloc, owner.io, staging.path, owner.config, true, owner.schema_bytes);
+            defer target.close();
+            try target.verifyArchiveAccess(operator_secret);
+            if (!std.meta.eql(try target.replicaArchiveReceipt(), expected)) return error.InvalidManagedApplyIdentity;
+        }
+        try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, owner.io);
+        fs.syncDirPortable(owner.io, parent) catch return error.OutcomeUnknown;
+    }
+
+    fn recordImportedPosition(target: *State, receipt: db_types.OrderedApplyReceipt) !void {
+        const receipts = @import("../db/apply_receipts.zig");
+        var encoded: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+        const entry = receipts.orderedApplyReceiptWrite(receipt, &encoded);
+        try target.connection.db.core.store.put(entry.key, entry.value);
+        try target.connection.db.sync(true);
+    }
+
+    const ReplicaRowsReader = struct {
+        opener: *@import("../encrypted_backup.zig").Opener,
+        pending: []const u8 = &.{},
+
+        fn read(self: *ReplicaRowsReader, output: []u8) !void {
+            var remaining = output;
+            while (remaining.len != 0) {
+                if (self.pending.len == 0) self.pending = (try self.opener.nextFrame()) orelse return error.EndOfStream;
+                const count = @min(remaining.len, self.pending.len);
+                @memcpy(remaining[0..count], self.pending[0..count]);
+                remaining = remaining[count..];
+                self.pending = self.pending[count..];
+            }
+        }
+
+        fn int(self: *ReplicaRowsReader, comptime T: type) !T {
+            var bytes: [@sizeOf(T)]u8 = undefined;
+            try self.read(&bytes);
+            return std.mem.readInt(T, &bytes, .little);
+        }
+    };
+
+    fn readReplicaRow(reader: *ReplicaRowsReader, pending: *RekeyBatch, row: []const u8) !void {
+        const a = pending.alloc;
+        const target = pending.target;
+        const version = try reader.int(u64);
+        const ttl_source: ?i128 = switch (try reader.int(u8)) {
+            0 => null,
+            1 => try reader.int(i128),
+            else => return error.CorruptInput,
+        };
+        const length = try reader.int(u32);
+        if (length == 0 or length > 2 * max_document) return error.CorruptInput;
+        const skeleton = try a.alloc(u8, length);
+        defer a.free(skeleton);
+        try reader.read(skeleton);
+        var parsed = try parseDocument(a, skeleton, 2 * max_document, target.config.policy.nested());
+        defer parsed.deinit();
+        for (target.config.policy.paths()) |path| {
+            const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
+            if (field.* != .null) return error.CorruptInput;
+            const size = try reader.int(u32);
+            if (size > max_string) return error.ProtectedFieldTooLarge;
+            var private: record.SecretBytes = .{ .bytes = try a.alloc(u8, size) };
+            defer private.deinit(a);
+            try reader.read(private.bytes);
+            field.* = .{ .string = try target.seal(parsed.arena.allocator(), row, target.fieldContext(path), private.bytes) };
+        }
+        const encoded = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+        try pending.append(row, encoded, version, ttl_source);
+    }
+
+    fn writeReplicaRow(source: *State, row: []const u8, out: *std.Io.Writer) !void {
+        try checkRow(row);
+        const a = source.alloc;
+        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .prefer_stored_relational_version = source.schema_bytes != null };
+        var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
+        defer saved.deinit(a);
+        const version = saved.version orelse return error.CorruptInput;
+        const ttl = try @import("../ttl.zig").readSourceTimestamp(source.connection.db.core.store, a, row);
+        var parsed = try parseDocument(a, saved.json, 2 * max_document, source.config.policy.nested());
+        defer parsed.deinit();
+        const paths = source.config.policy.paths();
+        var ciphertext: [definition.max_protected_fields][]const u8 = undefined;
+        for (paths, ciphertext[0..paths.len]) |path, *encoded| {
+            const field = (locateField(&parsed.value, path) orelse return error.CorruptInput).value;
+            if (field.* != .string) return error.CorruptInput;
+            encoded.* = field.string;
+            field.* = .null;
+        }
+        const skeleton = try std.json.Stringify.valueAlloc(parsed.arena.allocator(), parsed.value, .{});
+        try out.writeInt(u32, @intCast(row.len), .little);
+        try out.writeAll(row);
+        try out.writeInt(u64, version, .little);
+        try out.writeByte(@intFromBool(ttl != null));
+        if (ttl) |origin| try out.writeInt(i128, origin, .little);
+        try out.writeInt(u32, @intCast(skeleton.len), .little);
+        try out.writeAll(skeleton);
+        for (paths, ciphertext[0..paths.len]) |path, encoded| {
+            var private = try source.unseal(a, row, source.fieldContext(path), encoded);
+            defer private.deinit(a);
+            try out.writeInt(u32, @intCast(private.bytes.len), .little);
+            try out.writeAll(private.bytes);
+        }
+    }
 
     pub fn verifyFieldWrapper(self: *Table, operator_secret: []const u8, expected: []const u8) !void {
         const s = self.state();
@@ -859,22 +1131,88 @@ pub const Table = opaque {
         const target = destination.state();
         try requireOperator(source.config.signing_secret, operator_secret);
         try requireOperator(target.config.signing_secret, operator_secret);
-        const source_id = source.config.enrolled_file_id.?;
-        const target_id = target.config.enrolled_file_id.?;
-        if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id) or
-            !std.mem.eql(u8, &source.file_keys.binding, &target.file_keys.binding)) return error.InvalidProtectedFieldPolicy;
+        if (!std.mem.eql(u8, &source.file_keys.binding, &target.file_keys.binding)) return error.InvalidProtectedFieldPolicy;
+        return copyRekeyRowsPage(source, target, limit, null);
+    }
+
+    /// Reseal rows from a verified read-only checkpoint into a private,
+    /// independently enrolled replica. The transfer manifest supplies the
+    /// primary image digest and selected receipt. Replay metadata is installed
+    /// separately, before the caller publishes the staged replica.
+    pub fn copyReplicaImportPage(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !RekeyProgress {
+        try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
+        if (try destination.orderedApplyReceipt() != null) return error.InvalidProtectedFieldPolicy;
+        return copyRekeyRowsPage(self.state(), destination.state(), limit, image_digest);
+    }
+
+    fn requireReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        const source = self.state();
+        const target = destination.state();
+        try requireOperator(source.config.signing_secret, source_secret);
+        try requireOperator(target.config.signing_secret, target_secret);
+        const donor = source.config.replica orelse return error.InvalidProtectedFieldPolicy;
+        const recipient = target.config.replica orelse return error.InvalidProtectedFieldPolicy;
+        if (source.config.enrollment != .confirmed or target.config.enrollment != .confirmed or
+            db.openModeCanWrite(source.connection.open_mode) or !std.meta.eql(donor.group, recipient.group) or
+            std.mem.eql(u8, &donor.store_enrollment, &recipient.store_enrollment) or
+            !std.mem.eql(u8, &source.policy_digest, &target.policy_digest) or std.mem.allEqual(u8, &image_digest, 0))
+            return error.InvalidProtectedFieldPolicy;
+        const receipt = try self.orderedApplyReceipt();
+        if (!std.meta.eql(receipt, expected)) return error.SourceFileChanged;
+        if (!db.openModeCanWrite(target.connection.open_mode)) return error.ReadOnly;
+    }
+
+    /// Finish a private import. The ordered cursor becomes durable only after
+    /// the row copy and all replay metadata commits have succeeded.
+    pub fn finishReplicaImport(self: *Table, destination: *Table, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        try self.requireReplicaImport(destination, source_secret, target_secret, image_digest, expected);
+        const source = self.state();
+        const target = destination.state();
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidManagedApplyIdentity;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidManagedApplyIdentity;
+        const saved = (try target.connection.backend.native_docstore.?.getCatalogRecordAlloc(target.alloc, replica_import_checkpoint)) orelse return error.InvalidManagedApplyIdentity;
+        defer target.alloc.free(saved);
+        if (saved.len < progress_header + 32 or saved.len > progress_header + 32 + 1024 or saved[40] != 1 or
+            !std.mem.eql(u8, saved[0..16], &source_id) or !std.mem.eql(u8, saved[16..32], &target_id) or
+            !std.mem.eql(u8, saved[progress_header..][0..32], &image_digest)) return error.InvalidManagedApplyIdentity;
+        const position = expected orelse return;
+        const source_receipt = try self.replicaArchiveReceipt();
+        if (try destination.replicaArchiveReceipt()) |current| {
+            if (!std.meta.eql(source_receipt, @as(?ColumnTable.AppliedReceipt, current))) return error.InvalidManagedApplyIdentity;
+            try target.connection.db.sync(true);
+            return;
+        }
+        if (source.schema_bytes != null) {
+            try ColumnTable.copyReplicaMarkers(source, target, ColumnTable.outcome_key_prefix, position);
+            try ColumnTable.copyReplicaMarkers(source, target, ColumnTable.operation_key_prefix, position);
+        }
+        try target.connection.db.sync(true);
+        try recordImportedPosition(target, position);
+        const restored = try destination.replicaArchiveReceipt();
+        if (!std.meta.eql(source_receipt, restored)) return error.InvalidManagedApplyIdentity;
+    }
+
+    fn copyRekeyRowsPage(source: *State, target: *State, limit: u32, image_digest: ?[32]u8) !RekeyProgress {
+        const source_id = source.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        const target_id = target.config.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy;
+        if (limit == 0 or limit > 256 or std.mem.eql(u8, &source_id, &target_id)) return error.InvalidProtectedFieldPolicy;
         if (!db.openModeCanWrite(target.connection.open_mode)) return error.ReadOnly;
 
+        const progress_key = if (image_digest != null) replica_import_checkpoint else rekey_checkpoint;
+        const header_size: usize = progress_header + @as(usize, if (image_digest != null) 32 else 0);
         const store = target.connection.backend.native_docstore.?;
-        const retained = try store.getCatalogRecordAlloc(source.alloc, rekey_checkpoint);
+        const retained = try store.getCatalogRecordAlloc(source.alloc, progress_key);
         defer if (retained) |bytes| source.alloc.free(bytes);
         var rows: u64 = 0;
         var after: []const u8 = "";
         if (retained) |bytes| {
-            if (bytes.len < progress_header or bytes.len > progress_header + 1024 or
+            if (bytes.len < header_size or bytes.len > header_size + 1024 or
                 !std.mem.eql(u8, bytes[0..16], &source_id) or !std.mem.eql(u8, bytes[16..32], &target_id) or bytes[40] > 1) return error.CorruptInput;
+            if (image_digest) |digest| {
+                if (!std.mem.eql(u8, &digest, bytes[progress_header..header_size])) return error.SourceFileChanged;
+            }
             rows = std.mem.readInt(u64, bytes[32..40], .little);
-            after = bytes[progress_header..];
+            after = bytes[header_size..];
             if ((rows == 0) != (after.len == 0)) return error.CorruptInput;
             if (bytes[40] == 1) return .{ .rows_copied = rows, .complete = true };
         }
@@ -901,13 +1239,14 @@ pub const Table = opaque {
         try pending.flush();
         rows = try std.math.add(u64, rows, count);
         const complete = count == page.hashes.len;
-        var next: [progress_header + 1024]u8 = undefined;
+        var next: [progress_header + 32 + 1024]u8 = undefined;
         next[0..16].* = source_id;
         next[16..32].* = target_id;
         std.mem.writeInt(u64, next[32..40], rows, .little);
         next[40] = @intFromBool(complete);
-        @memcpy(next[progress_header..][0..after.len], after);
-        try store.putCatalogRecord(rekey_checkpoint, next[0 .. progress_header + after.len]);
+        if (image_digest) |digest| next[progress_header..][0..32].* = digest;
+        @memcpy(next[header_size..][0..after.len], after);
+        try store.putCatalogRecord(progress_key, next[0 .. header_size + after.len]);
         try target.connection.db.sync(true);
         return .{ .rows_copied = rows, .complete = complete };
     }
@@ -924,7 +1263,10 @@ pub const Table = opaque {
         const max_bytes = 2 * 1024 * 1024;
 
         fn releaseRows(self: *RekeyBatch) void {
-            for (self.writes.items) |write| self.alloc.free(write.value);
+            for (self.writes.items) |write| {
+                self.alloc.free(write.key);
+                self.alloc.free(write.value);
+            }
             self.writes.clearRetainingCapacity();
             self.versions.clearRetainingCapacity();
             self.ttl_sources.clearRetainingCapacity();
@@ -940,11 +1282,14 @@ pub const Table = opaque {
 
         fn append(self: *RekeyBatch, key: []const u8, ciphertext: []u8, version: u64, ttl_source: ?i128) !void {
             errdefer self.alloc.free(ciphertext);
-            if (self.bytes + ciphertext.len > max_bytes) try self.flush();
-            try self.versions.putNoClobber(self.alloc, key, version);
-            if (ttl_source) |origin| try self.ttl_sources.putNoClobber(self.alloc, key, origin);
-            try self.writes.append(self.alloc, .{ .key = key, .value = ciphertext });
-            self.bytes += ciphertext.len;
+            const bytes = ciphertext.len + key.len;
+            if (self.bytes + bytes > max_bytes) try self.flush();
+            const owned_key = try self.alloc.dupe(u8, key);
+            errdefer self.alloc.free(owned_key);
+            try self.versions.putNoClobber(self.alloc, owned_key, version);
+            if (ttl_source) |origin| try self.ttl_sources.putNoClobber(self.alloc, owned_key, origin);
+            try self.writes.append(self.alloc, .{ .key = owned_key, .value = ciphertext });
+            self.bytes += bytes;
         }
 
         fn flush(self: *RekeyBatch) !void {
@@ -961,7 +1306,7 @@ pub const Table = opaque {
     fn copyRekeyRow(source: *State, pending: *RekeyBatch, row: []const u8, already_copied: bool) !void {
         const target = pending.target;
         const a = source.alloc;
-        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .include_primary_digest = true };
+        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .include_primary_digest = true, .prefer_stored_relational_version = source.schema_bytes != null and source.config.replica != null };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
         defer saved.deinit(a);
         const version = saved.version orelse return error.CorruptInput;
@@ -1383,6 +1728,30 @@ pub const ColumnTable = opaque {
 
     pub fn copyFieldRekeyPage(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32) !Table.RekeyProgress {
         return self.table().copyFieldRekeyPage(destination.table(), operator_secret, limit);
+    }
+
+    pub fn copyReplicaImportPage(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt, limit: u32) !Table.RekeyProgress {
+        return self.table().copyReplicaImportPage(destination.table(), source_secret, target_secret, image_digest, expected, limit);
+    }
+
+    pub fn exportReplicaRows(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, output: *std.Io.Writer) !void {
+        try self.table().exportReplicaRows(operator_secret, expected, provider, identity, output);
+    }
+
+    pub fn exportReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, destination: []const u8) !void {
+        try self.table().exportReplicaCheckpoint(operator_secret, expected, provider, identity, destination);
+    }
+
+    pub fn importReplicaRows(self: *ColumnTable, operator_secret: []const u8, expected: ?db_types.OrderedApplyReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64) !u64 {
+        return self.table().importReplicaRows(operator_secret, expected, provider, identity, input, max_plaintext_bytes);
+    }
+
+    pub fn stageReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
+        try self.table().stageReplicaCheckpoint(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination);
+    }
+
+    pub fn finishReplicaImport(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.table().finishReplicaImport(destination.table(), source_secret, target_secret, image_digest, expected);
     }
 
     pub fn keyDependenciesJson(self: *ColumnTable, a: A, operator_secret: []const u8) ![]u8 {
@@ -1945,6 +2314,129 @@ pub const ColumnTable = opaque {
             count += 1;
         }
         return count;
+    }
+
+    fn replayMarkerStart(comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt) [prefix.len + 8]u8 {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        var start: [prefix.len + 8]u8 = undefined;
+        @memcpy(start[0..prefix.len], prefix);
+        const first = if (operations and cut.index >= Operation.retention_positions) cut.index - Operation.retention_positions + 1 else 0;
+        std.mem.writeInt(u64, start[prefix.len..][0..8], first, .big);
+        return start;
+    }
+
+    fn validateReplicaMarker(comptime prefix: []const u8, key: []const u8, value: []const u8, cut: db_types.OrderedApplyReceipt) !void {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        const marker_index = std.mem.readInt(u64, key[prefix.len..][0..8], .big);
+        if (operations) {
+            if (value.len != @sizeOf(OperationValue) or marker_index >= cut.index or cut.index - marker_index >= Operation.retention_positions)
+                return error.InvalidManagedApplyIdentity;
+            const term = std.mem.readInt(u64, value[32..40], .big);
+            const index = std.mem.readInt(u64, value[40..48], .big);
+            const outcome = std.enums.fromInt(CommittedOutcome, value[48]) orelse return error.InvalidManagedApplyIdentity;
+            if (term == 0 or term > cut.term or index <= marker_index or index > cut.index or
+                (index == cut.index and term != cut.term) or outcome == .operation_id_conflict or outcome == .operation_id_expired)
+                return error.InvalidManagedApplyIdentity;
+            var identity: [Operation.wire_len]u8 = undefined;
+            identity[0..Operation.identity_len].* = key[prefix.len..][0..Operation.identity_len].*;
+            identity[Operation.identity_len..].* = value[0..32].*;
+            _ = try Operation.decode(&identity);
+            return;
+        }
+        if (value.len != @sizeOf(OutcomeValue) or marker_index == 0 or marker_index > cut.index) return error.InvalidManagedApplyIdentity;
+        const term = std.mem.readInt(u64, value[0..8], .big);
+        if (term == 0 or term > cut.term or (marker_index == cut.index and term != cut.term) or
+            std.enums.fromInt(CommittedOutcome, value[40]) == null) return error.InvalidManagedApplyIdentity;
+    }
+
+    fn writeReplicaMarkers(source: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt, output: *std.Io.Writer) !void {
+        const key_len = if (comptime std.mem.eql(u8, prefix, operation_key_prefix)) @sizeOf(OperationKey) else @sizeOf(OutcomeKey);
+        var read = try source.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        const start = replayMarkerStart(prefix, cut);
+        var next = cursor.seekAtOrAfter(&start);
+        while (true) : (next = cursor.next()) {
+            const raw = next catch |err| {
+                if (err != error.NotFound) return err;
+                break;
+            };
+            if (!std.mem.startsWith(u8, raw, prefix)) break;
+            if (raw.len != key_len) return error.InvalidManagedApplyIdentity;
+            const key = raw[0..key_len].*;
+            const value = try read.get(&key);
+            try validateReplicaMarker(prefix, &key, value, cut);
+            try output.writeByte(1);
+            try output.writeAll(key[prefix.len..]);
+            try output.writeAll(value);
+        }
+        try output.writeByte(0);
+    }
+
+    fn readReplicaMarkers(target: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt, input: *Table.ReplicaRowsReader) !void {
+        const operations = comptime std.mem.eql(u8, prefix, operation_key_prefix);
+        const Key = if (operations) OperationKey else OutcomeKey;
+        const Value = if (operations) OperationValue else OutcomeValue;
+        var key: Key = undefined;
+        var previous: ?Key = null;
+        @memcpy(key[0..prefix.len], prefix);
+        while (true) {
+            var write = try target.connection.db.core.store.beginWriteTxn();
+            errdefer write.abort();
+            for (0..128) |_| {
+                switch (try input.int(u8)) {
+                    0 => {
+                        try write.commit();
+                        return;
+                    },
+                    1 => {},
+                    else => return error.InvalidManagedApplyIdentity,
+                }
+                try input.read(key[prefix.len..]);
+                if (previous) |last| if (std.mem.order(u8, &last, &key) != .lt) return error.InvalidManagedApplyIdentity;
+                var value: Value = undefined;
+                try input.read(&value);
+                try validateReplicaMarker(prefix, &key, &value, cut);
+                try write.put(&key, &value);
+                previous = key;
+            }
+            try write.commit();
+        }
+    }
+
+    fn copyReplicaMarkers(source: *State, target: *State, comptime prefix: []const u8, cut: db_types.OrderedApplyReceipt) !void {
+        const key_len = if (comptime std.mem.eql(u8, prefix, operation_key_prefix)) @sizeOf(OperationKey) else @sizeOf(OutcomeKey);
+        var read = try source.connection.backend.native_docstore.?.beginRead();
+        defer read.abort();
+        var cursor = try read.openKeyCursor();
+        defer cursor.close();
+        const start = replayMarkerStart(prefix, cut);
+        var next = cursor.seekAtOrAfter(&start);
+        while (true) {
+            var write = try target.connection.db.core.store.beginWriteTxn();
+            var done = false;
+            errdefer write.abort();
+            for (0..128) |_| {
+                const raw = next catch |err| {
+                    if (err != error.NotFound) return err;
+                    done = true;
+                    break;
+                };
+                if (!std.mem.startsWith(u8, raw, prefix)) {
+                    done = true;
+                    break;
+                }
+                if (raw.len != key_len) return error.InvalidManagedApplyIdentity;
+                const key = raw[0..key_len].*;
+                const value = try read.get(&key);
+                try validateReplicaMarker(prefix, &key, value, cut);
+                try write.put(&key, value);
+                next = cursor.next();
+            }
+            try write.commit();
+            if (done) return;
+        }
     }
 
     fn readOutcome(s: *State, key: []const u8, term: u64, command_digest: [32]u8) !?CommittedOutcome {
@@ -3190,6 +3682,137 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             defer checkpoint_row.deinit(a);
             try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(inserted.index), checkpoint_version);
             try std.testing.expectEqualSlices(u8, marker, checkpoint_row.private_value.?.bytes);
+            const checkpoint_ttl = try @import("../ttl.zig").readSourceTimestamp(archived.table().state().connection.db.core.store, a, "retry-test");
+
+            try tmp.dir.writeFile(io, .{ .sub_path = "recipient-keys", .data =
+                \\{"active":"recipient","keys":[{"id":"recipient","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+            });
+            var recipient_keys: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "recipient-keys", scratch) };
+            {
+                const codec = @import("../encrypted_backup.zig");
+                const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "cohort-11/term-3/index-14", .revision = 1 };
+                var wire = std.Io.Writer.Allocating.init(a);
+                defer wire.deinit();
+                try std.testing.expectError(error.SourceFileChanged, archived.exportReplicaRows(replica_cfg.signing_secret, null, recipient_keys.provider(), transfer_id, &wire.writer));
+                try std.testing.expectEqual(@as(usize, 0), wire.written().len);
+                try archived.exportReplicaRows(replica_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &wire.writer);
+                try std.testing.expect(std.mem.indexOf(u8, wire.written(), marker) == null);
+                var encrypted_rows: std.Io.Reader = .fixed(wire.written());
+                var opener = try codec.Opener.initScoped(a, recipient_keys.provider(), &encrypted_rows, transfer_id, 16 * 1024 * 1024);
+                defer opener.deinit(a);
+                try std.testing.expectEqualSlices(u8, Table.replica_rows_magic, opener.manifest.bytes[0..8]);
+                try std.testing.expectEqual(checkpoint_receipt.position.index, std.mem.readInt(u64, opener.manifest.bytes[48..56], .little));
+                var found = false;
+                while (try opener.nextFrame()) |frame| found = found or std.mem.indexOf(u8, frame, marker) != null;
+                try std.testing.expect(found);
+            }
+            const recipient_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "recipient.aflite" });
+            var recipient_cfg = replica_cfg;
+            recipient_cfg.file_keys = recipient_keys.provider();
+            recipient_cfg.field_keys = recipient_keys.provider();
+            recipient_cfg.signing_secret = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr";
+            recipient_cfg.replica.?.store_enrollment = @splat(7);
+            recipient_cfg.enrolled_file_id = null;
+            recipient_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, recipient_cfg.policy, recipient_cfg.issuer, schema, recipient_cfg.signing_secret, recipient_cfg.replica) };
+            const image = try std.Io.Dir.cwd().readFileAlloc(io, checkpoint_path, a, .limited(16 * 1024 * 1024));
+            defer a.free(image);
+            var image_digest: [32]u8 = undefined;
+            Sha.hash(image, &image_digest, .{});
+            {
+                const recipient = try ColumnTable.provision(a, io, recipient_path, recipient_cfg, schema);
+                defer recipient.close();
+                const enrolled = try recipient.signedEnrollment(recipient_cfg.signing_secret);
+                recipient_cfg.enrollment = .{ .confirmed = enrolled.tag };
+                recipient_cfg.enrolled_file_id = enrolled.file_id;
+                try std.testing.expectError(error.Forbidden, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, replica_cfg.signing_secret, image_digest, checkpoint_receipt.position, 1));
+                try std.testing.expectError(error.SourceFileChanged, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, null, 1));
+                const page = try archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position, 1);
+                try std.testing.expectEqual(@as(u64, 1), page.rows_copied);
+                try std.testing.expect(!page.complete);
+                try std.testing.expectError(error.InvalidManagedApplyIdentity, archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position));
+            }
+            {
+                const recipient = try ColumnTable.open(a, io, recipient_path, recipient_cfg, schema, false);
+                defer recipient.close();
+                var wrong_image = image_digest;
+                wrong_image[0] ^= 1;
+                try std.testing.expectError(error.SourceFileChanged, archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, wrong_image, checkpoint_receipt.position, 2));
+                const page = try archived.copyReplicaImportPage(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position, 256);
+                try std.testing.expect(page.complete);
+                try std.testing.expect((try recipient.appliedReceipt()) == null);
+                try archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position);
+                try archived.finishReplicaImport(recipient, replica_cfg.signing_secret, recipient_cfg.signing_secret, image_digest, checkpoint_receipt.position);
+                const recipient_doctor = try roles.sign(scratch, recipient_cfg.signing_secret, recipient_cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ priv },
+                    .sql_roles = &.{ rdr, priv },
+                    .auth_revision = 7,
+                }, recipient_cfg.policy.principalScope(.read), now);
+                var recovered_version: u64 = undefined;
+                var imported_row = (try recipient.getVersioned(a, recipient_doctor, "retry-test", true, &recovered_version)).?;
+                defer imported_row.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, recovered_version);
+                try std.testing.expectEqual(checkpoint_ttl, try @import("../ttl.zig").readSourceTimestamp(recipient.table().state().connection.db.core.store, a, "retry-test"));
+                try std.testing.expectEqualSlices(u8, marker, imported_row.private_value.?.bytes);
+            }
+            {
+                const recipient = try ColumnTable.open(a, io, recipient_path, recipient_cfg, schema, true);
+                defer recipient.close();
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try recipient.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try recipient.operationResult(tracked, inserted.index)).committed);
+            }
+            {
+                var stream_cfg = recipient_cfg;
+                stream_cfg.replica.?.store_enrollment = @splat(8);
+                stream_cfg.enrolled_file_id = null;
+                stream_cfg.enrollment = .{ .reserved = try EnrollmentReservation.createForOwner(a, io, stream_cfg.policy, stream_cfg.issuer, schema, stream_cfg.signing_secret, stream_cfg.replica) };
+                const stream_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "stream-recipient.aflite" });
+                const stream_recipient = try ColumnTable.provision(a, io, stream_path, stream_cfg, schema);
+                var stream_open = true;
+                defer if (stream_open) stream_recipient.close();
+                const stream_enrollment = try stream_recipient.signedEnrollment(stream_cfg.signing_secret);
+                stream_cfg.enrollment = .{ .confirmed = stream_enrollment.tag };
+                stream_cfg.enrolled_file_id = stream_enrollment.file_id;
+                const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "stream-recipient/cut-14", .revision = 1 };
+                var wire = std.Io.Writer.Allocating.init(a);
+                defer wire.deinit();
+                try archived.exportReplicaRows(replica_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &wire.writer);
+                var wrong_position: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expectError(error.InvalidManagedApplyIdentity, stream_recipient.importReplicaRows(stream_cfg.signing_secret, null, recipient_keys.provider(), transfer_id, &wrong_position, 16 * 1024 * 1024));
+                var incoming_rows: std.Io.Reader = .fixed(wire.written());
+                try std.testing.expect(try stream_recipient.importReplicaRows(stream_cfg.signing_secret, checkpoint_receipt.position, recipient_keys.provider(), transfer_id, &incoming_rows, 16 * 1024 * 1024) > 1);
+                const stream_doctor = try roles.sign(scratch, stream_cfg.signing_secret, stream_cfg.issuer, .{
+                    .principal = "alice",
+                    .roles = &.{ alias ++ rdr, alias ++ priv },
+                    .sql_roles = &.{ rdr, priv },
+                    .auth_revision = 7,
+                }, stream_cfg.policy.principalScope(.read), now);
+                var version_after_stream: u64 = undefined;
+                var row_after_stream = (try stream_recipient.getVersioned(a, stream_doctor, "retry-test", true, &version_after_stream)).?;
+                defer row_after_stream.deinit(a);
+                try std.testing.expectEqual(checkpoint_version, version_after_stream);
+                try std.testing.expectEqual(checkpoint_ttl, try @import("../ttl.zig").readSourceTimestamp(stream_recipient.table().state().connection.db.core.store, a, "retry-test"));
+                try std.testing.expectEqualSlices(u8, marker, row_after_stream.private_value.?.bytes);
+                stream_recipient.close();
+                stream_open = false;
+                const cold_stream_recipient = try ColumnTable.open(a, io, stream_path, stream_cfg, schema, true);
+                defer cold_stream_recipient.close();
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try cold_stream_recipient.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try cold_stream_recipient.operationResult(tracked, inserted.index)).committed);
+                const successor_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "stream-successor.aflite" });
+                var successor_input: std.Io.Reader = .fixed(wire.written());
+                try cold_stream_recipient.stageReplicaCheckpoint(stream_cfg.signing_secret, checkpoint_receipt, recipient_keys.provider(), transfer_id, &successor_input, 16 * 1024 * 1024, successor_path);
+                const successor = try ColumnTable.open(a, io, successor_path, stream_cfg, schema, true);
+                defer successor.close();
+                try std.testing.expectEqual(stream_enrollment.file_id, try successor.verifiedArchiveFileId(stream_cfg.signing_secret));
+                try std.testing.expectEqualDeep(checkpoint_receipt, (try successor.appliedReceipt()).?);
+                try std.testing.expectEqualDeep(receipt, (try successor.operationResult(tracked, inserted.index)).committed);
+                var original_generation = try cold_stream_recipient.table().state().authenticatedGeneration();
+                defer original_generation.deinit(a);
+                var successor_generation = try successor.table().state().authenticatedGeneration();
+                defer successor_generation.deinit(a);
+                try std.testing.expect(!std.crypto.timing_safe.eql(record.DataKey, original_generation.cipher.key, successor_generation.cipher.key));
+            }
             try std.testing.expect((try archived.get(a, reader_proof, "arrives-later", false)) == null);
         }
     }
