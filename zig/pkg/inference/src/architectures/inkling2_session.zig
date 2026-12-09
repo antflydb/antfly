@@ -16,6 +16,7 @@
 //! Resident Inkling CUDA model and request-local generation state.
 const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
+const matching = @import("../ops/cuda/attention_match_pairs.zig");
 const decoder = @import("inkling2_decoder_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
 const vision = @import("inkling2_vision_cuda.zig");
@@ -310,6 +311,7 @@ pub const Pipeline = struct {
     draft_verification: decoder.Request.DraftVerification,
     speculation_context_disabled: bool,
     options: ChatOptions,
+    history_probe: ?matching.Probe = null,
     reasoning_ctx: ?*anyopaque = null,
     reasoning_callback: ?generation.TokenCallback = null,
     continue_ctx: ?*anyopaque = null,
@@ -520,15 +522,35 @@ pub const Pipeline = struct {
         }
         const media_host = try std.math.mul(usize, image_pixels, 11);
         const preferred = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
-        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace);
+        const capacity = std.mem.alignForward(usize, self.context_tokens, preferred.kv.layout.page_tokens);
+        const plan = if (self.history_probe) |probe| try matching.Plan.forProbe(.relative_bf16_d128, self.prompt.count() - 1, capacity, probe) else if (!config.kv_cache_mode_explicit and !self.speculate and self.prompt.media.len == 0 and model.model.ctx.info.compute_major >= 8)
+            matching.requested(.relative_bf16_d128, self.prompt.count() - 1, capacity, model.model.text.rel_extent)
+        else
+            null;
+        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace + if (plan) |p| p.extraBytes() else 0);
         defer admitted.permit.deinit();
 
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
         try self.initializeRequest(&request, admitted.plan, draft);
         defer self.deinitializeRequest(&request, draft);
+        if (plan) |p| {
+            var turn: StepScheduler.Waiter = .{};
+            try model.enterStep(&turn, self.control);
+            defer StepScheduler.leave(&turn);
+            request.kv.matching = try matching.Cache.init(model.model.ctx, p);
+            // Query capture and expanded visit storage belong to this request.
+            request.replay_enabled = false;
+        }
         const after = self.prompt.suffix;
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
+        if (plan != null) {
+            var turn: StepScheduler.Waiter = .{};
+            try model.enterStep(&turn, self.control);
+            defer StepScheduler.leave(&turn);
+            try request.kv.compactFullHistory(self.control);
+            if (!request.kv.full.shared) request.replay_enabled = admitted.plan.replay_enabled;
+        }
         var history: std.ArrayList(i64) = .empty;
         defer history.deinit(self.allocator);
         if (!usesGreedy(config)) {

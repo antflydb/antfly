@@ -242,3 +242,52 @@ test "CUDA hybrid paged KV verifies BF16 payload and abort across 48 visits at 3
     open = false;
     try std.testing.expectEqual(2 * workspace_bytes, ctx.device_allocations.physical_live);
 }
+
+test "CUDA hybrid paged KV retries a multi-page append after SnapKV eviction" {
+    const matching = @import("ops/cuda/attention_match_pairs.zig");
+    var ctx = try CudaContext.initDefault();
+    defer ctx.deinit();
+    const prefix = 2048;
+    var shape = config;
+    shape.layout.max_tokens = prefix + 64;
+    var cache: kv.Cache = undefined;
+    try cache.init(std.testing.allocator, &ctx, shape);
+    defer cache.deinit() catch @panic("unable to drain compact KV");
+    var source = try Scratch.init(&ctx);
+    defer source.deinit(&ctx);
+    var readback = try Scratch.init(&ctx);
+    defer readback.deinit(&ctx);
+    var program: relative.Module = .{};
+    defer program.deinit(&ctx);
+    defer ctx.synchronize() catch @panic("unable to drain append");
+    while (cache.committedTokens() < prefix) {
+        try stage(&cache, &ctx, &source, &readback, &program, 256, 0);
+        try cache.commit();
+    }
+    var plan = matching.Plan.init(.relative_bf16_d128, prefix, shape.layout.max_tokens, shape.layout.window_tokens).?;
+    plan.mode = .snapkv;
+    cache.matching = try matching.Cache.init(&ctx, plan);
+    const queries = try source.device.borrowRange(0, 24 * 24 * 128 * 2);
+    @memset(source.host.bytes()[0..queries.len], 0);
+    try queries.copyFromHost(&ctx, source.host.constBytes()[0..queries.len]);
+    for (0..shape.full_slots) |slot| try cache.matching.?.observe(@intCast(slot), prefix - 24, 24, queries);
+    const before = cache.usage().device_bytes;
+    try cache.compactFullHistory(.{});
+    try std.testing.expect(cache.matching.?.active);
+    try std.testing.expect(cache.usage().device_bytes < before);
+    try verify(&cache, &ctx, &readback, &source, 0, 16, .full);
+    try std.testing.expectError(error.InvalidKvRange, cache.queueRead(.{ .group = .full, .slot = 0 }, 16, 1, readback.planes(0, row_bytes)));
+    try verify(&cache, &ctx, &readback, &source, prefix - 64, 64, null);
+    try stage(&cache, &ctx, &source, &readback, &program, 32, 7);
+    const staged = try cache.stagedBinding(.{ .group = .full, .slot = 0 });
+    try std.testing.expectEqual(plan.removed(), staged.position_offset);
+    try std.testing.expectEqual(prefix + 32 - plan.removed(), staged.range.visible_end);
+    try cache.abortSubmitted();
+    try std.testing.expectEqual(prefix, cache.committedTokens());
+    try stage(&cache, &ctx, &source, &readback, &program, 32, 0);
+    try cache.commit();
+    try verify(&cache, &ctx, &readback, &source, prefix - 16, 48, null);
+    try stage(&cache, &ctx, &source, &readback, &program, 1, 0);
+    try cache.commit();
+    try verify(&cache, &ctx, &readback, &source, prefix + 32, 1, null);
+}

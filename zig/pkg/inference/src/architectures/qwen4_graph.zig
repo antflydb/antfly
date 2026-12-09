@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Qwen4-35B-A3B release adapter and its single-sequence CUDA graph.
+//! Qwen4-35B-A3B release adapter and its prefill and decode CUDA graphs.
 const std = @import("std");
 const fmt = @import("../gguf/format.zig");
 const meta = @import("../gguf/metadata.zig");
@@ -23,6 +23,22 @@ const DevicePtr = u64;
 const Handle = ?*anyopaque;
 const tiled_prefill = @import("../tile/cuda_standalone.zig").paged_causal_prefill;
 pub const max_ctx = 2048;
+pub const fp8_max_ctx = 32768;
+pub const fp8_chunk_rows = 256;
+pub const execution_streams = 4;
+const pool_width = 4;
+const packed_kv_head_bytes = 264;
+const packed_index_head_bytes = 132;
+fn splits(capacity: u32) u32 {
+    return divUp(@min(capacity, max_ctx + pool_width - 1), 128);
+}
+pub fn fp8LayerBytes(capacity: u32) usize {
+    const kv = @as(usize, capacity) * 4 * packed_kv_head_bytes;
+    return kv + if (capacity >= max_ctx + pool_width)
+        @as(usize, 4 * 128 * 4) + (capacity / pool_width) * packed_index_head_bytes
+    else
+        0;
+}
 pub const vocab_size = 248320;
 pub const end_of_text = 248044;
 pub const turn_start = 248045;
@@ -69,7 +85,6 @@ pub fn storage(a: std.mem.Allocator, file: []const u8, workspace: usize) !Storag
     var resident: usize = workspace + @sizeOf([35]u64);
     var peak = resident;
     for (parsed.tensors) |t| {
-        if (std.mem.indexOf(u8, t.name, "indexer.") != null) continue;
         const source = types.byteLen(t.tensor_type, t.dimensions) orelse return error.UnsupportedMatrix;
         const pack = Packing.forTensor(t);
         resident += source + pack.flat + pack.tiles + pack.bf16;
@@ -100,8 +115,9 @@ pub const Model = struct {
         try fmt.validateTensorDataRanges(&parsed, @intCast(size));
         const v = meta.View.init(&parsed);
         if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp") or v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return error.UnsupportedRelease;
-        // Within the selected-cell budget every causal key is visible.
-        if ((v.getU64("qwen4exp.attention.indexer.top_k") orelse 0) < max_ctx) return error.UnsupportedRelease;
+        if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
+            v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
+            v.getU64("qwen4exp.attention.indexer.key_length") != 128) return error.UnsupportedRelease;
         var cfg: [35]u64 = undefined;
         var index: usize = 0;
         for ([_][]const u8{ "qwen4exp.ple.layer_multipliers", "qwen4exp.ple.head_offsets", "qwen4exp.ple.head_vocab_sizes" }, [_]usize{ 3, 16, 16 }) |s, c| {
@@ -133,7 +149,6 @@ pub const Model = struct {
         try tensor_indices.ensureTotalCapacity(arena, @intCast(parsed.tensors.len));
         for (parsed.tensors, 0..) |t, i| {
             tensor_indices.putAssumeCapacityNoClobber(t.name, i);
-            if (std.mem.indexOf(u8, t.name, "indexer.") != null) continue; // Every pool is visible inside this runner's context limit.
             const len = types.byteLen(t.tensor_type, t.dimensions) orelse return error.UnsupportedMatrix;
             const source = try gpu.allocate(len);
             raw[i] = source;
@@ -191,6 +206,13 @@ pub const Model = struct {
         };
     }
 };
+// The resident fitter captures normalized queries and binds request-owned KV
+// planes. Exact generation uses the original interleaved state layout.
+pub const AttentionHistory = struct { k: u64, v: u64, pos: u64, capacity: u32 };
+pub const HistoryHooks = struct {
+    context: *anyopaque,
+    after_rotary: *const fn (*anyopaque, u32, u64, u64, u64, u64, u32) anyerror!?AttentionHistory,
+};
 pub fn Graph(comptime Gpu: type) type {
     return struct {
         const Decode = @This();
@@ -202,6 +224,12 @@ pub fn Graph(comptime Gpu: type) type {
 
         capacity: u32,
         states: DevicePtr,
+        external_kv: DevicePtr = 0,
+        shared_kv: bool = false,
+        fp8: bool = false,
+        prefill_continues: bool = false,
+        independent_rows: bool = false,
+        history_hooks: ?HistoryHooks = null,
         tokens: DevicePtr,
         reference: DevicePtr,
         predictions: DevicePtr,
@@ -212,20 +240,29 @@ pub fn Graph(comptime Gpu: type) type {
             rows: u32,
             capacity: u32,
             offsets: std.EnumArray(Slot, usize),
+            fp8: bool,
             scratch: usize,
             state: usize,
             id_bytes: usize,
             pub fn init(rows: u32, capacity: u32) !Layout {
-                if (rows == 0 or capacity < rows or capacity > max_ctx) return error.InferenceInputTokensExceeded;
+                return initCache(rows, capacity, false);
+            }
+            pub fn initCache(prompt_rows: u32, capacity: u32, fp8: bool) !Layout {
+                const rows = if (fp8) @min(prompt_rows, fp8_chunk_rows) else prompt_rows;
+                if (rows == 0 or capacity < prompt_rows or capacity > (if (fp8) @as(u32, fp8_max_ctx) else max_ctx)) return error.InferenceInputTokensExceeded;
                 const id_bytes = (capacity + 1) * @sizeOf(u32);
                 var offsets = std.EnumArray(Slot, usize).initUndefined();
                 var scratch_bytes: usize = 0;
                 for (std.enums.values(Slot)) |slot| {
                     offsets.set(slot, scratch_bytes);
-                    scratch_bytes += std.mem.alignForward(usize, slotBytes(slot, rows, capacity), 256);
+                    const bytes = if (slot == .attention_partials and fp8)
+                        @as(usize, rows) * 16 * splits(capacity) * 258 * @sizeOf(f32)
+                    else
+                        slotBytes(slot, rows, capacity);
+                    scratch_bytes += std.mem.alignForward(usize, bytes, 256);
                 }
-                const state_bytes = stateBytes(capacity);
-                return .{ .rows = rows, .capacity = capacity, .offsets = offsets, .scratch = scratch_bytes, .state = state_bytes, .id_bytes = id_bytes };
+                const state_bytes = if (fp8) stateBytes(0) + 10 * fp8LayerBytes(capacity) else stateBytes(capacity);
+                return .{ .fp8 = fp8, .rows = rows, .capacity = capacity, .offsets = offsets, .scratch = scratch_bytes, .state = state_bytes, .id_bytes = id_bytes };
             }
             pub fn total(l: Layout) usize {
                 return l.scratch + l.state + 3 * l.id_bytes + 4;
@@ -233,7 +270,7 @@ pub fn Graph(comptime Gpu: type) type {
             pub fn bind(l: Layout, gpu: *Gpu, model: *Model, slab: u64, teacher: bool) Decode {
                 const states = slab + l.scratch;
                 const tokens = states + l.state;
-                return .{ .gpu = gpu, .model = model, .r = l.rows, .slab = slab, .offsets = l.offsets, .capacity = l.capacity, .states = states, .tokens = tokens, .reference = tokens + l.id_bytes, .predictions = tokens + 2 * l.id_bytes, .pos = tokens + 3 * l.id_bytes, .teacher = teacher };
+                return .{ .gpu = gpu, .model = model, .fp8 = l.fp8, .r = l.rows, .slab = slab, .offsets = l.offsets, .capacity = l.capacity, .states = states, .tokens = tokens, .reference = tokens + l.id_bytes, .predictions = tokens + 2 * l.id_bytes, .pos = tokens + 3 * l.id_bytes, .teacher = teacher };
             }
         };
         const recurrent_bytes = (32 * 128 * 128 + 4 * 8192) * @sizeOf(f32);
@@ -280,6 +317,7 @@ pub fn Graph(comptime Gpu: type) type {
             counts,
             sums,
             extra,
+            attention_partials,
         };
         // Each range is sized for its widest producer across prefill and decode.
         // Decode evaluates eight routed experts and the shared expert together.
@@ -300,10 +338,11 @@ pub fn Graph(comptime Gpu: type) type {
                 .ids, .weights => rows * 8,
                 .counts => 256,
                 .groups => 1 + 256 + rows,
-                .logits => 248320,
+                .logits => vocab_size * execution_streams,
                 .parts, .part_ids => 970,
                 .isc, .sums => @max(9 * 512 / 32, rows * 256),
                 .iq => return @max(9 * 512, rows * 8192),
+                .attention_partials => 0,
                 .extra => return rows * 8192 * @sizeOf(f16),
             };
             return floats * @sizeOf(f32);
@@ -339,10 +378,15 @@ pub fn Graph(comptime Gpu: type) type {
             // The short inner dimension benefits from two warps per output. The
             // large head and attention projections distribute it across eight.
             const split: u5 = if (m.k == 512) 1 else 3;
-            const warps: u32 = if (m.k == 4096) 16 else if (m.k == 512 and m.kind == .Q6_K and experts == 1) 4 else 8;
-            const groups = divUp(m.n, warps >> split);
+            const warps: u32 = if (m.k == 4096 and !d.independent_rows) 16 else if (m.k == 512 and m.kind == .Q6_K and experts == 1) 4 else 8;
+            const shared = d.independent_rows and experts == 1 and (m.k == 2048 or m.k == 4096);
+            const op: Op = if (m.kind == .Q4_K)
+                (if (shared) .q4k_q8_shared_rows else .flat4)
+            else if (shared) .q6k_q8_shared_rows else .flat6;
+            const threads = if (shared and m.n < vocab_size) @as(u32, 128) else warps * 32;
+            const groups = if (shared) divUp(m.n, rows * (threads / 128)) else divUp(m.n, warps >> split);
             const blocks = @as(u64, m.k / 256) * m.n * m.experts;
-            try d.gpu.call(if (m.kind == .Q4_K) .flat4 else .flat6, groups, rows, experts, warps * 32, 0, &.{ m.decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), out, d.buf(.ids), m.k, m.n, experts, @intFromBool(separated), blocks, @as(u32, split) }, &.{});
+            try d.gpu.call(op, groups, rows, experts, threads, 0, &.{ m.decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), out, d.buf(.ids), m.k, m.n, experts, @intFromBool(separated), blocks, @as(u32, split) }, &.{});
         }
         fn packBf16(d: *Decode, input: DevicePtr, k: u32, pitch: u32, rows: u32) !void {
             try d.kernel(.pack_activation, divUp(k, 256), rows, 256, &.{ input, d.buf(.extra), k, pitch });
@@ -356,13 +400,15 @@ pub fn Graph(comptime Gpu: type) type {
             try d.gpu.project(n, rows, k, w, d.buf(.extra), out, 14);
         }
         fn proj(d: *Decode, m: Matrix, input: DevicePtr, out: DevicePtr, stride: u32, rows: u32) !void {
-            if (rows > 1 and (m.kind == .BF16 or m.prefill_bf16 != 0)) {
+            if (rows > 1 and !d.independent_rows and (m.kind == .BF16 or m.prefill_bf16 != 0)) {
                 try d.packBf16(input, m.k, stride, rows);
                 return d.batchProj(m, out, rows);
             }
             if (m.kind == .BF16 and m.k % 256 == 0 and (m.n % 8 == 0 or m.k >= 2048)) {
                 const wide = m.k >= 2048;
-                return d.kernel(.dense_vector, if (wide) m.n else divUp(m.n, 8), rows, 256, &.{ m.p, input, out, m.k, m.n, stride, @intFromBool(wide) });
+                const tiles = if (wide) m.n else divUp(m.n, 8);
+                const shared = d.independent_rows and stride % 4 == 0 and (m.k == 8192 or m.k == 2048 or m.k == 256);
+                return d.kernel(if (shared) .bf16_f32_shared_rows else .dense_vector, if (shared) divUp(tiles, rows) else tiles, rows, 256, &.{ m.p, input, out, m.k, m.n, stride, @intFromBool(wide) });
             }
             if (m.kind == .F32 or m.kind == .BF16) try d.kernel(.dense, divUp(m.n, 8), rows, 256, &.{ m.p, input, out, m.k, m.n, stride, @intFromBool(m.kind == .BF16) }) else {
                 if (stride != m.k) return error.InvalidStride;
@@ -372,21 +418,22 @@ pub fn Graph(comptime Gpu: type) type {
         }
         const Projection = struct { []const u8, Slot };
         fn projectGroup(d: *Decode, l: usize, input: DevicePtr, k: u32, projections: []const Projection) !void {
-            if (d.r > 1) try d.packBf16(input, k, k, d.r);
+            const prefill = d.r > 1 and !d.independent_rows;
+            if (prefill) try d.packBf16(input, k, k, d.r);
             var quantized = false;
             for (projections) |entry| {
                 const matrix = try d.mat(l, entry[0]);
                 if (matrix.k != k) return error.InvalidDimensions;
                 const out = d.buf(entry[1]);
-                if (d.r > 1) {
+                if (prefill) {
                     try d.batchProj(matrix, out, d.r);
                 } else if (matrix.kind == .Q4_K or matrix.kind == .Q6_K) {
                     if (!quantized) {
-                        try d.quantize(input, k, 1);
+                        try d.quantize(input, k, d.r);
                         quantized = true;
                     }
-                    try d.dot(matrix, out, 1, 1, false);
-                } else try d.proj(matrix, input, out, k, 1);
+                    try d.dot(matrix, out, d.r, 1, false);
+                } else try d.proj(matrix, input, out, k, d.r);
             }
         }
         fn mix(d: *Decode, il: ?usize, comptime which: []const u8, res: DevicePtr, rows: u32) !void {
@@ -395,7 +442,7 @@ pub fn Graph(comptime Gpu: type) type {
             const up = try d.mat(il, which ++ "_up.weight");
             if (down.k != 8192 or down.n != (if (head) @as(u32, 256) else @as(u32, 260)) or up.k != 256 or up.n != 8192) return error.InvalidDimensions;
             const norm = try d.weight(il, which ++ "_norm.weight");
-            if (rows > 1) {
+            if (rows > 1 and !d.independent_rows) {
                 try d.kernel(.rownorm_pack_bf16, 4, rows, 256, &.{ res, norm, d.buf(.normed), d.buf(.extra) });
                 try d.batchProj(down, d.buf(.low), rows);
                 try d.kernel(.lowact_pack_bf16, divUp(down.n, 256), rows, 256, &.{ d.buf(.low), down.n, d.buf(.extra) });
@@ -419,59 +466,129 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.res), try d.weight(l, "ple_norm_query.weight"), d.buf(.query), 2048, 4, 0 });
             try d.kernel(.ple_gate, 4, r, 256, &.{ d.buf(.key), d.buf(.query), d.buf(.value), d.buf(.ple) });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.ple), try d.weight(l, "ple_norm_conv.weight"), d.buf(.tmp), 2048, 4, 0 });
-            try d.kernel(.ple_conv, 32, 1, 256, &.{ d.buf(.res), d.buf(.ple), d.buf(.tmp), try d.weight(l, "ple_conv1d.weight"), d.states + stateBytes(d.capacity) - ple_bytes, d.pos, r });
+            try d.kernel(.ple_conv, 32, 1, 256, &.{ d.buf(.res), d.buf(.ple), d.buf(.tmp), try d.weight(l, "ple_conv1d.weight"), d.states + stateBytes(if (d.external_kv != 0) 0 else d.capacity) - ple_bytes, d.pos, r });
         }
-        fn state(d: *Decode, l: usize) DevicePtr {
+        fn state(d: *const Decode, l: usize) DevicePtr {
             const attention_layers = l / 4;
+            if (d.external_kv != 0) {
+                if (l % 4 == 3) return d.external_kv + if (d.shared_kv) 0 else attention_layers * kvBytes(d.capacity);
+                return d.states + (l - attention_layers) * recurrent_bytes;
+            }
             return d.states + (l - attention_layers) * recurrent_bytes + attention_layers * kvBytes(d.capacity);
         }
-        fn linearAttention(d: *Decode, l: usize) !void {
-            const r = d.r;
+        fn projectAttentionInputs(d: *Decode, l: usize) !void {
             const m = d.buf(.mixed);
-            try d.projectGroup(l, m, 2048, &.{ .{ "attn_qkv_gate.weight", .qkv }, .{ "ssm_beta_alpha.weight", .ba } });
-            if (r > 1) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
-            try d.kernel(.l2, 32, r, 128, &.{d.buf(.conv)});
-            try d.gpu.call(if (r > 1) .recur_prefill else .recur, 16, 32, 1, 256, if (r > 1) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
-            try d.kernel(.gdngate, 32, r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
-            try d.proj(try d.mat(l, "ssm_out.weight"), d.buf(.core), d.buf(.update), 4096, r);
+            if (l % 4 == 3) {
+                try d.projectGroup(l, m, 2048, &.{ .{ "attn_q.weight", .qkv }, .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
+            } else try d.projectGroup(l, m, 2048, &.{ .{ "attn_qkv_gate.weight", .qkv }, .{ "ssm_beta_alpha.weight", .ba } });
         }
-        fn attention(d: *Decode, l: usize) !void {
+        fn projectAttentionOutput(d: *Decode, l: usize) !void {
+            const weight_name = if (l % 4 == 3) "attn_output.weight" else "ssm_out.weight";
+            try d.proj(try d.mat(l, weight_name), d.buf(.core), d.buf(.update), 4096, d.r);
+        }
+        fn recurrentState(d: *Decode, l: usize) !void {
             const r = d.r;
-            const m = d.buf(.mixed);
-            try d.projectGroup(l, m, 2048, &.{ .{ "attn_q.weight", .qkv }, .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
-            // At this context limit the top-k pool budget covers every causal key.
+            if (r > 1 and !d.fp8) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
+            try d.kernel(.l2, 32, r, 128, &.{d.buf(.conv)});
+            try d.gpu.call(if (r > 1) .recur_prefill else .recur, if (r > 1) 4 else 16, 32, 1, 256, if (r > 1) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
+            try d.kernel(.gdngate, 32, r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
+        }
+        fn recurrentBatch(d: *Decode, l: usize, lanes: []const Decode) !void {
+            // Graph capture embeds request-owned addresses. Only active rows
+            // enter the grid, including when the last member departs.
+            var states: [execution_streams]DevicePtr = @splat(0);
+            var histories: [execution_streams]DevicePtr = @splat(0);
+            var positions: [execution_streams]DevicePtr = @splat(0);
+            for (lanes, 0..) |*lane, i| {
+                states[i] = lane.state(l);
+                histories[i] = states[i] + 32 * 128 * 128 * @sizeOf(f32);
+                positions[i] = lane.pos;
+            }
+            try d.kernel(.depthwise4_silu_l2_rows, 64, d.r, 128, &([_]DevicePtr{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.buf(.conv) } ++ histories ++ positions));
+            try d.gpu.call(.gated_delta_recurrent_rows, 16, 32, d.r, 256, 0, &([_]DevicePtr{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.buf(.core) } ++ states), &.{});
+            try d.kernel(.gdngate, 32, d.r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
+        }
+        fn attentionState(d: *Decode, l: usize) !void {
+            const r = d.r;
+            try d.kernel(.rotary, 16, r, 256, &.{ d.buf(.qkv), try d.weight(l, "attn_q_norm.weight"), d.buf(.query), 0, 0, 0, d.pos, 16, 512 });
+            if (d.fp8) {
+                try d.retainedAttention(l, false);
+                return;
+            }
             const k = d.state(l);
             const v = k + kvBytes(d.capacity) / 2;
-            try d.kernel(.rotary, 16, r, 256, &.{ d.buf(.qkv), try d.weight(l, "attn_q_norm.weight"), d.buf(.query), 0, 0, 0, d.pos, 16, 512 });
             try d.kernel(.rotary, 2, r, 256, &.{ d.buf(.key), try d.weight(l, "attn_k_norm.weight"), 0, k, d.buf(.value), v, d.pos, 2, 256 });
+            var history: AttentionHistory = .{ .k = k, .v = v, .pos = d.pos, .capacity = d.capacity };
+            if (d.history_hooks) |hooks| {
+                if (try hooks.after_rotary(hooks.context, @intCast(l / 4), d.buf(.query), k, v, d.pos, r)) |selected| history = selected;
+            }
             if (r > 128) {
                 try d.kernel(.repeat_kv_half, 4, r, 256, &.{ k, v, d.buf(.key), d.buf(.value) });
                 try d.gpu.call(.tiled_attention, divUp(r, 64), 16, 1, tiled_prefill.threads, tiled_prefill.shared, &.{ d.buf(.core), d.buf(.query), d.buf(.key), d.buf(.value), 0, r, 16, r, 0, 0, 0, 0 }, &.{});
                 try d.kernel(.attention_output_gate, 16, r, 256, &.{ d.buf(.core), d.buf(.qkv) });
-            } else if (r == 1 and d.capacity >= 512) {
-                try d.kernel(.decode_attention_scores, divUp(d.capacity, 8), 16, 256, &.{ d.buf(.query), k, d.buf(.tmp), d.pos, d.capacity });
-                try d.gpu.call(.decode_attention_values, 16, 1, 1, 256, d.capacity * 4, &.{ d.buf(.tmp), v, d.buf(.qkv), d.buf(.core), d.pos, d.capacity }, &.{});
+            } else if (r == 1 and history.capacity >= 512) {
+                try d.kernel(.decode_attention_scores, divUp(history.capacity, 8), 16, 256, &.{ d.buf(.query), history.k, d.buf(.tmp), history.pos, history.capacity });
+                try d.gpu.call(.decode_attention_values, 16, 1, 1, 256, history.capacity * 4, &.{ d.buf(.tmp), history.v, d.buf(.qkv), d.buf(.core), history.pos, history.capacity }, &.{});
             } else {
-                try d.gpu.call(.attend, 16, r, 1, 256, d.capacity * 4, &.{ d.buf(.query), k, v, d.buf(.qkv), d.buf(.core), d.pos }, &.{});
+                try d.gpu.call(.attend, 16, r, 1, 256, history.capacity * 4, &.{ d.buf(.query), history.k, history.v, d.buf(.qkv), d.buf(.core), history.pos }, &.{});
             }
-            try d.proj(try d.mat(l, "attn_output.weight"), d.buf(.core), d.buf(.update), 4096, r);
+        }
+        fn retainedAttention(d: *Decode, l: usize, history_only: bool) !void {
+            const rows = d.r;
+            const k = d.external_kv + (l / 4) * fp8LayerBytes(d.capacity);
+            const plane = @as(usize, d.capacity) * 2 * packed_kv_head_bytes;
+            const v = k + plane;
+            try d.kernel(.rotary, 2, rows, 256, &.{ d.buf(.key), try d.weight(l, "attn_k_norm.weight"), d.buf(.tmp), 0, 0, 0, d.pos, 2, 256 });
+            try d.gpu.call(.kv_store_e4m3_d256, 2, rows, 2, 256, 0, &.{ d.buf(.tmp), d.buf(.value), k, v, d.pos }, &.{});
+            // Expert workspaces are idle during attention. At 32K the scores
+            // and block IDs need 8,704 of the 16,384 F32 slots per row in ed.
+            const scores = d.buf(.ed);
+            const stride = d.capacity / pool_width;
+            const selected = scores + @as(usize, rows) * stride * 4;
+            if (d.capacity >= max_ctx + pool_width) {
+                const tail = v + plane;
+                const pools = tail + 4 * 128 * 4;
+                const projections: []const Projection = &.{ .{ "indexer.q_proj.weight", .sg }, .{ "indexer.k_proj.weight", .su } };
+                try d.projectGroup(l, d.buf(.mixed), 2048, if (history_only) projections[1..] else projections);
+                try d.kernel(.index_pool4_e4m3, divUp(rows, 4), 1, 128, &.{ d.buf(.su), tail, try d.weight(l, "indexer.k_norm.weight"), d.pos, pools, rows });
+                try d.kernel(.index_save_tail, @min(rows, 4), 1, 128, &.{ d.buf(.su), tail, d.pos, rows });
+                if (!history_only) {
+                    try d.kernel(.index_query_e4m3, 4, rows, 128, &.{ d.buf(.sg), try d.weight(l, "indexer.q_norm.weight"), d.pos, d.buf(.eg) });
+                    try d.kernel(.index_relu_scores_e4m3, divUp(stride, 8), rows, 256, &.{ d.buf(.eg), pools, d.pos, scores, stride });
+                    try d.kernel(.index_select512, rows, 1, 256, &.{ scores, stride, d.pos, selected });
+                }
+            }
+            if (history_only) return;
+            const count = splits(d.capacity);
+            const grouped = rows >= 8;
+            const op: Op = if (grouped) .retained_attention_e4m3_gqa8_prefill else .retained_attention_e4m3;
+            try d.gpu.call(op, count, if (grouped) 2 else 16, rows, 256, 0, &.{ d.buf(.query), k, v, selected, d.pos, d.buf(.attention_partials) }, &.{});
+            try d.kernel(.retained_attention_finish, 16, rows, 256, &.{ d.buf(.attention_partials), d.buf(.qkv), d.pos, count, d.buf(.core) });
         }
         fn moe(d: *Decode, l: usize) !void {
             const r = d.r;
             const m = d.buf(.mixed);
-            if (r > 1) {
+            if (r > 1 and !d.independent_rows) {
                 try d.gpu.project(256, r, 2048, try d.weight(l, "ffn_gate_inp.weight"), m, d.buf(.router), 0);
                 try d.proj(try d.mat(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.shared_gate), 2048, r);
             } else try d.kernel(.router_proj, 257, r, 128, &.{ try d.weight(l, "ffn_gate_inp.weight"), try d.weight(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.router), d.buf(.shared_gate) });
             try d.kernel(.route, r, 1, 256, &.{ d.buf(.router), d.buf(.ids), d.buf(.weights) });
             // All eight routed experts and the shared expert consume one vector.
-            if (r == 1) {
-                try d.quantize(m, 2048, 1);
-                try d.gpu.call(.gates, 512, 1, 18, 256, 0, &.{ (try d.mat(l, "ffn_gate_exps.weight")).decode_weights, (try d.mat(l, "ffn_up_exps.weight")).decode_weights, (try d.mat(l, "ffn_gate_shexp.weight")).decode_weights, (try d.mat(l, "ffn_up_shexp.weight")).decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), d.buf(.eg), d.buf(.eu), d.buf(.ids) }, &.{});
-                try d.kernel(.swiglu_quant, 18, 1, 256, &.{ d.buf(.eg), d.buf(.eu), d.buf(.iq), d.buf(.isc), d.buf(.sums) });
+            if (r == 1 or d.independent_rows) {
+                const grouped = d.independent_rows;
+                const jobs = if (grouped) d.buf(.groups) else d.buf(.ids);
+                if (grouped) try d.kernel(.group_decode_routes, 1, 1, 32, &.{ d.buf(.ids), jobs, r });
+                const groups = if (grouped) r * 3 else r;
+                try d.quantize(m, 2048, r);
+                try d.gpu.call(if (grouped) .q4k_q8_expert_gate_up_rows else .gates, 512, groups, if (grouped) 2 else 18, if (grouped) 128 else 256, 0, &.{ (try d.mat(l, "ffn_gate_exps.weight")).decode_weights, (try d.mat(l, "ffn_up_exps.weight")).decode_weights, (try d.mat(l, "ffn_gate_shexp.weight")).decode_weights, (try d.mat(l, "ffn_up_shexp.weight")).decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), d.buf(.eg), d.buf(.eu), jobs }, &.{});
+                try d.kernel(.swiglu_quant, 18 * r, 1, 256, &.{ d.buf(.eg), d.buf(.eu), d.buf(.iq), d.buf(.isc), d.buf(.sums) });
                 const down = try d.mat(l, "ffn_down_exps.weight");
-                try d.gpu.call(if (down.kind == .Q4_K) .down4 else .down6, 512, 1, 9, 256, 0, &.{ down.decode_weights, (try d.mat(l, "ffn_down_shexp.weight")).decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), d.buf(.ed), d.buf(.ids) }, &.{});
-                try d.kernel(.combine, 8, 1, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.ed) + 16384 * 4 });
+                const op: Op = if (down.kind == .Q4_K)
+                    (if (d.independent_rows) .q4k_q8_expert_down_rows else .down4)
+                else if (d.independent_rows) .q6k_q8_expert_down_rows else .down6;
+                const down_threads: u32 = if (grouped and down.kind == .Q4_K) 128 else 256;
+                try d.gpu.call(op, if (grouped) 2048 / (down_threads / 32) else 512, groups, if (grouped) 1 else 9, down_threads, 0, &.{ down.decode_weights, (try d.mat(l, "ffn_down_shexp.weight")).decode_weights, d.buf(.iq), d.buf(.isc), d.buf(.sums), d.buf(.ed), jobs }, &.{});
+                try d.kernel(.combine, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.ed) + @as(usize, r) * 16384 * 4 });
                 return;
             }
             try d.kernel(.membership, 256, 1, 128, &.{ d.buf(.ids), d.buf(.members), d.buf(.counts), r });
@@ -487,6 +604,78 @@ pub fn Graph(comptime Gpu: type) type {
             try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), r);
             try d.kernel(.combine, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
         }
+        fn selectLogits(d: *Decode, gpu: *Gpu, logits: DevicePtr, rows: u32) !void {
+            try gpu.run(.argmax_parts, 970, 1, 256, &.{ logits, d.buf(.parts), d.buf(.part_ids), vocab_size });
+            try gpu.run(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
+        }
+
+        // Five prefill rows cover the widest four-lane decode slot: nine
+        // expert outputs per request versus eight per temporal prefill row.
+        pub fn canBatch(layout: Layout) bool {
+            return layout.rows >= divUp(execution_streams * 9, 8);
+        }
+
+        // The graph borrows packed activations from the first request's slab.
+        // Recurrent and attention kernels still see exactly one token, their
+        // own sequence position, cache, state and capacity.
+        pub fn captureBatch(members: []const *Decode) !Handle {
+            var batch = members[0].*;
+            const count: u32 = @intCast(members.len);
+            batch.r = count;
+            batch.independent_rows = true;
+            var lane_views: [execution_streams]Decode = undefined;
+            const lanes = lane_views[0..count];
+            for (lanes, members, 0..) |*lane, member, i| {
+                lane.* = member.*;
+                lane.gpu = batch.gpu;
+                lane.r = 1;
+                // Convert offsets to absolute addresses to allow a lane to
+                // reference both its private slab and the packed activations.
+                for (std.enums.values(Slot)) |slot| lane.offsets.set(slot, member.buf(slot));
+                lane.slab = 0;
+                lane.offsets.set(.res, batch.buf(.res) + i * 8192 * 4);
+                lane.offsets.set(.mixed, batch.buf(.mixed) + i * 2048 * 4);
+                lane.offsets.set(.ba, batch.buf(.ba) + i * 64 * 4);
+                lane.offsets.set(.core, batch.buf(.core) + i * 4096 * 4);
+            }
+
+            try batch.gpu.beginCapture();
+            var capturing = true;
+            errdefer if (capturing) batch.gpu.abortCapture();
+            const embedding = try batch.weight(null, "token_embd.weight");
+            for (lanes) |*lane| try lane.kernel(.embed, 8, 1, 256, &.{ embedding, lane.tokens, lane.pos, lane.buf(.res) });
+            for (0..40) |l| {
+                if (l == 1) {
+                    // The PLE projections use wider keys than self-attention.
+                    for (lanes, members) |*lane, member| {
+                        lane.offsets.set(.key, member.buf(.key));
+                        lane.offsets.set(.value, member.buf(.value));
+                        try lane.ple(l);
+                    }
+                }
+                try batch.mix(l, "hc_attn", batch.buf(.res), count);
+                const global = l % 4 == 3;
+                try batch.projectAttentionInputs(l);
+                if (global) {
+                    for (lanes, 0..) |*lane, i| {
+                        lane.offsets.set(.qkv, batch.buf(.qkv) + i * 8192 * 4);
+                        lane.offsets.set(.key, batch.buf(.key) + i * 512 * 4);
+                        lane.offsets.set(.value, batch.buf(.value) + i * 512 * 4);
+                        try lane.attentionState(l);
+                    }
+                } else try batch.recurrentBatch(l, lanes);
+                try batch.projectAttentionOutput(l);
+                try batch.add(batch.buf(.res), batch.buf(.update), batch.buf(.low), count);
+                try batch.mix(l, "hc_ffn", batch.buf(.res), count);
+                try batch.moe(l);
+                try batch.add(batch.buf(.res), batch.buf(.ed) + @as(usize, count) * 16384 * 4, batch.buf(.low), count);
+            }
+            try batch.mix(null, "output_hc", batch.buf(.res), count);
+            try batch.proj(try batch.mat(null, "output.weight"), batch.buf(.mixed), batch.buf(.logits), 2048, count);
+            for (members, 0..) |member, i| try member.selectLogits(batch.gpu, batch.buf(.logits) + i * vocab_size * 4, 1);
+            capturing = false;
+            return batch.gpu.endCapture();
+        }
         pub fn capture(d: *Decode, rows: u32) !Handle {
             d.r = rows;
             try d.gpu.beginCapture();
@@ -496,7 +685,19 @@ pub fn Graph(comptime Gpu: type) type {
             for (0..40) |l| {
                 if (l == 1) try d.ple(l);
                 try d.mix(l, "hc_attn", d.buf(.res), rows);
-                if (l % 4 == 3) try d.attention(l) else try d.linearAttention(l);
+                if (l == 39 and d.prefill_continues) {
+                    // Only retained FP8 prompts span multiple graphs. Later chunks
+                    // read this layer's KV and pooled index, never its activations.
+                    std.debug.assert(d.fp8);
+                    try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
+                    try d.retainedAttention(l, true);
+                    try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
+                    capturing = false;
+                    return d.gpu.endCapture();
+                }
+                try d.projectAttentionInputs(l);
+                if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
+                try d.projectAttentionOutput(l);
                 const last_only = l == 39 and rows > 1;
                 const skip: DevicePtr = if (last_only) rows - 1 else 0;
                 const res = d.buf(.res) + skip * 8192 * 4;
@@ -508,8 +709,7 @@ pub fn Graph(comptime Gpu: type) type {
             }
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
             try d.proj(try d.mat(null, "output.weight"), d.buf(.mixed), d.buf(.logits), 2048, 1);
-            try d.kernel(.argmax_parts, 970, 1, 256, &.{ d.buf(.logits), d.buf(.parts), d.buf(.part_ids), 248320 });
-            try d.kernel(.finish, 1, 1, 32, &.{ d.buf(.parts), d.buf(.part_ids), d.pos, d.tokens, rows, d.predictions, d.reference, @intFromBool(d.teacher) });
+            try d.selectLogits(d.gpu, d.buf(.logits), rows);
             capturing = false;
             return d.gpu.endCapture();
         }
@@ -521,4 +721,29 @@ test "Qwen4 decode score workspace spans every head for a short prefill" {
     const layout = try Decode.Layout.init(1, max_ctx);
     const bytes = layout.offsets.get(.ple) - layout.offsets.get(.tmp);
     try std.testing.expect(bytes >= 16 * max_ctx * @sizeOf(f32));
+}
+
+test "Qwen4 independent decode rows fit all nine experts per request" {
+    const Decode = Graph(void);
+    const small = try Decode.Layout.init(4, max_ctx);
+    const layout = try Decode.Layout.init(5, max_ctx);
+    try std.testing.expect(!Decode.canBatch(small));
+    try std.testing.expect(Decode.canBatch(layout));
+    for ([_]Decode.Slot{ .eg, .eu, .ed }, [_]Decode.Slot{ .eu, .ed, .sg }, [_]usize{ 512, 512, 2048 }) |slot, next, width| {
+        try std.testing.expect(layout.offsets.get(next) - layout.offsets.get(slot) >= execution_streams * 9 * width * @sizeOf(f32));
+    }
+    try std.testing.expect(layout.offsets.get(.parts) - layout.offsets.get(.logits) >= execution_streams * vocab_size * @sizeOf(f32));
+}
+
+test "Qwen4 retain-all admission includes the pooled index and bounds prefill scratch" {
+    const Decode = Graph(void);
+    const dense = try Decode.Layout.initCache(2048, 2048, true);
+    try std.testing.expectEqual(@as(usize, 2048 * 1056 * 10), dense.state - Decode.stateBytes(0));
+    const long = try Decode.Layout.initCache(32767, 32768, true);
+    try std.testing.expectEqual(@as(u32, fp8_chunk_rows), long.rows);
+    try std.testing.expectEqual(@as(usize, 356864000), long.state - Decode.stateBytes(0));
+    try std.testing.expectEqual(long.scratch, (try Decode.Layout.initCache(fp8_chunk_rows, 32768, true)).scratch);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.init(1, 2049));
+    try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(1, 32769, true));
+    try std.testing.expectError(error.InferenceInputTokensExceeded, Decode.Layout.initCache(257, 256, true));
 }

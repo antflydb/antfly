@@ -50,6 +50,7 @@ const context_slack_tokens: usize = 64;
 const Options = struct {
     model: []const u8,
     reasoning_effort: ?Qwen4.Effort = null,
+    cache_dtype: ?[]const u8 = null,
     backend: native_backend_choice.Choice = .auto,
     max_tokens: i32 = default_max_tokens,
     max_context: usize = 0,
@@ -70,6 +71,7 @@ const Options = struct {
 /// Sampling parameters the REPL can mutate via `/set`.
 const ChatParams = struct {
     reasoning_effort: ?Qwen4.Effort = null,
+    cache_dtype: ?[]const u8 = null,
     max_tokens: i32,
     temperature: f32,
     top_p: f32,
@@ -79,6 +81,7 @@ const ChatParams = struct {
     fn fromOptions(opts: Options, default_temperature: f32) ChatParams {
         return .{
             .reasoning_effort = opts.reasoning_effort,
+            .cache_dtype = opts.cache_dtype,
             .max_tokens = opts.max_tokens,
             .temperature = opts.temperature orelse default_temperature,
             .top_p = opts.top_p,
@@ -568,6 +571,7 @@ const Qwen4ChatSession = struct {
             .max_tokens = params.max_tokens,
             .temperature = params.temperature,
             .repetition_penalty = params.repetition_penalty,
+            .cache_dtype = params.cache_dtype,
             .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
         };
         var messages = std.ArrayListUnmanaged(generation.Message).empty;
@@ -589,7 +593,7 @@ const Qwen4ChatSession = struct {
     }
 
     fn showInfo(self: *@This(), params: ChatParams) void {
-        print("Qwen4 CUDA, context {d}, reasoning effort {s}, max tokens {d}\n", .{ self.max_context, @tagName(params.reasoning_effort orelse .off), params.max_tokens });
+        print("Qwen4 CUDA, context {d}, KV {s}, reasoning effort {s}, max tokens {d}\n", .{ self.max_context, params.cache_dtype orelse "f16", @tagName(params.reasoning_effort orelse .off), params.max_tokens });
     }
 };
 
@@ -682,12 +686,14 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
     if (comptime build_options.enable_cuda) {
         if (Qwen4.Runtime.fromSession(model.session)) |resident| {
+            const core = @import("architectures/qwen4_graph.zig");
+            const context_limit: usize = if (std.mem.eql(u8, opts.cache_dtype orelse "", "fp8")) core.fp8_max_ctx else core.max_ctx;
             var session = Qwen4ChatSession{
                 .allocator = allocator,
                 .io = io,
                 .model = model,
                 .resident = resident,
-                .max_context = @min(if (opts.max_context == 0) hard_max_context else opts.max_context, @import("architectures/qwen4_graph.zig").max_ctx),
+                .max_context = @min(if (opts.max_context == 0) hard_max_context else opts.max_context, context_limit),
             };
             var history = try ChatHistory.init(allocator, opts.system);
             defer history.deinit();
@@ -698,6 +704,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         }
     }
 
+    if (opts.cache_dtype != null) return error.UnsupportedCacheDType;
     const gpt_config = session_factory.getGptConfig(model.session) orelse {
         print("{s} is not a generative model\n", .{model_dir});
         return error.InvalidModelForGeneration;
@@ -1084,6 +1091,7 @@ fn makeServerGenerateRequest(
         .top_k = params.top_k,
         .repetition_penalty = params.repetition_penalty,
         .backend = serverBackendOverride(backend),
+        .cache_dtype = params.cache_dtype,
         .reasoning_effort = if (params.reasoning_effort) |level| .{ .string = @tagName(level) } else null,
         .stream = true,
     };
@@ -1118,7 +1126,7 @@ fn runServerChat(allocator: std.mem.Allocator, io: std.Io, opts: Options, server
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null) 0 else 0.7);
+    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null or opts.cache_dtype != null) 0 else 0.7);
 
     print("chatting with {s} via {s}. Type /help for commands, /bye to exit.\n", .{ model_name, server_url });
     installSigintHandler();
@@ -1148,6 +1156,10 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokens;
             opts.max_tokens = try std.fmt.parseInt(i32, args[i], 10);
             if (opts.max_tokens < 1) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
+            i += 1;
+            if (i >= args.len or !(std.mem.eql(u8, args[i], "fp8") or std.mem.eql(u8, args[i], "f16"))) return error.InvalidArguments;
+            opts.cache_dtype = args[i];
         } else if (std.mem.eql(u8, arg, "--max-context")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1225,8 +1237,9 @@ fn printUsage() void {
         \\  --max-tokens <n>          per-turn response limit (default: 512)
         \\  --max-context <n>         context window budget in tokens
         \\                            (default: min(model context, 8192))
+        \\  --cache-dtype <f16|fp8>    Qwen4 CUDA KV storage (default f16)
         \\  --reasoning-effort <level>  Qwen4 thinking (off, low, high, xhigh)
-        \\  --temperature <float>     sampling temperature (Qwen4 local or explicit effort: 0; otherwise 0.7)
+        \\  --temperature <float>     sampling temperature (Qwen4 local, explicit effort or cache dtype: 0; otherwise 0.7)
         \\  --top-p <float>           nucleus sampling (default: 0.95)
         \\  --top-k <n>               top-k sampling (default: 64)
         \\  --repetition-penalty <f>  repetition penalty (default: 1.0)
@@ -1384,6 +1397,9 @@ test "parseArgs parses model, flags, and rejects unknown options" {
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-p", "inf" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-k", "-1" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--repetition-penalty", "nan" }));
+    const fp8 = try parseArgs(&.{ "qwen/model", "--cache-dtype", "fp8" });
+    try std.testing.expectEqualStrings("fp8", fp8.cache_dtype.?);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "qwen/model", "--cache-dtype", "bad" }));
     try std.testing.expectError(error.HelpRequested, parseArgs(&.{"--help"}));
 }
 

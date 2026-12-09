@@ -132,11 +132,14 @@ pub const Device = struct {
     pub fn clear(d: *Device, ptr: u64, bytes: usize) !void {
         try d.ctx.driver.check(d.memset(ptr, 0, bytes, d.ctx.stream));
     }
+    pub fn readToken(d: *Device, ptr: u64, result: *i32) !void {
+        const src: Buffer = .{ .ptr = ptr, .len = @sizeOf(i32) };
+        try src.copyIndexMetadataToHost(&d.ctx, std.mem.asBytes(result));
+    }
     pub fn token(d: *Device, graph: driver.CUgraphExec, ptr: u64) !i32 {
         try d.ctx.launchGraph(graph);
         var result: i32 = undefined;
-        const src: Buffer = .{ .ptr = ptr, .len = 4 };
-        try src.copyIndexMetadataToHost(&d.ctx, std.mem.asBytes(&result));
+        try d.readToken(ptr, &result);
         try d.sync();
         return result;
     }

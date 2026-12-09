@@ -851,7 +851,7 @@ pub fn estimateBaseModelLoadAdmission(
         var mapped = try c_file.MmapRegion.init(man.allocator, man.gguf_path.?);
         mapped.preserveFileCacheOnDeinit();
         defer mapped.deinit();
-        const bytes = try qwen.storage(man.allocator, mapped.data, @import("../ops/cuda/hybrid_decode.zig").workspace_bytes);
+        const bytes = try qwen.storage(man.allocator, mapped.data, qwen.execution_streams * @import("../ops/cuda/hybrid_decode.zig").workspace_bytes);
         return .{ .peak = .{ .backend_weight_bytes = bytes.peak, .host_weight_bytes = 2 * qwen.header_bytes + (8 << 20) }, .resident = .{ .backend_weight_bytes = bytes.resident, .host_weight_bytes = 8 << 20 } };
     }
     if (man.isInkling2() and man.usesGgufWeights()) {
