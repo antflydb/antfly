@@ -494,6 +494,13 @@ the exact term and index, including the outcome of a conditional write.
 A Lite receipt ahead of the projection is reconciled by Raft replay.
 [Managed replica recovery](pkg/antfly/src/data/managed_replica.zig)
 
+The Lite archive capture checks the expected receipt on the staged
+encrypted image before publishing it. The relational test rejected a
+stale receipt and reopened a valid archive after the source advanced.
+The archive retained the private value, row version and tracked write
+outcome at the captured position. It retains the source file enrollment.
+[Protected Lite archive capture](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group with both the hybrid-only and strict
 ML-DSA-87 profiles. Both profiles reject classical key exchange and an

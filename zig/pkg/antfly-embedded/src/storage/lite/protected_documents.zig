@@ -1057,9 +1057,29 @@ pub const Table = opaque {
     /// Copy a stable ciphertext-only child image. Publish the new path only
     /// after a cold verification of the captured policy and both key scopes.
     pub fn copyArchiveSnapshot(self: *Table, operator_secret: []const u8, destination: []const u8) !void {
+        return self.copyArchiveSnapshotAt(operator_secret, destination, .ordinary);
+    }
+
+    /// Export the encrypted primary image only if it contains the exact
+    /// ordered receipt selected by the caller. Null selects an empty receipt.
+    /// Check the staged image, since the source can commit during capture.
+    pub fn copyReplicaArchiveSnapshot(self: *Table, operator_secret: []const u8, destination: []const u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.copyArchiveSnapshotAt(operator_secret, destination, .{ .replica = expected });
+    }
+
+    const ArchiveCut = union(enum) { ordinary, replica: ?db_types.OrderedApplyReceipt };
+
+    fn copyArchiveSnapshotAt(self: *Table, operator_secret: []const u8, destination: []const u8, cut: ArchiveCut) !void {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         if (s.config.field_keys == null) return error.ProtectedFieldKeyRequired;
+        if (cut == .replica) {
+            if (s.config.replica == null or s.config.enrollment != .confirmed)
+                return error.InvalidProtectedFieldPolicy;
+            if (cut.replica) |expected| {
+                if (expected.term == 0 or expected.index == 0) return error.InvalidManagedApplyIdentity;
+            }
+        }
         const parent = std.fs.path.dirname(destination) orelse ".";
         const staging = try StagedFile.init(s.alloc, s.io, parent);
         defer staging.deinit();
@@ -1068,6 +1088,8 @@ pub const Table = opaque {
             const candidate = try Table.openWithSchema(s.alloc, s.io, staging.path, s.config, true, s.schema_bytes);
             defer candidate.close();
             try candidate.verifyArchiveAccess(operator_secret);
+            if (cut == .replica and !std.meta.eql(cut.replica, try candidate.orderedApplyReceipt()))
+                return error.SourceFileChanged;
         }
         try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, s.io);
         fs.syncDirPortable(s.io, parent) catch return error.OutcomeUnknown;
@@ -1372,6 +1394,10 @@ pub const ColumnTable = opaque {
 
     pub fn copyArchiveSnapshot(self: *ColumnTable, operator_secret: []const u8, destination: []const u8) !void {
         return self.table().copyArchiveSnapshot(operator_secret, destination);
+    }
+
+    pub fn copyReplicaArchiveSnapshot(self: *ColumnTable, operator_secret: []const u8, destination: []const u8, expected: ?db_types.OrderedApplyReceipt) !void {
+        return self.table().copyReplicaArchiveSnapshot(operator_secret, destination, expected);
     }
 
     pub fn fileUsesWrappingKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
@@ -3047,6 +3073,12 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
         try std.testing.expectError(error.Forbidden, reopened.readTrackedOperation(tracked_grant, different_principal, 13));
         try std.testing.expect((try reopened.readTrackedOperation(tracked_grant, tracked, 13)) == .unknown);
         try std.testing.expectEqual(ColumnTable.CommittedOutcome.applied, try reopened.applyTrackedConditional(inserted, @splat(14), mutation, 3, tracked));
+        const checkpoint_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "conditional-checkpoint.aflite" });
+        const checkpoint_receipt = (try reopened.appliedReceipt()).?;
+        try std.testing.expectError(error.SourceFileChanged, reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, .{ .term = inserted.term, .index = inserted.index - 1 }));
+        try std.testing.expectError(error.SourceFileChanged, reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, null));
+        // These rejected staging attempts left the publication name free.
+        try reopened.copyReplicaArchiveSnapshot(cfg.signing_secret, checkpoint_path, checkpoint_receipt.position);
         reopened.close();
         reopened_live = false;
         {
@@ -3135,6 +3167,17 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
             var arrived = (try owner.get(a, reader_proof, "arrives-later", false)).?;
             defer arrived.deinit(a);
             try std.testing.expectEqualStrings(pubrow, arrived.public_json);
+
+            const archived = try ColumnTable.open(a, io, checkpoint_path, replica_cfg, schema, true);
+            defer archived.close();
+            try std.testing.expectEqualDeep(checkpoint_receipt, (try archived.appliedReceipt()).?);
+            try std.testing.expectEqualDeep(receipt, (try archived.operationResult(tracked, inserted.index)).committed);
+            var checkpoint_version: u64 = undefined;
+            var checkpoint_row = (try archived.getVersioned(a, replica_doctor, "retry-test", true, &checkpoint_version)).?;
+            defer checkpoint_row.deinit(a);
+            try std.testing.expectEqual(try @import("../ttl.zig").orderedRelationalVersion(inserted.index), checkpoint_version);
+            try std.testing.expectEqualSlices(u8, marker, checkpoint_row.private_value.?.bytes);
+            try std.testing.expect((try archived.get(a, reader_proof, "arrives-later", false)) == null);
         }
     }
     for ([_][]const u8{ "relational_indexes", "primary_key", "unique_constraints", "foreign_keys", "checks", "generated", "ttl", "triggers" }) |kind| {
