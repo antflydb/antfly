@@ -100,8 +100,13 @@ class Server:
                 parsed = json.loads(raw)
             except (ValueError, UnicodeError):
                 parsed = None
-            code = parsed.get("error") if isinstance(parsed, dict) else None
-            detail = code if isinstance(code, str) else repr(raw[:512])
+            detail = repr(raw[:512])
+            if isinstance(parsed, dict):
+                for field in ("code", "error"):
+                    code = parsed.get(field)
+                    if isinstance(code, str) and code:
+                        detail = code
+                        break
             raise RuntimeError(
                 f"{req.get_method()} {path}: HTTP {exc.code}: {detail}"
             ) from exc

@@ -16,11 +16,13 @@
 import threading
 import time
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from concurrent.futures import Future
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from passage_write_stall import await_ack, probe_restart
+from passage_write_stall import Server, await_ack, probe_restart
 
 
 class OutstandingWriteTest(unittest.TestCase):
@@ -40,6 +42,26 @@ class OutstandingWriteTest(unittest.TestCase):
         future.set_exception(TimeoutError("client timeout"))
         with self.assertRaisesRegex(TimeoutError, "client timeout"):
             await_ack(future, self.fail, interval=0)
+
+
+class ServerRequestTest(unittest.TestCase):
+    def test_http_error_uses_the_stable_code_or_legacy_error(self):
+        server = Server(SimpleNamespace(port=19836, timeout=2))
+        for body in (
+            b'{"code":"storage_read_temporarily_unavailable","message":"try again"}',
+            b'{"error":"storage_read_temporarily_unavailable"}',
+        ):
+            with self.subTest(body=body):
+                failure = HTTPError(
+                    server.base, 503, "Service Unavailable", {}, BytesIO(body)
+                )
+                with patch("passage_write_stall.urlopen", side_effect=failure):
+                    with self.assertRaises(RuntimeError) as raised:
+                        server.request()
+                self.assertEqual(
+                    str(raised.exception),
+                    "GET : HTTP 503: storage_read_temporarily_unavailable",
+                )
 
 
 class RestartProbeTest(unittest.TestCase):
