@@ -265,8 +265,17 @@ const InputAudience = struct {
                 return;
             }
         }
-        for (proven_rows) |row| {
-            // Bounds aggregate evidence independently of the artifact payloads.
+        try self.appendRows(a, proven_rows);
+        if (self.rows_complete) try self.appendRows(a, try store.manifestInheritedRowsAlloc(a, fields));
+    }
+
+    fn appendRows(self: *InputAudience, a: Allocator, rows: []const store.BoundSourceRow) !void {
+        // Bound the aggregate proof independently of the artifact payloads.
+        if (self.rows.items.len +| rows.len > store.max_inherited_rows) {
+            self.rows_complete = false;
+            return;
+        }
+        for (rows) |row| {
             self.row_key_bytes +|= row.key.len;
             if (self.row_key_bytes > store.max_inherited_row_key_bytes) {
                 self.rows_complete = false;
@@ -311,17 +320,21 @@ const InputAudience = struct {
             if (position != .string) return error.InvalidDependencyState;
             try self.add(a, identity);
         }
-        if (fields.get("inherited_source_table_ids")) |inherited| {
-            for (inherited.array.items) |identity| try self.add(a, identity.string);
-            self.rows_complete = false;
-            return;
+        const inherited = fields.get("inherited_source_table_ids");
+        if (inherited) |ids| {
+            for (ids.array.items) |identity| try self.add(a, identity.string);
+            if (!self.rows_complete or !fields.contains("inherited_rows")) {
+                self.rows_complete = false;
+                return;
+            }
         }
-        // A legacy capture can prove a direct context only when the current
-        // declaration matches the bound manifest and needs no generated data.
+        // Reproducing the direct scope requires the declaration bound to
+        // this output and no unrecorded auxiliary producer inputs.
         if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
             cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0)
         {
-            self.complete = false;
+            if (inherited == null) self.complete = false;
+            self.rows_complete = false;
             return;
         }
         var declaration = try ctx.parseStoredJson(a, cfg.context_sources_json);
@@ -329,10 +342,16 @@ const InputAudience = struct {
         const digest = fields.get("config_digest") orelse return error.InvalidDependencyState;
         if (digest != .string) return error.InvalidDependencyState;
         const captured_digest = store.parseRevision(digest.string) orelse return error.InvalidDependencyState;
-        if (!std.mem.eql(u8, &captured_digest, &declaration.digest())) self.complete = false;
-        for (declaration.sources) |src| {
-            if (src.artifact_names.len != 0 or src.kind == .search or
-                (src.kind == .graph and src.graph.include_generated)) self.complete = false;
+        if (!std.mem.eql(u8, &captured_digest, &declaration.digest())) {
+            if (inherited == null) self.complete = false;
+            self.rows_complete = false;
+            return;
+        }
+        if (inherited == null) {
+            for (declaration.sources) |src| {
+                if (src.artifact_names.len != 0 or src.kind == .search or
+                    (src.kind == .graph and src.graph.include_generated)) self.complete = false;
+            }
         }
         try self.addRows(a, fields, &declaration, sources.value.object);
     }
@@ -420,6 +439,37 @@ test "artifact input capture qualifies the source audience of the exact bytes" {
     try std.testing.expect(!replacement.complete);
     try std.testing.expectEqual(@as(usize, 0), replacement.identities.count());
     try std.testing.expect(replacement.qualifiedRows() == null);
+
+    var chained_decl = try ctx.parsePublicJson(a,
+        \\{"peer":{"document":{"table":"source","key_from":"/ref"},"fields":["_artifacts.previous"]}}
+    , "");
+    defer chained_decl.deinit();
+    @constCast(&chained_decl.sources[0]).table_id = "srv:10";
+    var chained_cfg = config;
+    chained_cfg.context_sources_json = try chained_decl.canonicalJsonAlloc(a);
+    manifest.config_digest = chained_decl.digest();
+    manifest.inherited_source_table_ids = &.{"srv:9"};
+    const ancestor: store.BoundSourceRow = .{
+        .table_id = "srv:9",
+        .key = "grandparent:1",
+        .row_digest = store.sourceRowDigest("{\"title\":\"original ancestor\"}"),
+    };
+    manifest.inherited_rows = &.{ancestor};
+    try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, "srv:9" }), "");
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+
+    var chained: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try chained.captureAsset(a, reader, "row", chained_cfg, payload);
+    try std.testing.expect(chained.complete);
+    const chain_rows = chained.qualifiedRows().?;
+    try std.testing.expectEqual(@as(usize, 2), chain_rows.len);
+    try std.testing.expectEqualStrings(row.key, chain_rows[0].key);
+    try std.testing.expectEqualDeep(ancestor, chain_rows[1]);
+
+    var changed_config: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try changed_config.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(changed_config.complete);
+    try std.testing.expect(changed_config.qualifiedRows() == null);
 
     try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, store.missing_restored_audience }), "");
     var restored: InputAudience = .{ .own_table_id = 20, .rows_complete = true };

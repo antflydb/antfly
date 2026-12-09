@@ -749,10 +749,11 @@ pub fn decodeInheritedRows(a: Allocator, rows: []const BoundSourceRow.Wire, iden
 
 /// Borrow the row keys from a verified manifest for a direct document
 /// declaration. The caller has already matched the manifest to the output,
-/// declaration digest and publication audience. Queries, missing documents
-/// and inherited producers need their own evidence before narrowing scope.
+/// declaration digest and publication audience. A manifest with inherited
+/// rows can also prove document inputs that projected generated values.
 pub fn directDocumentRows(manifest: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64, out: *[ctx.max_sources]BoundSourceRow) !?[]const BoundSourceRow {
-    if (manifest.contains("inherited_source_table_ids")) return null;
+    const exact_inheritance = manifest.contains("inherited_rows");
+    if (manifest.contains("inherited_source_table_ids") and !exact_inheritance) return null;
     inline for (.{ "absent", "queries" }) |field| {
         const entries = manifest.get(field) orelse return error.InvalidDependencyState;
         if (entries != .array) return error.InvalidDependencyState;
@@ -773,7 +774,7 @@ pub fn directDocumentRows(manifest: std.json.ObjectMap, declaration: *const ctx.
         for (declaration.sources, 0..) |source, source_index| {
             if (!std.mem.eql(u8, source.name, name.string)) continue;
             if (seen.isSet(source_index)) return error.InvalidDependencyState;
-            if (source.kind != .document or source.artifact_names.len != 0) return null;
+            if (source.kind != .document or (source.artifact_names.len != 0 and !exact_inheritance)) return null;
             var own_buf: [max_server_table_identity_len]u8 = undefined;
             const expected = if (source.table_id.len != 0) source.table_id else formatServerTableIdentity(&own_buf, own_table_id);
             if (parseServerTableIdentity(expected) == null or !std.mem.eql(u8, expected, table.string))
@@ -1775,26 +1776,35 @@ pub fn manifestEvidence(a: Allocator, manifest: std.json.ObjectMap) !ManifestEvi
             try validateInheritedAudienceIdentity(id.string);
         }
     }
-    if (rows) |value| {
-        if (value != .array or value.array.items.len == 0 or value.array.items.len > max_inherited_rows)
-            return error.InvalidDependencyState;
-        const out = manifest.get("output_digest") orelse return error.InvalidDependencyState;
-        if (out != .string or !std.mem.startsWith(u8, out.string, "sha256:") or parseRevision(out.string) == null)
-            return error.InvalidDependencyState;
+    if (rows != null) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const scratch = arena.allocator();
-        const ids = inherited.?.array.items;
-        if (ids.len > value.array.items.len) return error.InvalidDependencyState;
-        const identities = try scratch.alloc([]const u8, ids.len);
-        for (ids, identities) |id, *entry| entry.* = id.string;
-        const wire = std.json.parseFromValueLeaky([]const BoundSourceRow.Wire, scratch, value, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidDependencyState,
-        };
-        _ = try decodeInheritedRows(scratch, wire, identities);
+        _ = try manifestInheritedRowsAlloc(arena.allocator(), manifest);
     }
     return .{ .direct_rows = direct_rows, .inherited_rows = rows != null };
+}
+
+/// Read exactly the canonical inherited scope. Strings borrow the parsed
+/// manifest or the caller's arena.
+pub fn manifestInheritedRowsAlloc(a: Allocator, manifest: std.json.ObjectMap) ![]const BoundSourceRow {
+    const value = manifest.get("inherited_rows") orelse return &.{};
+    const inherited = manifest.get("inherited_source_table_ids") orelse return error.InvalidDependencyState;
+    if (value != .array or value.array.items.len == 0 or value.array.items.len > max_inherited_rows or
+        inherited != .array or inherited.array.items.len > value.array.items.len)
+        return error.InvalidDependencyState;
+    const out = manifest.get("output_digest") orelse return error.InvalidDependencyState;
+    if (out != .string or !std.mem.startsWith(u8, out.string, "sha256:") or parseRevision(out.string) == null)
+        return error.InvalidDependencyState;
+    const identities = try a.alloc([]const u8, inherited.array.items.len);
+    for (inherited.array.items, identities) |id, *entry| {
+        if (id != .string) return error.InvalidDependencyState;
+        entry.* = id.string;
+    }
+    const wire = std.json.parseFromValueLeaky([]const BoundSourceRow.Wire, a, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDependencyState,
+    };
+    return decodeInheritedRows(a, wire, identities);
 }
 
 pub const InvalidationTarget = struct {

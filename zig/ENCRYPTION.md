@@ -1168,7 +1168,9 @@ producer uses the row evidence only after the owner activates protocol 95
 and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
-match. Downstream row-filtered authorization and cross-namespace restore
+match. An owner can pass these commitments through another producer when
+the bound declaration and direct document inputs still qualify. Downstream
+row-filtered authorization and cross-namespace restore
 remain pending.
 
 Replicated document-source capture requires durable data Raft protocol
