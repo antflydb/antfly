@@ -178764,6 +178764,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         var resolution: types.ExternalTransactionResolution = .{ .txn_id = transaction, .owner = owner, .status = .committed, .commit_version = 300, .ordered_receipt = .{ .term = 2, .index = index + 6 } };
         if (attempt == 0) {
             const vote_entry: OrderedApplyReceipt = .{ .term = 1, .index = index + 3 };
+            const repeated_vote_entry: OrderedApplyReceipt = .{ .term = 1, .index = index + 4 };
             {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
@@ -178774,12 +178775,14 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 journaled.dag_authority_journal = true;
                 try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, journaled, vote_entry);
                 try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, journaled, vote_entry);
+                mirror.next_lsn = 2;
+                try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, journaled, repeated_vote_entry);
             }
             {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
-                try std.testing.expectEqual(vote_entry, (try replica.orderedApplyReceipt()).?);
-                try std.testing.expectEqual(@as(u64, 1), try replica.replicationAppliedSequence());
+                try std.testing.expectEqual(repeated_vote_entry, (try replica.orderedApplyReceipt()).?);
+                try std.testing.expectEqual(@as(u64, 2), try replica.replicationAppliedSequence());
                 var view = try replica.core.store.beginReadTxn();
                 defer view.abort();
                 const participant = (try transactions_mod.externalParticipant(&view, transaction)).?;
@@ -178819,7 +178822,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
-                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 2 };
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 3 };
                 authority.local_execution.replication_async_batch_mirror = mirror.bind();
                 defer authority.local_execution.replication_async_batch_mirror = null;
                 try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
@@ -178829,7 +178832,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
                 try std.testing.expectEqual(activation_entry, (try replica.orderedApplyReceipt()).?);
-                try std.testing.expectEqual(@as(u64, 2), try replica.replicationAppliedSequence());
+                try std.testing.expectEqual(@as(u64, 3), try replica.replicationAppliedSequence());
                 var view = try replica.core.store.beginReadTxn();
                 defer view.abort();
                 try std.testing.expectError(error.IntentConflict, transactions_mod.checkExternalReadAdmission(&view));
@@ -178842,20 +178845,20 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
-                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 3 };
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 4 };
                 authority.local_execution.replication_async_batch_mirror = mirror.bind();
                 defer authority.local_execution.replication_async_batch_mirror = null;
                 try authority.resolveExternalTransaction(owner_resolution);
                 try authority.resolveExternalTransaction(owner_resolution);
                 owner_resolution.ordered_receipt.?.index += 1;
-                mirror.next_lsn = 4;
+                mirror.next_lsn = 5;
                 try authority.resolveExternalTransaction(owner_resolution);
             }
             {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
                 try std.testing.expectEqual(owner_resolution.ordered_receipt.?, (try replica.orderedApplyReceipt()).?);
-                try std.testing.expectEqual(@as(u64, 4), try replica.replicationAppliedSequence());
+                try std.testing.expectEqual(@as(u64, 5), try replica.replicationAppliedSequence());
                 var view = try replica.core.store.beginReadTxn();
                 defer view.abort();
                 try transactions_mod.checkExternalReadAdmission(&view);
@@ -178889,7 +178892,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
                 try std.testing.expect(!try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
-                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 5 };
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 6 };
                 authority.local_execution.replication_async_batch_mirror = mirror.bind();
                 defer authority.local_execution.replication_async_batch_mirror = null;
                 try authority.releaseReplicatedDagReceipts(transaction, owner, resolution.commit_version, null, &.{"authority"}, release_entry);
@@ -178899,7 +178902,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 var replica = try DB.open(alloc, authority_replica_path, authority_options);
                 defer replica.close();
                 try std.testing.expectEqual(release_entry, (try replica.orderedApplyReceipt()).?);
-                try std.testing.expectEqual(@as(u64, 5), try replica.replicationAppliedSequence());
+                try std.testing.expectEqual(@as(u64, 6), try replica.replicationAppliedSequence());
                 try std.testing.expect(try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
                 var view = try replica.core.store.beginReadTxn();
                 defer view.abort();
@@ -178932,7 +178935,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                     var replica = try DB.open(alloc, authority_replica_path, authority_options);
                     defer replica.close();
                     try std.testing.expectError(error.TxnNotFound, replica.externalTransactionStatus(transaction, owner));
-                    var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 6 };
+                    var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 7 };
                     authority.local_execution.replication_async_batch_mirror = mirror.bind();
                     defer authority.local_execution.replication_async_batch_mirror = null;
                     try authority.resolveExternalTransaction(abort_authority);
@@ -178942,7 +178945,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                     defer replica.close();
                     try std.testing.expectEqual(.aborted, try replica.externalTransactionStatus(transaction, owner));
                     try std.testing.expectEqual(abort_authority.ordered_receipt.?, (try replica.orderedApplyReceipt()).?);
-                    try std.testing.expectEqual(@as(u64, 6), try replica.replicationAppliedSequence());
+                    try std.testing.expectEqual(@as(u64, 7), try replica.replicationAppliedSequence());
                 }
             } else try authority.resolveExternalTransaction(resolution);
             resolution.dag_publication_cycle = cycle;

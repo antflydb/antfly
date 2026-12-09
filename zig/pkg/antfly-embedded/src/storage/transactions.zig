@@ -11345,6 +11345,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, provisional_id, @splat(0), &.{});
     const authority: MutationExtraBatch = .{
         .external_decision_owner = owner,
+        .journaled_dag_vote = true,
         .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
     };
     try std.testing.expectError(error.GraphConstraintNotReady, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority));
@@ -11360,11 +11361,25 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     const combined = try manager.loadTransactionRecord(provisional_id);
     try std.testing.expect(combined.dag_prepared and combined.dag_source_required);
     try std.testing.expectEqual(revision, combined.intent_revision);
-    try manager.activateExternalDecision(provisional_id, owner, .{});
-    try manager.activateExternalDecision(provisional_id, owner, .{});
+    const vote_digest = observed: {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        try checkExternalReadAdmission(&read);
+        break :observed (try readDagAuthorityVoteDigest(&read, provisional_id)).?;
+    };
+    var wrong_vote_digest = vote_digest;
+    wrong_vote_digest[0] ^= 1;
+    try std.testing.expectError(error.GraphConstraintRevisionChanged, manager.activateExternalDecision(provisional_id, owner, .{
+        .dag_publication_activation = .{ .vote_digest = wrong_vote_digest },
+    }));
+    const activation: MutationExtraBatch = .{ .dag_publication_activation = .{ .vote_digest = vote_digest } };
+    try manager.activateExternalDecision(provisional_id, owner, activation);
+    try manager.activateExternalDecision(provisional_id, owner, activation);
     {
         var read = try store.beginReadTxn();
         defer read.abort();
+        try std.testing.expectError(error.IntentConflict, checkExternalReadAdmission(&read));
+        try std.testing.expectEqual(vote_digest, (try readDagAuthorityVoteDigest(&read, provisional_id)).?);
         try std.testing.expectError(error.GraphConstraintCapacity, dag.TransactionParticipant.readAcceptedVoteBounded(arena.allocator(), &read, provisional_id, domain, 1));
         const accepted = (try dag.TransactionParticipant.readAcceptedVote(arena.allocator(), &read, provisional_id, domain)).?;
         try std.testing.expectEqual(vote.attempt, accepted.receipt.attempt);
