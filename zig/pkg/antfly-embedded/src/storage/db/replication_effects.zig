@@ -1122,6 +1122,80 @@ pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.B
     return encodeBatchPayloadAlloc(alloc, payload);
 }
 
+test "storage.hot_standby ordered restore artifact pages preserve the Raft receipt and reject downgrade" {
+    const alloc = std.testing.allocator;
+    const Page = @import("restore_staging_contract.zig").ImportPage;
+    const baseline: Page = .{ .expected = @splat(3), .next = "progress", .scope = @splat(5), .timestamps = &.{} };
+    var audience = baseline;
+    audience.artifact_page = true;
+    audience.artifact_audience_page = true;
+    var mapped_audience = audience;
+    mapped_audience.artifact_owner_audience_page = true;
+    var missing_audience = mapped_audience;
+    missing_audience.artifact_missing_audience_page = true;
+    var lineage = baseline;
+    lineage.artifact_lineage_page = true;
+    lineage.artifacts = &.{.{
+        .key = &.{ 0x00, 0xff, 0x5e, 0x0c },
+        .value = "retained lineage",
+        .source_context_declaration = "{}",
+    }};
+    const raft_entry: db_types.OrderedApplyReceipt = .{ .term = 7, .index = 15 };
+    for ([_]Page{ audience, mapped_audience, missing_audience, lineage }, [_]u32{
+        restore_context_audience_version,
+        restore_owner_audience_version,
+        restore_missing_audience_version,
+        restore_artifact_lineage_version,
+    }) |page, old_version| {
+        const request: db_types.BatchRequest = .{ .restore_staging = .{ .import_page = page } };
+        const unordered = try encodeBatchMutationRequestAlloc(alloc, request);
+        defer alloc.free(unordered);
+        var record: replication_record.RecordView = .{
+            .kind = .batch_mutation,
+            .payload_codec = .json,
+            .cluster_id = 1,
+            .timeline_id = 1,
+            .epoch = 1,
+            .lsn = 1,
+            .previous_lsn = 0,
+            .payload = unordered,
+        };
+        var historical = try decodeBatchMutationRequest(alloc, record);
+        defer historical.deinit();
+        try std.testing.expectEqual(old_version, historical.value.schema_version);
+        try std.testing.expectEqual(null, historical.value.ordinary_raft_entry);
+
+        const ordered = try encodeRaftBatchMutationRequestAlloc(alloc, request, raft_entry);
+        defer alloc.free(ordered);
+        record.payload = ordered;
+        var decoded = try decodeBatchMutationRequest(alloc, record);
+        defer decoded.deinit();
+        try std.testing.expectEqual(ordered_restore_artifact_page_version, decoded.value.schema_version);
+        try std.testing.expectEqual(raft_entry, decoded.value.ordinary_raft_entry.?);
+        try std.testing.expectEqualDeep(page, decoded.value.request.restore_staging.?.import_page);
+        try std.testing.expectEqual(null, try decodeRestoreFinishForReplay(alloc, record));
+
+        const downgrade = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{
+            .schema_version = 15,
+            .request = request,
+            .ordinary_raft_entry = raft_entry,
+        }, .{});
+        defer alloc.free(downgrade);
+        record.payload = downgrade;
+        try std.testing.expectError(error.InvalidBatchRequest, decodeBatchMutationRequest(alloc, record));
+        try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
+
+        const no_receipt = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{
+            .schema_version = ordered_restore_artifact_page_version,
+            .request = request,
+        }, .{});
+        defer alloc.free(no_receipt);
+        record.payload = no_receipt;
+        try std.testing.expectError(error.InvalidBatchRequest, decodeBatchMutationRequest(alloc, record));
+        try std.testing.expectError(error.InvalidBatchRequest, decodeRestoreFinishForReplay(alloc, record));
+    }
+}
+
 test "storage.hot_standby ordered artifact inventory standby finalization carries only the upload control and exact Raft identity" {
     const alloc = std.testing.allocator;
     const request: db_types.BatchRequest = .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = @splat(1), .publication_digest = @splat(2), .manifest_root = @splat(3) } };
