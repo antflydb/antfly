@@ -3771,6 +3771,8 @@ pub const CreateOptions = struct {
     exclusive: bool = false,
     no_sync: bool = false,
     resource_manager: ?*resource_manager_mod.ResourceManager = null,
+    /// Track the lifetime writer before publishing a new Store generation.
+    track_store_writer: bool = false,
     writer_lock_marker: []const u8 = "",
 };
 
@@ -4709,6 +4711,9 @@ pub const NativeFile = struct {
     borrowed_io: ?std.Io = null,
     path: []u8,
     file: std.Io.File,
+    /// Previous lifetime Store writer observed under the exclusive path lock.
+    previous_writer: PreviousWriter = .unknown,
+    writer_session_marked: bool = false,
     writer_lock_file: ?std.Io.File = null,
     /// The embedded connection layer holds the path lease around complete calls.
     externally_locked: bool = false,
@@ -4891,47 +4896,31 @@ pub const NativeFile = struct {
     }
 
     pub fn create(allocator: Allocator, path: []const u8) !NativeFile {
-        return try createWithMode(allocator, path, false, false, null, "", false);
+        return createWithOptions(allocator, path, .{});
     }
 
     pub fn createNew(allocator: Allocator, path: []const u8) !NativeFile {
-        return try createWithMode(allocator, path, true, false, null, "", false);
+        return createWithOptions(allocator, path, .{ .exclusive = true });
     }
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, opts: CreateOptions) !NativeFile {
-        return try createWithMode(allocator, path, opts.exclusive, opts.no_sync, opts.resource_manager, opts.writer_lock_marker, opts.indexed_reclamation);
+        var io_impl = threaded_io_limits.initService(allocator);
+        errdefer io_impl.deinit();
+        return try createWithRuntime(allocator, path, opts, io_impl, null);
     }
 
     /// Creates a Lite file using a caller-owned std.Io runtime. The runtime
     /// must outlive the returned file.
     pub fn createWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: CreateOptions) !NativeFile {
-        return try createWithRuntime(allocator, path, opts.exclusive, opts.no_sync, opts.resource_manager, opts.writer_lock_marker, undefined, io, opts.indexed_reclamation);
-    }
-
-    fn createWithMode(
-        allocator: Allocator,
-        path: []const u8,
-        exclusive: bool,
-        no_sync: bool,
-        resource_manager: ?*resource_manager_mod.ResourceManager,
-        writer_lock_marker: []const u8,
-        indexed: bool,
-    ) !NativeFile {
-        var io_impl = threaded_io_limits.initService(allocator);
-        errdefer io_impl.deinit();
-        return try createWithRuntime(allocator, path, exclusive, no_sync, resource_manager, writer_lock_marker, io_impl, null, indexed);
+        return createWithRuntime(allocator, path, opts, undefined, io);
     }
 
     fn createWithRuntime(
         allocator: Allocator,
         path: []const u8,
-        exclusive: bool,
-        no_sync: bool,
-        resource_manager: ?*resource_manager_mod.ResourceManager,
-        writer_lock_marker: []const u8,
+        opts: CreateOptions,
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
-        indexed: bool,
     ) !NativeFile {
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
@@ -4942,16 +4931,18 @@ pub const NativeFile = struct {
         const writer_lock = try acquireWriterLock(allocator, io, path);
         var writer_lock_file = writer_lock.file;
         errdefer writer_lock_file.close(io);
-        if (writer_lock_marker.len > 0) {
-            try writer_lock_file.writePositionalAll(io, writer_lock_marker, 0);
-            try writer_lock_file.setLength(io, writer_lock_marker.len);
-            if (!no_sync) try writer_lock_file.sync(io);
+        const exists = pathExists(io, path);
+        if (opts.exclusive and exists) return error.PathAlreadyExists;
+        if (opts.writer_lock_marker.len > 0) {
+            try writer_lock_file.writePositionalAll(io, opts.writer_lock_marker, 0);
+            try writer_lock_file.setLength(io, opts.writer_lock_marker.len);
+            if (!opts.no_sync) try writer_lock_file.sync(io);
         }
 
         var encoded: [header_size]u8 = undefined;
         encodeHeader(&encoded, .{});
 
-        const replace_existing = !exclusive and pathExists(io, path);
+        const replace_existing = exists;
         const replacement_path = if (replace_existing)
             try realPathAlloc(allocator, io, path)
         else
@@ -4970,24 +4961,33 @@ pub const NativeFile = struct {
         // concurrent read-only processes, whose shared lock intentionally
         // permits an append-only writer.
         const create_path = staging_path orelse create_target;
+        const previous_session = if (opts.track_store_writer and opts.writer_lock_marker.len == 0)
+            try activateWriterSession(writer_lock_file, io, opts.no_sync)
+        else
+            null;
+        var published = false;
+        errdefer if (!published) {
+            if (previous_session) |previous| restoreWriterSession(writer_lock_file, io, previous, opts.no_sync);
+        };
         var file = try createDataFile(io, create_path, .{
             .truncate = true,
-            .exclusive = exclusive,
+            .exclusive = opts.exclusive,
         });
+        published = staging_path == null;
         var file_open = true;
         errdefer if (file_open) file.close(io);
 
         try file.writePositionalAll(io, &encoded, 0);
         var initialized_header: Header = .{};
-        if (indexed) {
+        if (opts.indexed_reclamation) {
             // Finish every fallible initialization step on the private inode.
-            var staged = NativeFile{ .allocator = allocator, .io_impl = undefined, .borrowed_io = io, .path = owned_path, .file = file, .header = .{ .reader_epoch_namespace = try @import("reader_epochs.zig").namespaceForPublicationWithDurability(allocator, io, create_target, no_sync) }, .read_only = false, .no_sync = no_sync, .page_cache_enabled = .init(false) };
+            var staged = NativeFile{ .allocator = allocator, .io_impl = undefined, .borrowed_io = io, .path = owned_path, .file = file, .header = .{ .reader_epoch_namespace = try @import("reader_epochs.zig").namespaceForPublicationWithDurability(allocator, io, create_target, opts.no_sync) }, .read_only = false, .no_sync = opts.no_sync, .page_cache_enabled = .init(false) };
             defer staged.invalidateLedger();
             defer staged.page_cache.deinit(allocator);
             try staged.initializeIndexedAllocator();
             initialized_header = staged.header;
         }
-        if (!no_sync) {
+        if (!opts.no_sync) {
             try file.sync(io);
         }
         if (staging_path) |tmp_path| {
@@ -4997,10 +4997,11 @@ pub const NativeFile = struct {
                 deleteFilePath(io, tmp_path) catch {};
                 return err;
             };
-            if (!no_sync) try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
+            published = true;
+            if (!opts.no_sync) try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
             file = (try openDataFile(io, path, .writer, false)).file;
             file_open = true;
-        } else if (!no_sync) {
+        } else if (!opts.no_sync) {
             try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
         }
 
@@ -5011,18 +5012,82 @@ pub const NativeFile = struct {
             .path = owned_path,
             .file = file,
             .writer_lock_file = writer_lock_file,
+            .writer_session_marked = previous_session != null,
             .header = initialized_header,
             .read_only = false,
-            .no_sync = no_sync,
+            .no_sync = opts.no_sync,
             .page_cache_enabled = .init(true),
         };
-        if (resource_manager) |manager| result.page_cache.attachResourceManager(manager);
+        if (opts.resource_manager) |manager| result.page_cache.attachResourceManager(manager);
         return result;
+    }
+
+    // Ordinary writer locks start empty. Other users (e.g. portable
+    // generation leases) own their lock-file contents and keep them intact.
+    const session_active = "antfly-lite-session-v1:1";
+    const session_closed = "antfly-lite-session-v1:0";
+
+    const PreviousWriter = enum { unknown, clean, unclean };
+
+    fn writeWriterSession(lock: std.Io.File, io: std.Io, state: PreviousWriter, skip_sync: bool) !void {
+        switch (state) {
+            .unknown => try lock.setLength(io, 0),
+            .clean => try lock.writePositionalAll(io, session_closed, 0),
+            .unclean => try lock.writePositionalAll(io, session_active, 0),
+        }
+        if (!skip_sync) try lock.sync(io);
+    }
+
+    fn restoreWriterSession(lock: std.Io.File, io: std.Io, previous: PreviousWriter, skip_sync: bool) void {
+        writeWriterSession(lock, io, previous, skip_sync) catch |err|
+            std.log.warn("lite writer session rollback failed err={s}", .{@errorName(err)});
+    }
+
+    // Null identifies a foreign marker whose bytes the caller must preserve.
+    fn activateWriterSession(lock: std.Io.File, io: std.Io, skip_sync: bool) !?PreviousWriter {
+        var bytes: [session_active.len + 1]u8 = undefined;
+        const n = try lock.readPositionalAll(io, &bytes, 0);
+        const previous: PreviousWriter = if (n == 0)
+            .unknown
+        else if (std.mem.eql(u8, bytes[0..n], session_closed))
+            .clean
+        else if (std.mem.eql(u8, bytes[0..n], session_active))
+            .unclean
+        else
+            return null;
+        errdefer restoreWriterSession(lock, io, previous, skip_sync);
+        try writeWriterSession(lock, io, .unclean, skip_sync);
+        return previous;
+    }
+
+    pub fn beginStoreWriterSession(self: *NativeFile) !void {
+        const lock = self.writer_lock_file orelse return;
+        if (self.externally_locked) return;
+        self.previous_writer = try activateWriterSession(lock, self.runtime(), self.no_sync) orelse return;
+        self.writer_session_marked = true;
+    }
+
+    pub fn finishStoreWriterSession(self: *NativeFile) !void {
+        if (!self.writer_session_marked) return;
+        defer self.writer_session_marked = false;
+        if (self.transaction_header != null or self.checkpoint_publication_uncertain)
+            return error.OutcomeReconciliationRequired;
+        try writeWriterSession(self.writer_lock_file.?, self.runtime(), .clean, self.no_sync);
     }
 
     /// Relinquish lifetime ownership after the embedded connection finishes initialization.
     /// No mutation may run until its caller holds lockWriterPath again.
     pub fn releaseWriterOwnership(self: *NativeFile) void {
+        if (self.writer_session_marked) {
+            if (self.transaction_header == null) {
+                if (self.sync()) |_| {
+                    self.finishStoreWriterSession() catch |err| std.log.warn("lite writer handoff marker failed path={s} err={s}", .{ self.path, @errorName(err) });
+                } else |err| {
+                    std.log.warn("lite writer handoff sync failed path={s} err={s}", .{ self.path, @errorName(err) });
+                }
+            }
+            self.writer_session_marked = false;
+        }
         if (self.writer_lock_file) |file| file.close(self.runtime());
         self.writer_lock_file = null;
         self.externally_locked = true;

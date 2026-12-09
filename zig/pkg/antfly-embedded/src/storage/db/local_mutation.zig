@@ -446,7 +446,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const collectGraphDeletes = materialization.collectGraphDeletes;
         pub const collectGraphMutationsForArtifacts = materialization.collectGraphMutationsForArtifacts;
         pub const collectGraphWrites = materialization.collectGraphWrites;
-        pub const collectManagedIndexCandidates = materialization.collectManagedIndexCandidates;
         pub const collectManagedSyncTargetsForRecord = materialization.collectManagedSyncTargetsForRecord;
         pub const collectManagedSyncTargetsForRecordWithBatch = materialization.collectManagedSyncTargetsForRecordWithBatch;
         pub const collectManagedSyncTargetsWithGeneratedSource = materialization.collectManagedSyncTargetsWithGeneratedSource;
