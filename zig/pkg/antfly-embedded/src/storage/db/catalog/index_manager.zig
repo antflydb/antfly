@@ -21040,14 +21040,16 @@ pub const IndexManager = struct {
                     }
                 }
                 if (needs_legacy_reverse) {
-                    entry.ordinal_vector_ids.gate.lockShared();
-                    defer entry.ordinal_vector_ids.gate.unlockShared();
-                    try legacy_vector_ordinals.ensureTotalCapacity(self.alloc, entry.ordinal_vector_ids.values.count());
-                    var reverse_it = entry.ordinal_vector_ids.values.iterator();
+                    entry.ordinal_vector_ids.lockMask(0xffff, false);
+                    defer entry.ordinal_vector_ids.unlockMask(0xffff, false);
                     var reverse_count: usize = 0;
-                    while (reverse_it.next()) |item| : (reverse_count += 1) {
-                        if (reverse_count % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
-                        legacy_vector_ordinals.putAssumeCapacity(item.value_ptr.*, item.key_ptr.*);
+                    for (&entry.ordinal_vector_ids.stripes) |*part| {
+                        try legacy_vector_ordinals.ensureUnusedCapacity(self.alloc, part.values.count());
+                        var reverse_it = part.values.iterator();
+                        while (reverse_it.next()) |item| : (reverse_count += 1) {
+                            if (reverse_count % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
+                            legacy_vector_ordinals.putAssumeCapacity(item.value_ptr.*, item.key_ptr.*);
+                        }
                     }
                 }
 
@@ -33071,20 +33073,29 @@ pub const IndexManager = struct {
     ) void {
         if (updates.len == 0) return;
         publish: {
-            entry.ordinal_vector_ids.gate.lockExclusive();
-            defer entry.ordinal_vector_ids.gate.unlockExclusive();
-            entry.vector_ordinals.gate.lockExclusive();
-            defer entry.vector_ordinals.gate.unlockExclusive();
-            entry.ordinal_vector_ids.epoch +%= 1;
-            entry.vector_ordinals.epoch +%= 1;
+            var forward: u16 = 0;
+            var reverse: u16 = 0;
             for (updates) |update| {
-                entry.ordinal_vector_ids.values.put(alloc, update.ordinal, update.vector_id) catch break;
-                entry.vector_ordinals.values.put(alloc, update.vector_id, update.ordinal) catch break;
+                forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(update.ordinal);
+                reverse |= @TypeOf(entry.vector_ordinals).stripeBit(update.vector_id);
+                if (forward == 0xffff and reverse == 0xffff) break;
+            }
+            entry.ordinal_vector_ids.lockMask(forward, true);
+            defer entry.ordinal_vector_ids.unlockMask(forward, true);
+            entry.vector_ordinals.lockMask(reverse, true);
+            defer entry.vector_ordinals.unlockMask(reverse, true);
+            entry.ordinal_vector_ids.invalidate();
+            entry.vector_ordinals.invalidate();
+            for (updates) |update| {
+                entry.ordinal_vector_ids.stripe(update.ordinal).values.put(alloc, update.ordinal, update.vector_id) catch break;
+                entry.vector_ordinals.stripe(update.vector_id).values.put(alloc, update.vector_id, update.ordinal) catch break;
             } else break :publish;
-            // The primary transaction already committed. Drop both partial
-            // caches under the same gates so subsequent reads reload it.
-            entry.ordinal_vector_ids.values.clearRetainingCapacity();
-            entry.vector_ordinals.values.clearRetainingCapacity();
+            // The transaction committed. Invalidate every affected key before
+            // releasing either direction, including entries after the failure.
+            for (updates) |update| {
+                _ = entry.ordinal_vector_ids.stripe(update.ordinal).values.remove(update.ordinal);
+                _ = entry.vector_ordinals.stripe(update.vector_id).values.remove(update.vector_id);
+            }
             return;
         }
         if (benchMetricsEnabled()) {
@@ -37108,17 +37119,22 @@ pub const IndexManager = struct {
         if (vector_ids.len == 0) return out;
 
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        const reverse_epoch = probe: {
-            entry.vector_ordinals.gate.lockShared();
-            defer entry.vector_ordinals.gate.unlockShared();
-            var complete = true;
-            for (vector_ids, out) |vector_id, *slot| {
-                slot.* = entry.vector_ordinals.values.get(vector_id);
+        const reverse_epoch = entry.vector_ordinals.revision();
+        var complete = true;
+        var pos: usize = 0;
+        while (pos < vector_ids.len) {
+            const end = pos + @min(vector_ids.len - pos, 128);
+            var mask: u16 = 0;
+            for (vector_ids[pos..end]) |id| mask |= @TypeOf(entry.vector_ordinals).stripeBit(id);
+            entry.vector_ordinals.lockMask(mask, false);
+            defer entry.vector_ordinals.unlockMask(mask, false);
+            for (vector_ids[pos..end], out[pos..end]) |id, *slot| {
+                slot.* = entry.vector_ordinals.stripe(id).values.get(id);
                 if (slot.* == null) complete = false;
             }
-            if (complete) return out;
-            break :probe entry.vector_ordinals.epoch;
-        };
+            pos = end;
+        }
+        if (complete and reverse_epoch == entry.vector_ordinals.revision()) return out;
         const forward_epoch = entry.ordinal_vector_ids.revision();
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
@@ -37149,14 +37165,25 @@ pub const IndexManager = struct {
 
         var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
         errdefer out.deinit(alloc);
-        entry.ordinal_vector_ids.gate.lockShared();
-        defer entry.ordinal_vector_ids.gate.unlockShared();
-        for (ordinals) |ordinal| {
-            const vector_id = entry.ordinal_vector_ids.values.get(ordinal) orelse {
-                out.deinit(alloc);
-                return null;
-            };
-            out.appendAssumeCapacity(vector_id);
+        const epoch = entry.ordinal_vector_ids.revision();
+        var pos: usize = 0;
+        while (pos < ordinals.len) {
+            const part = entry.ordinal_vector_ids.stripe(ordinals[pos]);
+            part.gate.lockShared();
+            defer part.gate.unlockShared();
+            const Cache = @TypeOf(entry.ordinal_vector_ids);
+            const page = Cache.page(ordinals[pos]);
+            while (pos < ordinals.len and Cache.page(ordinals[pos]) == page) : (pos += 1) {
+                const id = part.values.get(ordinals[pos]) orelse {
+                    out.deinit(alloc);
+                    return null;
+                };
+                out.appendAssumeCapacity(id);
+            }
+        }
+        if (entry.ordinal_vector_ids.revision() != epoch) {
+            out.deinit(alloc);
+            return null;
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -37176,20 +37203,26 @@ pub const IndexManager = struct {
         errdefer cached_out.deinit(alloc);
         var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
         defer missing.deinit(alloc);
-        {
-            entry.ordinal_vector_ids.gate.lockShared();
-            defer entry.ordinal_vector_ids.gate.unlockShared();
-            if (entry.ordinal_vector_ids.epoch != observed_epoch) {
-                try missing.appendSlice(alloc, ordinals);
-            } else {
-                for (ordinals) |ordinal| {
-                    if (entry.ordinal_vector_ids.values.get(ordinal)) |vector_id| {
-                        try cached_out.append(alloc, vector_id);
-                    } else {
-                        try missing.append(alloc, ordinal);
-                    }
+        var pos: usize = 0;
+        while (pos < ordinals.len and entry.ordinal_vector_ids.revision() == observed_epoch) {
+            const part = entry.ordinal_vector_ids.stripe(ordinals[pos]);
+            part.gate.lockShared();
+            defer part.gate.unlockShared();
+            const Cache = @TypeOf(entry.ordinal_vector_ids);
+            const page = Cache.page(ordinals[pos]);
+            while (pos < ordinals.len and Cache.page(ordinals[pos]) == page) : (pos += 1) {
+                const ordinal = ordinals[pos];
+                if (part.values.get(ordinal)) |id| {
+                    try cached_out.append(alloc, id);
+                } else {
+                    try missing.append(alloc, ordinal);
                 }
             }
+        }
+        if (entry.ordinal_vector_ids.revision() != observed_epoch) {
+            cached_out.clearRetainingCapacity();
+            missing.clearRetainingCapacity();
+            try missing.appendSlice(alloc, ordinals);
         }
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
 
@@ -37220,18 +37253,22 @@ pub const IndexManager = struct {
         cached_out = .empty;
         errdefer out.deinit(alloc);
         var missing_count: usize = 0;
-        {
-            entry.ordinal_vector_ids.gate.lockExclusive();
-            defer entry.ordinal_vector_ids.gate.unlockExclusive();
-            const cache_current = entry.ordinal_vector_ids.epoch == observed_epoch;
-            for (values, lookup_ordinals) |maybe_raw, ordinal| {
-                const raw = maybe_raw orelse {
+        pos = 0;
+        while (pos < lookup_ordinals.len) {
+            const part = entry.ordinal_vector_ids.stripe(lookup_ordinals[pos]);
+            part.gate.lockExclusive();
+            defer part.gate.unlockExclusive();
+            const cache_current = entry.ordinal_vector_ids.revision() == observed_epoch;
+            const Cache = @TypeOf(entry.ordinal_vector_ids);
+            const page = Cache.page(lookup_ordinals[pos]);
+            while (pos < lookup_ordinals.len and Cache.page(lookup_ordinals[pos]) == page) : (pos += 1) {
+                const raw = values[pos] orelse {
                     missing_count += 1;
                     continue;
                 };
                 if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                 const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                if (cache_current) try entry.ordinal_vector_ids.values.put(self.alloc, ordinal, vector_id);
+                if (cache_current) try part.values.put(self.alloc, lookup_ordinals[pos], vector_id);
                 try out.append(alloc, vector_id);
             }
         }
@@ -47813,8 +47850,10 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         .{ .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
     });
     try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(@as(u32, 0), entry.ordinal_vector_ids.count());
+    try std.testing.expectEqual(@as(?u64, null), entry.ordinal_vector_ids.get(1));
+    try std.testing.expectEqual(@as(u32, 2), entry.ordinal_vector_ids.count());
     try std.testing.expectEqual(@as(u32, 0), entry.vector_ordinals.count());
+    entry.ordinal_vector_ids.clearRetainingCapacity();
     if (builtin.single_threaded or is_hostless) return;
 
     // Exercise the production bulk lookup from concurrent requests on a cold
