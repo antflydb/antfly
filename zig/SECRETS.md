@@ -187,30 +187,32 @@ they must outlive borrowed handles and all in-flight calls.
 The common layer validates requests and returned revisions but cannot supply
 backend atomicity, tenant authorization, durability, or cache freshness itself.
 
-### Encrypted record format: AFSE v1
+### AFSE encrypted record format
 
-The storage-independent codec implements envelope encryption using Zig's
-`XChaCha20Poly1305`: a new 32-byte data key and 24-byte nonce are generated with
-fallible `Io.randomSecure` on every seal. There is no public caller-selected
-nonce API and no fallback to weaker randomness when entropy is unavailable.
-The extended nonce construction supports randomized nonces; see the
-[libsodium construction documentation](https://libsodium.gitbook.io/doc/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction).
+The storage-independent codec generates a new 32-byte data key and a 24-byte
+nonce field with fallible `Io.randomSecure` on every seal. AFSE v1 uses
+XChaCha20-Poly1305 and all 24 nonce bytes. AFSE v2 uses AES-256-GCM and the
+first 12 bytes of that field. Both authenticate the entire field. The codec
+uses OS-backed randomness for both algorithms and fails if entropy is
+unavailable.
 
 A caller-supplied `KeyProvider` wraps the data key and returns an opaque wrapped
-blob plus a concrete wrapping-key identifier. Its unwrap callback receives the
+blob, a concrete wrapping-key identifier, and the cipher to use when sealing
+the record (XChaCha20-Poly1305 by default). Its unwrap callback receives the
 expected identity, key identifier, and blob and fills a temporary 32-byte key.
 A provider must authenticate its wrapping format and enforce allowed key IDs and
-scope policy. Provider configuration is trusted bootstrap state; record bytes
-cannot select an arbitrary provider or credential source. No production KMS,
-raw-key, or OS-keychain provider is introduced in this phase.
+scope policy. The backend selects the provider from trusted bootstrap
+configuration. The mounted local keyring selects AFSE v2 when
+the active hex-key entry requests `"cipher": "aes256-gcm"`.
+[Local key rotation](ENCRYPTION.md#post-quantum-migration)
 
 The canonical binary format uses unsigned little-endian integers:
 
 | Offset | Field |
 | --- | --- |
 | 0 | Magic `AFSE` (4 bytes) |
-| 4 | Format version `1` (u16) |
-| 6 | Algorithm `1` = XChaCha20-Poly1305 (u16) |
+| 4 | Format version `1` or `2` (u16) |
+| 6 | Algorithm `1` for XChaCha20-Poly1305 in v1, `2` for AES-256-GCM in v2 (u16) |
 | 8 | Entry revision (u64, nonzero) |
 | 16 | Scope byte length (u16) |
 | 18 | Secret-name byte length (u16) |
@@ -243,8 +245,8 @@ is still valid at its original revision. Backends must obtain the expected
 revision from their authoritative head and enforce read freshness. Restore must
 not silently reset counters under an existing scope; it needs an explicit
 freshness fence or a new scope incarnation with appropriately re-encrypted data.
-Rewrapping changes authenticated bytes, so v1 requires resealing the record; an
-in-place wrapped-key replacement is invalid.
+Rewrapping changes authenticated bytes, so both versions require resealing
+the record.
 
 ### Backend implementation plan
 
@@ -398,7 +400,7 @@ The private metadata layout is versioned separately from AFSE:
 - `head`: exactly one little-endian `u64` scope revision. An absent head means
   the initial revision zero. Once written, it survives removal of every entry.
 - `entries/<hex SHA-256(key)>`: little-endian `u64` entry revision, `u16` UTF-8
-  key length, key bytes, then an AFSE v1 envelope. The index supplies the expected
+  key length, key bytes, then an AFSE envelope. The index supplies the expected
   revision and identity when opening the envelope; they are not selected from
   unauthenticated AFSE fields. Hashes bound catalog-key size and avoid delimiter
   ambiguities. Index metadata and names are visible, while values stay encrypted.
@@ -998,9 +1000,8 @@ Kubernetes enterprise path, where the external manager and Kubernetes secret
 projection own most of the secret lifecycle.
 
 The shared encrypted record codec and key-provider contract are now implemented
-as AFSE v1 above. It encrypts individual secret values with authenticated identity
-metadata; it does not encrypt the existing `PersistedSecretsFile` JSON wholesale.
-The codec has an independently generated libsodium/PyNaCl wire vector and tests
+as AFSE above. It encrypts individual secret values with authenticated identity
+metadata. The codec has independent libsodium and AES-GCM wire vectors and tests
 for tampering, truncation, wrong keys, entropy failure, and allocation cleanup.
 Lite persistence is available to embedding hosts. Distributed and serverless
 adapters are connected to their respective runtimes; standalone rejects these

@@ -720,6 +720,56 @@ test "inspection retains small authenticated frames and leaves larger bodies spa
     }
 }
 
+test "encrypted backup rewrap with AES local recovery key preserves the archived frames" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data =
+        \\{"active":"old","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data =
+        \\{"active":"new","keys":[{"id":"new","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"}]}
+    });
+    const old_path = try tmp.dir.realPathFileAlloc(io, "old", a);
+    defer a.free(old_path);
+    const new_path = try tmp.dir.realPathFileAlloc(io, "new", a);
+    defer a.free(new_path);
+    const Keyring = @import("../common/secret_keyring.zig").Keyring;
+    var old = Keyring{ .alloc = a, .io = io, .path = old_path };
+    var new = Keyring{ .alloc = a, .io = io, .path = new_path };
+    var original_buffer: [4096]u8 = undefined;
+    var original = std.Io.Writer.fixed(&original_buffer);
+    var contents = std.Io.Reader.fixed("archived data");
+    try sealWithCipher(a, io, old.provider(), .aes256_gcm, "manifest", &contents, &original);
+    var rotated_buffer: [4096]u8 = undefined;
+    var rotated = std.Io.Writer.fixed(&rotated_buffer);
+    var source = std.Io.Reader.fixed(original.buffered());
+    try rewrap(a, io, old.provider(), new.provider(), &source, &rotated, 4096);
+
+    const Records = struct {
+        fn split(bytes: []const u8) struct { envelope: []const u8, frames: []const u8 } {
+            const envelope_len = std.mem.readInt(u32, bytes[prefix_length..][0..4], .little);
+            const end = prefix_length + 4 + envelope_len;
+            return .{ .envelope = bytes[prefix_length + 4 .. end], .frames = bytes[end..] };
+        }
+    };
+    const before = Records.split(original.buffered());
+    const after = Records.split(rotated.buffered());
+    try std.testing.expectEqual(.xchacha20_poly1305, (try record.decode(before.envelope)).cipher);
+    try std.testing.expectEqual(.aes256_gcm, (try record.decode(after.envelope)).cipher);
+    try std.testing.expectEqualSlices(u8, original.buffered()[0..prefix_length], rotated.buffered()[0..prefix_length]);
+    try std.testing.expectEqualSlices(u8, before.frames, after.frames);
+    try tmp.dir.deleteFile(io, "old");
+    var recovery = std.Io.Reader.fixed(rotated.buffered());
+    var restored_buffer: [32]u8 = undefined;
+    var restored = std.Io.Writer.fixed(&restored_buffer);
+    var manifest = try open(a, new.provider(), &recovery, &restored, 4096);
+    defer manifest.deinit(a);
+    try std.testing.expectEqualStrings("manifest", manifest.bytes);
+    try std.testing.expectEqualStrings("archived data", restored.buffered());
+}
+
 test "encrypted backup stream derives distinct AES keys at the epoch boundary" {
     const key: record.DataKey = @splat(0x17);
     const initial = gcmKey(key, 0);

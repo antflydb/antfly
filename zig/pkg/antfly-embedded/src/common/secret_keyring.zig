@@ -18,17 +18,28 @@
 const std = @import("std");
 const record = @import("secret_record.zig");
 const contract = @import("secret_contract.zig");
-const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+const legacy_wrapped_len = XChaCha.nonce_length + @sizeOf(record.DataKey) + XChaCha.tag_length;
+const aes_prefix = "AFKW\x01";
+const aes_salt_len = 24;
+const aes_header_len = aes_prefix.len + aes_salt_len;
+const aes_cipher_end = aes_header_len + @sizeOf(record.DataKey);
+const aes_wrapped_len = aes_cipher_end + Aes.tag_length;
+const aes_nonce: [Aes.nonce_length]u8 = @splat(0);
 
 const kms = @import("antfly_credentials").kms;
 pub const Keyring = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    const Cipher = enum { @"xchacha20-poly1305", @"aes256-gcm" };
     const Entry = struct {
         id: []const u8,
         key: ?[]const u8 = null,
         aws_kms: ?kms.Options = null,
+        cipher: ?Cipher = null,
     };
     const Config = struct { active: []const u8, keys: []const Entry };
 
@@ -78,6 +89,7 @@ pub const Keyring = struct {
                 if (item.aws_kms != null or hex.len != 64) return error.CorruptInput;
                 for (hex) |c| if (!std.ascii.isHex(c)) return error.CorruptInput;
             } else if (item.aws_kms) |options| {
+                if (item.cipher != null) return error.CorruptInput;
                 if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
                 kms.validate(item.id, options) catch return error.CorruptInput;
             } else return error.CorruptInput;
@@ -110,14 +122,42 @@ pub const Keyring = struct {
         var local: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &local);
         _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
-        const out = try alloc.alloc(u8, 72);
+        const cipher = loaded.entry.cipher orelse .@"xchacha20-poly1305";
+        const out = try alloc.alloc(u8, switch (cipher) {
+            .@"xchacha20-poly1305" => legacy_wrapped_len,
+            .@"aes256-gcm" => aes_wrapped_len,
+        });
         errdefer alloc.free(out);
-        try self.io.randomSecure(out[0..24]);
-        var tag: [16]u8 = undefined;
-        Aead.encrypt(out[24..56], &tag, key, associated, out[0..24].*, local);
-        @memcpy(out[56..72], &tag);
-        return .{ .key_id = owned_id, .bytes = out };
+        switch (cipher) {
+            .@"xchacha20-poly1305" => {
+                try self.io.randomSecure(out[0..24]);
+                XChaCha.encrypt(out[24..56], out[56..72], key, associated, out[0..24].*, local);
+            },
+            .@"aes256-gcm" => {
+                @memcpy(out[0..aes_prefix.len], aes_prefix);
+                const salt = out[aes_prefix.len..aes_header_len];
+                try self.io.randomSecure(salt);
+                var derived = aesWrappingKey(salt, &local);
+                defer std.crypto.secureZero(u8, &derived);
+                Aes.encrypt(out[aes_header_len..aes_cipher_end], out[aes_cipher_end..aes_wrapped_len], key, associated, aes_nonce, derived);
+            },
+        }
+        return .{
+            .key_id = owned_id,
+            .bytes = out,
+            .cipher = if (cipher == .@"aes256-gcm") .aes256_gcm else .xchacha20_poly1305,
+        };
     }
+
+    fn aesWrappingKey(salt: []const u8, local: *const record.DataKey) record.DataKey {
+        var extracted = Hkdf.extract(salt, local);
+        defer std.crypto.secureZero(u8, &extracted);
+        var derived: record.DataKey = undefined;
+        // A fresh wrapping key per envelope allows one fixed nonce per key.
+        Hkdf.expand(&derived, "antfly/local-key-wrap/aes256-gcm/v1", extracted);
+        return derived;
+    }
+
     fn unwrap(ptr: *anyopaque, identity: record.Identity, id: []const u8, bytes: []const u8, key: *record.DataKey) !void {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
         var loaded = try self.load(id);
@@ -128,13 +168,71 @@ pub const Keyring = struct {
             if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
             return kms.unwrap(self.alloc, self.io, options, loaded.entry.id, associated, bytes, key);
         }
-        if (bytes.len != 72) return error.CorruptInput;
+        errdefer std.crypto.secureZero(u8, key);
         var local: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &local);
         _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
-        Aead.decrypt(key, bytes[24..56], bytes[56..72].*, associated, bytes[0..24].*, local) catch {
-            std.crypto.secureZero(u8, key);
-            return error.CorruptInput;
-        };
+        switch (bytes.len) {
+            legacy_wrapped_len => XChaCha.decrypt(key, bytes[24..56], bytes[56..72].*, associated, bytes[0..24].*, local) catch return error.CorruptInput,
+            aes_wrapped_len => {
+                if (!std.mem.eql(u8, bytes[0..aes_prefix.len], aes_prefix)) return error.CorruptInput;
+                var derived = aesWrappingKey(bytes[aes_prefix.len..aes_header_len], &local);
+                defer std.crypto.secureZero(u8, &derived);
+                Aes.decrypt(key, bytes[aes_header_len..aes_cipher_end], bytes[aes_cipher_end..aes_wrapped_len].*, associated, aes_nonce, derived) catch return error.CorruptInput;
+            },
+            else => return error.CorruptInput,
+        }
     }
 };
+
+test "local keyring rotates to AES wrappers and retains legacy recovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"old","keys":[{"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring = Keyring{ .alloc = a, .io = io, .path = path };
+    const identity = record.Identity{ .scope = "backup", .key = "database", .revision = 1 };
+    const key: record.DataKey = @splat(7);
+    var old = try Keyring.wrap(&ring, a, identity, &key);
+    defer old.deinit(a);
+    try std.testing.expectEqual(legacy_wrapped_len, old.bytes.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"new","keys":[
+        \\ {"id":"old","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cipher":"aes256-gcm"},
+        \\ {"id":"new","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"},
+        \\ {"id":"alias","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"xchacha20-poly1305"}
+        \\]}
+    });
+    try ring.validate();
+    var current = try Keyring.wrap(&ring, a, identity, &key);
+    defer current.deinit(a);
+    try std.testing.expectEqualStrings("new", current.key_id);
+    try std.testing.expectEqual(aes_wrapped_len, current.bytes.len);
+    try std.testing.expectEqualSlices(u8, aes_prefix, current.bytes[0..aes_prefix.len]);
+    var recovered: record.DataKey = undefined;
+    try Keyring.unwrap(&ring, identity, old.key_id, old.bytes, &recovered);
+    try std.testing.expectEqual(key, recovered);
+    try Keyring.unwrap(&ring, identity, current.key_id, current.bytes, &recovered);
+    try std.testing.expectEqual(key, recovered);
+    try std.testing.expectError(error.CorruptInput, Keyring.unwrap(&ring, identity, "alias", current.bytes, &recovered));
+    var other = identity;
+    other.revision += 1;
+    try std.testing.expectError(error.CorruptInput, Keyring.unwrap(&ring, other, current.key_id, current.bytes, &recovered));
+
+    for ([_]usize{ 4, aes_prefix.len, aes_header_len, aes_cipher_end }) |offset| {
+        current.bytes[offset] ^= 1;
+        try std.testing.expectError(error.CorruptInput, Keyring.unwrap(&ring, identity, current.key_id, current.bytes, &recovered));
+        try std.testing.expectEqual(@as(record.DataKey, @splat(0)), recovered);
+        current.bytes[offset] ^= 1;
+    }
+    try std.testing.expectError(error.CorruptInput, Keyring.unwrap(&ring, identity, current.key_id, current.bytes[0 .. current.bytes.len - 1], &recovered));
+    var second = try Keyring.wrap(&ring, a, identity, &key);
+    defer second.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, second.bytes[aes_prefix.len..aes_header_len], current.bytes[aes_prefix.len..aes_header_len]));
+}

@@ -13,27 +13,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! AFSE v1 envelope-encrypted records. Persistence, authorization, and trusted
+//! AFSE envelope-encrypted records. Persistence, authorization, and trusted
 //! current-revision selection belong to the backend, not this codec.
 const std = @import("std");
 const contract = @import("secret_contract.zig");
 const callback = @import("../runtime_callback_abi.zig");
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
 
 pub const Identity = contract.Identity;
 pub const SecretBytes = contract.SecretBytes;
 pub const DataKey = [Aead.key_length]u8;
 pub const version: u16 = 1;
 pub const algorithm: u16 = 1; // XChaCha20-Poly1305
+const aes_version: u16 = 2;
+const aes_algorithm: u16 = 2;
 pub const max_wrapped_key_bytes = 64 * 1024;
 pub const header_bytes = 54;
 pub const max_record_bytes = header_bytes + 3 * contract.max_identity_bytes + max_wrapped_key_bytes + contract.max_value_bytes + Aead.tag_length;
 const magic = "AFSE";
 
+pub const Cipher = enum { xchacha20_poly1305, aes256_gcm };
+
 pub const WrappedKey = struct {
     /// Stable, concrete wrapping key identifier, not an alias whose target can change.
     key_id: []u8,
     bytes: []u8,
+    /// Cipher to use for new payloads protected by this one-time data key.
+    cipher: Cipher = .xchacha20_poly1305,
 
     pub fn deinit(self: *WrappedKey, alloc: std.mem.Allocator) void {
         alloc.free(self.key_id);
@@ -67,6 +74,7 @@ pub const KeyProvider = struct {
 /// Borrowed, UNAUTHENTICATED view. Decode validates framing only. Never use
 /// these fields for authorization or to choose the expected current identity.
 pub const View = struct {
+    cipher: Cipher,
     identity: Identity,
     key_id: []const u8,
     wrapped_key: []const u8,
@@ -97,8 +105,8 @@ fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, w
     const prefix_len = header_bytes + identity.scope.len + identity.key.len + wrapped.key_id.len + wrapped.bytes.len;
     const out = try alloc.alloc(u8, prefix_len + plaintext.len + Aead.tag_length);
     @memcpy(out[0..4], magic);
-    std.mem.writeInt(u16, out[4..6], version, .little);
-    std.mem.writeInt(u16, out[6..8], algorithm, .little);
+    std.mem.writeInt(u16, out[4..6], if (wrapped.cipher == .aes256_gcm) aes_version else version, .little);
+    std.mem.writeInt(u16, out[6..8], if (wrapped.cipher == .aes256_gcm) aes_algorithm else algorithm, .little);
     std.mem.writeInt(u64, out[8..16], identity.revision, .little);
     std.mem.writeInt(u16, out[16..18], @intCast(identity.scope.len), .little);
     std.mem.writeInt(u16, out[18..20], @intCast(identity.key.len), .little);
@@ -112,7 +120,14 @@ fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, w
         offset += field.len;
     }
     var tag: [Aead.tag_length]u8 = undefined;
-    Aead.encrypt(out[prefix_len..][0..plaintext.len], &tag, plaintext, out[0..prefix_len], nonce, key.*);
+    const ciphertext = out[prefix_len..][0..plaintext.len];
+    const associated = out[0..prefix_len];
+    // Each record has a freshly generated, independent data key. AES-GCM
+    // uses the first 12 nonce bytes and authenticates the full header.
+    switch (wrapped.cipher) {
+        .xchacha20_poly1305 => Aead.encrypt(ciphertext, &tag, plaintext, associated, nonce, key.*),
+        .aes256_gcm => Aes.encrypt(ciphertext, &tag, plaintext, associated, nonce[0..Aes.nonce_length].*, key.*),
+    }
     @memcpy(out[out.len - Aead.tag_length ..], &tag);
     return out;
 }
@@ -120,7 +135,14 @@ fn encode(alloc: std.mem.Allocator, identity: Identity, plaintext: []const u8, w
 pub fn decode(encoded: []const u8) !View {
     if (encoded.len < header_bytes + Aead.tag_length or encoded.len > max_record_bytes) return error.CorruptInput;
     if (!std.mem.eql(u8, encoded[0..4], magic)) return error.CorruptInput;
-    if (std.mem.readInt(u16, encoded[4..6], .little) != version or std.mem.readInt(u16, encoded[6..8], .little) != algorithm) return error.UnsupportedVersion;
+    const wire_version = std.mem.readInt(u16, encoded[4..6], .little);
+    const wire_algorithm = std.mem.readInt(u16, encoded[6..8], .little);
+    const cipher: Cipher = if (wire_version == version and wire_algorithm == algorithm)
+        .xchacha20_poly1305
+    else if (wire_version == aes_version and wire_algorithm == aes_algorithm)
+        .aes256_gcm
+    else
+        return error.UnsupportedVersion;
     const scope_len: usize = std.mem.readInt(u16, encoded[16..18], .little);
     const key_len: usize = std.mem.readInt(u16, encoded[18..20], .little);
     const key_id_len: usize = std.mem.readInt(u16, encoded[20..22], .little);
@@ -143,6 +165,7 @@ pub fn decode(encoded: []const u8) !View {
     const key_id = encoded[header_bytes + scope_len + key_len ..][0..key_id_len];
     contract.validateName(key_id) catch return error.CorruptInput;
     return .{
+        .cipher = cipher,
         .identity = identity,
         .key_id = key_id,
         .wrapped_key = encoded[prefix_len - wrapped_len .. prefix_len],
@@ -164,7 +187,10 @@ pub fn open(alloc: std.mem.Allocator, provider: KeyProvider, expected: Identity,
     try provider.unwrap(expected, record.key_id, record.wrapped_key, &key);
     var result = SecretBytes{ .bytes = try alloc.alloc(u8, record.ciphertext.len) };
     errdefer result.deinit(alloc);
-    Aead.decrypt(result.bytes, record.ciphertext, record.tag, record.associated_data, record.nonce, key) catch return error.CorruptInput;
+    switch (record.cipher) {
+        .xchacha20_poly1305 => Aead.decrypt(result.bytes, record.ciphertext, record.tag, record.associated_data, record.nonce, key) catch return error.CorruptInput,
+        .aes256_gcm => Aes.decrypt(result.bytes, record.ciphertext, record.tag, record.associated_data, record.nonce[0..Aes.nonce_length].*, key) catch return error.CorruptInput,
+    }
     return result;
 }
 
@@ -283,7 +309,7 @@ test "secret record fails closed without entropy and cleans up allocation failur
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
 }
 
-test "secret record AFSE v1 matches an independent libsodium wire vector" {
+test "secret record wire matches independent libsodium and AES-GCM vectors" {
     // Generated with PyNaCl 1.6.2 crypto_aead_xchacha20poly1305_ietf_encrypt.
     // Python prefix: struct.pack('<4sHHQHHHII24s', b'AFSE', 1, 1, 42,
     //   8, 14, 15, 18, 12, bytes(range(24))) followed by the four strings.
@@ -295,7 +321,7 @@ test "secret record AFSE v1 matches an independent libsodium wire vector" {
     defer std.crypto.secureZero(u8, &key);
     var nonce: [24]u8 = undefined;
     for (&nonce, 0..) |*byte, i| byte.* = @intCast(i);
-    const wrapped = WrappedKey{ .key_id = @constCast("test-vector-kek"), .bytes = @constCast("opaque-wrapped-key") };
+    var wrapped = WrappedKey{ .key_id = @constCast("test-vector-kek"), .bytes = @constCast("opaque-wrapped-key") };
     const encoded = try encode(std.testing.allocator, test_identity, "credential\x00\xff", wrapped, nonce, &key);
     defer std.testing.allocator.free(encoded);
     try std.testing.expectEqualSlices(u8, &expected, encoded);
@@ -313,4 +339,19 @@ test "secret record AFSE v1 matches an independent libsodium wire vector" {
     var plaintext = try open(std.testing.allocator, provider, test_identity, &expected);
     defer plaintext.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(u8, "credential\x00\xff", plaintext.bytes);
+
+    // Node crypto AES-256-GCM with the v2 header and the first 12 nonce bytes.
+    wrapped.cipher = .aes256_gcm;
+    const aes = try encode(std.testing.allocator, test_identity, "credential\x00\xff", wrapped, nonce, &key);
+    defer std.testing.allocator.free(aes);
+    const aes_tail = "2470b37fa08bb672ec2d97740b0159cf9e1a78968631f6b35e5b0e61";
+    var expected_tail: [aes_tail.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected_tail, aes_tail);
+    try std.testing.expectEqualSlices(u8, &expected_tail, aes[aes.len - expected_tail.len ..]);
+    var aes_plaintext = try open(std.testing.allocator, provider, test_identity, aes);
+    defer aes_plaintext.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, plaintext.bytes, aes_plaintext.bytes);
+    aes[4] = 1;
+    aes[6] = 1;
+    try std.testing.expectError(error.CorruptInput, open(std.testing.allocator, provider, test_identity, aes));
 }

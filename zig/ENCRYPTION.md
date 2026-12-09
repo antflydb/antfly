@@ -563,11 +563,29 @@ header and body.
 Upgrade directory readers and recovery tools before enabling this
 profile. Selecting `xchacha20-poly1305` applies to subsequent writes.
 Version 3 readers remain necessary while AES records are retained.
-Encrypted LSM run blocks select AES-256-GCM where supported. The local
-key wrapping implementation and encrypted LSM manifests still use
-XChaCha20-Poly1305. A CNSA 2.0 deployment also needs AES-256 across its
-required storage and wrapping paths, with qualification of deployed key
-establishment and signature policies.
+For a local hex-key entry in a mounted keyring, set
+`"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
+the AFSE records they seal. The local wrapper derives a one-time AES
+key from a fresh 24-byte salt and the configured wrapping key using
+HKDF-SHA-384. AFSE v2 uses AES-256-GCM with a fresh record data key and
+authenticates the full header. The setting also accepts
+`"xchacha20-poly1305"`, which is the default when omitted. AWS KMS
+entries continue to use their provider's wrapping and legacy AFSE
+encoding.
+
+Upgrade readers before adding the new field to a shared keyring or
+publishing an AFSE v2 record. Upgraded readers use the on-disk format
+and can read either generation with the appropriate key. Rewrap a
+portable archive with an AES local recovery key to replace its key
+envelope while preserving the encrypted frames. Rewrap a Lite file or
+managed directory using the corresponding rotation procedure. Any
+retained original still needs its original wrapping key.
+
+Encrypted LSM run blocks select AES-256-GCM where supported.
+Encrypted LSM manifests still use XChaCha20-Poly1305. A CNSA 2.0
+deployment also needs AES-256 across its required storage and wrapping
+paths, with qualification of deployed key establishment and signature
+policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 
 ### Use independent Lite database and backup keys

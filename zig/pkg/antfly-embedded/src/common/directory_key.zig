@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The AFSE v1 ciphertext contains the 16-byte store ID followed by the
+//! The AFSE ciphertext contains the 16-byte store ID followed by the
 //! 32-byte directory data key. Indexed owners append a format byte.
 //! The authenticated owner survives path moves.
 //! A wrapping-key change only requires replacing this small file.
@@ -138,7 +138,7 @@ test "managed directory key binds the owner and preserves store identity across 
         \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.json", .data =
-        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+        \\{"active":"b","keys":[{"id":"b","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cipher":"aes256-gcm"}]}
     });
     const path_a = try tmp.dir.realPathFileAlloc(io, "a.json", alloc);
     defer alloc.free(path_a);
@@ -223,6 +223,7 @@ test "managed directory key binds the owner and preserves store identity across 
     try std.testing.expectEqual(IndexFormat.leann, graph.index_format);
     const rotated = try current.wrap(alloc, io, new);
     defer alloc.free(rotated);
+    try std.testing.expectEqual(.aes256_gcm, (try record.decode(rotated)).cipher);
     var restored = try open(alloc, new, rotated);
     defer restored.deinit();
     try std.testing.expectEqualSlices(u8, &material.store_id, &restored.store_id);
