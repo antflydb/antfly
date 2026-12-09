@@ -750,7 +750,248 @@
     "untimed_value_words_checked_and_mismatches": [
       24576,
       0
-    ]
+    ],
+    "untraced_ordered_pairs": [
+      {
+        "arm": "prior",
+        "decode_ms": 6665,
+        "prefill_ms": 118,
+        "fresh_s": 9.42356653092429,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856321621447306,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 305.6
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6562,
+        "prefill_ms": 116,
+        "fresh_s": 9.280089376028627,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856341505958800,
+        "audit_samples": 31,
+        "largest_gpu_poll_gap_ms": 305.2
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6440.35,
+        "prefill_ms": 215.83,
+        "fresh_s": 10.113354803062975,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856390160357074,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 704.4
+      },
+      {
+        "arm": "pinned",
+        "decode_ms": 6438.23,
+        "prefill_ms": 223.01,
+        "fresh_s": 10.041843658313155,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856410647065783,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 673.0
+      },
+      {
+        "arm": "default",
+        "decode_ms": 6558,
+        "prefill_ms": 119,
+        "fresh_s": 9.559580528177321,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856431037042975,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 306.0
+      },
+      {
+        "arm": "prior",
+        "decode_ms": 6663,
+        "prefill_ms": 117,
+        "fresh_s": 9.558530616108328,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "start_ns": 1796856451158010290,
+        "audit_samples": 32,
+        "largest_gpu_poll_gap_ms": 305.5
+      }
+    ],
+    "median_by_arm": {
+      "default": {
+        "decode_ms": 6560.0,
+        "prefill_ms": 117.5,
+        "fresh_s": 9.419834952102974
+      },
+      "prior": {
+        "decode_ms": 6664.0,
+        "prefill_ms": 117.5,
+        "fresh_s": 9.49104857351631
+      },
+      "pinned": {
+        "decode_ms": 6439.29,
+        "prefill_ms": 219.42000000000002,
+        "fresh_s": 10.077599230688065
+      }
+    },
+    "prior_configuration": "Same package, four-column global and full-key tile selection disabled. Vector scores and existing local four-column value remain enabled.",
+    "profile": {
+      "trace_sha256": "4bc369ac5f9c9f275eb2aa13369206135c3294bcab044ba3e2ea862f36a6ea50",
+      "windows": {
+        "336": {
+          "first_anchor_index": 63,
+          "last_anchor_index": 175,
+          "ms_per_step": {
+            "local_score": 0.130709,
+            "local_value": 0.213563,
+            "local_handoff": 0.002897,
+            "global_score": 0.020809,
+            "global_value": 0.038949,
+            "global_handoff": 0.000557
+          },
+          "total_including_handoffs_ms_per_step": 0.407485,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 570240.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.270096
+        },
+        "224": {
+          "first_anchor_index": 175,
+          "last_anchor_index": 287,
+          "ms_per_step": {
+            "local_score": 0.19567,
+            "local_value": 0.324463,
+            "local_handoff": 0.002887,
+            "global_score": 0.028316,
+            "global_value": 0.060056,
+            "global_handoff": 0.000553,
+            "producer_consumer_overlap": 1e-06
+          },
+          "total_including_handoffs_ms_per_step": 0.611943,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.008928571428571428
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1000320.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.417526
+        },
+        "112": {
+          "first_anchor_index": 287,
+          "last_anchor_index": 399,
+          "ms_per_step": {
+            "local_score": 0.262715,
+            "local_value": 0.441474,
+            "local_handoff": 0.002915,
+            "global_score": 0.038143,
+            "global_value": 0.082381,
+            "global_handoff": 0.00055,
+            "producer_consumer_overlap": 3e-06
+          },
+          "total_including_handoffs_ms_per_step": 0.828175,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.026785714285714284
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1430400.0,
+          "sync_activity_count_in_window": 223,
+          "step_elapsed_ms": 13.709104
+        },
+        "0": {
+          "first_anchor_index": 399,
+          "last_anchor_index": 511,
+          "ms_per_step": {
+            "local_score": 0.322774,
+            "local_value": 0.551184,
+            "local_handoff": 0.002896,
+            "global_score": 0.047598,
+            "global_value": 0.103846,
+            "global_handoff": 0.000556,
+            "producer_consumer_overlap": 3e-06
+          },
+          "total_including_handoffs_ms_per_step": 1.028852,
+          "launches_per_step": {
+            "local_score": 25.0,
+            "local_value": 25.0,
+            "global_score": 5.0,
+            "global_value": 5.0,
+            "overlap_pairs": 0.008928571428571428
+          },
+          "handoff_same_stream_sync_overlaps": 0,
+          "handoff_same_stream_memcpy_overlaps": 0,
+          "logical_score_matrix_one_write_plus_one_read_bytes_per_step": 1860480.0,
+          "sync_activity_count_in_window": 222,
+          "step_elapsed_ms": 13.835758
+        }
+      }
+    },
+    "quiet_audit": "Each accepted launch-through-exit interval had 31\u201332 independent NVML compute-process and host compiler samples. Across the six runs the largest interval between samples was 704.4 ms. A separate first attempt overlapped another CUDA user and was excluded. The measured binary came from the isolated snapshot; the merged-image checks above qualify its numerical behavior separately.",
+    "remaining_decode_gap_ms": 120.71,
+    "decode_saving_against_same_binary_prior_ms": 104.0,
+    "comparison_to_pinned_attention_windows": [
+      {
+        "first_output_anchor": 63,
+        "last_output_anchor": 175,
+        "native_ms_per_step": {
+          "local": 0.347169,
+          "global": 0.060315
+        },
+        "pinned_ms_per_step": {
+          "local": 0.317754,
+          "global": 0.094789
+        }
+      },
+      {
+        "first_output_anchor": 175,
+        "last_output_anchor": 287,
+        "native_ms_per_step": {
+          "local": 0.52302,
+          "global": 0.088925
+        },
+        "pinned_ms_per_step": {
+          "local": 0.430076,
+          "global": 0.104047
+        }
+      },
+      {
+        "first_output_anchor": 287,
+        "last_output_anchor": 399,
+        "native_ms_per_step": {
+          "local": 0.707104,
+          "global": 0.121074
+        },
+        "pinned_ms_per_step": {
+          "local": 0.535108,
+          "global": 0.11256
+        }
+      },
+      {
+        "first_output_anchor": 399,
+        "last_output_anchor": 511,
+        "native_ms_per_step": {
+          "local": 0.876854,
+          "global": 0.152
+        },
+        "pinned_ms_per_step": {
+          "local": 0.597412,
+          "global": 0.118847
+        }
+      }
+    ],
+    "interpretation": "At output anchors 399\u2013511, native score/value spans measure 1.029 ms/step versus 0.716 ms/step for the pinned fused/combine spans. Across the 25 local-attention layers, the remaining difference was 0.279 ms/step. Across the five global-attention layers it was 0.033 ms/step. No same-stream synchronization or memcpy overlapped the measured handoffs. Anchors 63\u2013175 were 0.407 vs 0.413 ms/step. These profiled spans indicate where to tune. The untraced fixed-history comparisons measure overall decode."
   },
   "main_merge_image_check": {
     "commit": "4427e618b3",
