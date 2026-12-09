@@ -5392,7 +5392,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try filtered.toOwnedSlice(alloc);
         }
 
-        pub fn collectManagedIndexCandidates(
+        /// Candidates borrow catalog entries until the owning result has been built.
+        fn collectManagedIndexCandidatesLocked(
             alloc: Allocator,
             index_manager: *index_manager_mod.IndexManager,
             classify_generated_dependencies: bool,
@@ -5470,7 +5471,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 });
             }
             for (index_manager.status_only_index_configs) |*cfg| {
-                if (index_manager.loadFailure(cfg.name) != null) continue;
+                if (index_manager.failed_index_loads.contains(cfg.name)) continue;
                 candidates.appendAssumeCapacity(.{
                     .ref = .{ .name = cfg.name, .kind = cfg.kind },
                     .config = cfg,
@@ -5486,7 +5487,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             record: change_journal_mod.Record,
         ) !ManagedSyncTargets {
             const generated_source_advanced = replayRecordHasTargetHint(record, .enrichment);
-            const managed_indexes = try collectManagedIndexCandidates(
+            index_manager.catalog_mutex.lockShared();
+            defer index_manager.catalog_mutex.unlockShared();
+            const managed_indexes = try collectManagedIndexCandidatesLocked(
                 alloc,
                 index_manager,
                 generated_source_advanced,
@@ -5560,11 +5563,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return collectManagedSyncTargetsWithGeneratedSource(alloc, index_manager, batch, replayRecordHasTargetHint(record, .enrichment));
         }
 
+        fn batchContainsSourceUpsert(batch: derived_types.DerivedBatch) bool {
+            for (batch.documents) |doc| {
+                if (doc.action == .upsert) return true;
+            }
+            return false;
+        }
+
         pub fn collectManagedSyncTargetsWithGeneratedSource(
             alloc: Allocator,
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
-            generated_source_advanced: bool,
+            journal_enrichment_hint: ?bool,
         ) !ManagedSyncTargets {
             // Decode artifact identities once for the commit plan. Previously every
             // dense and sparse index reparsed and allocated the same identity for every
@@ -5580,7 +5590,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try changed_embedding_names.put(alloc, try routing_arena.allocator().dupe(u8, identity.embedding_name), {});
             }
 
-            const managed_indexes = try collectManagedIndexCandidates(
+            index_manager.catalog_mutex.lockShared();
+            defer index_manager.catalog_mutex.unlockShared();
+            const generated_source_advanced = journal_enrichment_hint orelse
+                (index_manager.hasGeneratedEnrichmentTargets() and batchContainsSourceUpsert(batch));
+            const managed_indexes = try collectManagedIndexCandidatesLocked(
                 alloc,
                 index_manager,
                 generated_source_advanced,
