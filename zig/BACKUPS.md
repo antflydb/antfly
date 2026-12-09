@@ -308,6 +308,17 @@ covers the whole CLI process, including index finalization during restore.
 | Encrypted | AFB | 44,925,112 | 6.81 s | 60.18 s | 3.34 s | 600.8 MiB | 788.7 MiB | 104.7 MiB |
 | Encrypted | AFE | 44,929,082 | 6.52 s | 63.11 s | 7.09 s | 555.9 MiB | 862.6 MiB | 105.5 MiB |
 
+A larger macOS arm64 Debug run used 1,536 documents with 32 KiB of seeded
+random input per document and independent source and destination file keys.
+Two alternating trials per format inspected each archive and verified all
+1,536 restored values. Both AFE trials restored with a regular file supplied
+as the staging directory. Other builds shared the host.
+
+| Archive | Bytes | Median export | Median restore | Median inspect | Highest export RSS | Highest restore RSS | Highest inspect RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AFB | 67,388,002 | 10.67 s | 96.98 s | 5.08 s | 705.3 MiB | 985.6 MiB | 105.2 MiB |
+| AFE | 67,393,772 | 10.79 s | 109.96 s | 10.74 s | 646.2 MiB | 944.2 MiB | 95.3 MiB |
+
 A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
 three trials per format per binary. The encrypted archive was 1,414,206 bytes.
 Median encrypted inspection took 0.39 s with the temporary decrypted file

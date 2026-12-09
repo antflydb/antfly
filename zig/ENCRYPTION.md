@@ -617,6 +617,12 @@ antfly backup rekey --input old.afe --out migrated.afe \
 antfly backup verify --input migrated.afe --keyring recovery.json
 ```
 
+A macOS CLI recovery drill rekeyed an archive to AES-256-GCM, removed the
+source database and original keys, and restored the retained archive under
+an independent Lite file key. Verification rejected the old archive key.
+Changing the archive's terminal tag left the restore target unpublished.
+Recovery succeeded with a regular file supplied as the staging directory.
+
 Lite supports an AES-256-GCM file profile for pages, checkpoint metadata,
 redo records and redo frontiers. Every write uses a fresh 192-bit random
 salt and derives a record key with HKDF-SHA-384. The authenticated key
@@ -983,8 +989,10 @@ The ordered writes enforce their protocol floors again. An older decoder
 or an unavailable readiness endpoint selects the legacy format for a fresh
 upload. A conflicting owner or metadata identity stops the attempt.
 Retried uploads keep the format of the original manifest, including after
-the environment setting changes. Mixed-version and failover qualification
-of the entire publication path remains in progress.
+the environment setting changes. Four macOS package tests verified the
+choice in the admitted transaction with a ready deployment, an older
+metadata package, an unavailable readiness endpoint and journaling disabled.
+Qualification with mixed data voters and standby failover remains in progress.
 
 Run the generated publication rollout test with a current package and a
 preserved package from before the readiness endpoint. It checks the journal
