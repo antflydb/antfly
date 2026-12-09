@@ -476,6 +476,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_lite_redo_differential_test;
     _ = @import("antfly_local_sources").storage_lite_docstore;
     _ = @import("antfly_local_sources").storage_lite_embedded_catalog;
+    _ = @import("antfly_local_sources").storage_lite_file_cipher;
     _ = @import("antfly_local_sources").storage_lite_protected_column_schema;
     _ = @import("antfly_local_sources").storage_lite_protected_column_values;
     _ = @import("antfly_local_sources").storage_lite_protected_documents;

@@ -678,6 +678,7 @@ pub const storage_lite_benchmark = @import("storage/lite/benchmark.zig");
 pub const storage_lite_bridge = @import("storage/lite/bridge.zig");
 pub const storage_lite_conformance_test = @import("storage/lite/conformance_test.zig");
 pub const storage_lite_embedded_catalog = @import("storage/lite/embedded_catalog.zig");
+pub const storage_lite_file_cipher = @import("storage/lite/file_cipher.zig");
 pub const storage_lite_protected_column_schema = @import("storage/lite/protected_column_schema.zig");
 pub const storage_lite_protected_column_values = @import("storage/lite/protected_column_values.zig");
 pub const storage_lite_protected_documents = @import("storage/lite/protected_documents.zig");
