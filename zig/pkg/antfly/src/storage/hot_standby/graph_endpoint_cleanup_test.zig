@@ -143,6 +143,26 @@ test "storage.hot_standby DAG control records require qualified journal readers"
     try std.testing.expectEqual(@as(usize, 1), activation_response.records.len);
     const activation_record = try ha_replication_record_mod.decode(activation_response.records[0].encoded);
     try std.testing.expectEqualSlices(u8, activation, activation_record.payload);
+
+    const authority_terminal = try ha_effects_mod.encodeDagAuthorityTerminalAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 12 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .namespace = options.identity_namespace.?,
+        .transaction = @splat(7),
+        .outcome = .committed,
+        .commit_version = 102,
+        .resolved_participant = "authority",
+        .vote_digest = @splat(8),
+    });
+    defer alloc.free(authority_terminal);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, authority_terminal, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_authority_terminal_journal_reader;
+    var authority_response = try api.startReplication(alloc, &stream, fetch);
+    defer authority_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), authority_response.records.len);
+    const authority_record = try ha_replication_record_mod.decode(authority_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, authority_terminal, authority_record.payload);
 }
 
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {

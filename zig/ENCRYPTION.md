@@ -955,9 +955,14 @@ and replay cursor commit together. Data Raft protocol 90 carries the
 prepare command. Format 48 binds commit activation to a digest of the
 prepared authority vote and, for a co-located source, to its seal. On
 replay the standby checks these bindings before installing the read
-barrier and advancing its cursor. Automatic graph upload journaling
-still requires standby replay of authority terminal decisions and
-receipt release on all participating groups.
+barrier and advancing its cursor. Format 49 carries terminal decisions
+for separately routed authorities. Commit retains the accepted vote
+for source verification and releases the read barrier in the writer
+that advances the standby cursor. An abort before the vote can recreate
+the terminal fence on a standby seeded before BEGIN. Data Raft protocol
+91 carries the scoped authority resolution command. Automatic graph
+upload journaling still requires standby replay of receipt release on
+participating groups.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

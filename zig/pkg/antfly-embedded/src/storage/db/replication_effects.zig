@@ -57,6 +57,7 @@ pub const BatchMutationPayload = struct {
     dag_publication_preseal_abort: ?replicated_mutation.DagPublicationPresealAbort = null,
     dag_authority_vote: ?replicated_mutation.DagAuthorityVote = null,
     dag_authority_activation: ?replicated_mutation.DagAuthorityActivation = null,
+    dag_authority_terminal: ?replicated_mutation.DagAuthorityTerminal = null,
     journaled_finalize_outcome: ?replicated_mutation.JournaledFinalizeOutcome = null,
     accepted_inherited_publication: ?struct {} = null,
     context_dependency_effects: ?replicated_mutation.ContextDependencyEffects = null,
@@ -93,7 +94,7 @@ pub const BatchMutationPayload = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome") or std.mem.eql(u8, name, "dag_source_fence_raft_entry") or std.mem.eql(u8, name, "dag_publication_seal") or std.mem.eql(u8, name, "dag_publication_activation") or std.mem.eql(u8, name, "dag_publication_resolution") or std.mem.eql(u8, name, "dag_publication_preseal_abort") or std.mem.eql(u8, name, "dag_authority_vote") or std.mem.eql(u8, name, "dag_authority_activation"))
+            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome") or std.mem.eql(u8, name, "dag_source_fence_raft_entry") or std.mem.eql(u8, name, "dag_publication_seal") or std.mem.eql(u8, name, "dag_publication_activation") or std.mem.eql(u8, name, "dag_publication_resolution") or std.mem.eql(u8, name, "dag_publication_preseal_abort") or std.mem.eql(u8, name, "dag_authority_vote") or std.mem.eql(u8, name, "dag_authority_activation") or std.mem.eql(u8, name, "dag_authority_terminal"))
                 value != null
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -121,7 +122,8 @@ pub const dag_publication_resolution_journal_version: u32 = 45;
 pub const dag_publication_preseal_abort_journal_version: u32 = 46;
 pub const dag_authority_vote_journal_version: u32 = 47;
 pub const dag_authority_activation_journal_version: u32 = 48;
-pub const artifact_journal_format = dag_authority_activation_journal_version;
+pub const dag_authority_terminal_journal_version: u32 = 49;
+pub const artifact_journal_format = dag_authority_terminal_journal_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -234,6 +236,21 @@ pub fn encodeDagAuthorityActivationAlloc(alloc: Allocator, frame: replicated_mut
         .schema_version = dag_authority_activation_journal_version,
         .request = .{},
         .dag_authority_activation = frame,
+    }, .{});
+}
+
+const DagAuthorityTerminalEnvelope = struct {
+    schema_version: u32,
+    request: struct {},
+    dag_authority_terminal: replicated_mutation.DagAuthorityTerminal,
+};
+
+pub fn encodeDagAuthorityTerminalAlloc(alloc: Allocator, frame: replicated_mutation.DagAuthorityTerminal) ![]u8 {
+    try frame.validate();
+    return std.json.Stringify.valueAlloc(alloc, DagAuthorityTerminalEnvelope{
+        .schema_version = dag_authority_terminal_journal_version,
+        .request = .{},
+        .dag_authority_terminal = frame,
     }, .{});
 }
 
@@ -1318,6 +1335,16 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    if (parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null) {
+        if (parsed.value.schema_version != dag_authority_terminal_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
+        const strict = std.json.parseFromSlice(DagAuthorityTerminalEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBatchRequest,
+        };
+        defer strict.deinit();
+        try (parsed.value.dag_authority_terminal orelse return error.InvalidBatchRequest).validate();
+        return parsed;
+    }
     if (parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null) {
         if (parsed.value.schema_version != dag_authority_activation_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
         const strict = std.json.parseFromSlice(DagAuthorityActivationEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -1547,6 +1574,7 @@ pub fn decodeRestoreFinishForReplay(
         dag_publication_preseal_abort: ?struct {} = null,
         dag_authority_vote: ?struct {} = null,
         dag_authority_activation: ?struct {} = null,
+        dag_authority_terminal: ?struct {} = null,
         schema_version: u32 = 1,
         apply_schema_version: ?u32 = null,
         ordinary_raft_entry: ?db_types.OrderedApplyReceipt = null,
@@ -1572,7 +1600,8 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    if (parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or
+    if (parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null or
+        parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or
         parsed.value.schema_version == dag_authority_vote_journal_version or parsed.value.dag_authority_vote != null or
         parsed.value.schema_version == dag_publication_preseal_abort_journal_version or parsed.value.dag_publication_preseal_abort != null or
         parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null or

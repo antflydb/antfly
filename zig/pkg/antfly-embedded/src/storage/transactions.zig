@@ -491,6 +491,19 @@ pub fn externalParticipant(txn: anytype, id: TxnId) !?ExternalParticipant {
     return .{ .owner = record.external_decision_owner, .native_pin = record.native_pin, .status = record.status, .prepared = record.prepared, .commit_version = record.commit_version };
 }
 
+pub fn isDagAuthorityTerminalParticipant(read: anytype, id: TxnId, owner: ExternalDecisionOwner, voted: bool) !bool {
+    const bytes = read.get(&makeRecordKey(id)) catch |err| switch (err) {
+        error.NotFound => return !voted,
+        else => return err,
+    };
+    const record = try decodeRecord(bytes);
+    const held = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+    if (!held.eql(owner)) return error.ExternalTransactionDecisionChanged;
+    return record.prepared == voted and !record.dag_source_required and !record.replication_source_required and !record.publication_capture_required and
+        record.native_pin == null and !record.ordinary_producer and !record.legacy_producer and record.source_purpose == null and
+        record.source_scope == null;
+}
+
 pub fn requireCollectedExternalParticipant(txn: anytype, id: TxnId, owner: ExternalDecisionOwner, expected: TxnStatus, decision_version: u64) !void {
     if (expected == .pending) return error.ExternalTransactionDecisionChanged;
     if (try externalParticipant(txn, id)) |record| {
@@ -641,6 +654,7 @@ pub const ResolutionExtraBatch = struct {
     /// effects, semantic receipt and replay for this committed resolution.
     dag_upload_completion: ?DagUploadCompletion = null,
     preseal_graph_abort: ?OrderedPublicationOutbox = null,
+    dag_authority_outbox: ?OrderedPublicationOutbox = null,
     replication_resolution: ?ReplicationOrderedPhase = null,
     publication_ordered_position: ?@FieldType(@import("db/receipt_position.zig").Position, "raft") = null,
     publication_terminal_sink: ?@import("publication_prepare_sink.zig").TerminalSink = null,
@@ -2355,9 +2369,14 @@ pub const TxnManager = struct {
         return floor;
     }
 
-    fn presealAbortReservation(extra: ResolutionExtraBatch) ?ReservationChange {
-        const abort = extra.preseal_graph_abort orelse return null;
-        return .{ .previous = 0, .next = 0, .preseal_graph_abort = abort };
+    fn orderedTerminalReservation(extra: ResolutionExtraBatch) ?ReservationChange {
+        if (extra.preseal_graph_abort == null and extra.dag_authority_outbox == null) return null;
+        return .{
+            .previous = 0,
+            .next = 0,
+            .preseal_graph_abort = extra.preseal_graph_abort,
+            .ordered_publication_outbox = extra.dag_authority_outbox,
+        };
     }
 
     fn fenceMissingExternalAbort(self: *TxnManager, id: TxnId, timestamp: u64, extra: ResolutionExtraBatch) !StagedResolutionOutcome {
@@ -2366,8 +2385,8 @@ pub const TxnManager = struct {
         const source = extra.replication_resolution;
         if (source) |input| try requireReplicationResolution(id, owner, input);
         if (source == null and try self.externalExpiryFloor() >= owner.expires_at_unix_ns) {
-            const ticket = if (extra.completion_writes.len != 0 or extra.completion_deletes.len != 0 or extra.preseal_graph_abort != null)
-                try self.applyBatchStaged(extra.completion_writes, extra.completion_deletes, null, presealAbortReservation(extra), null)
+            const ticket = if (extra.completion_writes.len != 0 or extra.completion_deletes.len != 0 or extra.preseal_graph_abort != null or extra.dag_authority_outbox != null)
+                try self.applyBatchStaged(extra.completion_writes, extra.completion_deletes, null, orderedTerminalReservation(extra), null)
             else
                 null;
             return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
@@ -2400,7 +2419,7 @@ pub const TxnManager = struct {
             .previous = 0,
             .next = 0,
             .source_resolution = .{ .input = input, .revision = 0, .status = .aborted },
-        } else presealAbortReservation(extra);
+        } else orderedTerminalReservation(extra);
         const ticket = try self.applyBatchStaged(writes.items, extra.completion_deletes, null, reservation, null);
         return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
     }
@@ -2476,7 +2495,7 @@ pub const TxnManager = struct {
         }
         for (extra.completion_writes) |write| try plan.put(write.key, write.value);
         for (extra.completion_deletes) |key| try plan.erase(key);
-        const ticket = try self.applyBatchStaged(plan.writes.items, plan.deletes.items, null, presealAbortReservation(extra), extra.commit_participant);
+        const ticket = try self.applyBatchStaged(plan.writes.items, plan.deletes.items, null, orderedTerminalReservation(extra), extra.commit_participant);
         return .{ .outcome = .{ .applied = false, .replay_sequence = 0 }, .ticket = ticket };
     }
 
@@ -2668,6 +2687,11 @@ pub const TxnManager = struct {
             extra_batch.dag_upload_completion != null or extra_batch.completion_owner != null or extra_batch.replication_resolution != null or
             extra_batch.publication_terminal_sink != null or extra_batch.replay != null or legacy_terminal != null))
             return error.InvalidTxnRecord;
+        if (extra_batch.dag_authority_outbox != null and (status == .pending or extra_batch.external_decision_owner == null or
+            extra_batch.preseal_graph_abort != null or extra_batch.dag_upload_completion != null or
+            extra_batch.completion_owner != null or extra_batch.replication_resolution != null or
+            extra_batch.publication_terminal_sink != null or extra_batch.replay != null or legacy_terminal != null))
+            return error.InvalidTxnRecord;
         if (legacy_terminal != null and (extra_batch.source_retirement != null or extra_batch.source_scope != null or extra_batch.source_purpose != null)) return error.InvalidSourceAdmission;
         if (extra_batch.source_retirement) |ordered| {
             const proof = try ordered.command.proof();
@@ -2683,6 +2707,8 @@ pub const TxnManager = struct {
                 return self.fenceMissingExternalAbort(txn_id, timestamp, extra_batch);
             return err;
         };
+        if (extra_batch.dag_authority_outbox != null and (record.dag_source_required or record.replication_source_required or record.publication_capture_required))
+            return error.InvalidTxnRecord;
         if (extra_batch.dag_upload_completion) |generated| {
             if (status == .pending or extra_batch.external_decision_owner == null or !record.dag_source_required or
                 generated.ordered_index <= generated.upload.created_index or (status == .committed) != (extra_batch.replay != null) or
@@ -2828,8 +2854,8 @@ pub const TxnManager = struct {
             if (!retain_metadata_ack) if (resolved_participant_value) |value| {
                 try completion_writes.append(self.alloc, .{ .key = &resolved_participant_key, .value = value });
             };
-            const ticket: ?backend_erased.Ticket = if (completion_writes.items.len != 0 or extra_batch.completion_deletes.len != 0 or extra_batch.source_retirement != null or legacy_terminal != null or extra_batch.preseal_graph_abort != null)
-                try self.applyBatchStagedWithHistory(completion_writes.items, extra_batch.completion_deletes, null, presealAbortReservation(extra_batch), null, null, extra_batch.source_retirement, legacy_terminal)
+            const ticket: ?backend_erased.Ticket = if (completion_writes.items.len != 0 or extra_batch.completion_deletes.len != 0 or extra_batch.source_retirement != null or legacy_terminal != null or extra_batch.preseal_graph_abort != null or extra_batch.dag_authority_outbox != null)
+                try self.applyBatchStagedWithHistory(completion_writes.items, extra_batch.completion_deletes, null, orderedTerminalReservation(extra_batch), null, null, extra_batch.source_retirement, legacy_terminal)
             else
                 null;
             return .{ .outcome = .{
@@ -2901,7 +2927,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .preseal_graph_abort = extra_batch.preseal_graph_abort, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .preseal_graph_abort = extra_batch.preseal_graph_abort, .ordered_publication_outbox = extra_batch.dag_authority_outbox, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -3129,6 +3155,7 @@ pub const TxnManager = struct {
             .next = 0,
             .dag_batch = dag_batch,
             .preseal_graph_abort = extra_batch.preseal_graph_abort,
+            .ordered_publication_outbox = extra_batch.dag_authority_outbox,
             .dag_source_resolution = .{
                 .id = txn_id,
                 .status = status,

@@ -10895,7 +10895,7 @@ pub const DataServer = struct {
         const bridge = antfly.public_api.kernel_bridge;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
         if (hint.standby_journal and !self.artifactJournalStandbysSupport(
-            @import("../storage/hot_standby/replication_api.zig").dag_authority_activation_journal_reader,
+            @import("../storage/hot_standby/replication_api.zig").dag_authority_terminal_journal_reader,
         )) return error.TableTopologyProtocolUpgradeRequired;
         const upload = hint.custody();
         const transaction = upload.transactionId();
@@ -18306,7 +18306,30 @@ pub const DataServer = struct {
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
-        return .{ .ptr = self, .resolve = resolveDurableDagSource, .abort_generated = abortDurableDagPublication };
+        return .{
+            .ptr = self,
+            .resolve = resolveDurableDagSource,
+            .abort_generated = abortDurableDagPublication,
+            .resolve_journaled_authority = resolveDurableDagAuthority,
+        };
+    }
+
+    fn resolveDurableDagAuthority(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), status: antfly.db.types.TxnStatus, version: u64) DagKernelAbi.Status {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const budget = GraphReadDeadline.init(self, .none, 5_000);
+        var route = member.route;
+        route.admission_cancellation = budget.token();
+        localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = status,
+                .commit_version = version,
+                .external_decision_owner = owner,
+                .dag_authority_terminal_journal = true,
+            } },
+        }, budget.token()) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
     }
 
     fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) DagKernelAbi.Status {
@@ -21178,8 +21201,9 @@ pub const DataServer = struct {
         const api = @import("../storage/hot_standby/replication_api.zig");
         const preseal_abort = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_abort_upload != null else false;
         const authority_vote = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_authority_journal else false;
-        const format = if (authority_vote)
-            api.dag_authority_activation_journal_reader
+        const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
+        const format = if (authority_vote or authority_terminal)
+            api.dag_authority_terminal_journal_reader
         else if (preseal_abort)
             api.dag_publication_preseal_abort_journal_reader
         else if (req.dag_source_fence != null)

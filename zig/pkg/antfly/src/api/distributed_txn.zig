@@ -1323,6 +1323,7 @@ pub const DagSourceResolver = struct {
     ptr: *anyopaque,
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
+    resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
 };
 
 pub const ExecuteOptions = struct {
@@ -1941,6 +1942,13 @@ const ExternalFanoutTask = struct {
                 .req = .{ .external_decision_owner = owner, .external_activation = true },
             }),
             .resolve, .visibility => {
+                if (operation == .resolve and record.journalsGeneratedDagUpload()) {
+                    if (p.dag) |dag| if (dag.votesAsAuthority() and !dag.capturesSource()) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        const resolve_authority = port.resolve_journaled_authority orelse return error.GraphConstraintNotReady;
+                        return checkDagPort(resolve_authority(port.ptr, a, p, record.identity.txn_id, owner, if (record.decision.?.status == .committed) .committed else .aborted, record.decision.?.version));
+                    };
+                }
                 if (operation == .resolve and record.decision.?.status == .aborted) {
                     if (p.dag) |dag| if (dag.publication_upload != null) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
@@ -11011,6 +11019,22 @@ test "distributed txn DAG prepare preserves binary contributions on both private
         @import("internal_batch_forwarding.zig").externalTransactionProtocol(journal_batch.req).?,
     );
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, journal_batch_wire));
+    const authority_terminal_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .resolve = .{
+        .txn_id = id,
+        .status = .aborted,
+        .commit_version = 20,
+        .external_decision_owner = journaled.req.external_decision_owner,
+        .dag_authority_terminal_journal = true,
+    } } });
+    defer alloc.free(authority_terminal_wire);
+    var authority_terminal_batch = try batch.parseInternalBatchRequest(alloc, authority_terminal_wire);
+    defer authority_terminal_batch.deinit(alloc);
+    try std.testing.expect(authority_terminal_batch.req.transaction.?.resolve.dag_authority_terminal_journal);
+    try std.testing.expectEqual(
+        @import("../common/data_raft_protocol.zig").batch_graph_authority_terminal_protocol_version,
+        @import("internal_batch_forwarding.zig").externalTransactionProtocol(authority_terminal_batch.req).?,
+    );
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, authority_terminal_wire));
     const acceptances: []const db_mod.types.DagSourceAcceptance = &.{.{
         .vote = domains[0],
         .remote_receipt = .{ .domain = domains[0].domain, .attempt = domains[0].attempt, .revision = 4, .outcome = .accepted },
