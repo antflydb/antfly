@@ -148,6 +148,17 @@ const Source = struct {
                 break :blk std.json.Stringify.valueAlloc(alloc, result, .{});
             },
             .read => |request| self.store.systemCatalogRead(alloc, group, request),
+            // DROP DATABASE/SCHEMA retire their scope through the metadata
+            // owner, exactly as the production system catalog routes them.
+            .scope_retirement_prepare => |request| blk: {
+                if (!context.setting_admin) return error.Forbidden;
+                break :blk self.store.prepareScopeRetirementManifestJsonWithContext(alloc, group, request, context);
+            },
+            .scope_retirement_submit => |request| @import("../../../system_catalog/operations.zig").submitScopeRetirement(self, alloc, context, request),
+            .scope_retirement_observation => |query| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk self.store.scopeRetirementObservationJson(alloc, group, query);
+            },
             .sql_type_bindings => |request| self.store.sqlTypeBindings(alloc, group, request, context),
             .constraint_name_prepare => |request| self.store.prepareConstraintNamesJsonWithContext(alloc, group, .{ .addition = request }, context),
             .constraint_name_check => |request| blk: {
@@ -717,8 +728,12 @@ test "SQL catalog ordinary schema preparation waits for the complete route cut b
     var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
     defer transport.deinit();
     try transport.prepareCohort(&.{ .{ .group_id = 11, .table_id = 1, .start_key = "" }, .{ .group_id = 12, .table_id = 1, .start_key = "x" } }, .{});
-    try std.testing.expectEqual(@as(usize, 2), state.calls);
-    try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
+    // The cohort only records its groups. The complete route cut is resolved
+    // per table by the first preparation, inside the same request budget, so
+    // nothing is routed or admitted before a table's owners are known.
+    try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, transport.groups);
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try std.testing.expect(transport.routes == null);
     try std.testing.expectEqual(@as(usize, 0), source.prepares);
     try std.testing.expectEqual(@as(usize, 0), source.attempts);
 }

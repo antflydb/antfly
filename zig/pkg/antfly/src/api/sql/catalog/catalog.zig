@@ -2972,6 +2972,9 @@ test "SQL catalog ALTER submits native schema CAS without client generations" {
     var guarded_alter = try @import("antfly_local_sources").sql_compiler.compile(alloc, "ALTER TABLE items ADD COLUMN spare TEXT", .{});
     defer guarded_alter.deinit();
     const guarded_input: catalog.Ddl = .{ .catalog_ddl = guarded_alter.statement.catalog_ddl };
+    // ALTER resolves only its table relation; the CREATE INDEX above left
+    // the fixture expecting a companion index lookup.
+    source.table_lookup = true;
     const attempts = source.mutation_attempts;
     source.wrong_kind = true;
     try std.testing.expectError(error.SqlWrongObjectType, execute(&server, null, .{}, "default", "public", alloc, guarded_input));
