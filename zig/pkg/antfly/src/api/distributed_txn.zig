@@ -1324,6 +1324,7 @@ pub const DagSourceResolver = struct {
     resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
     abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
     resolve_journaled_authority: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, db_mod.types.TxnStatus, u64) DagPortStatus = null,
+    release_journaled_receipts: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const []const u8) DagPortStatus = null,
 };
 
 pub const ExecuteOptions = struct {
@@ -2153,6 +2154,14 @@ fn releaseExternalHistory(a: std.mem.Allocator, authority: ExternalAuthority, re
     return authority.advance(authority.ptr, a, record, .{ .history_released = released });
 }
 
+fn releaseJournaledDagReceipts(a: std.mem.Allocator, resolver: ?DagSourceResolver, record: ExternalRecord, member: ExternalParticipant, owner: transactions_mod.ExternalDecisionOwner, participants: []const []const u8) !bool {
+    if (member.dag == null or record.decision.?.status != .committed or !record.journalsGeneratedDagUpload()) return false;
+    const port = resolver orelse return error.GraphConstraintNotReady;
+    const release = port.release_journaled_receipts orelse return error.GraphConstraintNotReady;
+    try checkDagPort(release(port.ptr, a, member, record.identity.txn_id, owner, record.decision.?.version, participants));
+    return true;
+}
+
 pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, operation_id: [16]u8, now_ns: u64, options: ExecuteOptions) !ExternalRecord {
     var record = (try authority.read(authority.ptr, a, operation_id)) orelse return error.SqlPreparedTransactionNotFound;
     try record.validate(a);
@@ -2244,6 +2253,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
+                const dag_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
                 // Native participants and committed DAG shards retain custody until
                 // metadata has durably recorded resolution and lock release.
                 // Peer records have a local roster; the coordinator below has
@@ -2255,6 +2265,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                         record.nativeRetirementMask() & (@as(u64, 1) << @intCast(index)) != 0) continue;
                     const id = try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
                     defer a.free(id);
+                    if (try releaseJournaledDagReceipts(a, dag_resolver, record, participant, owner, &.{id})) continue;
                     const acknowledged = single: {
                         const callback = worker.vtable.acknowledge_group orelse break :single false;
                         callback(worker.ptr, a, participant.route.route.group_id, participant.table_name, .{
@@ -2279,9 +2290,6 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     }
                 }
                 if (record.participants.len != 0 and (record.nativeRetirementMask() | record.catalog_retired) & 1 == 0) {
-                    // A missing ACK capability is recovery debt, never proof
-                    // that native retention may be released.
-                    if (worker.vtable.acknowledge_many_group == null and worker.vtable.acknowledge_group == null) return error.UnsupportedOperation;
                     const ids = try a.alloc([]const u8, record.participants.len);
                     var initialized: usize = 0;
                     defer {
@@ -2295,18 +2303,20 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     const coordinator = record.participants[0];
                     // The durable resolved record is the metadata handoff.
                     // Include the coordinator only after every primary ACK.
-                    const batch: TxnAcknowledgeManyRequest = .{ .txn_id = record.identity.txn_id, .participants = ids, .route_fence = if (coordinator.route.route.execution == .native_local) coordinator.route else null, .external_decision_owner = if (coordinator.route.route.execution == .native_local) owner else null };
-                    const batched = batched: {
-                        const callback = worker.vtable.acknowledge_many_group orelse break :batched false;
-                        callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, batch) catch |err| switch (err) {
-                            error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :batched false,
-                            else => return err,
+                    if (!try releaseJournaledDagReceipts(a, dag_resolver, record, coordinator, owner, ids)) {
+                        const batch: TxnAcknowledgeManyRequest = .{ .txn_id = record.identity.txn_id, .participants = ids, .route_fence = if (coordinator.route.route.execution == .native_local) coordinator.route else null, .external_decision_owner = if (coordinator.route.route.execution == .native_local) owner else null };
+                        const batched = batched: {
+                            const callback = worker.vtable.acknowledge_many_group orelse break :batched false;
+                            callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, batch) catch |err| switch (err) {
+                                error.UnsupportedOperation, error.UnsupportedRaftBatchProtocolVersion => break :batched false,
+                                else => return err,
+                            };
+                            break :batched true;
                         };
-                        break :batched true;
-                    };
-                    if (!batched) {
-                        const callback = worker.vtable.acknowledge_group orelse return error.UnsupportedOperation;
-                        for (ids) |id| try callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, .{ .txn_id = record.identity.txn_id, .participant = id, .route_fence = batch.route_fence, .external_decision_owner = batch.external_decision_owner });
+                        if (!batched) {
+                            const callback = worker.vtable.acknowledge_group orelse return error.UnsupportedOperation;
+                            for (ids) |id| try callback(worker.ptr, a, coordinator.route.route.group_id, coordinator.table_name, .{ .txn_id = record.identity.txn_id, .participant = id, .route_fence = batch.route_fence, .external_decision_owner = batch.external_decision_owner });
+                        }
                     }
                 }
                 record = try authority.advance(authority.ptr, a, record, .handoff);
@@ -11035,6 +11045,22 @@ test "distributed txn DAG prepare preserves binary contributions on both private
         @import("internal_batch_forwarding.zig").externalTransactionProtocol(authority_terminal_batch.req).?,
     );
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, authority_terminal_wire));
+    const release: db_mod.types.DagReceiptReleaseControl = .{ .commit_version = 20, .upload = null };
+    const release_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .acknowledge_many = .{
+        .txn_id = id,
+        .participants = &.{"authority"},
+        .external_decision_owner = journaled.req.external_decision_owner,
+        .dag_receipt_release = release,
+    } } });
+    defer alloc.free(release_wire);
+    var release_batch = try batch.parseInternalBatchRequest(alloc, release_wire);
+    defer release_batch.deinit(alloc);
+    try std.testing.expectEqualDeep(release, release_batch.req.transaction.?.acknowledge_many.dag_receipt_release.?);
+    try std.testing.expectEqual(
+        @import("../common/data_raft_protocol.zig").batch_graph_receipt_release_protocol_version,
+        @import("internal_batch_forwarding.zig").externalTransactionProtocol(release_batch.req).?,
+    );
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, release_wire));
     const acceptances: []const db_mod.types.DagSourceAcceptance = &.{.{
         .vote = domains[0],
         .remote_receipt = .{ .domain = domains[0].domain, .attempt = domains[0].attempt, .revision = 4, .outcome = .accepted },

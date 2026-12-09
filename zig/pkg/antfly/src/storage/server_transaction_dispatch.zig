@@ -349,7 +349,13 @@ pub fn applyReplicatedTransactionMutationInternal(
             transactions_mod.TxnError.TxnNotFound => if (ack.external_decision_owner != null) return error.CommitDecisionUnknown,
             else => return err,
         },
-        .acknowledge_many => |ack| (if (ack.replication_source_ack) |completion| source: {
+        .acknowledge_many => |ack| (if (ack.dag_receipt_release) |release| dag: {
+            const entry = raft_entry orelse return error.OrderedApplyRequired;
+            const owner = ack.external_decision_owner orelse return error.InvalidBatchRequest;
+            if (ack.replication_source_ack != null) return error.InvalidBatchRequest;
+            try release.validate(ack.txn_id);
+            break :dag db.releaseReplicatedDagReceipts(ack.txn_id, owner, release.commit_version, release.upload, ack.participants, entry);
+        } else if (ack.replication_source_ack) |completion| source: {
             const entry = raft_entry orelse return error.OrderedApplyRequired;
             const owner = ack.external_decision_owner orelse return error.InvalidBatchRequest;
             if (!owner.eql(completion.permit.decision_owner) or group_id != completion.permit.owner_group_id)

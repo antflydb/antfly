@@ -960,9 +960,13 @@ for separately routed authorities. Commit retains the accepted vote
 for source verification and releases the read barrier in the writer
 that advances the standby cursor. An abort before the vote can recreate
 the terminal fence on a standby seeded before BEGIN. Data Raft protocol
-91 carries the scoped authority resolution command. Automatic graph
-upload journaling still requires standby replay of receipt release on
-participating groups.
+91 carries the scoped authority resolution command. Format 50 binds
+receipt release to the retained authority vote or the exact source
+upload. The standby can collect that transaction metadata after the
+coordinator acknowledges it. Data Raft protocol 92 carries the release
+command. Automatic graph upload journaling still requires rollout
+gates across participating data and metadata groups and end-to-end
+qualification of mixed and co-located graph participants.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

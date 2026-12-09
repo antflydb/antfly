@@ -289,6 +289,7 @@ pub const TransactionMutation = union(enum) {
     /// A bounded coordinator acknowledgement set, replicated atomically after
     /// each member has independently proved terminal resolution.
     acknowledge_many: struct {
+        dag_receipt_release: ?DagReceiptReleaseControl = null,
         replication_source_ack: ?@import("../../api/replication_source_apply.zig").AckCompletion = null,
         external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
         txn_id: TxnId,
@@ -301,6 +302,18 @@ pub const TransactionMutation = union(enum) {
         cutoff_timestamp: u64,
         retained_cutoff_timestamp: u64,
     },
+};
+
+pub const DagReceiptReleaseControl = struct {
+    commit_version: u64,
+    upload: ?@import("artifact_publication_transport.zig").DagCustody,
+
+    pub fn validate(self: DagReceiptReleaseControl, id: TxnId) !void {
+        if (self.commit_version == 0) return error.InvalidBatchRequest;
+        if (self.upload) |upload| {
+            if (upload.created_index == 0 or !std.mem.eql(u8, &upload.transactionId(), &id)) return error.InvalidBatchRequest;
+        }
+    }
 };
 
 /// The ordered command owns version semantics, including during WAL/Raft

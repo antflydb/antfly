@@ -10396,6 +10396,22 @@ pub const DB = struct {
                 mutation.accepted_inherited_publication or mutation.index_owner_control != null or mutation.context_dependency_effects != null)
                 return error.InvalidBatchRequest;
         }
+        if (mutation.dag_receipt_release) |frame| {
+            if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
+                mutation.index_owner_control != null or mutation.accepted_inherited_publication or
+                mutation.journaled_finalize_outcome != null or mutation.dag_publication_seal != null or
+                mutation.dag_publication_activation != null or mutation.dag_publication_resolution != null or
+                mutation.dag_publication_preseal_abort != null or mutation.dag_authority_vote != null or
+                mutation.dag_authority_activation != null or mutation.dag_authority_terminal != null)
+                return error.InvalidBatchRequest;
+            try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
+            try frame.validate();
+            if (!frame.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+            return self.applyDagReceiptRelease(frame.transaction, frame.owner, frame.commit_version, switch (frame.scope) {
+                .authority => null,
+                .source => |upload| upload,
+            }, frame.participants, frame.entry, .{ .frame = frame, .sequence = sequence });
+        }
         if (mutation.dag_authority_terminal) |frame| {
             if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
                 mutation.index_owner_control != null or mutation.accepted_inherited_publication or
@@ -40092,6 +40108,130 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         try self.core.markTransactionParticipantsResolvedExtraBatch(txn_id, participants, .{ .external_decision_owner = owner, .native_pin = try self.relationPhysicalPin() });
+    }
+
+    pub fn releaseReplicatedDagReceipts(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        upload: ?@import("artifact_publication_transport.zig").DagCustody,
+        participants: []const []const u8,
+        entry: OrderedApplyReceipt,
+    ) !void {
+        try owner.validate();
+        if (self.local_execution.replication_async_batch_mirror != null) {
+            try self.enforceReplicationWriteGate();
+            try self.ensureDurableReplicationStartupBarrier();
+            try self.flushDurableReplicationOutboxes();
+        }
+        try self.applyDagReceiptRelease(txn_id, owner, commit_version, upload, participants, entry, null);
+    }
+
+    const DagReceiptReleaseReplay = struct {
+        frame: replicated_mutation.DagReceiptRelease,
+        sequence: u64,
+    };
+
+    fn applyDagReceiptRelease(
+        self: *DB,
+        txn_id: transactions_mod.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        commit_version: u64,
+        upload: ?@import("artifact_publication_transport.zig").DagCustody,
+        participants: []const []const u8,
+        entry: OrderedApplyReceipt,
+        replay: ?DagReceiptReleaseReplay,
+    ) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (entry.term == 0 or entry.index == 0 or commit_version == 0 or participants.len == 0 or participants.len > 64) return error.InvalidBatchRequest;
+        const mirror = if (replay == null) self.local_execution.replication_async_batch_mirror else null;
+        var replication_mutation = if (replay == null) self.acquireReplicationMutationShared() else null;
+        defer releaseReplicationMutationShared(&replication_mutation);
+        if (replay == null) try self.enforceReplicationWriteGate();
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
+        try self.tryLockApplyForPortableRuntime();
+        var apply_held = true;
+        defer if (apply_held) self.core.unlockApply();
+        const lsn = if (replay) |frame| frame.sequence else null;
+        if (lsn) |sequence| if (try self.replicationMutationAlreadyApplied(sequence)) return;
+        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) {
+            if (lsn != null) return error.ConflictingOrderedApplyReceipt;
+            return;
+        }
+
+        var entry_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = orderedApplyReceiptWrite(entry, &entry_bytes);
+        const ReleaseScope = @FieldType(replicated_mutation.DagReceiptRelease, "scope");
+        const binding: ?ReleaseScope = bound: {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+            _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
+            const participant = (try transactions_mod.externalParticipant(&read, txn_id)) orelse {
+                if (replay != null) return error.GraphConstraintNotReady;
+                break :bound null;
+            };
+            const held = participant.owner orelse return error.ExternalTransactionDecisionRequired;
+            if (!held.eql(owner) or participant.status != .committed or participant.commit_version != commit_version)
+                return error.ExternalTransactionDecisionChanged;
+            if (upload) |source| {
+                if (!std.mem.eql(u8, &source.transactionId(), &txn_id) or !std.mem.eql(u8, &source.namespace, &namespace))
+                    return error.GraphConstraintOwnerChanged;
+                try transactions_mod.requireDagSourceReceiptRelease(&read, source);
+                break :bound .{ .source = source };
+            }
+            if (!try transactions_mod.isDagAuthorityTerminalParticipant(&read, txn_id, owner, true))
+                return error.GraphConstraintAttemptConflict;
+            const vote_digest = (try transactions_mod.readDagAuthorityVoteDigest(&read, txn_id)) orelse return error.GraphConstraintNotReady;
+            break :bound .{ .authority = vote_digest };
+        };
+        const scope = binding orelse {
+            // A retry of the metadata handoff may arrive after native GC.
+            // There is no participant metadata left to change on the standby.
+            try self.core.store.putBatch(&.{marker}, &.{});
+            return;
+        };
+        if (replay) |frame| if (!std.meta.eql(frame.frame.scope, scope)) return error.GraphConstraintRevisionChanged;
+        const frame: replicated_mutation.DagReceiptRelease = .{
+            .entry = entry,
+            .owner = owner,
+            .namespace = self.core.identity_namespace,
+            .transaction = txn_id,
+            .commit_version = commit_version,
+            .scope = scope,
+            .participants = participants,
+        };
+        try frame.validate();
+        var pending: JournalPublicationOutbox = undefined;
+        const payload = if (mirror) |publisher| encoded: {
+            try self.preflightReplicationBatchSyncCommit();
+            const bytes = try replication_effects_mod.encodeDagReceiptReleaseAlloc(self.alloc, frame);
+            errdefer self.alloc.free(bytes);
+            try publisher.publisher.admitRecord(publisher, .{
+                .kind = .restore_batch,
+                .codec = .json,
+                .payload_bytes = bytes.len,
+                .namespace = self.core.identity_namespace,
+            });
+            pending = .{ .db = self, .payload = bytes };
+            break :encoded bytes;
+        } else null;
+        defer if (payload) |encoded| self.alloc.free(encoded);
+
+        var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
+        const markers: []const docstore_mod.KVPair = if (lsn) |sequence| &.{ marker, replicationAppliedSequenceWrite(sequence, &lsn_bytes) } else &.{marker};
+        try self.core.markTransactionParticipantsResolvedExtraBatch(txn_id, participants, .{
+            .external_decision_owner = owner,
+            .ordered_coordinator_ack = true,
+            .writes = markers,
+            .dag_receipt_release_outbox = if (payload != null) pending.writer() else null,
+        });
+        self.core.unlockApply();
+        apply_held = false;
+        releaseReplicationMutationShared(&replication_mutation);
+        if (payload != null) try self.flushDurableReplicationOutboxes();
     }
 
     pub fn markReplicatedTransactionParticipantResolvedAtOrderedReceipt(
@@ -178406,6 +178546,15 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             const expected_error = if (altered.dag_authority_vote) |*authority_vote| invalid: {
                 authority_vote.namespace.shard_id ^= 1;
                 break :invalid error.IdentityNamespaceMismatch;
+            } else if (altered.dag_receipt_release) |*release| invalid: {
+                switch (release.scope) {
+                    .authority => |*digest| digest[0] ^= 1,
+                    .source => {
+                        release.commit_version += 1;
+                        break :invalid error.ExternalTransactionDecisionChanged;
+                    },
+                }
+                break :invalid error.GraphConstraintRevisionChanged;
             } else if (altered.dag_publication_preseal_abort) |*abort| invalid: {
                 abort.upload.root[0] ^= 1;
                 break :invalid error.ArtifactPublicationUploadChanged;
@@ -178735,7 +178884,28 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 try source.resolveExternalTransaction(resolution);
             }
             try std.testing.expect(!try source.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
-            try authority.markReplicatedTransactionParticipantResolvedAtOrderedReceipt(transaction, "authority", .{ .term = 2, .index = index + 8 });
+            const release_entry: OrderedApplyReceipt = .{ .term = 2, .index = index + 8 };
+            {
+                var replica = try DB.open(alloc, authority_replica_path, authority_options);
+                defer replica.close();
+                try std.testing.expect(!try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 5 };
+                authority.local_execution.replication_async_batch_mirror = mirror.bind();
+                defer authority.local_execution.replication_async_batch_mirror = null;
+                try authority.releaseReplicatedDagReceipts(transaction, owner, resolution.commit_version, null, &.{"authority"}, release_entry);
+                try authority.releaseReplicatedDagReceipts(transaction, owner, resolution.commit_version, null, &.{"authority"}, release_entry);
+            }
+            {
+                var replica = try DB.open(alloc, authority_replica_path, authority_options);
+                defer replica.close();
+                try std.testing.expectEqual(release_entry, (try replica.orderedApplyReceipt()).?);
+                try std.testing.expectEqual(@as(u64, 5), try replica.replicationAppliedSequence());
+                try std.testing.expect(try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
+                var view = try replica.core.store.beginReadTxn();
+                defer view.abort();
+                try std.testing.expect((try transactions_mod.readDagAuthorityVoteDigest(&view, transaction)) == null);
+                try std.testing.expect((try dag.TransactionParticipant.readAcceptedVote(a, &view, transaction, domain)) == null);
+            }
             try std.testing.expect(try authority.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
         } else {
             const cycle = attempt == 1;
@@ -178762,7 +178932,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                     var replica = try DB.open(alloc, authority_replica_path, authority_options);
                     defer replica.close();
                     try std.testing.expectError(error.TxnNotFound, replica.externalTransactionStatus(transaction, owner));
-                    var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 5 };
+                    var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 6 };
                     authority.local_execution.replication_async_batch_mirror = mirror.bind();
                     defer authority.local_execution.replication_async_batch_mirror = null;
                     try authority.resolveExternalTransaction(abort_authority);
@@ -178772,7 +178942,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                     defer replica.close();
                     try std.testing.expectEqual(.aborted, try replica.externalTransactionStatus(transaction, owner));
                     try std.testing.expectEqual(abort_authority.ordered_receipt.?, (try replica.orderedApplyReceipt()).?);
-                    try std.testing.expectEqual(@as(u64, 5), try replica.replicationAppliedSequence());
+                    try std.testing.expectEqual(@as(u64, 6), try replica.replicationAppliedSequence());
                 }
             } else try authority.resolveExternalTransaction(resolution);
             resolution.dag_publication_cycle = cycle;
@@ -178811,6 +178981,29 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             }
         }
         try source.resolveExternalTransaction(resolution);
+        if (attempt == 0) {
+            const release_entry: OrderedApplyReceipt = .{ .term = 2, .index = index + 8 };
+            {
+                var replica = try DB.open(alloc, replica_path, options);
+                defer replica.close();
+                try std.testing.expect(!try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 4 };
+                source.local_execution.replication_async_batch_mirror = mirror.bind();
+                defer source.local_execution.replication_async_batch_mirror = null;
+                try source.releaseReplicatedDagReceipts(transaction, owner, resolution.commit_version, upload, &.{"source"}, release_entry);
+            }
+            {
+                var replica = try DB.open(alloc, replica_path, options);
+                defer replica.close();
+                try std.testing.expectEqual(release_entry, (try replica.orderedApplyReceipt()).?);
+                try std.testing.expectEqual(@as(u64, 4), try replica.replicationAppliedSequence());
+                try std.testing.expect(try replica.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
+                var view = try replica.core.store.beginReadTxn();
+                defer view.abort();
+                try std.testing.expectError(error.GraphConstraintNotReady, transactions_mod.requireDagSourceReceiptRelease(&view, upload));
+                try std.testing.expectEqualSlices(u8, edge, try view.get(edge_key));
+            }
+        }
         var read = try source.core.store.beginReadTxn();
         defer read.abort();
         try std.testing.expect((try transport.DagCustody.read(&read, transaction)) == null);

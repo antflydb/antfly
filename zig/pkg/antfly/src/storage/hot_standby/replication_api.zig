@@ -94,6 +94,7 @@ pub const dag_publication_preseal_abort_journal_reader = replication_effects.dag
 pub const dag_authority_vote_journal_reader = replication_effects.dag_authority_vote_journal_version;
 pub const dag_authority_activation_journal_reader = replication_effects.dag_authority_activation_journal_version;
 pub const dag_authority_terminal_journal_reader = replication_effects.dag_authority_terminal_journal_version;
+pub const dag_receipt_release_journal_reader = replication_effects.dag_receipt_release_journal_version;
 
 pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
     const text = raw orelse return 0;

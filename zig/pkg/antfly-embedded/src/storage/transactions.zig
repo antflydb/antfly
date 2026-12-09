@@ -792,6 +792,7 @@ pub const MutationExtraBatch = struct {
     dag_authority_outbox: ?OrderedPublicationOutbox = null,
     journaled_dag_vote: bool = false,
     dag_publication_activation: ?DagPublicationActivation = null,
+    dag_receipt_release_outbox: ?OrderedPublicationOutbox = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
     ordered_coordinator_ack: bool = false,
@@ -4172,6 +4173,9 @@ pub const TxnManager = struct {
         try self.requireNativeMutationPin(extra_batch.native_pin);
         if (acknowledgements.len == 0 or acknowledgements.len > 64) return error.InvalidParticipant;
         const record = try self.loadTransactionRecord(txn_id);
+        if (extra_batch.dag_receipt_release_outbox != null and (extra_batch.replication_ack != null or extra_batch.external_decision_owner == null or
+            record.status != .committed or !record.intents_resolved or !(record.dag_source_required or record.dag_vote_archived)))
+            return error.InvalidTxnRecord;
         if (record.replication_source_required != (extra_batch.replication_ack != null)) return error.ReplicationCutoverAuthorityLost;
         if (extra_batch.replication_ack) |ack| {
             const source_ack = ack.completion;
@@ -4294,6 +4298,9 @@ pub const TxnManager = struct {
         // replay marker publish in one storage batch. No growing list rewrite.
         if (extra_batch.replication_ack) |ack| {
             const ticket = try self.applyBatchStaged(writes.items, deletes.items, null, .{ .previous = 0, .next = 0, .source_ack = ack }, null);
+            try ticket.wait();
+        } else if (extra_batch.dag_receipt_release_outbox) |outbox| {
+            const ticket = try self.applyBatchStaged(writes.items, deletes.items, null, .{ .previous = 0, .next = 0, .ordered_publication_outbox = outbox }, null);
             try ticket.wait();
         } else try self.applyBatch(writes.items, deletes.items, null);
     }
@@ -5653,7 +5660,8 @@ pub const TxnManager = struct {
         const completion_admission_key = makeSidecarKey(completion_admission_prefix, txn_id);
         try deletes.append(self.alloc, &completion_admission_key);
         const authority_vote_digest_key = makeSidecarKey(dag_authority_vote_digest_prefix, txn_id);
-        try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key, &authority_vote_digest_key });
+        const source_release_key = makeSidecarKey(dag_source_receipt_release_prefix, txn_id);
+        try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key, &authority_vote_digest_key, &source_release_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
         const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
         var accepted_keys: [max_dag_domains_per_participant][accepted_prefix.len + 32]u8 = undefined;
@@ -5873,6 +5881,10 @@ pub const TxnManager = struct {
             if (recording) return error.InvalidCommitMetadata;
             try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
             try generated.stage_metadata(generated.context, self.alloc, &raw_batch);
+            if (resolve.status == .committed) {
+                const binding = dagSourceReceiptReleaseDigest(generated.upload);
+                try batch.put(&makeSidecarKey(dag_source_receipt_release_prefix, resolve.id), &binding);
+            }
             if (resolve.status == .aborted) {
                 if (generated.discard_for_retry)
                     try transport.DagCustody.discard(batch, resolve.id)
@@ -6227,6 +6239,31 @@ const DagPreparedSource = @import("db/dag_graph_effects.zig").PreparedSource;
 const dag_source_input_prefix = "\x00\x00__txn_dag_source_input__:";
 const dag_domains_prefix = "\x00\x00__txn_dag_domains__:";
 const dag_authority_vote_digest_prefix = "\x00\x00__txn_dag_authority_vote_digest__:";
+const dag_source_receipt_release_prefix = "\x00\x00__txn_dag_source_receipt_release__:";
+
+fn dagSourceReceiptReleaseDigest(upload: @import("db/artifact_publication_transport.zig").DagCustody) dag.Digest {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/graph-source-receipt-release/v1\x00");
+    hash.update(&upload.namespace);
+    hash.update(&upload.digest);
+    hash.update(&upload.root);
+    var index: [8]u8 = undefined;
+    std.mem.writeInt(u64, &index, upload.created_index, .big);
+    hash.update(&index);
+    var digest: dag.Digest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+pub fn requireDagSourceReceiptRelease(read: anytype, upload: @import("db/artifact_publication_transport.zig").DagCustody) !void {
+    const raw = read.get(&makeSidecarKey(dag_source_receipt_release_prefix, upload.transactionId())) catch |err| switch (err) {
+        error.NotFound => return error.GraphConstraintNotReady,
+        else => return err,
+    };
+    if (raw.len != @sizeOf(dag.Digest)) return error.InvalidTxnRecord;
+    const expected = dagSourceReceiptReleaseDigest(upload);
+    if (!std.mem.eql(u8, raw, &expected)) return error.GraphConstraintRevisionChanged;
+}
 
 pub fn readDagAuthorityVoteDigest(read: anytype, id: TxnId) !?dag.Digest {
     const raw = read.get(&makeSidecarKey(dag_authority_vote_digest_prefix, id)) catch |err| {
@@ -6257,6 +6294,7 @@ pub fn isDagAuthorityKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, dag_source_input_prefix) or
         std.mem.startsWith(u8, key, dag_domains_prefix) or
         std.mem.startsWith(u8, key, dag_authority_vote_digest_prefix) or
+        std.mem.startsWith(u8, key, dag_source_receipt_release_prefix) or
         std.mem.startsWith(u8, key, DagPreparedSource.storage_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:dag-");
 }

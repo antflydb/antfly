@@ -194,6 +194,8 @@ pub fn externalTransactionProtocol(req: @import("antfly_local_sources").storage_
     if (req.transaction) |transaction| {
         if (transaction == .prepare and transaction.prepare.dag_authority_journal)
             return data_raft_protocol.batch_graph_authority_journal_protocol_version;
+        if (transaction == .acknowledge_many and transaction.acknowledge_many.dag_receipt_release != null)
+            return data_raft_protocol.batch_graph_receipt_release_protocol_version;
         if (transaction == .resolve and transaction.resolve.dag_authority_terminal_journal)
             return data_raft_protocol.batch_graph_authority_terminal_protocol_version;
         if (transaction == .resolve and transaction.resolve.dag_abort_upload != null)

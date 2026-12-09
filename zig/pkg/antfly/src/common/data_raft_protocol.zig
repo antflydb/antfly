@@ -101,7 +101,9 @@ pub const batch_graph_publication_abort_protocol_version: u16 = 89;
 pub const batch_graph_authority_journal_protocol_version: u16 = 90;
 /// Version 91 carries ordered terminal decisions for marked graph authorities.
 pub const batch_graph_authority_terminal_protocol_version: u16 = 91;
-pub const batch_protocol_version: u16 = batch_graph_authority_terminal_protocol_version;
+/// Version 92 carries ordered receipt release for marked graph transactions.
+pub const batch_graph_receipt_release_protocol_version: u16 = 92;
+pub const batch_protocol_version: u16 = batch_graph_receipt_release_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.artifact_publication_transport) |upload| if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;

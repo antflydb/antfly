@@ -92,6 +92,7 @@ pub fn applyCallback(ctx: *anyopaque, record: record_mod.RecordView) !void {
 pub fn normalizeBatch(payload: effects.BatchMutationPayload) !@import("replicated_mutation.zig").Batch {
     if (payload.dag_authority_activation) |frame| return .{ .request = .{}, .dag_authority_activation = frame };
     if (payload.dag_authority_terminal) |frame| return .{ .request = .{}, .dag_authority_terminal = frame };
+    if (payload.dag_receipt_release) |frame| return .{ .request = .{}, .dag_receipt_release = frame };
     if (payload.dag_authority_vote) |frame| return .{ .request = .{}, .dag_authority_vote = frame };
     if (payload.dag_publication_preseal_abort) |frame| return .{ .request = .{}, .dag_publication_preseal_abort = frame };
     if (payload.dag_publication_resolution) |frame| return .{ .request = .{}, .dag_publication_resolution = frame };
