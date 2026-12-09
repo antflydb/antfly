@@ -30345,7 +30345,10 @@ static bool antfly_metal_encode_tiled_q4_projection(termite_metal_decode_runtime
         p->weight_offset != runtime->quant_linear_weight_offsets[p->slot] ||
         k != runtime->quant_linear_in_dims[p->slot] || n != runtime->quant_linear_out_dims[p->slot]) return false;
     if (!runtime->tiled_projection_initialized) antfly_metal_initialize_tiled_projection(runtime);
-    if (!runtime->tiled_projection || !runtime->tiled_input_pack || !runtime->tiled_weight_pack) return false;
+    if (runtime->tiled_projection.maxTotalThreadsPerThreadgroup < 128u ||
+        runtime->tiled_input_pack.maxTotalThreadsPerThreadgroup < 256u ||
+        runtime->tiled_weight_pack.maxTotalThreadsPerThreadgroup < 256u ||
+        runtime->device.maxThreadgroupMemoryLength < 64u * 64u * sizeof(float)) return false;
     const size_t source_bytes = n * k / 32 * 18;
     if (p->weight_offset % 2 || p->weight_offset > p->weight_buffer.length ||
         source_bytes > p->weight_buffer.length - p->weight_offset) return false;
@@ -30448,7 +30451,11 @@ static int termite_metal_encode_quant_matmul_generic_none_on_encoder(
         return termite_metal_encode_quant_matmul_none_on_encoder(runtime, encoder, descriptor);
     }
     if (termite_metal_prepare_quant_matmul_accesses(runtime, descriptor, failure_code) != 0) return failure_code;
-    if (antfly_metal_encode_tiled_q4_projection(runtime, encoder, descriptor)) return 0;
+    if (antfly_metal_encode_tiled_q4_projection(runtime, encoder, descriptor)) {
+        termite_metal_workload_profile_record_quant_matmul(runtime, descriptor,
+            TERMITE_METAL_QUANT_MATMUL_DISPATCH_MM, TERMITE_METAL_WORKLOAD_IMPLEMENTATION_BUNDLED);
+        return 0;
+    }
     id<MTLComputePipelineState> pipeline = descriptor->fallback_pipeline;
     BOOL use_reduce = NO;
     const BOOL use_f16_input =
@@ -44864,6 +44871,8 @@ static int antfly_metal_encode_greedy_q6_projection(
         screen->limits, 0, &params, sizeof(params));
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(vocab / 128, 1, 1), MTLSizeMake(128, 1, 1));
     [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    termite_metal_workload_profile_record_quant_matmul(runtime, descriptor,
+        TERMITE_METAL_QUANT_MATMUL_DISPATCH_MMV, TERMITE_METAL_WORKLOAD_IMPLEMENTATION_BUNDLED);
     return 0;
 
 exhaustive:
@@ -75152,7 +75161,11 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
         size_t ffn_pre_gate_rms_norm_slot = SIZE_MAX;
         if (rc == 0) {
             const size_t previous_region = termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_FFN_NORM);
-            if (ffn_layer_norm_slot != SIZE_MAX) {
+            if (dual_rms_done) {
+                termite_metal_decode_runtime_record_logical_command_op(runtime,
+                    TERMITE_METAL_PLAN_OP_DECODE_FFN_PRE_NORM_SCALE,
+                    TERMITE_METAL_OPERATOR_UNKNOWN, TERMITE_METAL_QUANT_MATMUL_DISPATCH_UNKNOWN);
+            } else if (ffn_layer_norm_slot != SIZE_MAX) {
                 termite_metal_apply_layer_norm_params params = { .hidden_size = (uint32_t)hidden_size, .eps = eps };
                 id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
                 if (encoder == nil) {
@@ -75165,7 +75178,7 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
                 [encoder endEncoding];
                 ffn_gate_input_buffer = ffn_input_buffer;
                 if (timing != NULL) timing->layer_norm_kernels += 1;
-            } else if (!dual_rms_done && ffn_rms_norm_slot != SIZE_MAX) {
+            } else if (ffn_rms_norm_slot != SIZE_MAX) {
                 ffn_pre_gate_rms_norm_slot = ffn_rms_norm_slot;
             }
             termite_metal_restore_compute_region(runtime, previous_region);
