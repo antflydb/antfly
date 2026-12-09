@@ -1319,6 +1319,39 @@ test "native tensor view readback preserves materialization OOM and nullable clo
     }
 }
 
+test "native prepacked linear serves every row count once a weight is packed" {
+    const a = std.testing.allocator;
+    const out_dim = 128;
+    const in_dim = 64;
+    if (!linalg.transBPanelsPreferred(16, out_dim, in_dim)) return error.SkipZigTest;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer store.deinitOwned();
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    compute.prepack_matrix_weights = true;
+    var weight: [out_dim * in_dim]f32 = undefined;
+    for (&weight, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) / 16;
+    var bias: [out_dim]f32 = undefined;
+    for (&bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 5));
+    var input: [16 * in_dim]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 7)) - 3)) / 4;
+    var output: [16 * out_dim]f32 = undefined;
+    const source = std.mem.sliceAsBytes(&weight);
+    // Too few rows to pack a new weight.
+    try std.testing.expect(!linalg.transBPanelsPreferred(1, out_dim, in_dim));
+    try std.testing.expect(!try prepackedLinearBiasFor(&compute, .f32, source, &input, &bias, &output, 1, in_dim, out_dim));
+    for ([_]usize{ 16, 1, 3 }) |rows| {
+        @memset(&output, std.math.nan(f32));
+        try std.testing.expect(try prepackedLinearBiasFor(&compute, .f32, source, input[0 .. rows * in_dim], &bias, &output, rows, in_dim, out_dim));
+        for (0..rows) |r| for (0..out_dim) |j| {
+            var expected: f32 = bias[j];
+            for (0..in_dim) |l| expected += input[r * in_dim + l] * weight[j * in_dim + l];
+            try std.testing.expectApproxEqAbs(expected, output[r * out_dim + j], 1e-4);
+        };
+    }
+    try std.testing.expectEqual(@as(u32, 1), compute.prepacked_matrices.count());
+}
+
 test "native tensor view checked readback preserves genuine shape errors" {
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -9641,8 +9674,8 @@ fn validateQuantLinearPlan(plan: ops.OperatorPlan, storage: *const QuantizedStor
 }
 
 /// `output = input * W^T` through the weight's prepacked column groups when
-/// the session prepacks matrices and the shape suits the panel GEMM; packs
-/// `source` (rows of `W`) on first use. False leaves the call to the caller.
+/// the session prepacks matrices and either `source` is already packed or the
+/// shape suits the panel GEMM; packs `source` (rows of `W`) on first use. False leaves the call to the caller.
 fn prepackedLinearFor(self: *NativeCompute, encoding: linalg.PanelEncoding, source: []const u8, input: []const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
     return prepackedLinearBiasFor(self, encoding, source, input, null, output, rows, in_dim, out_dim);
 }
@@ -9650,10 +9683,14 @@ fn prepackedLinearFor(self: *NativeCompute, encoding: linalg.PanelEncoding, sour
 /// As `prepackedLinearFor`, adding `bias` to every output row. `source` must
 /// be model-owned weight bytes that stay at their address for the session.
 fn prepackedLinearBiasFor(self: *NativeCompute, encoding: linalg.PanelEncoding, source: []const u8, input: []const f32, bias: ?[]const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
-    if (!self.prepack_matrix_weights or !linalg.transBPanelsPreferred(rows, out_dim, in_dim)) return false;
+    if (!self.prepack_matrix_weights) return false;
     const bytes = linalg.prepackedBytes(encoding, out_dim, in_dim) orelse return false;
     const row_bytes = encoding.rowBytes(in_dim) orelse return false;
     if (source.len != out_dim * row_bytes) return false;
+    // A matrix packed by an earlier call serves every later one, whatever its row
+    // count: its source pages may have been released, so reading them would fault
+    // the checkpoint back in.
+    if (!self.prepacked_matrices.contains(@intFromPtr(source.ptr)) and !linalg.transBPanelsPreferred(rows, out_dim, in_dim)) return false;
     const entry = try self.prepacked_matrices.getOrPut(self.allocator, @intFromPtr(source.ptr));
     if (!entry.found_existing) {
         const packed_bytes = self.allocator.alignedAlloc(u8, .@"64", bytes) catch |err| {

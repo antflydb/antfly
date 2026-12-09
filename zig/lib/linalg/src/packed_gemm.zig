@@ -279,7 +279,7 @@ pub fn transBPrepackedTiled(comptime encoding: Encoding, comptime T: type, n_sta
 /// holds `nr` columns starting at `source[offsets[p]]`, `stride` values
 /// apart per step of k. A is broadcast straight from its rows, which stay
 /// in L1 across the block's panels; a short last tile repeats row `m - 1`
-/// and drops those results. Packing A into tiles instead cost 10-20% at
+/// and drops those results. Packing A into tiles instead cost 4-25% at
 /// 83-368 rows on AVX-512.
 inline fn computeBlock(comptime T: type, comptime stride: usize, source: []const f32, offsets: []const usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, c: []f32, kb: usize, kc: usize, jb: usize, nc: usize, ahead: ?*Prefetch) void {
     const V = @Vector(T.lanes, f32);

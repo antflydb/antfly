@@ -190,6 +190,13 @@ pub const PositionCache = struct {
         return true;
     }
 
+    /// Whether a projection of `t` frames may fill `layer`. Only one made at
+    /// the cache's own size can, so slicing by `frames` stays in bounds even
+    /// after an earlier input stopped partway and left layers empty.
+    fn accepts(self: *const PositionCache, layer: usize, t: usize) bool {
+        return t == self.frames and self.layers[layer].len == 0;
+    }
+
     /// Cached rows for `t` frames, or null when the layer is not filled yet.
     fn rows(self: *const PositionCache, layer: usize, t: usize, dim: usize) ?[]const f32 {
         const values = self.layers[layer];
@@ -310,7 +317,9 @@ const Positions = struct {
         }
         const r = try w.linear(self.table.?, p, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
         errdefer cb.free(r);
-        if (self.cache) |cache| cache.layers[layer] = try cb.toFloat32(r, cache.allocator);
+        if (self.cache) |cache| if (cache.accepts(layer, self.t)) {
+            cache.layers[layer] = try cb.toFloat32(r, cache.allocator);
+        };
         return r;
     }
 };
@@ -931,4 +940,21 @@ test "position cache serves shorter inputs from the centre rows of a longer proj
     cache.max_bytes = 0;
     try std.testing.expect(!try cache.reserve(6, 2, 4));
     try std.testing.expectEqual(@as(usize, 5), cache.frames);
+}
+
+test "position cache only takes projections made at its own size" {
+    const a = std.testing.allocator;
+    var cache = PositionCache{ .allocator = a };
+    defer cache.deinit();
+    // A 5-frame input filled layer 1, then stopped before layer 0.
+    try std.testing.expect(try cache.reserve(5, 2, 4));
+    try std.testing.expect(cache.accepts(1, 5));
+    cache.layers[1] = try relativePositions(a, 5, 4);
+    try std.testing.expect(!cache.accepts(1, 5));
+    // A shorter input projects layer 0 itself and must not store its 2*3-1
+    // rows where 2*5-1 are expected.
+    try std.testing.expect(try cache.reserve(3, 2, 4));
+    try std.testing.expect(!cache.accepts(0, 3));
+    try std.testing.expect(cache.rows(0, 3, 4) == null);
+    try std.testing.expect(cache.accepts(0, 5));
 }
