@@ -2407,10 +2407,11 @@ reopen and keep the key object alive until the backend closes. The WAL writer
 uses the resident subkey for each batch. Key-provider work belongs at open
 and rotation.
 
-State and changefeed records use XChaCha20-Poly1305. Each append generates a
-fresh nonce, including a retry at a previously used offset. The authenticated
-header binds the store, stream, segment, offset and record type. Recovery
-authenticates the length and sequence before using either, then authenticates
+State and changefeed records default to XChaCha20-Poly1305. Managed directory
+owners can select the [AES-256-GCM profile](#post-quantum-migration). Each append
+uses fresh randomness, including a retry at a previously used offset. The
+authenticated header binds the store, stream, segment, offset and record type.
+Recovery authenticates the length and sequence before using either and checks
 the body in place before applying a mutation or invoking a changefeed consumer.
 A complete damaged record stops recovery. A torn final record can be removed
 from the active segment without rewriting the surviving records in plaintext.
@@ -2442,11 +2443,12 @@ initial checkpoint covering zero segments. An unsigned checkpoint claiming
 retired segments from an earlier draft requires a verified migration. A reader
 without support for the signed checkpoint cannot open that checkpoint format.
 
-A protected directory's standalone native checkpoint seals its manifest with
-XChaCha20-Poly1305 under a distinct key derived from the WAL scope. This
-covers the exported run list and its key bounds. Each capture uses a fresh
-nonce. Copying the checkpoint or sealing it with hard links retains the same
-manifest bytes. Opening the cut requires the original table key and store ID.
+A protected directory's standalone native checkpoint seals its manifest
+under a distinct key derived from the WAL scope. Managed checkpoints use
+XChaCha20-Poly1305 in version 5 and AES-256-GCM in version 6. The manifest
+covers the exported run list and its key bounds. Each capture uses fresh
+randomness. Copying the checkpoint or sealing it with hard links retains the
+same manifest bytes. Opening the cut requires the original table key and store ID.
 A read-only open authenticates the manifest and checks that the cut has no
 mutable log. The first writable open authenticates the manifest before it
 creates the restored WAL's key verifier and segment index. The native backup
