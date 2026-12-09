@@ -1069,17 +1069,30 @@ pub const Table = opaque {
 
     const ArchiveCut = union(enum) { ordinary, replica: ?db_types.OrderedApplyReceipt };
 
+    fn replicaArchiveReceipt(self: *Table) !?ColumnTable.AppliedReceipt {
+        if (self.state().schema_bytes != null) {
+            const columns: *ColumnTable = @ptrCast(self);
+            return columns.appliedReceipt();
+        }
+        const position = (try self.orderedApplyReceipt()) orelse return null;
+        return .{ .position = position, .proof = null };
+    }
+
     fn copyArchiveSnapshotAt(self: *Table, operator_secret: []const u8, destination: []const u8, cut: ArchiveCut) !void {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         if (s.config.field_keys == null) return error.ProtectedFieldKeyRequired;
-        if (cut == .replica) {
+        const source_receipt = if (cut == .replica) receipt: {
             if (s.config.replica == null or s.config.enrollment != .confirmed)
                 return error.InvalidProtectedFieldPolicy;
             if (cut.replica) |expected| {
                 if (expected.term == 0 or expected.index == 0) return error.InvalidManagedApplyIdentity;
             }
-        }
+            const read = try self.replicaArchiveReceipt();
+            const position = if (read) |value| value.position else null;
+            if (!std.meta.eql(cut.replica, position)) return error.SourceFileChanged;
+            break :receipt read;
+        } else null;
         const parent = std.fs.path.dirname(destination) orelse ".";
         const staging = try StagedFile.init(s.alloc, s.io, parent);
         defer staging.deinit();
@@ -1088,7 +1101,7 @@ pub const Table = opaque {
             const candidate = try Table.openWithSchema(s.alloc, s.io, staging.path, s.config, true, s.schema_bytes);
             defer candidate.close();
             try candidate.verifyArchiveAccess(operator_secret);
-            if (cut == .replica and !std.meta.eql(cut.replica, try candidate.orderedApplyReceipt()))
+            if (cut == .replica and !std.meta.eql(source_receipt, try candidate.replicaArchiveReceipt()))
                 return error.SourceFileChanged;
         }
         try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, s.io);
