@@ -47009,7 +47009,7 @@ pub const DB = struct {
         if (existing_json.len == 0) {
             return try std.json.Stringify.valueAlloc(alloc, addition, .{});
         }
-        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{});
+        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{ .parse_numbers = false });
         var items = std.json.Array.init(arena_alloc);
         try items.ensureTotalCapacity(2);
         items.appendAssumeCapacity(existing);
@@ -47162,8 +47162,38 @@ pub const DB = struct {
         if (req.filter_text) |filter| must[1] = filter;
         const must_not = try preparation.allocator().alloc(types.TextQuery, if (req.exclusion_text != null) 1 else 0);
         if (req.exclusion_text) |filter| must_not[0] = filter;
-        var tree = try values.Tree.prepare(preparation.allocator(), types.TextQuery{ .bool_query = .{ .must = must, .must_not = must_not } });
+        const logical_query: types.TextQuery = .{ .bool_query = .{ .must = must, .must_not = must_not } };
+        var tree = try values.Tree.prepare(preparation.allocator(), logical_query);
         if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, query);
+        if (req.authorization_filter_query_json.len != 0 and
+            (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0))
+        combine: {
+            // This path has no text index. Resolve the logical query and row
+            // policy in the same stored read before the exact page is selected.
+            const a = preparation.allocator();
+            const user = (try db_query_search.stripInjectedPolicyAlloc(
+                a,
+                req.filter_query_json,
+                req.authorization_filter_query_json,
+            )) orelse break :combine;
+            var budget = ChunkBoolFilterLoweringBudget{};
+            const lowered = lowerTextQueryToStoredPatternValueAlloc(a, logical_query, 0, &budget) catch |err| switch (err) {
+                error.UnsupportedQueryRequest => break :combine,
+                else => return err,
+            };
+            const filter = try combineStoredPatternJsonAlloc(a, a, user, lowered, .conjuncts);
+            var scoped = req;
+            scoped.full_text = null;
+            scoped.filter_text = null;
+            scoped.exclusion_text = null;
+            scoped.query = .{ .match_all = {} };
+            scoped.filter_query_json = try std.fmt.allocPrint(
+                a,
+                "{{\"conjuncts\":[{s},{s}]}}",
+                .{ filter, req.authorization_filter_query_json },
+            );
+            return self.searchMatchAll(alloc, scoped);
+        }
 
         const Scan = struct {
             db: *DB,
@@ -160421,6 +160451,34 @@ test "optional numeric range reconciles witnessed text coverage with primary ide
     }, .{ .vector = &.{ 1, 0 }, .k = 1 });
     defer excluded.result.deinit();
     try std.testing.expectEqual(@as(usize, 0), excluded.result.hits.len);
+}
+
+test "bounded stored residual verifies public value and row policy in one read" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-filter-and-row-policy");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"source\":\"drive\"}" },
+        .{ .key = "b", .value = "{\"tenant\":\"other\",\"source\":\"drive\"}" },
+        .{ .key = "c", .value = "{\"tenant\":\"allowed\",\"source\":\"calendar\"}" },
+    } });
+    const policy = "{\"term\":{\"tenant\":\"allowed\"}}";
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match_all = {} },
+        .filter_text = .{ .value = .{ .kind = .equals, .field = "source", .text = "drive" } },
+        .filter_query_json = policy,
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 3 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
 }
 
 test "bounded stored residual charges a logical row policy during numeric exclusion" {
