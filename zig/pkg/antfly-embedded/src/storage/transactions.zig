@@ -809,6 +809,50 @@ pub const MutationExtraBatch = struct {
     graph_sources: []const WriteIntent = &.{},
 };
 
+/// The empty participant accepted before a generated graph upload is sealed.
+pub const DagPublicationPrepareImage = struct {
+    begin_timestamp: u64,
+    created_at: u64,
+    coordinator: bool,
+    ordinary_producer: bool,
+    document_revisions: bool,
+    participants: []const []const u8,
+    input_digest: dag.Digest,
+    schema_binding: ?SchemaBinding,
+
+    pub fn validate(self: DagPublicationPrepareImage) !void {
+        if (self.begin_timestamp == 0 or self.created_at == 0 or self.participants.len == 0 or self.participants.len > 64)
+            return error.InvalidTxnRecord;
+        if (std.mem.allEqual(u8, &self.input_digest, 0)) return error.InvalidTxnRecord;
+        var bytes: usize = 0;
+        for (self.participants, 0..) |name, i| {
+            if (name.len == 0 or name.len > DagPreparedSource.max_packet_bytes - bytes) return error.InvalidTxnRecord;
+            bytes += name.len;
+            for (self.participants[0..i]) |earlier| {
+                if (std.mem.eql(u8, earlier, name)) return error.InvalidTxnRecord;
+            }
+        }
+    }
+
+    fn preparedRecord(self: DagPublicationPrepareImage, owner: ExternalDecisionOwner) TxnRecord {
+        return .{
+            .status = .pending,
+            .begin_timestamp = self.begin_timestamp,
+            .created_at = self.created_at,
+            .commit_version = 0,
+            .finalized_at = 0,
+            .intent_revision = 1,
+            .prepared = true,
+            .dag_source_required = true,
+            .external_decision_owner = owner,
+            .coordinator = self.coordinator,
+            .retain_terminal = true,
+            .ordinary_producer = self.ordinary_producer,
+            .document_revisions = self.document_revisions,
+        };
+    }
+};
+
 pub const SchemaBinding = struct {
     // null explicitly binds a schemaless document table, not the future tip.
     version: ?u32 = null,
@@ -3122,12 +3166,119 @@ pub const TxnManager = struct {
         return DagPreparedSource.readPacket(read, txn_id);
     }
 
+    /// Capture only an empty, provisional generated-publication participant.
+    /// The caller holds the source apply fence while preparing the seal.
+    pub fn captureDagPublicationPrepare(self: *TxnManager, a: Allocator, id: TxnId, owner: ExternalDecisionOwner) !DagPublicationPrepareImage {
+        var read = try self.store.beginProbe();
+        defer read.abort();
+        const raw = try read.get(&makeRecordKey(id));
+        const record = try decodeRecord(raw);
+        const roster = try read.get(&makeSidecarKey(participants_prefix, id));
+        if (roster.len < 4 or roster.len > DagPreparedSource.max_packet_bytes or std.mem.readInt(u32, roster[0..4], .little) > 64)
+            return error.InvalidTxnRecord;
+        const input = try read.get(&makeSidecarKey(dag_source_input_prefix, id));
+        if (input.len != @sizeOf(dag.Digest)) return error.InvalidTxnRecord;
+        const admission = try read.get(&makeSidecarKey(intent_admission_prefix, id));
+        if (admission.len != 32 or !std.mem.allEqual(u8, admission, 0)) return error.InvalidTxnRecord;
+        const participants = try decodeParticipantList(a, roster);
+        errdefer freeParticipantList(a, participants);
+        const image: DagPublicationPrepareImage = .{
+            .begin_timestamp = record.begin_timestamp,
+            .created_at = record.created_at,
+            .coordinator = record.coordinator,
+            .ordinary_producer = record.ordinary_producer,
+            .document_revisions = record.document_revisions,
+            .participants = participants,
+            .input_digest = input[0..@sizeOf(dag.Digest)].*,
+            .schema_binding = try self.loadSchemaBinding(a, id),
+        };
+        try image.validate();
+        const expected = try self.encodeRecord(image.preparedRecord(owner));
+        defer self.alloc.free(expected);
+        if (!std.mem.eql(u8, raw, expected)) return error.ExternalTransactionDecisionChanged;
+        return image;
+    }
+
+    /// Restore the exact provisional vote into the transaction accepting the
+    /// seal. A seed may already contain BEGIN or PREPARE. Neither is replaced
+    /// unless its owner, roster, and durable preimage agree.
+    fn stageDagPublicationPrepare(
+        self: *TxnManager,
+        writer: anytype,
+        id: TxnId,
+        owner: ExternalDecisionOwner,
+        image: DagPublicationPrepareImage,
+    ) !void {
+        try owner.validate();
+        try image.validate();
+        const record_key = makeRecordKey(id);
+        const roster_key = makeSidecarKey(participants_prefix, id);
+        const input_key = makeSidecarKey(dag_source_input_prefix, id);
+        const lease_key = makeSidecarKey(schema_leases_prefix, id);
+        const admission_key = makeSidecarKey(intent_admission_prefix, id);
+        const prepared = image.preparedRecord(owner);
+        const encoded = try self.encodeRecord(prepared);
+        defer self.alloc.free(encoded);
+        const roster = try encodeParticipantList(self.alloc, image.participants);
+        defer self.alloc.free(roster);
+        const empty_admission: [32]u8 = @splat(0);
+        var lease: [5]u8 = @splat(0);
+        if (image.schema_binding) |binding| {
+            lease[0] = @intFromBool(binding.version != null);
+            std.mem.writeInt(u32, lease[1..5], binding.version orelse 0, .little);
+        }
+        const existing = writer.get(&record_key) catch |err| if (err == error.NotFound) null else return err;
+        if (existing) |raw| {
+            if (!std.mem.eql(u8, roster, try writer.get(&roster_key))) return error.ExternalTransactionDecisionChanged;
+            if (std.mem.eql(u8, raw, encoded)) {
+                if (!std.mem.eql(u8, &image.input_digest, try writer.get(&input_key)) or
+                    !std.mem.eql(u8, &empty_admission, try writer.get(&admission_key))) return error.IntentSnapshotChanged;
+                const existing_lease = writer.get(&lease_key) catch |err| if (err == error.NotFound) null else return err;
+                if (existing_lease) |bytes| {
+                    if (image.schema_binding == null or !std.mem.eql(u8, bytes, &lease)) return error.IntentSnapshotChanged;
+                } else if (image.schema_binding != null) return error.IntentSnapshotChanged;
+                return;
+            }
+            var begin = prepared;
+            begin.prepared = false;
+            begin.dag_source_required = false;
+            begin.intent_revision = 0;
+            begin.document_revisions = false;
+            const original = try self.encodeRecord(begin);
+            defer self.alloc.free(original);
+            if (!std.mem.eql(u8, raw, original)) return error.ExternalTransactionDecisionChanged;
+        } else {
+            try writer.put(&roster_key, roster);
+            for (image.participants) |name| {
+                try writer.put(&makeParticipantIndexKey(participant_index_prefix, id, name), name);
+            }
+            var index_value: [17]u8 = undefined;
+            (ParticipantIndex{ .enlisted = image.participants.len }).encode(&index_value);
+            try writer.put(&makeSidecarKey(participant_index_prefix, id), &index_value);
+        }
+        try writer.put(&record_key, encoded);
+        try writer.put(&input_key, &image.input_digest);
+        try writer.put(&admission_key, &empty_admission);
+        if (image.schema_binding != null) try writer.put(&lease_key, &lease);
+    }
+
     pub fn replayDagPublicationSeal(
         self: *TxnManager,
         transaction: TxnId,
         owner: ExternalDecisionOwner,
         seal: @import("db/artifact_publication_transport.zig").DagSeal,
         marker: docstore.KVPair,
+    ) !bool {
+        return self.replayDagPublicationSealWithMarkers(transaction, owner, seal, &.{marker}, null);
+    }
+
+    pub fn replayDagPublicationSealWithMarkers(
+        self: *TxnManager,
+        transaction: TxnId,
+        owner: ExternalDecisionOwner,
+        seal: @import("db/artifact_publication_transport.zig").DagSeal,
+        markers: []const docstore.KVPair,
+        expected_inputs: ?dag.Digest,
     ) !bool {
         var writer = try self.store.beginBatch();
         errdefer writer.abort();
@@ -3147,7 +3298,9 @@ pub const TxnManager = struct {
         const source = try DagPreparedSource.decode(arena.allocator(), packet);
         if (!std.mem.eql(u8, &seal.source_binding_digest, &try source.authorityBindingDigest()))
             return error.GraphConstraintAttemptConflict;
-        try writer.put(marker.key, marker.value);
+        if (expected_inputs) |digest|
+            try @import("db/dag_publication_fence.zig").requireSetDigest(&writer, transaction, digest);
+        for (markers) |marker| try writer.put(marker.key, marker.value);
         try writer.commit();
         return true;
     }
@@ -3167,6 +3320,31 @@ pub const TxnManager = struct {
         custody: ?@import("db/artifact_publication_transport.zig").DagCustody,
         fenced_inputs: []const dag.Digest,
     ) !void {
+        return self.commitDagSourceSeal(source, expected_revision, owner, custody, fenced_inputs, .{
+            .markers = if (marker) |entry| &.{entry} else &.{},
+        });
+    }
+
+    pub const DagPublicationSealCommit = struct {
+        markers: []const docstore.KVPair = &.{},
+        prepare_image: ?DagPublicationPrepareImage = null,
+        stage_outbox: ?struct {
+            context: *anyopaque,
+            call: *const fn (*anyopaque, *backend_erased.Batch) anyerror!void,
+        } = null,
+    };
+
+    pub fn commitDagSourceSeal(
+        self: *TxnManager,
+        source: DagPreparedSource,
+        expected_revision: u64,
+        owner: ?ExternalDecisionOwner,
+        custody: ?@import("db/artifact_publication_transport.zig").DagCustody,
+        fenced_inputs: []const dag.Digest,
+        options: DagPublicationSealCommit,
+    ) !void {
+        if (options.prepare_image != null and (custody == null or owner == null or options.stage_outbox != null))
+            return error.InvalidBatchRequest;
         if ((custody != null) != (fenced_inputs.len != 0)) return error.InvalidBatchRequest;
         if (custody) |upload| {
             if (owner == null or !std.mem.eql(u8, &source.namespace, &upload.namespace))
@@ -3174,6 +3352,8 @@ pub const TxnManager = struct {
         }
         var writer = try self.store.beginBatch();
         errdefer writer.abort();
+        if (options.prepare_image) |image|
+            try self.stageDagPublicationPrepare(&writer, source.transaction, owner.?, image);
         const raw = try writer.get(&makeRecordKey(source.transaction));
         const record = try decodeRecord(raw);
         if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved or
@@ -3193,9 +3373,10 @@ pub const TxnManager = struct {
             try @import("db/dag_publication_fence.zig").stage(&writer, source.transaction, fenced_inputs);
         }
         try source.stage(self.alloc, &writer);
-        if (marker) |entry| try writer.put(entry.key, entry.value);
+        for (options.markers) |entry| try writer.put(entry.key, entry.value);
+        if (options.stage_outbox) |outbox| try outbox.call(outbox.context, &writer);
         if (already_sealed) {
-            if (marker != null) try writer.commit() else writer.abort();
+            if (options.markers.len != 0 or options.stage_outbox != null) try writer.commit() else writer.abort();
             return;
         }
         const admission_key = makeSidecarKey(intent_admission_prefix, source.transaction);

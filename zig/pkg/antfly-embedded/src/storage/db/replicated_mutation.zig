@@ -30,12 +30,29 @@ pub const ContextDependencyEffects = struct {
     }
 };
 
+pub const DagPublicationSeal = struct {
+    entry: types.OrderedApplyReceipt,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    seal: @import("artifact_publication_transport.zig").DagSeal,
+    commit_version: u64,
+    prepare: @import("../transactions.zig").DagPublicationPrepareImage,
+    fenced_inputs_digest: [32]u8,
+
+    pub fn validate(self: DagPublicationSeal) !void {
+        if (self.entry.term == 0 or self.seal.upload.created_index == 0 or self.entry.index <= self.seal.upload.created_index or self.commit_version == 0)
+            return error.InvalidBatchRequest;
+        try self.owner.validate();
+        try self.prepare.validate();
+    }
+};
+
 pub const JournaledFinalizeOutcome = union(enum) {
     accepted,
     rejected: @import("artifact_publication.zig").Rejection,
 };
 
 pub const Batch = struct {
+    dag_publication_seal: ?DagPublicationSeal = null,
     journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,

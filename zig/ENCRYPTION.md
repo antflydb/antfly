@@ -914,9 +914,13 @@ operation. Acquire, scan, release, and activation-job changes commit with
 the journal record at the primary, and with the applied LSN at the
 standby. Both commits retain the original Raft term and index. Existing
 non-graph upload and context journal traffic retains its format 41
-reader requirement. Graph custody still needs journal records for its
-transaction seal and resolution before standby replay can reconstruct
-the held upload.
+reader requirement. Format 43 records the graph source seal for an
+upload already marked for journaling. Its provisional participant image
+lets standby replay recreate the empty prepare vote even when the seed
+predates the transaction. Replay validates the upload identity, the
+sealed authority input, and the physical fence digest before advancing
+the applied LSN. Automatic graph upload journaling still requires
+terminal resolution replay and a data Raft protocol gate.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

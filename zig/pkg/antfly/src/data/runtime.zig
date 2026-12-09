@@ -10894,6 +10894,9 @@ pub const DataServer = struct {
         const timeout = platform.time.monotonicNs() +| 5 * std.time.ns_per_s;
         const bridge = antfly.public_api.kernel_bridge;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
+        if (hint.standby_journal and !self.artifactJournalStandbysSupport(
+            @import("../storage/hot_standby/replication_api.zig").dag_publication_seal_journal_reader,
+        )) return error.TableTopologyProtocolUpgradeRequired;
         const upload = hint.custody();
         const transaction = upload.transactionId();
         var input: bridge.GeneratedDagPublicationInput = .{
