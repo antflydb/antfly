@@ -371,6 +371,35 @@
         ],
         "pinned_source": "a4b-metal-matched-decode-ops.json#/stinkbug/prefill/870"
       }
+    },
+    "exact_revision": {
+      "revision": "35efb7f3924ae4d8923fa54c21ec6a833be9e0c0",
+      "build": "Clean Wolfspider checkout, Nix Zig ReleaseFast Metal inference package. antfly-inference-dev generate; no diagnostic hook or kernel overrides. One request per process, sequential warm-file procedure.",
+      "runs": [
+        {
+          "arm": "exact-repeat-single-512",
+          "length": 870,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 404013056,
+          "prefill_ms": 944,
+          "decode_ms": 6661,
+          "wall_s": 7.8549
+        },
+        {
+          "arm": "exact-single-512",
+          "length": 870,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 403701760,
+          "prefill_ms": 946,
+          "decode_ms": 6652,
+          "wall_s": 8.5591
+        }
+      ],
+      "cli_sha256": "049ace36ce7c8cb8971eaf1840dc6e01106b8e272406724821887bd37d8004ac"
     }
   },
   "wolfspider": {
@@ -614,6 +643,46 @@
         "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1_paired_heads": 25,
         "antfly_q4_0_qkv_mmv_2q1k1v": 775
       }
+    },
+    "exact_revision": {
+      "revision": "35efb7f3924ae4d8923fa54c21ec6a833be9e0c0",
+      "build": "Clean Wolfspider checkout, Nix Zig ReleaseFast Metal inference package. antfly-inference-dev generate; no diagnostic hook or kernel overrides. One request per process, sequential warm-file procedure.",
+      "runs": [
+        {
+          "arm": "exact-original-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 408092672,
+          "prefill_ms": 3399,
+          "decode_ms": 6629,
+          "wall_s": 10.3132
+        },
+        {
+          "arm": "exact-repeat-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 408010752,
+          "prefill_ms": 3389,
+          "decode_ms": 6622,
+          "wall_s": 10.2909
+        },
+        {
+          "arm": "exact-single-512",
+          "length": 3750,
+          "verified_output_ids": 512,
+          "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+          "active_compilers_after_run": [],
+          "process_peak_rss_bytes": 406323200,
+          "prefill_ms": 3479,
+          "decode_ms": 6506,
+          "wall_s": 15.7206
+        }
+      ],
+      "cli_sha256": "049ace36ce7c8cb8971eaf1840dc6e01106b8e272406724821887bd37d8004ac"
     }
   },
   "ordinary_profile_method": "Same package and fresh-KV repeat harness. Plain control uses the CLI residency and budget arguments without the tuned kernel flags. Frame groups 30 layers. Matrix uses the paired dense Q4 projection and heads uses paired grouped-query attention. RMS enables ordered packed loads and pack enables routed activation packing. The intended long-profile checks combine frame, matrix, heads, tail pruning and shared QKV; explicit switches supply the schedules during these screens."
