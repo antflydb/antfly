@@ -7825,7 +7825,13 @@ pub const CudaCompute = struct {
         // share this owner without inventing aliases or copying embeddings.
         // An admitted error propagates; it must not retry an eager KV write.
         const rows = dc.query_sequence_len;
-        var spec = @import("../../architectures/frontends/decoder_prefill.zig").Spec{ .config = config, .rows = rows, .output = output_contract, .attn_or_mask = dc.attn_or_mask };
+        var spec = @import("../../architectures/frontends/decoder_prefill.zig").Spec{
+            .config = config,
+            .rows = rows,
+            .output = output_contract,
+            .attn_or_mask = dc.attn_or_mask,
+            .frame_visibility_on_sliding_layers = dc.frame_visibility_on_sliding_layers,
+        };
         const hidden_shape = [_]i64{ @intCast(rows), config.hidden_size };
         const ple_shape = [_]i64{ @intCast(rows), @intCast(config.num_hidden_layers * config.ple_hidden_size) };
         const Capture = @import("../../execution/capture.zig");
