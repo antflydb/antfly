@@ -1585,6 +1585,11 @@ pub const HttpHandler = struct {
         defer raw_request.deinit();
         if (raw_request.value != .object) return error.InvalidQueryRequest;
         try query_contract.validatePublicQueryEnvelopeValueAlloc(self.alloc, raw_request.value);
+        // Published search does not expose the managed coordinator's named
+        // relation windows. Refuse them before probing a foreign or native
+        // source, since either branch could otherwise drop the lowered field.
+        if (public_search_request.hasNonNullField(raw_request.value.object, "_relation_aggregations"))
+            return error.UnsupportedQueryRequest;
 
         // Serverless exposes only the current graph contract. Preserve the
         // OpenAPI distinction between omission and explicit null before feature
@@ -1652,7 +1657,7 @@ pub const HttpHandler = struct {
         defer foreign_sources.deinit(self.alloc);
 
         const foreign_source = foreign_sources.get(table_name) orelse return null;
-        try validateSupportedForeignPublicQueryRequest(request);
+        try foreign_sources_api.validateSupportedPublicQuery(self.alloc, body, request);
 
         if (request.join != null) {
             const join_value = raw_request.object.get("join") orelse return error.InvalidQueryRequest;
@@ -1668,12 +1673,13 @@ pub const HttpHandler = struct {
             );
         }
 
-        return try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, request, foreign_source, cancellation);
+        return try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, body, request, foreign_source, cancellation);
     }
 
     fn encodeForeignPublicTableQueryResponseJsonAlloc(
         self: *HttpHandler,
         table_name: []const u8,
+        body: []const u8,
         request: metadata_openapi.QueryRequest,
         foreign_source: foreign_mod.PostgresConfig,
         cancellation: CancellationToken,
@@ -1694,16 +1700,7 @@ pub const HttpHandler = struct {
             &.{};
         defer query_api.freeAggregationRequests(self.alloc, aggregation_requests);
 
-        const raw_filter_query_json = if (request.filter_query) |query|
-            query.bytes
-        else
-            null;
-        const filter_query_json = try foreign_sources_api.buildEffectiveFilterQueryJsonAlloc(
-            self.alloc,
-            foreign_source,
-            raw_filter_query_json,
-            request.filter_prefix,
-        );
+        const filter_query_json = try foreign_sources_api.buildPublicQueryFilterJsonAlloc(self.alloc, foreign_source, body, request);
         defer if (filter_query_json) |query| self.alloc.free(query);
 
         const foreign_order_by = try cloneForeignSortFieldsAlloc(self.alloc, request.order_by);
@@ -1796,7 +1793,7 @@ pub const HttpHandler = struct {
             .allocate = .alloc_always,
         }) catch return error.InvalidQueryRequest;
         defer primary_request.deinit();
-        const primary_json = try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, primary_request.value, foreign_source, cancellation);
+        const primary_json = try self.encodeForeignPublicTableQueryResponseJsonAlloc(table_name, primary_body, primary_request.value, foreign_source, cancellation);
         errdefer self.alloc.free(primary_json);
 
         var owned_response = parseOwnedJsonValueAlloc(self.alloc, primary_json) catch return error.InternalQueryFailure;
@@ -1883,23 +1880,6 @@ pub const HttpHandler = struct {
 
         self.alloc.free(primary_json);
         return stringifyJsonValueAlloc(self.alloc, owned_response) catch error.InternalQueryFailure;
-    }
-
-    fn validateSupportedForeignPublicQueryRequest(request: metadata_openapi.QueryRequest) !void {
-        if (request.full_text_search != null) return error.UnsupportedQueryRequest;
-        if (request.semantic_search != null) return error.UnsupportedQueryRequest;
-        if (request.embedding_template != null) return error.UnsupportedQueryRequest;
-        if (request.indexes != null) return error.UnsupportedQueryRequest;
-        if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
-        if (request.embeddings != null) return error.UnsupportedQueryRequest;
-        if (request.distance_under != null) return error.UnsupportedQueryRequest;
-        if (request.distance_over != null) return error.UnsupportedQueryRequest;
-        if (request.merge_config != null) return error.UnsupportedQueryRequest;
-        if (request.reranker != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
-        if (request.pruner != null) return error.UnsupportedQueryRequest;
-        if (request.search_after != null) return error.UnsupportedQueryRequest;
-        if (request.search_before != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {

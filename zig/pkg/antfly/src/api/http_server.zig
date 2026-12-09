@@ -18259,7 +18259,7 @@ pub const ApiHttpServer = struct {
         try ensureRequestDeadline(request_deadline_ns);
 
         const foreign_source = foreign_sources.get(table_name) orelse return null;
-        try validateSupportedForeignPublicQueryRequest(request);
+        try foreign_sources_api.validateSupportedPublicQuery(alloc, body, request.*);
 
         if (request.join != null) {
             var parsed_join = if (bound_join) |value| value.* else (try distributed_join.parseBoundJoinRequestWithSecrets(alloc, body, self.cfg.secret_store)) orelse return error.InvalidQueryRequest;
@@ -18282,13 +18282,14 @@ pub const ApiHttpServer = struct {
             );
         }
 
-        return try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, request.*, foreign_source, request_deadline_ns, cancellation);
+        return try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, body, request.*, foreign_source, request_deadline_ns, cancellation);
     }
 
     fn encodeForeignPublicTableQueryResponseAlloc(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        body: []const u8,
         request: anytype,
         foreign_source: foreign_mod.PostgresConfig,
         request_deadline_ns: ?u64,
@@ -18312,27 +18313,7 @@ pub const ApiHttpServer = struct {
         defer query_api.freeAggregationRequests(alloc, aggregation_requests);
         try ensureRequestDeadline(request_deadline_ns);
 
-        // `query` only decides membership here, so it joins `filter_query`.
-        const membership_query_json = if (request.query) |query|
-            try std.json.Stringify.valueAlloc(alloc, query, .{})
-        else
-            null;
-        defer if (membership_query_json) |json| alloc.free(json);
-        const combined_filter_json = if (request.filter_query != null and membership_query_json != null)
-            try std.fmt.allocPrint(alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ request.filter_query.?.bytes, membership_query_json.? })
-        else
-            null;
-        defer if (combined_filter_json) |json| alloc.free(json);
-        const raw_filter_query_json = combined_filter_json orelse membership_query_json orelse if (request.filter_query) |query|
-            query.bytes
-        else
-            null;
-        const filter_query_json = try foreign_sources_api.buildEffectiveFilterQueryJsonAlloc(
-            alloc,
-            foreign_source,
-            raw_filter_query_json,
-            request.filter_prefix,
-        );
+        const filter_query_json = try foreign_sources_api.buildPublicQueryFilterJsonAlloc(alloc, foreign_source, body, request);
         defer if (filter_query_json) |query| alloc.free(query);
 
         const foreign_order_by = try cloneForeignSortFieldsAlloc(alloc, request.order_by);
@@ -18455,7 +18436,7 @@ pub const ApiHttpServer = struct {
             try injectRowFilterIntoOpenApiQueryRequest(alloc, &primary_request.value, value);
             injected_filter_owned = true;
         }
-        const primary_json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, primary_request.value, foreign_source, request_deadline_ns, cancellation);
+        const primary_json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, primary_body, primary_request.value, foreign_source, request_deadline_ns, cancellation);
         defer alloc.free(primary_json);
 
         var owned_response = try parseOwnedJsonValueAlloc(alloc, primary_json);
@@ -18494,32 +18475,6 @@ pub const ApiHttpServer = struct {
         try ensureRequestActive(cancellation);
         try ensureRequestDeadline(request_deadline_ns);
         return response_json;
-    }
-
-    fn validateSupportedForeignPublicQueryRequest(request: anytype) !void {
-        if (request.read_requirements != null) return error.UnsupportedQueryRequest;
-        if (request.full_text_search != null) return error.UnsupportedQueryRequest;
-        if (request.full_text_index != null) return error.UnsupportedQueryRequest;
-        if (request.semantic_search != null) return error.UnsupportedQueryRequest;
-        if (request.embedding_template != null) return error.UnsupportedQueryRequest;
-        if (request.indexes != null) return error.UnsupportedQueryRequest;
-        if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
-        if (request.embeddings != null) return error.UnsupportedQueryRequest;
-        if (request.distance_under != null) return error.UnsupportedQueryRequest;
-        if (request.distance_over != null) return error.UnsupportedQueryRequest;
-        if (request.merge_config != null) return error.UnsupportedQueryRequest;
-        if (request.reranker != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
-        if (request.pruner != null) return error.UnsupportedQueryRequest;
-        if (request.search_after != null) return error.UnsupportedQueryRequest;
-        if (request.search_before != null) return error.UnsupportedQueryRequest;
-        // Ranking stages need Antfly indexes, which a foreign table has none of.
-        if (request.retrievers != null) return error.UnsupportedQueryRequest;
-        if (request.fusion != null) return error.UnsupportedQueryRequest;
-        if (request.rerank != null) return error.UnsupportedQueryRequest;
-        if (request.graph != null) return error.UnsupportedQueryRequest;
-        if (request.post_filter != null) return error.UnsupportedQueryRequest;
-        if (request.computed != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {

@@ -296,7 +296,7 @@ def test_foreign_table_combines_canonical_and_legacy_membership(
                 "minimum_should_match": 2,
             },
         },
-        "filter_query": {"prefix": "Ali", "field": "name"},
+        "filter_query": {"field": "lifetime_value", "min": 300, "max": 1000},
         "foreign_sources": {"pg_customers": _foreign_source(pg_customers_table)},
         "aggregations": {
             "tiers": {"type": "terms", "field": "tier", "from": "$matches"}
@@ -304,7 +304,7 @@ def test_foreign_table_combines_canonical_and_legacy_membership(
     }
     result = table_api.query_table("pg_customers", body)
     assert _result_status(result) == 200
-    assert [hit["_id"] for hit in _result_hits(result)] == ["cust-1"]
+    assert [hit["_id"] for hit in _result_hits(result)] == ["cust-3"]
     assert _first_response(result)["aggregations"]["tiers"]["buckets"] == [
         {"key": "gold", "doc_count": 1}
     ]

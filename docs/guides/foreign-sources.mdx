@@ -191,7 +191,7 @@ curl -X POST http://127.0.0.1:8080/db/v1/tables/pg_customers/query \
 }
 ```
 
-The single-value types return `{"value": ...}`. Other aggregation types, and sub-aggregations, return 422 `unsupported_query_request`.
+The single-value types return `{"value": ...}`. Aggregations read `$matches`, which is the default. Other relations, other aggregation types, and sub-aggregations return 422 `unsupported_query_request`.
 
 ### 5. Join with Antfly Results
 
