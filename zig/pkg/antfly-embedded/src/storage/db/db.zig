@@ -57396,7 +57396,13 @@ pub const DB = struct {
             execution_req.order_by.len != 0 and execution_req.value_search_execution.allow_scan)
         {
             if (execution_req.filter_text) |logical| {
-                if (isStoredLogicalFilter(logical)) {
+                const scan_only = blk: {
+                    const entry = self.core.textIndexEntry(execution_req.index_name) orelse break :blk false;
+                    entry.lockAnalysisShared();
+                    defer entry.unlockAnalysisShared();
+                    break :blk try logicalFilterRequiresStoredScan(policy_arena.allocator(), logical, entry);
+                };
+                if (scan_only) {
                     if (try combineLogicalFilterWithPolicy(policy_arena.allocator(), execution_req, logical)) |combined| {
                         execution_req.filter_query_json = combined;
                         execution_req.filter_text = null;
@@ -168616,12 +168622,14 @@ test "public graph metric borrowed wire document scan producers preserve project
     try std.testing.expectEqual(@as(usize, 1), visitor.count);
 }
 
-fn isStoredLogicalFilter(query: types.TextQuery) bool {
+fn logicalFilterRequiresStoredScan(a: Allocator, query: types.TextQuery, entry: *const index_manager_mod.IndexManager.TextIndex) anyerror!bool {
     return switch (query) {
-        .value, .match_all, .match_none => true,
+        .value => |spec| !spec.case_sensitive or spec.text.len == 0 or
+            try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, spec.field, if (spec.kind == .equals) "keyword" else "substring") == null,
+        .match_all, .match_none => true,
         .bool_query => |b| blk: {
             for ([_][]const types.TextQuery{ b.must, b.should, b.must_not }) |children| {
-                for (children) |child| if (!isStoredLogicalFilter(child)) break :blk false;
+                for (children) |child| if (!try logicalFilterRequiresStoredScan(a, child, entry)) break :blk false;
             }
             break :blk true;
         },
