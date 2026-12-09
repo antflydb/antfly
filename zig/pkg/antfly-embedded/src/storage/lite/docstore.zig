@@ -3404,6 +3404,75 @@ test "lite writer session distinguishes abandoned and clean opens" {
     try std.testing.expectEqual(.clean, clean.file.previous_writer);
 }
 
+test "lite writer session preserves shutdown history across failed upgrade" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "writer-upgrade.aflite");
+    defer a.free(path);
+
+    const legacy = OpenOptions{ .io = std.testing.io, .reclamation = .{ .page_reuse = false } };
+    const upgrade = OpenOptions{ .io = std.testing.io, .reclamation = .{ .page_reuse = true, .max_storage_bytes = 4096 } };
+    var created = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .reclamation = .{ .page_reuse = false } });
+    created.close();
+    try std.testing.expectError(error.LiteStorageBudgetExceeded, Store.openWithOptions(a, path, upgrade));
+    var clean = try Store.openWithOptions(a, path, legacy);
+    try std.testing.expectEqual(.clean, clean.file.previous_writer);
+    // Leave the active marker in place while releasing all test resources.
+    clean.file.writer_session_marked = false;
+    clean.close();
+    try std.testing.expectError(error.LiteStorageBudgetExceeded, Store.openWithOptions(a, path, upgrade));
+    var recovered = try Store.openWithOptions(a, path, legacy);
+    defer recovered.close();
+    try std.testing.expectEqual(.unclean, recovered.file.previous_writer);
+}
+
+test "lite writer session marker sync failure preserves data and ownership" {
+    const Fault = struct {
+        var fail_inode: ?std.Io.File.INode = null;
+
+        fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+            if (fail_inode) |inode| if ((file.stat(std.testing.io) catch return error.InputOutput).inode == inode) {
+                fail_inode = null;
+                return error.InputOutput;
+            };
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "handoff-marker.aflite");
+    defer a.free(path);
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Fault.sync;
+    const io = std.Io{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    const opts = CreateOptions{ .io = io };
+    var original = try Store.createWithOptions(a, path, opts);
+    try original.file.putDocument("original", "preserved");
+    const inode = (try original.file.writer_lock_file.?.stat(io)).inode;
+    original.close();
+    defer Fault.fail_inode = null;
+
+    Fault.fail_inode = inode;
+    try std.testing.expectError(error.InputOutput, Store.createWithOptions(a, path, opts));
+    try std.testing.expect(Fault.fail_inode == null);
+    var writer = try Store.openWithOptions(a, path, .{ .io = io });
+    defer writer.close();
+    try std.testing.expectEqual(.clean, writer.file.previous_writer);
+    const value = (try writer.file.getDocumentAlloc(a, "original")).?;
+    defer a.free(value);
+    try std.testing.expectEqualStrings("preserved", value);
+
+    Fault.fail_inode = inode;
+    try writer.file.releaseWriterOwnership();
+    try std.testing.expect(Fault.fail_inode == null);
+    try std.testing.expect(writer.file.writer_lock_file == null);
+    try std.testing.expect(!writer.file.writer_session_marked);
+    var next = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    defer next.close();
+}
+
 pub const Store = struct {
     score_cache_owner: u64 = 0,
     allocator: Allocator,
@@ -3846,9 +3915,12 @@ pub const Store = struct {
         if (opts.ride_along_idle_ns) |idle_ns| result.ride_along_idle_ns = idle_ns;
         if (opts.redo_idle_checkpoint_ns) |idle_ns| result.redo_idle_checkpoint_ns = idle_ns;
         errdefer result.close();
-        try result.file.beginStoreWriterSession(false);
-        // A failed open must leave crash evidence for the next successful open.
-        errdefer result.file.writer_session_marked = false;
+        // Preserve an earlier crash across a failed upgrade. Otherwise the
+        // ordinary close barrier can finish this short-lived writer session.
+        errdefer if (result.file.previous_writer == .unclean) {
+            result.file.writer_session_marked = false;
+        };
+        try result.file.beginStoreWriterSession();
         // A standalone owner may live for only one CLI invocation, so reopen
         // services its debt. External owners schedule this work themselves:
         // their opens/refreshes run under a connection capture fence and must
@@ -3889,6 +3961,7 @@ pub const Store = struct {
             .no_sync = opts.no_sync,
             .resource_manager = opts.resource_manager,
             .writer_lock_marker = opts.writer_lock_marker,
+            .track_store_writer = !opts.externally_locked,
             .indexed_reclamation = opts.reclamation.page_reuse,
         };
         // Point 3: redo-log is the default for a new file now (see
@@ -3949,10 +4022,8 @@ pub const Store = struct {
             try native.NativeFile.createWithIo(allocator, io, path, native_opts)
         else
             try native.NativeFile.createWithOptions(allocator, path, native_opts);
-        errdefer file.close();
         file.retirement_work_pages = opts.reclamation.retirement_work_pages;
         file.externally_locked = opts.externally_locked;
-        try file.beginStoreWriterSession(true);
         file.reserve_retirement_capacity = true;
         if (opts.reclamation.max_storage_bytes != 0) file.max_file_bytes = opts.reclamation.max_storage_bytes;
         file.redo_log_budget_bytes = opts.reclamation.max_storage_bytes;
