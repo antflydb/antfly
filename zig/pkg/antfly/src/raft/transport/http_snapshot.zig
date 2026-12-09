@@ -1835,7 +1835,7 @@ pub const HttpSnapshotTransport = struct {
         // admission returns an error. Relinquish locally before the call so an
         // error cannot double-free the receiver's message.
         var admitted_req = req;
-        if (grant) |*g| admitted_req.authorization = g.header();
+        if (grant) |*g| admitted_req.authorization = g.authorization();
         admitted_req.admission_reserved = admission_owned;
         admitted_req.admitted_snapshot_bytes = if (admission_owned) data_len else 0;
         admission_owned = false;

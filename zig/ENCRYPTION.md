@@ -704,7 +704,8 @@ read and the prepared key at the current physical root. A mounted
 group rejects delayed or missing policy revisions after observing a
 strict revision. Compatibility with an older catalog requires a
 fresh read of its decoder version and exact bootstrap ticket.
-Snapshot grants and metadata snapshot installation still need wiring.
+Snapshot grants and cutover use the same authority. The combined
+hosted paths still need native qualification.
 [Checkpoint proof format](pkg/antfly/src/raft/transport/managed_checkpoint_proof.zig) · [Checkpoint proof policy](pkg/antfly/src/metadata/managed_checkpoint_policy.zig)
 
 For chunked transfers, verify ML-DSA-87 during grant negotiation. Give
@@ -716,8 +717,10 @@ authority again before selecting the recovered checkpoint. This keeps
 signature verification and multi-kilobyte proofs out of the chunk
 loop. Keep the capability issuer's authentication key local to the
 donor process so restart, expiry and authority changes force a fresh
-grant. The 76-byte capability format has a focused test. Snapshot
-routes still need to mint and verify it.
+grant. Under the strict policy the donor issues the 76-byte
+capability during the hybrid exchange. Manifest and chunk requests
+carry the capability. The recipient keeps the larger signed receipt
+locally for cutover.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
 Authorize strict mode with an approval from every voter in the
@@ -729,8 +732,9 @@ after checking all approvals against the current roster together.
 The metadata transition stores the individual receipts and publishes
 the floor in one Raft transaction. Metadata snapshots retain the
 rollout records and cannot remove or rewind an activated floor.
-The hosted readiness probe and snapshot grants still need to use
-this activation protocol.
+Hosted checkpoint offers, capability probes and read grants honor
+the floor. Live collection of the activation approvals still needs
+to be connected to the data Raft owner.
 [Checkpoint activation approvals](pkg/antfly/src/raft/transport/managed_checkpoint_activation.zig)
 
 Bind the verifier generation to the admitted physical root and cohort.

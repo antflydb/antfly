@@ -34,7 +34,7 @@ pub const Scope = struct {
     donor: Root,
     recipient: Root,
     generation: [32]u8,
-    key_scope: [32]u8,
+    key_scope: [16]u8,
 
     pub const Root = struct {
         node: u64,
@@ -42,28 +42,35 @@ pub const Scope = struct {
         physical_root: u128,
         key_id: [32]u8,
 
-        fn mac(self: Root, h: *Hmac) void {
-            macNumber(h, u64, self.node);
-            macNumber(h, u64, self.store);
-            macNumber(h, u128, self.physical_root);
+        fn update(self: Root, h: anytype) void {
+            updateNumber(h, u64, self.node);
+            updateNumber(h, u64, self.store);
+            updateNumber(h, u128, self.physical_root);
             h.update(&self.key_id);
         }
     };
 
-    fn mac(self: Scope, h: *Hmac) void {
+    pub fn digest(self: Scope) [48]u8 {
+        var hash = std.crypto.hash.sha2.Sha384.init(.{});
+        hash.update("antfly/raft/checkpoint-read-scope/v1");
+        self.update(&hash);
+        return hash.finalResult();
+    }
+
+    fn update(self: Scope, h: anytype) void {
         h.update(&self.metadata_incarnation);
-        macNumber(h, u64, self.data_group);
-        macNumber(h, u64, self.policy_revision);
-        macNumber(h, u64, self.leader_term);
+        updateNumber(h, u64, self.data_group);
+        updateNumber(h, u64, self.policy_revision);
+        updateNumber(h, u64, self.leader_term);
         h.update(&self.cohort);
-        self.donor.mac(h);
-        self.recipient.mac(h);
+        self.donor.update(h);
+        self.recipient.update(h);
         h.update(&self.generation);
         h.update(&self.key_scope);
     }
 };
 
-fn macNumber(h: *Hmac, comptime T: type, value: T) void {
+fn updateNumber(h: anytype, comptime T: type, value: T) void {
     var encoded: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(T, &encoded, value, .big);
     h.update(&encoded);
@@ -89,7 +96,7 @@ pub const Issuer = struct {
         defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
         h.update("antfly/raft/checkpoint-read-capability/v1");
         h.update(prefix);
-        scope.mac(&h);
+        scope.update(&h);
         var result: [Hmac.mac_length]u8 = undefined;
         h.final(&result);
         return result;

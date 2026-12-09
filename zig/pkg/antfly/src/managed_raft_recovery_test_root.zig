@@ -22,6 +22,7 @@ test {
     _ = @import("raft/host.zig");
     _ = @import("data/managed_replica.zig");
     _ = @import("raft/transport/managed_cohort.zig");
+    _ = @import("raft/transport/managed_snapshot_peer.zig");
     _ = @import("raft/transport/managed_checkpoint_activation.zig");
     _ = @import("raft/transport/managed_checkpoint_signer.zig");
     _ = @import("raft/transport/managed_checkpoint_read_capability.zig");

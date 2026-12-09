@@ -5188,7 +5188,7 @@ pub const ManagedRaftRanges = struct {
         source: IncomingOffer,
         selection: CohortSelection,
         captured_hard_state: raft_engine.core.HardState,
-        proof: [SnapshotPeer.ReadGrant.proof_len]u8,
+        proof: SnapshotPeer.ReadGrant.Evidence,
     };
     const Recipient = struct { mount: *ManagedCohortMount, incoming: IncomingOffer };
     const Activation = struct { mount: *ManagedCohortMount, prepared: PreparedCheckpoint };
@@ -7399,6 +7399,7 @@ pub const DataServer = struct {
     managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
     managed_range_keys: ?ManagedRangeKeys = null,
     managed_raft_ranges: ?*ManagedRaftRanges = null,
+    checkpoint_read_issuer: ?CheckpointReadCapability.Issuer = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
     managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
     managed_file_next_at_ns: u64 = 0,
@@ -10680,7 +10681,7 @@ pub const DataServer = struct {
         offer: @import("../raft/transport/managed_cohort.zig").CheckpointOffer,
         projection_path: []const u8,
         primary_path: []const u8,
-        proof: [ManagedPeer.ReadGrant.proof_len]u8 = undefined,
+        proof: ManagedPeer.ReadGrant.Evidence = undefined,
         staged: ?checkpoint.StagedCohortTransfer = null,
 
         fn receive(ptr: *anyopaque, req: snapshots.SnapshotFetchRequest, snapshot: raft_engine.core.types.Snapshot) !void {
@@ -10691,7 +10692,7 @@ pub const DataServer = struct {
             const generation = try ManagedPeer.cohortArtifactGeneration(req.locator.snapshot_id);
             const transfer = try ManagedPeer.ReadGrant.transferFromHeader(req.authorization, req.from, generation);
             if (!std.meta.eql(transfer, self.transfer)) return error.ManagedSnapshotPeerRejected;
-            self.proof = req.authorization[ManagedPeer.ReadGrant.proofOffset(transfer)..][0..ManagedPeer.ReadGrant.proof_len].*;
+            self.proof = try ManagedPeer.ReadGrant.Evidence.copy(req.authorization[ManagedPeer.ReadGrant.proofOffset(transfer)..]);
             var reader: std.Io.Reader = .fixed(owned.data);
             self.staged = try self.authority.stageCohortTransfer(self.alloc, self.io, self.cut, self.offer.bytes, self.offer.manifest_sha256, &reader, self.projection_path, self.primary_path);
         }
@@ -10824,7 +10825,7 @@ pub const DataServer = struct {
             else => return err,
         };
         try replica.verifyCohortGeneration(ranges.alloc, io, node, keys.operator_secret, destination, selection, hard_state, keyring);
-        try credentials.verifyGrant(ranges.alloc, received.transfer, &received.proof, .recipient);
+        try credentials.verifyGrant(ranges.alloc, received.transfer, received.proof.slice(), .recipient);
         try ranges.retainPreparedCheckpoint(recipient, .{
             .source = recipient.incoming,
             .selection = selection,
@@ -10893,7 +10894,7 @@ pub const DataServer = struct {
             .bootstrap_read = true,
             .bootstrap_term = prepared.source.offer.leader_term,
             .cohort = cut.cohort,
-        }, &prepared.proof, .recipient);
+        }, prepared.proof.slice(), .recipient);
         const retired = try ranges.activatePreparedCheckpoint(&activation, node, replacement);
         installed = true;
         retired.deinit();
@@ -13966,8 +13967,13 @@ pub const DataServer = struct {
         if (self.data_raft) |raft| {
             if (self.store_registration) |registration| {
                 const has_keys = self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null;
+                if (self.managed_range_keys != null and self.snapshot_key_registry.directory != null and self.checkpoint_read_issuer == null) {
+                    const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
+                    self.checkpoint_read_issuer = try CheckpointReadCapability.Issuer.init(runtime.apiIo() orelse return error.BackendRuntimeUnavailable);
+                }
                 const authority: ManagedPeer.Authority = .{
                     .local_node_id = registration.node_id,
+                    .issuer = if (self.checkpoint_read_issuer) |*issuer| issuer else null,
                     .ptr = self,
                     .requires_protection = managedSnapshotGroup,
                     .resolve = if (has_keys) resolveManagedPeer else null,
@@ -14603,6 +14609,8 @@ pub const DataServer = struct {
             std.log.err("data server provider shutdown barrier failed err={s}", .{@errorName(err)});
             @panic("data server provider shutdown barrier failed");
         };
+        if (self.checkpoint_read_issuer) |*issuer| issuer.deinit();
+        self.checkpoint_read_issuer = null;
         if (self.hot_standby_admin_server) |*server| server.deinit();
         if (self.context_host) |*host| host.deinit();
         if (self.hot_standby_promoted_primary) |*primary| primary.close();
@@ -15494,6 +15502,7 @@ pub const DataServer = struct {
     };
 
     const ManagedPeer = @import("../raft/transport/managed_snapshot_peer.zig");
+    const CheckpointReadCapability = @import("../raft/transport/managed_checkpoint_read_capability.zig");
 
     fn managedSnapshotGroup(ptr: *anyopaque, group: u64) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
@@ -15573,6 +15582,34 @@ pub const DataServer = struct {
         if (!std.meta.eql(mounted.plan, ticket.value.file.entry.plan)) return error.StoreRootEnrollmentChanged;
         const cohort = try ticket.value.verifiedCohort(a, request);
         defer cohort.deinit();
+        const checkpoint_policy = @import("../metadata/managed_checkpoint_policy.zig");
+        const authority_bytes = self.status_source.systemCatalog(a, context, .{ .managed_checkpoint_authority = .{
+            .ticket = request,
+            .peer = if (role == .source) transfer.to else transfer.from,
+            .cohort = commitment,
+        } }) catch |err| switch (err) {
+            error.UnsupportedOperation => null,
+            else => return err,
+        };
+        defer if (authority_bytes) |value| a.free(value);
+        const policy = if (authority_bytes) |value| blk: {
+            if (value.len == 0 or value.len > checkpoint_policy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
+            break :blk try std.json.parseFromSlice(checkpoint_policy.Authority, a, value, .{});
+        } else null;
+        defer if (policy) |parsed| parsed.deinit();
+        const checkpoint_authority = if (policy) |parsed| parsed.value else null;
+        if (checkpoint_authority) |authority| {
+            if (!std.crypto.timing_safe.eql([32]u8, authority.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        } else {
+            var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+            defer self.status_source.freeAdminSnapshot(&catalog);
+            const versions = @import("../metadata/topology_protocol.zig");
+            const decoder = catalog.status.table_topology_protocol_version;
+            if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_group_id != mounted.plan.group.metadata_group_id or
+                !std.meta.eql(catalog.status.metadata_incarnation, @as(?[32]u8, mounted.plan.identity.metadata_incarnation)) or
+                decoder < versions.managed_file_provision_ticket_version or decoder >= versions.pq_store_root_version)
+                return error.CheckpointProofDowngrade;
+        }
         var peers: [2]Retention.Enrollment = undefined;
         for ([_]u64{ transfer.from, transfer.to }, &peers) |id, *identity| {
             for (cohort.value.replicas) |replica| {
@@ -15581,9 +15618,11 @@ pub const DataServer = struct {
                     break;
                 }
             } else return error.ManagedSnapshotPeerRejected;
-            const current = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = identity.* });
-            defer a.free(current);
-            try identity.requireEnrolled(a, current);
+            if (checkpoint_authority == null) {
+                const current = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = identity.* });
+                defer a.free(current);
+                try identity.requireEnrolled(a, current);
+            }
         }
         const voters = try cohort.value.voterIds(a);
         defer a.free(voters);
@@ -15592,11 +15631,46 @@ pub const DataServer = struct {
             defer ranges.mutex.unlock(io);
             const mount = ranges.mounts.get(transfer.group) orelse return error.UnknownGroup;
             if (mount.owner_epoch != mounted.epoch or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.StoreRootEnrollmentChanged;
+            if (checkpoint_authority) |verified| {
+                _ = try mount.checkpoint_floor.observe(verified.policy_revision);
+                mount.checkpoint_authority_supported.store(true, .release);
+            } else {
+                if (mount.checkpoint_authority_supported.load(.acquire)) return error.CheckpointProofDowngrade;
+                _ = try mount.checkpoint_floor.observe(null);
+            }
             const status = mount.host.raft.host.raftStatus(transfer.group) orelse return error.UnknownGroup;
             break :check try ManagedPeer.cohortMembership(transfer, role, voters, status);
         };
-        const ring = try self.snapshot_key_registry.resolve(a, io, .{ .bytes = mounted.plan.primary_policy }, mounted.plan.group);
-        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };
+        var ring = try self.snapshot_key_registry.resolve(a, io, .{ .bytes = mounted.plan.primary_policy }, mounted.plan.group);
+        errdefer ring.deinit(a);
+        var credentials: ?ManagedPeer.CheckpointCredentials = null;
+        if (checkpoint_authority) |verified| if (verified.policy_revision) |revision| {
+            const local_pin = verified.local orelse return error.InvalidCheckpointVerifier;
+            const remote_pin = verified.remote orelse return error.InvalidCheckpointVerifier;
+            const donor = if (role == .source) local_pin else remote_pin;
+            const recipient = if (role == .source) remote_pin else local_pin;
+            const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+            if (!std.crypto.timing_safe.eql([32]u8, donor.key_id, root_keys.pqKeyId(&donor.public_key)) or
+                !std.crypto.timing_safe.eql([32]u8, recipient.key_id, root_keys.pqKeyId(&recipient.public_key)))
+                return error.InvalidCheckpointVerifier;
+            credentials = .{
+                .scope = .{
+                    .metadata_incarnation = mounted.plan.identity.metadata_incarnation,
+                    .data_group = transfer.group,
+                    .policy_revision = revision,
+                    .leader_term = transfer.bootstrap_term,
+                    .cohort = commitment,
+                    .donor = .{ .node = peers[0].node_id, .store = peers[0].store_id, .physical_root = peers[0].root_incarnation, .key_id = donor.key_id },
+                    .recipient = .{ .node = peers[1].node_id, .store = peers[1].store_id, .physical_root = peers[1].root_incarnation, .key_id = recipient.key_id },
+                    .generation = transfer.generation,
+                    .key_scope = ring.scope,
+                },
+                .donor_public = donor.public_key,
+                .recipient_public = recipient.public_key,
+                .root_path = self.write_source.replica_root_dir,
+            };
+        };
+        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io, .checkpoint = credentials };
     }
 
     fn resolveManagedPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {
