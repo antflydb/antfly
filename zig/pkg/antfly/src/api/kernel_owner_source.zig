@@ -156,7 +156,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
 
     const Fixture = struct {
         done: std.Io.Event = .unset,
-        entered: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
         expired: std.atomic.Value(bool) = .init(false),
         const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
         const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
@@ -170,7 +170,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
         fn pause(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.entered.store(true, .release);
+            self.entered.set(std.testing.io);
             self.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
         }
     };
@@ -188,7 +188,7 @@ test "query joins cold owner recovery and reads its acknowledged document before
     defer f.done.set(io);
     var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
     defer doc.deinit(a);
-    try std.testing.expect(f.entered.load(.acquire));
+    try f.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     try std.testing.expect(!f.expired.load(.acquire));
     try std.testing.expectEqualStrings("{\"title\":\"ack\"}", doc.json);
 }

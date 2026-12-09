@@ -722,7 +722,7 @@ pub const LiteQuerySnapshot = struct {
 
 pub const PrimaryOpenObserver = struct {
     ptr: *anyopaque,
-    change: *const fn (*anyopaque, ?Reader) void,
+    change: *const fn (*anyopaque, ?*const Reader) callconv(.c) void,
 
     table: []const u8,
     policy_secret: ?[]const u8 = null,
@@ -745,7 +745,7 @@ pub const PrimaryOpenObserver = struct {
         return !std.mem.eql(u8, indexes, "1") and std.mem.eql(u8, indexes, self.indexes_json);
     }
 
-    pub const Reader = struct {
+    pub const Reader = extern struct {
         const Lookup = *const fn (*anyopaque, Allocator, []const u8, types.LookupOptions) anyerror!?types.LookupResult;
         const Boundary = @import("../named_callback.zig").Boundary(struct { lookup: Lookup });
 
@@ -763,7 +763,10 @@ pub const PrimaryOpenObserver = struct {
         observer: PrimaryOpenObserver,
         fn change(opaque_window: *anyopaque, available: bool) void {
             const window: *@This() = @ptrCast(@alignCast(opaque_window));
-            window.observer.change(window.observer.ptr, if (available) .{ .ptr = window.db, .read_fn = lookup } else null);
+            // Copy the capability synchronously at the owner boundary. A null
+            // pointer withdraws it without passing a Zig optional by value.
+            const reader: Reader = .{ .ptr = window.db, .read_fn = lookup };
+            window.observer.change(window.observer.ptr, if (available) &reader else null);
         }
 
         fn lookup(ptr: *anyopaque, alloc: Allocator, key: []const u8, opts: types.LookupOptions) anyerror!?types.LookupResult {
@@ -122214,11 +122217,11 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
         version: u64 = 0,
         failure: ?anyerror = null,
 
-        fn change(ptr: *anyopaque, reader: ?PrimaryOpenObserver.Reader) void {
+        fn change(ptr: *anyopaque, reader: ?*const PrimaryOpenObserver.Reader) callconv(.c) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (reader) |cap| {
                 self.publications += 1;
-                self.check(cap) catch |err| {
+                self.check(cap.*) catch |err| {
                     self.failure = err;
                 };
             } else self.withdrawals += 1;
