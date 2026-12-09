@@ -703,6 +703,19 @@ pub fn readApplicationManifestWithKeyring(alloc: std.mem.Allocator, io: std.Io, 
     return envelope.manifest(alloc, file, io);
 }
 
+/// Read a protected application manifest only from the exact artifact
+/// previously streamed and authenticated by the snapshot owner.
+pub fn readBoundApplicationManifest(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, expected: PayloadReceipt, keys: Keyring) ![]u8 {
+    const path = try pathAlloc(alloc, snapshot_dir, expected.identity.index, expected.identity.term);
+    defer alloc.free(path);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    var envelope = try OpenEnvelope.init(alloc, file, io, expected.identity, keys);
+    defer envelope.deinit();
+    if (!std.meta.eql(expected, envelope.receipt())) return error.SnapshotPayloadIdentityConflict;
+    return envelope.manifest(alloc, file, io);
+}
+
 fn readOpenManifest(alloc: std.mem.Allocator, file: std.Io.File, io: std.Io, envelope: Envelope) ![]u8 {
     const result = try alloc.alloc(u8, @intCast(envelope.manifest_len));
     errdefer alloc.free(result);

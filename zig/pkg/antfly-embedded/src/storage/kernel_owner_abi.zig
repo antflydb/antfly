@@ -529,6 +529,40 @@ pub const ManagedFileAppliedReceipt = extern struct {
     proof: ManagedFileApplyResult = .{},
 };
 
+pub const ManagedFileArchiveRequest = extern struct {
+    version: u32 = abi_version,
+    /// Both zero select a primary without an ordered receipt.
+    term: u64 = 0,
+    index: u64 = 0,
+    destination: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
+pub const ManagedFileCheckpointRequest = extern struct {
+    archive: ManagedFileArchiveRequest,
+    group_id: u64,
+    cut_term: u64,
+    cut_index: u64,
+    donor: u64,
+    cohort: [32]u8,
+    snapshot_scope: [16]u8,
+    snapshot_keyring: BorrowedBytes,
+};
+
+pub const ManagedFileStageCheckpointRequest = extern struct {
+    checkpoint: ManagedFileCheckpointRequest,
+    primary_path: BorrowedBytes,
+    primary_bytes: u64,
+    primary_sha256: [32]u8,
+    receipt_proof: ManagedFileApplyResult = .{},
+};
+
+pub const ManagedFileVerifyCheckpointRequest = extern struct {
+    version: u32 = abi_version,
+    path: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -817,6 +851,16 @@ pub const DataApplyPrepareSnapshotRequest = extern struct {
     _reserved0: u32 = 0,
     group_id: u64 = 0,
     applied_index: u64 = 0,
+};
+
+pub const DataApplyStageCohortRequest = extern struct {
+    version: u32 = abi_version,
+    group_id: u64,
+    term: u64,
+    index: u64,
+    projection: BorrowedBytes,
+    projection_bytes: u64,
+    projection_sha256: [32]u8,
 };
 
 pub const DataApplyPreparedSnapshotResult = extern struct {
@@ -2451,6 +2495,13 @@ pub extern fn antfly_managed_file_open_with_grant(
     out_owner: *?*anyopaque,
 ) callconv(.c) Status;
 
+pub extern fn antfly_managed_file_open_checkpoint(
+    request: *const ManagedFilePrepareRequest,
+    checkpoint_path: BorrowedBytes,
+    grant_secret: BorrowedBytes,
+    out_owner: *?*anyopaque,
+) callconv(.c) Status;
+
 pub extern fn antfly_managed_file_acknowledge(
     owner: ?*anyopaque,
     request: *const ManagedFileAcknowledgeRequest,
@@ -2478,6 +2529,27 @@ pub extern fn antfly_managed_file_apply_versioned_rows(
 
 pub extern fn antfly_managed_file_applied_receipt(
     owner: ?*anyopaque,
+    out_receipt: *ManagedFileAppliedReceipt,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_copy_archive(
+    owner: ?*anyopaque,
+    request: *const ManagedFileArchiveRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_export_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileCheckpointRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_stage_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileStageCheckpointRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_verify_checkpoint(
+    owner: ?*anyopaque,
+    request: *const ManagedFileVerifyCheckpointRequest,
     out_receipt: *ManagedFileAppliedReceipt,
 ) callconv(.c) Status;
 
@@ -2522,7 +2594,18 @@ pub extern fn antfly_data_apply_store_install_snapshot(
     request: *const DataApplySnapshotRequest,
 ) callconv(.c) Status;
 
+pub extern fn antfly_data_apply_store_stage_cohort(
+    store: ?*anyopaque,
+    request: *const DataApplyStageCohortRequest,
+) callconv(.c) Status;
+
 pub extern fn antfly_data_apply_store_prepare_snapshot(
+    store: ?*anyopaque,
+    request: *const DataApplyPrepareSnapshotRequest,
+    out_prepared: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_pin_snapshot(
     store: ?*anyopaque,
     request: *const DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,

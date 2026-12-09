@@ -90715,12 +90715,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         capture_uri: []const u8 = "",
         slow_uri: []const u8 = "",
         slow_started: std.atomic.Value(bool) = .init(false),
+        pause_captured_follower: std.atomic.Value(bool) = .init(false),
         release_slow: std.Io.Event = .unset,
         mutex: std.Io.Mutex = .init,
         batch: ?[]u8 = null,
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: common_http.HttpRequest) anyerror!common_http.HttpResponse {
             const tap: *@This() = @ptrCast(@alignCast(ptr));
+            if (tap.pause_captured_follower.load(.acquire) and std.mem.eql(u8, req.uri, tap.capture_uri)) return error.ReadUnavailable;
             if (std.mem.eql(u8, req.uri, tap.slow_uri) and !tap.slow_started.swap(true, .acq_rel)) {
                 try tap.release_slow.waitTimeout(tap.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
             }
@@ -90814,6 +90816,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     var cfgs: [3]DataRuntime.DataServerConfig = undefined;
     var requests: [3]managed_file.TicketRequest = undefined;
     var tickets: [3]managed_file.BootstrapTicket = undefined;
+    try tmp.dir.createDir(io, "checkpoint-keys", .default_dir);
+    const checkpoint_keys = try std.fs.path.join(scratch, &.{ root_parent, "checkpoint-keys" });
+    const checkpoint_key_name = try std.fmt.allocPrint(scratch, "checkpoint-keys/{x}.json", .{&second_pending.primary_policy});
+    try tmp.dir.writeFile(io, .{ .sub_path = checkpoint_key_name, .data =
+        \\{"active":"transfer","keys":[{"id":"transfer","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
     for (&hosts, &mounted_ranges, &cfgs, &requests, &tickets, &peer_routes, second_replicas, 0..) |*owner, *ranges, *cfg, *boot_request, *boot_ticket, *routes, member, i| {
         const identity = member.identity;
         const directory = try std.fmt.allocPrint(scratch, "{s}/replica-{d}", .{ root_parent, i });
@@ -90839,7 +90847,12 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         boot_request.* = try peer_node.managedRaftBootstrapRequest(scratch, io, file_authority, second_group, member.reporter_incarnation);
         const own_ticket = try store.managedRaftBootstrapTicketJson(scratch, group, boot_request.*);
         boot_ticket.* = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, own_ticket, .{});
-        cfg.* = .{ .replica_root_dir = directory, .store_registration = .{ .node_id = identity.node_id, .store_id = identity.store_id }, .primary_key_registry = peer_node.registry };
+        cfg.* = .{
+            .replica_root_dir = directory,
+            .store_registration = .{ .node_id = identity.node_id, .store_id = identity.store_id },
+            .primary_key_registry = peer_node.registry,
+            .snapshot_key_registry = .{ .directory = checkpoint_keys },
+        };
         var route_count: usize = 0;
         for (endpoints) |endpoint| {
             if (endpoint.node_id == identity.node_id) continue;
@@ -90851,17 +90864,17 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         if (i == 0) {
             var unauthorized = route_catalog;
             unauthorized.status.metadata_incarnation.?[0] ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, ranges, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             unauthorized = route_catalog;
             unauthorized.peer_view = true;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &unauthorized, ranges, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             // A healthy endpoint name cannot substitute a different root.
             route_stores[peer_index].replica_root_incarnation ^= 1;
-            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
+            try std.testing.expectError(error.StoreRootEnrollmentChanged, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, ranges, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             route_stores[peer_index].replica_root_incarnation ^= 1;
             const actual_address = route_stores[peer_index].raft_url;
             route_stores[peer_index].raft_url = "https://user:secret@wrong.invalid";
-            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, &ranges.router, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
+            try std.testing.expectError(error.MissingPeerEndpoint, DataRuntime.ManagedCohortMount.open(a, io, cfg.*, boot_ticket.*, boot_request.*, &route_catalog, ranges, tap.executor(), 1024 * 1024, .{ .async_send_worker_count = 2 }, null, null));
             route_stores[peer_index].raft_url = actual_address;
         }
         // A catalog view only lends its route addresses during startup.
@@ -90976,6 +90989,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(@as(u8, 1), row.has_private_value);
         try std.testing.expectEqualStrings("relational-bytes\x00\xff", row.private_value.slice());
         server_owner.managedFileReadResultDestroy(&row);
+        var abi_receipt: abi.ManagedFileAppliedReceipt = .{};
+        try std.testing.expectEqual(.ok, server_owner.managedFileAppliedReceipt(handle, &abi_receipt));
+        const abi_archive_path = try std.fs.path.join(scratch, &.{ root_parent, "abi-relational-checkpoint.aflite" });
+        var archive_request: abi.ManagedFileArchiveRequest = .{
+            .operator_secret = .fromSlice(secret),
+            .destination = .fromSlice(abi_archive_path),
+            .term = abi_receipt.term + 1,
+            .index = abi_receipt.index,
+        };
+        try std.testing.expectEqual(.source_file_changed, server_owner.managedFileCopyArchive(handle, &archive_request));
+        archive_request.term = abi_receipt.term;
+        try std.testing.expectEqual(.ok, server_owner.managedFileCopyArchive(handle, &archive_request));
         server_owner.managedFileClose(handle);
         handle = null;
         open_request.replica_root = .fromSlice(replica_path);
@@ -91152,6 +91177,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             .store_id = member.identity.store_id,
             .replica_root_dir = cfg.replica_root_dir,
             .registry = cfg.primary_key_registry,
+            .snapshot_registry = cfg.snapshot_key_registry,
         };
         const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path, grant_secret);
         ranges.attachFile(second_group, mounted_file);
@@ -91261,6 +91287,521 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
 
     const relational_mount = mounted_ranges[0].mounts.get(second_group).?;
     const file = relational_mount.physical_file.?;
+    const receipt = (try file.appliedReceipt()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(native_index.?, receipt.index);
+    const archive_path = try std.fs.path.join(scratch, &.{ root_parent, "relational-owner-checkpoint.afe" });
+    // Leave the third voter with a known leader but behind the offered cut.
+    for (0..240) |_| {
+        if (hosts[2].?.raft.host.leaderId(second_group) == voter_ids[0] and
+            hosts[2].?.replica.wal.durable_hard_state.current_term == first_host.replica.wal.durable_hard_state.current_term) break;
+        try tap.tick(&mounted_ranges);
+    } else return error.TestUnexpectedResult;
+    tap.pause_captured_follower.store(true, .release);
+    defer tap.pause_captured_follower.store(false, .release);
+    var checkpoint_marker: ?u64 = null;
+    try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=transferred", &checkpoint_marker);
+    for (0..240) |_| {
+        if (first_host.replica.wal.completedAppliedIndex() >= checkpoint_marker.?) break;
+        try mounted_ranges[0].runRound(true);
+        try mounted_ranges[1].runRound(true);
+        try io.sleep(.fromMilliseconds(2), .awake);
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect(hosts[2].?.replica.wal.completedAppliedIndex() < checkpoint_marker.?);
+    const checkpoint_index = first_host.replica.wal.completedAppliedIndex();
+    const checkpoint_term = try first_host.replica.wal.store.storage().term(checkpoint_index);
+    try std.testing.expectError(error.AppliedSnapshotIndexMismatch, first_host.replica.pinCohortCheckpoint(.{ .term = checkpoint_term + 1, .index = checkpoint_index }));
+    {
+        var cohort_checkpoint = try first_host.replica.pinCohortCheckpoint(.{ .term = checkpoint_term, .index = checkpoint_index });
+        defer cohort_checkpoint.deinit();
+        try std.testing.expectEqual(receipt.index, cohort_checkpoint.primary_receipt.?.position.index);
+        const snapshot_registry = cfgs[0].snapshot_key_registry;
+        var keys = try snapshot_registry.resolve(a, io, .{ .bytes = second_pending.primary_policy }, second.group);
+        defer keys.deinit(a);
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keys.keyring_path };
+        const checkpoint_wire = @import("../../data/storage/managed_apply_snapshot.zig");
+        const checkpoint_authority: checkpoint_wire.Authority = .{ .scope = keys.scope, .provider = keyring.provider() };
+        const transfer_keys: local.common_config.primary_key_policy.SnapshotKeyring = .{ .scope = keys.scope, .keyring_path = keys.keyring_path };
+        try std.testing.expectError(error.SourceFileChanged, file.exportCheckpoint(secret, archive_path, .{ .term = receipt.term, .index = receipt.index - 1 }, cohort_checkpoint.cut, transfer_keys));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "relational-owner-checkpoint.afe", .{}));
+        var checkpoint = try cohort_checkpoint.materialize(a, io, secret, archive_path, transfer_keys);
+        defer checkpoint.deinit(a, io);
+        const expected_cut: checkpoint_wire.CohortCut = .{
+            .group = second_group,
+            .term = checkpoint_term,
+            .index = checkpoint_index,
+            .donor = voter_ids[0],
+            .cohort = second.cohort_digest.?,
+        };
+        const projected_checkpoint = checkpoint.projection;
+        var verified = try checkpoint_authority.openCohortFiles(a, io, expected_cut, checkpoint.sealed_manifest, projected_checkpoint.path, archive_path);
+        defer verified.deinit(io);
+        const manifest = verified.manifest;
+        var primary_identity: [224]u8 = undefined;
+        const primary_scope = try checkpoint_authority.cohortPrimaryIdentity(expected_cut, &primary_identity);
+        var reader_buffer: [4096]u8 = undefined;
+        var primary_reader = verified.primary.reader(io, &reader_buffer);
+        var primary_stream = try local.storage_encrypted_backup.Opener.initScoped(a, keyring.provider(), &primary_reader.interface, primary_scope, 16 * 1024 * 1024);
+        defer primary_stream.deinit(a);
+        try std.testing.expectEqualStrings("AFLTR001", primary_stream.manifest.bytes[0..8]);
+        try std.testing.expectEqual(receipt.index, std.mem.readInt(u64, primary_stream.manifest.bytes[48..56], .little));
+        var found_primary_value = false;
+        while (try primary_stream.nextFrame()) |frame| found_primary_value = found_primary_value or std.mem.indexOf(u8, frame, private_value) != null;
+        try std.testing.expect(found_primary_value);
+        try hosts[1].?.replica.requireCheckpointDecoderState(a, manifest.decoder);
+        try std.testing.expectError(error.InvalidSnapshot, checkpoint_authority.openCohortFiles(a, io, expected_cut, checkpoint.sealed_manifest, archive_path, projected_checkpoint.path));
+        var wrong_cohort = expected_cut;
+        wrong_cohort.cohort[0] ^= 1;
+        try std.testing.expectError(error.InvalidSnapshot, checkpoint_authority.openCohortManifest(a, wrong_cohort, checkpoint.sealed_manifest));
+        const primary_evidence = manifest.primary_receipt.?;
+        try std.testing.expectEqual(receipt.index, primary_evidence.position.index);
+        try std.testing.expectEqual(receipt.term, primary_evidence.position.term);
+        const primary_entry = first_host.replica.wal.store.entries_state.items[@intCast(receipt.index - 1)];
+        var expected_digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(primary_entry.data, &expected_digest, .{});
+        try std.testing.expectEqual(expected_digest, primary_evidence.command_digest);
+        try std.testing.expectEqual(if (receipt.proof) |proof| proof.outcome else null, primary_evidence.conditional_outcome);
+        try std.testing.expect(projected_checkpoint.size > 0);
+        const displaced = try std.fmt.allocPrint(scratch, "{s}.verified-test", .{projected_checkpoint.path});
+        try std.Io.Dir.cwd().renamePreserve(projected_checkpoint.path, .cwd(), displaced, io);
+        defer std.Io.Dir.cwd().deleteFile(io, displaced) catch {};
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = projected_checkpoint.path, .data = "different projection" });
+        try std.testing.expectError(error.InvalidSnapshot, checkpoint_authority.openCohortFiles(a, io, expected_cut, checkpoint.sealed_manifest, projected_checkpoint.path, archive_path));
+        const projection_file = verified.projection;
+        var projection_magic: [local.storage_encrypted_backup.magic.len]u8 = undefined;
+        try std.testing.expectEqual(projection_magic.len, try projection_file.readPositionalAll(io, &projection_magic, 0));
+        try std.testing.expectEqualSlices(u8, local.storage_encrypted_backup.magic, &projection_magic);
+        const encrypted_projection = try a.alloc(u8, @intCast(projected_checkpoint.size));
+        defer a.free(encrypted_projection);
+        try std.testing.expectEqual(encrypted_projection.len, try projection_file.readPositionalAll(io, encrypted_projection, 0));
+        var opened = try checkpoint_authority.open(a, second_group, checkpoint_index, encrypted_projection);
+        defer opened.deinit(a);
+        try std.testing.expect(opened.bytes.len > 0);
+
+        var transfer = std.Io.Writer.Allocating.init(a);
+        defer transfer.deinit();
+        try verified.writePayload(io, &transfer.writer);
+        const projection_target = try std.fs.path.join(scratch, &.{ root_parent, "recipient-projection" });
+        const primary_target = try std.fs.path.join(scratch, &.{ root_parent, "recipient-primary" });
+        const payload = transfer.written();
+        var truncated: std.Io.Reader = .fixed(payload[0 .. payload.len - 1]);
+        try std.testing.expectError(error.EndOfStream, checkpoint_authority.stageCohortPayload(a, io, expected_cut, checkpoint.sealed_manifest, &truncated, projection_target, primary_target));
+        payload[payload.len - 1] ^= 1;
+        var corrupted: std.Io.Reader = .fixed(payload);
+        try std.testing.expectError(error.InvalidSnapshot, checkpoint_authority.stageCohortPayload(a, io, expected_cut, checkpoint.sealed_manifest, &corrupted, projection_target, primary_target));
+        payload[payload.len - 1] ^= 1;
+        var incoming: std.Io.Reader = .fixed(payload);
+        var staged = try checkpoint_authority.stageCohortPayload(a, io, expected_cut, checkpoint.sealed_manifest, &incoming, projection_target, primary_target);
+        defer staged.deinit(io);
+        try std.testing.expectEqual(manifest.primary.bytes, (try staged.primary.stat(io)).size);
+        try std.testing.expectEqual(manifest.projection.bytes, (try staged.projection.stat(io)).size);
+
+        const retained_store = raft_storage_mod.snapshot_payload_store;
+        const retained_root = try std.fs.path.join(scratch, &.{ root_parent, "cohort-retained" });
+        const retained_keys: retained_store.Keyring = .{ .owner = "test/cohort/retained", .keyring_path = keys.keyring_path };
+        const reference: [32]u8 = @splat(0x45);
+        const cohort_payload: checkpoint_wire.CohortPayload = .{ .io = io, .files = verified, .sealed_manifest = checkpoint.sealed_manifest };
+        {
+            const transport = @import("../../raft/transport/mod.zig");
+            const managed_peer = @import("../../raft/transport/managed_snapshot_peer.zig");
+            const PeerFixture = struct {
+                nodes: [2]provisioner.Node,
+                identities: [2]@import("../store_root_enrollment.zig").Identity,
+                status: [2]raft_engine.core.Status,
+                voters: []const u64,
+                keyring: local.common_config.primary_key_policy.SnapshotKeyring,
+                commitment: [32]u8,
+                metadata_store: *RaftApplyStore,
+                metadata_group: u64,
+                io: std.Io,
+                deny_recipient: std.atomic.Value(bool) = .init(false),
+                wrong_key_path: []const u8,
+                use_wrong_key: std.atomic.Value(bool) = .init(false),
+
+                fn protectedGroup(ptr: *anyopaque, id: u64) !bool {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return id == self.status[0].group_id;
+                }
+
+                fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, authorization_transfer: managed_peer.Transfer, role: managed_peer.Role) !managed_peer.Access {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (role == .recipient and self.deny_recipient.load(.acquire)) return error.ManagedSnapshotPeerRejected;
+                    if (authorization_transfer.from != self.nodes[0].node_id or authorization_transfer.to != self.nodes[1].node_id or
+                        !std.meta.eql(authorization_transfer.cohort, @as(?[32]u8, self.commitment))) return error.ManagedSnapshotPeerRejected;
+                    const index: usize = if (role == .source) 0 else 1;
+                    for (self.identities) |identity| {
+                        const enrolled = try self.metadata_store.storeRootControlJson(alloc, self.metadata_group, .{ .enrollment_status = identity });
+                        defer alloc.free(enrolled);
+                        try identity.requireEnrolled(alloc, enrolled);
+                    }
+                    const membership = try managed_peer.cohortMembership(authorization_transfer, role, self.voters, self.status[index]);
+                    var signing_root = try local.storage_db_root_signing_identity.load(alloc, self.io, self.nodes[index].replica_root_dir);
+                    defer std.crypto.secureZero(u8, &signing_root.seed);
+                    return .{
+                        .source = self.identities[0],
+                        .recipient = self.identities[1],
+                        .membership = membership,
+                        .keyring = .{
+                            .scope = self.keyring.scope,
+                            .keyring_path = try alloc.dupe(u8, if (role == .recipient and self.use_wrong_key.load(.acquire)) self.wrong_key_path else self.keyring.keyring_path),
+                        },
+                        .root = signing_root,
+                        .io = self.io,
+                    };
+                }
+
+                fn loadBootstrapTicket(ptr: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, catalog_request: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return self.metadata_store.managedRaftBootstrapTicketJson(alloc, self.metadata_group, catalog_request.managed_raft_bootstrap_ticket);
+                }
+            };
+            const donor_status = first_host.raft.host.raftStatus(second_group).?;
+            try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint-keys/wrong.json", .data =
+                \\{"active":"transfer","keys":[{"id":"transfer","key":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]}
+            });
+            var peers: PeerFixture = .{
+                .nodes = .{ native_nodes[0], native_nodes[2] },
+                .identities = .{ tickets[0].file.entry.plan.identity, tickets[2].file.entry.plan.identity },
+                .status = .{ donor_status, hosts[2].?.raft.host.raftStatus(second_group).? },
+                .voters = &voter_ids,
+                .keyring = transfer_keys,
+                .commitment = expected_cut.cohort,
+                .metadata_store = &store,
+                .metadata_group = group,
+                .io = io,
+                .wrong_key_path = try std.fs.path.join(scratch, &.{ root_parent, "checkpoint-keys", "wrong.json" }),
+            };
+            const fixtures_path = try std.fs.path.join(scratch, &.{ root_parent, "cohort-live-network" });
+            var artifact_store = try transport.FileSnapshotStore.init(a, .{ .root_dir = fixtures_path });
+            defer artifact_store.deinit();
+            const donor_credentials: managed_peer.Authority = .{
+                .local_node_id = voter_ids[0],
+                .ptr = &peers,
+                .requires_protection = PeerFixture.protectedGroup,
+                .resolve_cohort = PeerFixture.resolve,
+            };
+            var recipient_credentials = donor_credentials;
+            recipient_credentials.local_node_id = voter_ids[2];
+            applications[0].snapshot_store = artifact_store.store();
+            applications[0].cfg.managed_peer_authority = donor_credentials;
+            defer {
+                applications[0].snapshot_store = null;
+                applications[0].cfg.managed_peer_authority = null;
+                applications[2].cfg.managed_peer_authority = null;
+            }
+            const receive_root = try std.fs.path.join(scratch, &.{ root_parent, "cohort-live-fetch" });
+            var snapshot_client = try transport.HttpSnapshotTransport.init(a, .{ .root_dir = receive_root, .managed_peer_authority = donor_credentials }, tap.base, null);
+            defer snapshot_client.deinit();
+            const members = try a.dupe(u64, &voter_ids);
+            defer a.free(members);
+            const probe_cut: managed_peer.CheckpointCut = .{
+                .metadata = .{ .index = checkpoint_index, .term = checkpoint_term, .conf_state = .{ .voters = members } },
+                .leader_term = donor_status.hard.current_term,
+            };
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, snapshot_client.probeCohortReceiver(endpoints[2].base_uri, second_group, voter_ids[2], expected_cut.cohort, probe_cut, null));
+            applications[2].cfg.managed_peer_authority = recipient_credentials;
+            peers.use_wrong_key.store(true, .release);
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, snapshot_client.probeCohortReceiver(endpoints[2].base_uri, second_group, voter_ids[2], expected_cut.cohort, probe_cut, null));
+            peers.use_wrong_key.store(false, .release);
+            try snapshot_client.probeCohortReceiver(endpoints[2].base_uri, second_group, voter_ids[2], expected_cut.cohort, probe_cut, null);
+            snapshot_client.cfg.managed_peer_authority = recipient_credentials;
+            const checkpoint_offer = try artifact_store.store().publishCohortCheckpoint(a, cohort_payload, donor_status.hard.current_term, &voter_ids, 32 * 1024 * 1024, 64 * 1024, .{});
+            const sender = relational_mount.link.snapshotTransport();
+            try std.testing.expect((try sender.submitSnapshot(.{
+                .group_id = second_group,
+                .incarnation = 1,
+                .from = voter_ids[0],
+                .to = voter_ids[2],
+                .term = donor_status.hard.current_term,
+                .attempt_generation = std.math.maxInt(u64),
+                .snapshot = .{ .metadata = .{ .index = checkpoint_index, .term = checkpoint_term, .conf_state = .{ .voters = members } } },
+            })) == .accepted);
+            const attempt = relational_mount.link.takeCheckpoint().?;
+            try relational_mount.link.announceCheckpoint(attempt, checkpoint_offer);
+            var completions: [1]raft_engine.runtime.snapshot_transport_iface.SnapshotCompletion = undefined;
+            for (0..500) |_| {
+                if (sender.drainCompletions(&completions) == 1) {
+                    try std.testing.expectEqual(attempt, completions[0].key());
+                    try std.testing.expectEqual(.delivered, completions[0].status);
+                    break;
+                }
+                try io.sleep(.fromMilliseconds(2), .awake);
+            } else return error.TestUnexpectedResult;
+
+            const recipient_keys: DataRuntime.ManagedRangeKeys = .{ .operator_secret = secret, .grant_secret = grant_secret, .field_keyring_path = fields.path };
+            const receiver_mount = mounted_ranges[2].mounts.get(second_group).?;
+            const old_epoch = receiver_mount.owner_epoch;
+            const original_host = receiver_mount.host;
+            try DataRuntime.DataServer.prepareManagedCheckpoint(&mounted_ranges[2], native_nodes[2], &snapshot_client, recipient_keys, null);
+            try std.testing.expect(receiver_mount.prepared_checkpoint != null);
+            try std.testing.expectEqual(original_host, receiver_mount.host);
+            try std.testing.expect((try native_nodes[2].readCohortSelection(a, io, tickets[2].file.entry.plan)) == null);
+
+            const live_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &peers, .call = PeerFixture.loadBootstrapTicket };
+            peers.deny_recipient.store(true, .release);
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, DataRuntime.DataServer.activateManagedCheckpoint(&mounted_ranges[2], native_nodes[2], recipient_credentials, recipient_keys, live_catalog, .{}));
+            try std.testing.expectEqual(original_host, receiver_mount.host);
+            try std.testing.expect((try native_nodes[2].readCohortSelection(a, io, tickets[2].file.entry.plan)) == null);
+            peers.deny_recipient.store(false, .release);
+            try std.testing.expect(try DataRuntime.DataServer.activateManagedCheckpoint(&mounted_ranges[2], native_nodes[2], recipient_credentials, recipient_keys, live_catalog, .{}));
+            try std.testing.expect(!try DataRuntime.DataServer.activateManagedCheckpoint(&mounted_ranges[2], native_nodes[2], recipient_credentials, recipient_keys, live_catalog, .{}));
+            hosts[2] = receiver_mount.host;
+            try std.testing.expect(receiver_mount.owner_epoch > old_epoch);
+            const activated = (try native_nodes[2].readCohortSelection(a, io, tickets[2].file.entry.plan)).?;
+            try std.testing.expectEqual(expected_cut, activated.cut);
+            try std.testing.expectEqual(checkpoint_index, hosts[2].?.replica.wal.durableCompletedAppliedIndex());
+            var restored = (try receiver_mount.physical_file.?.readRow(a, grant, "replicated-row", true, true)).?;
+            defer restored.deinit(a);
+            try std.testing.expectEqualStrings(private_value, restored.private_value.?.bytes);
+
+            try std.testing.expect(mounted_ranges[2].retire(second_group));
+            hosts[2] = null;
+            var recover_cfg = cfgs[2];
+            recover_cfg.managed_range_keys = recipient_keys;
+            hosts[2] = try mounted_ranges[2].ensureMounted(recover_cfg, tickets[2], requests[2], &route_catalog, tap.executor(), 1024 * 1024, null);
+            try std.testing.expect(hosts[2].?.replica.recovered_owner != null);
+            try std.testing.expectEqual(checkpoint_index, hosts[2].?.replica.wal.durableCompletedAppliedIndex());
+            tap.pause_captured_follower.store(false, .release);
+        }
+        const wire_projection = try std.fs.path.join(scratch, &.{ root_parent, "wire-recipient-projection" });
+        const wire_primary = try std.fs.path.join(scratch, &.{ root_parent, "wire-recipient-primary" });
+        var wire_stage = stage: {
+            const transport = @import("../../raft/transport/mod.zig");
+            const managed_peer = @import("../../raft/transport/managed_snapshot_peer.zig");
+            const snapshot_transfer = @import("../../raft/transport/snapshot_transfer.zig");
+            const artifact_root = try std.fs.path.join(scratch, &.{ root_parent, "cohort-wire-artifacts" });
+            const chunk_limit = snapshot_transfer.min_chunk_bytes;
+            var artifacts = try transport.FileSnapshotStore.init(a, .{ .root_dir = artifact_root, .max_chunk_bytes = chunk_limit });
+            defer artifacts.deinit();
+            const artifact_store = artifacts.store();
+            try std.testing.expectError(error.SnapshotTooLarge, artifact_store.publishCohortCheckpoint(a, cohort_payload, checkpoint_term, &voter_ids, 1, chunk_limit, .{}));
+            const checkpoint_offer = try artifact_store.publishCohortCheckpoint(a, cohort_payload, checkpoint_term, &voter_ids, 32 * 1024 * 1024, chunk_limit, .{});
+            const id = managed_peer.cohortArtifactId(checkpoint_offer.generation);
+            var wire_manifest = try artifact_store.vtable.get_snapshot_manifest.?(artifact_store.ptr, a, &id);
+            defer wire_manifest.deinit(a);
+            try checkpoint_offer.requireArtifact(wire_manifest, checkpoint_offer.generation, second_group, expected_cut.donor, &voter_ids);
+            var wire = std.Io.Writer.Allocating.init(a);
+            defer wire.deinit();
+            while (wire.written().len < checkpoint_offer.bytes) {
+                const chunk = try artifact_store.vtable.get_snapshot_chunk.?(artifact_store.ptr, a, &id, checkpoint_offer.generation, wire.written().len, chunk_limit);
+                defer a.free(chunk);
+                if (chunk.len == 0) return error.TestUnexpectedResult;
+                try wire.writer.writeAll(chunk);
+            }
+            const wire_bytes = checkpoint_offer.bytes;
+            try std.testing.expectEqual(wire_bytes, wire.written().len);
+            const offer_digest = checkpoint_offer.manifest_sha256;
+            var different_digest = offer_digest;
+            different_digest[0] ^= 1;
+            var bad_offer: std.Io.Reader = .fixed(wire.written());
+            try std.testing.expectError(error.InvalidSnapshotRetention, checkpoint_authority.stageCohortTransfer(a, io, expected_cut, wire_bytes, different_digest, &bad_offer, wire_projection, wire_primary));
+            var bad_size: std.Io.Reader = .fixed(wire.written());
+            try std.testing.expectError(error.InvalidSnapshotRetention, checkpoint_authority.stageCohortTransfer(a, io, expected_cut, wire_bytes + 1, offer_digest, &bad_size, wire_projection, wire_primary));
+            try wire.writer.writeByte(0);
+            var trailing: std.Io.Reader = .fixed(wire.written());
+            try std.testing.expectError(error.InvalidSnapshot, checkpoint_authority.stageCohortTransfer(a, io, expected_cut, wire_bytes, offer_digest, &trailing, wire_projection, wire_primary));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, wire_projection, .{}));
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, wire_primary, .{}));
+            var input: std.Io.Reader = .fixed(wire.written()[0..@intCast(wire_bytes)]);
+            break :stage try checkpoint_authority.stageCohortTransfer(a, io, expected_cut, wire_bytes, offer_digest, &input, wire_projection, wire_primary);
+        };
+        defer wire_stage.deinit(a, io);
+        try std.testing.expectEqualSlices(u8, checkpoint.sealed_manifest, wire_stage.sealed_manifest);
+        try std.testing.expectEqual(manifest, wire_stage.files.manifest);
+        const retained_receipt = try retained_store.writeArtifact(a, io, retained_root, checkpoint_index, checkpoint_term, cohort_payload, retained_keys);
+        var retained = try retained_store.retainPublishedWithKeyring(a, io, retained_root, retained_receipt, reference, retained_keys);
+        defer retained.deinit(a);
+        var retained_input = try retained_store.openRetainedWithKeyring(a, io, retained_root, reference, retained.identity, retained_keys);
+        defer retained_input.deinit();
+        const retained_projection = try std.fs.path.join(scratch, &.{ root_parent, "retained-recipient-projection" });
+        const retained_primary = try std.fs.path.join(scratch, &.{ root_parent, "retained-recipient-primary" });
+        var retained_evidence: checkpoint_wire.RetainedEvidence = .{ .expected_reference = reference, .expected_term = checkpoint_term, .retained = retained };
+        retained_evidence.expected_reference[0] ^= 1;
+        try std.testing.expectError(error.InvalidSnapshotRetention, checkpoint_authority.stageRetainedCohort(a, io, expected_cut, retained_evidence, &retained_input, .{}, retained_projection, retained_primary));
+        retained_evidence.expected_reference = reference;
+        retained_evidence.retained.digest[0] ^= 1;
+        try std.testing.expectError(error.SnapshotPayloadIdentityConflict, checkpoint_authority.stageRetainedCohort(a, io, expected_cut, retained_evidence, &retained_input, .{}, retained_projection, retained_primary));
+        retained_evidence.retained.digest = retained.digest;
+        var retained_stage = try checkpoint_authority.stageRetainedCohort(a, io, expected_cut, retained_evidence, &retained_input, .{}, retained_projection, retained_primary);
+        defer retained_stage.deinit(io);
+        try std.testing.expectEqual(manifest, retained_stage.manifest);
+        const recipient_owner = mounted_ranges[1].mounts.get(second_group).?.physical_file.?;
+        const candidate_path = try std.fs.path.join(scratch, &.{ root_parent, "retained-recipient-candidate.aflite" });
+        try std.testing.expectError(error.InvalidSnapshot, recipient_owner.stageCheckpoint(secret, candidate_path, retained_projection, retained_stage.manifest, transfer_keys));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "retained-recipient-candidate.aflite", .{}));
+        try recipient_owner.stageCheckpoint(secret, candidate_path, retained_primary, retained_stage.manifest, transfer_keys);
+        try std.testing.expect((try tmp.dir.statFile(io, "retained-recipient-candidate.aflite", .{})).size > 0);
+        try std.testing.expectEqualDeep(receipt, (try recipient_owner.appliedReceipt()).?);
+        const key_policy = local.common_config.primary_key_policy;
+        const primary_policy: key_policy.PolicyId = .{ .bytes = second_pending.primary_policy };
+        const recipient_binding: key_policy.Binding = .{
+            .metadata_incarnation = second.group.metadata_incarnation,
+            .replica_root_incarnation = tickets[1].file.entry.plan.identity.root_incarnation,
+            .group_id = second_group,
+            .role = .{ .data_apply = .{ .raft_node_id = voter_ids[1], .namespace = second.group.namespace } },
+        };
+        var recipient_projection_keys = try native_nodes[1].registry.resolve(a, io, primary_policy, recipient_binding);
+        defer recipient_projection_keys.deinit(a);
+        const projection_owner = try recipient_binding.owner(primary_policy);
+        var recipient_scope: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&recipient_scope, projection_owner[0..32]);
+        var selected_manifest_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wire_stage.sealed_manifest, &selected_manifest_digest, .{});
+        const checkpoint_selection: @import("../../data/managed_replica.zig").CohortSelection = .{ .cut = expected_cut, .manifest_sha256 = selected_manifest_digest };
+        const generation_path = try native_nodes[1].cohortGenerationPath(scratch, checkpoint_selection);
+        const pre_install_hard_state = hosts[1].?.replica.wal.store.hard_state;
+        try std.testing.expect((try native_nodes[1].readCohortSelection(a, io, tickets[1].file.entry.plan)) == null);
+        try std.testing.expectError(error.InvalidSnapshot, hosts[1].?.replica.publishCohortGeneration(a, io, native_nodes[1], secret, generation_path, retained_primary, retained_primary, expected_cut, pre_install_hard_state, checkpoint.sealed_manifest, transfer_keys));
+        try std.testing.expectError(error.InvalidSnapshot, hosts[1].?.replica.publishCohortGeneration(a, io, native_nodes[1], secret, generation_path, retained_projection, retained_projection, expected_cut, pre_install_hard_state, checkpoint.sealed_manifest, transfer_keys));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, generation_path, .{}));
+        try hosts[1].?.replica.publishCohortGeneration(a, io, native_nodes[1], secret, generation_path, wire_projection, wire_primary, expected_cut, pre_install_hard_state, wire_stage.sealed_manifest, transfer_keys);
+        try std.testing.expectError(error.PathAlreadyExists, hosts[1].?.replica.publishCohortGeneration(a, io, native_nodes[1], secret, generation_path, retained_projection, retained_primary, expected_cut, pre_install_hard_state, checkpoint.sealed_manifest, transfer_keys));
+        try hosts[1].?.replica.verifyCohortGeneration(a, io, native_nodes[1], secret, generation_path, checkpoint_selection, pre_install_hard_state, transfer_keys);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, hosts[1].?.replica.verifyCohortGeneration(a, io, native_nodes[0], secret, generation_path, checkpoint_selection, pre_install_hard_state, transfer_keys));
+        var advanced_hard_state = pre_install_hard_state;
+        advanced_hard_state.current_term += 1;
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, hosts[1].?.replica.verifyCohortGeneration(a, io, native_nodes[1], secret, generation_path, checkpoint_selection, advanced_hard_state, transfer_keys));
+        try hosts[1].?.replica.selectCohortGeneration(a, io, native_nodes[1], tickets[1].file, secret, checkpoint_selection, transfer_keys);
+        try hosts[1].?.replica.selectCohortGeneration(a, io, native_nodes[1], tickets[1].file, secret, checkpoint_selection, transfer_keys);
+        const selected_cut = (try native_nodes[1].readCohortSelection(a, io, tickets[1].file.entry.plan)).?.cut;
+        try std.testing.expectEqual(expected_cut, selected_cut);
+        {
+            var recovered_owner = (try hosts[1].?.replica.openSelectedCohortGeneration(a, io, native_nodes[1], tickets[1].file, secret, fields.path, grant_secret, transfer_keys)).?;
+            defer recovered_owner.deinit();
+            try std.testing.expectEqualSlices(u64, &voter_ids, recovered_owner.replica.voterIds().?);
+            try std.testing.expectEqual(checkpoint_index, recovered_owner.replica.wal.completedAppliedIndex());
+            var inherited_checkpoint = try recovered_owner.replica.pinCohortCheckpoint(.{ .index = checkpoint_index, .term = checkpoint_term });
+            defer inherited_checkpoint.deinit();
+            try std.testing.expectEqual(manifest.primary_receipt, inherited_checkpoint.primary_receipt);
+            var checkpoint_value = (try recovered_owner.primary.readRow(a, grant, "replicated-row", true, true)).?;
+            defer checkpoint_value.deinit(a);
+            try std.testing.expectEqualStrings(private_value, checkpoint_value.private_value.?.bytes);
+        }
+        const published_primary_path = try std.fs.path.join(scratch, &.{ generation_path, "primary.aflite" });
+        try std.testing.expect((try std.Io.Dir.cwd().statFile(io, published_primary_path, .{})).size > 0);
+        const published_manifest_path = try std.fs.path.join(scratch, &.{ generation_path, "cohort.manifest" });
+        const published_manifest = try std.Io.Dir.cwd().readFileAlloc(io, published_manifest_path, a, .limited(1024 * 1024));
+        defer a.free(published_manifest);
+        try std.testing.expectEqual(manifest, try checkpoint_authority.openCohortManifest(a, expected_cut, published_manifest));
+        const staged_apply_root = try std.fs.path.join(scratch, &.{ generation_path, "managed-apply" });
+        const apply_store = @import("../../data/storage/raft_apply_store.zig").RaftApplyStore;
+        {
+            var cold_apply = try apply_store.initManagedKeyringWithSnapshot(a, .{ .root_dir = staged_apply_root, .io = io, .create_if_missing = false }, second_group, recipient_scope, recipient_projection_keys.keyring_path, transfer_keys);
+            defer cold_apply.deinit();
+            const staged_cut = (try cold_apply.latestBatch(second_group)).?;
+            try std.testing.expectEqual(checkpoint_index, staged_cut.commit_index);
+            try std.testing.expectEqual(checkpoint_term, staged_cut.last_entry_term);
+            try std.testing.expectEqual(@as(usize, 0), staged_cut.normal_entry_count);
+        }
+        {
+            var wal_binding = recipient_binding;
+            wal_binding.role = .{ .consensus_wal = .{ .raft_node_id = voter_ids[1], .namespace = second.group.namespace } };
+            var recipient_wal_keys = try native_nodes[1].registry.resolve(a, io, primary_policy, wal_binding);
+            defer recipient_wal_keys.deinit(a);
+            const log = try std.fs.path.join(scratch, &.{ generation_path, "raft-log" });
+            const snapshots = try std.fs.path.join(scratch, &.{ generation_path, "snapshots" });
+            var cold_wal = try raft_storage_mod.WalReplicaState.init(a, .{ .root_dir = generation_path, .log_dir = log, .snapshot_dir = snapshots }, .{
+                .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &recipient_wal_keys.owner, .keyring_path = recipient_wal_keys.keyring_path, .create_if_missing = false } },
+                .managed_row_log = true,
+            });
+            defer cold_wal.deinit();
+            try std.testing.expectEqual(checkpoint_index, cold_wal.durableCompletedAppliedIndex());
+            try std.testing.expectEqual(checkpoint_index, cold_wal.store.hard_state.commit_index);
+            try std.testing.expectEqual(checkpoint_term, try cold_wal.store.storage().term(checkpoint_index));
+            try std.testing.expectEqual(checkpoint_index, cold_wal.store.compactedIndex());
+            try std.testing.expectEqualSlices(u64, &voter_ids, cold_wal.store.conf_state.voters);
+            var protocol_anchor = try cold_wal.storage().snapshot(a);
+            defer protocol_anchor.deinit(a);
+            try std.testing.expectEqual(checkpoint_index, protocol_anchor.metadata.index);
+            try std.testing.expectEqual(@as(usize, 0), protocol_anchor.data.len);
+            try std.testing.expectEqual(retained_receipt, try cold_wal.publishedSnapshotReceipt(.{ .index = checkpoint_index, .term = checkpoint_term }));
+        }
+        const suffix_index = checkpoint_index + 1;
+        {
+            var recovered = (try hosts[1].?.replica.openSelectedCohortGeneration(a, io, native_nodes[1], tickets[1].file, secret, fields.path, grant_secret, transfer_keys)).?;
+            defer recovered.deinit();
+            var hard_state = recovered.replica.wal.store.hard_state;
+            hard_state.commit_index = suffix_index;
+            const suffix_command = try row_log.encode(scratch, expected_cut.cohort, 201, .relational, &.{.{
+                .key = "replicated-after-checkpoint",
+                .json = "{\"visits\":3}",
+                .private = private_value,
+            }});
+            const suffix: @import("raft_engine").core.Entry = .{ .term = hard_state.current_term, .index = suffix_index, .data = suffix_command };
+            try recovered.replica.wal.groupStorage().persistReady(second_group, .{ .hard_state = hard_state, .entries = &.{suffix} });
+            const encoded_suffix = try @import("../../raft/state_machine/mod.zig").encodeCommittedEntries(scratch, &.{suffix});
+            try recovered.replica.projectionBuilder().applyBatch(.{ .group_id = second_group, .commit_index = suffix_index, .entries_bytes = encoded_suffix });
+            try recovered.replica.wal.setAppliedIndex(suffix_index);
+            try recovered.replica.wal.flushForShutdown();
+        }
+        {
+            var recovered = (try hosts[1].?.replica.openSelectedCohortGeneration(a, io, native_nodes[1], tickets[1].file, secret, fields.path, grant_secret, transfer_keys)).?;
+            defer recovered.deinit();
+            try std.testing.expectEqual(checkpoint_index, recovered.replica.wal.store.compactedIndex());
+            try std.testing.expectEqual(suffix_index, recovered.replica.wal.durableCompletedAppliedIndex());
+            var suffix_row = (try recovered.primary.readRow(a, grant, "replicated-after-checkpoint", true, true)).?;
+            defer suffix_row.deinit(a);
+            try std.testing.expectEqualStrings(private_value, suffix_row.private_value.?.bytes);
+            const suffix_term = try recovered.replica.wal.store.storage().term(suffix_index);
+            var successor_checkpoint = try recovered.replica.pinCohortCheckpoint(.{ .index = suffix_index, .term = suffix_term });
+            defer successor_checkpoint.deinit();
+            try std.testing.expectEqual(voter_ids[1], successor_checkpoint.cut.donor);
+            try std.testing.expectEqual(suffix_index, successor_checkpoint.primary_receipt.?.position.index);
+            try std.testing.expectEqual(manifest.decoder, successor_checkpoint.decoder);
+            const local_primary_path = try std.fs.path.join(scratch, &.{ root_parent, "locally-compacted-primary.afe" });
+            var local_snapshot = try successor_checkpoint.materialize(a, io, secret, local_primary_path, transfer_keys);
+            defer local_snapshot.deinit(a, io);
+            var compacted_files = try checkpoint_authority.openCohortFiles(a, io, successor_checkpoint.cut, local_snapshot.sealed_manifest, local_snapshot.projection.path, local_primary_path);
+            defer compacted_files.deinit(io);
+            const wal_owner = &recovered.replica.wal;
+            const local_receipt = try raft_storage_mod.snapshot_payload_store.writeArtifact(a, io, wal_owner.layout.snapshot_dir, suffix_index, suffix_term, checkpoint_wire.CohortPayload{
+                .io = io,
+                .files = compacted_files,
+                .sealed_manifest = local_snapshot.sealed_manifest,
+            }, wal_owner.snapshot_keyring);
+            const local_metadata: raft_engine.core.types.SnapshotMetadata = .{ .index = suffix_index, .term = suffix_term, .conf_state = wal_owner.store.conf_state };
+            var admission: raft_engine.runtime.storage_iface.PersistenceAdmission = .{ .max_bytes = 1024 * 1024 };
+            var wrong_receipt = local_receipt;
+            wrong_receipt.digest[0] ^= 1;
+            try std.testing.expectError(error.SnapshotPayloadIdentityConflict, wal_owner.beginCohortCompaction(local_metadata, wrong_receipt, &admission, null));
+            try std.testing.expectEqual(checkpoint_index, wal_owner.store.compactedIndex());
+            const compact = (try wal_owner.beginCohortCompaction(local_metadata, local_receipt, &admission, null)) orelse return error.TestUnexpectedResult;
+            defer compact.deinit();
+            for (0..500) |_| {
+                if (compact.isComplete()) break;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            } else return error.TestUnexpectedResult;
+            try compact.complete();
+            try std.testing.expectEqual(suffix_index, wal_owner.store.compactedIndex());
+        }
+        {
+            var selected_config = cfgs[1];
+            selected_config.managed_range_keys = .{ .operator_secret = secret, .grant_secret = grant_secret, .field_keyring_path = fields.path };
+            const route = mounted_ranges[1].mounts.get(second_group).?;
+            const selected_host = try selected_config.openManagedCohortHost(a, io, tickets[1], requests[1], &route.link, null, null);
+            defer selected_host.deinit();
+            try std.testing.expect(selected_host.replica.recovered_owner != null);
+            try std.testing.expectEqual(suffix_index, selected_host.replica.wal.durableCompletedAppliedIndex());
+            try std.testing.expectEqual(suffix_index, selected_host.replica.wal.store.compactedIndex());
+            try std.testing.expectEqual(voter_ids[1], selected_host.replica.cohort_base.?.cut.donor);
+            try std.testing.expectEqual(checkpoint_selection, (try native_nodes[1].readCohortSelection(a, io, tickets[1].file.entry.plan)).?);
+            var mounted_row = (try selected_host.replica.row_owner.?.readRow(a, grant, "replicated-after-checkpoint", true, true)).?;
+            defer mounted_row.deinit(a);
+            try std.testing.expectEqualStrings(private_value, mounted_row.private_value.?.bytes);
+        }
+    }
+    var after_live_checkpoint: ?u64 = null;
+    try first_host.raft.host.proposeWithReceipt(second_group, "put:checkpoint-fixture=replicated-after-restart", &after_live_checkpoint);
+    for (0..240) |_| {
+        if (hosts[2].?.replica.wal.completedAppliedIndex() >= after_live_checkpoint.?) break;
+        try tap.tick(&mounted_ranges);
+    } else return error.TestUnexpectedResult;
+    var revived_values = try hosts[2].?.replica.projection.groupStatePageInRange(a, second_group, .{ .start = "", .end = "" }, null, 8, 4096);
+    defer revived_values.deinit(a);
+    for (revived_values.entries) |value| {
+        if (!std.mem.eql(u8, value.key, "checkpoint-fixture")) continue;
+        try std.testing.expectEqualStrings("replicated-after-restart", value.value);
+        break;
+    } else return error.TestUnexpectedResult;
     const selected = try file.selectedAcknowledgment(a, node, tickets[0].file, secret);
     const acknowledgment: managed_file.Command = .{ .acknowledge = .{ .plan = second, .installed = selected } };
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = acknowledgment }));

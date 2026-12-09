@@ -117,9 +117,33 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub fn stageCohortProjection(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, cut: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt, path: []const u8, bytes: u64, sha256: [32]u8) !void {
+        try statusToError(abi.antfly_data_apply_store_stage_cohort(self.handle, &.{
+            .group_id = group,
+            .term = cut.term,
+            .index = cut.index,
+            .projection = .fromSlice(path),
+            .projection_bytes = bytes,
+            .projection_sha256 = sha256,
+        }));
+    }
+
     pub fn prepareSnapshot(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?PreparedSnapshot {
+        return self.prepareSnapshotUsing(group_id, applied_index, abi.antfly_data_apply_store_prepare_snapshot);
+    }
+
+    pub fn pinSnapshot(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?PreparedSnapshot {
+        return self.prepareSnapshotUsing(group_id, applied_index, abi.antfly_data_apply_store_pin_snapshot);
+    }
+
+    fn prepareSnapshotUsing(
+        self: *RaftApplyStore,
+        group_id: u64,
+        applied_index: u64,
+        comptime prepare: anytype,
+    ) !?PreparedSnapshot {
         var handle: ?*anyopaque = null;
-        try statusToError(abi.antfly_data_apply_store_prepare_snapshot(self.handle, &.{
+        try statusToError(prepare(self.handle, &.{
             .group_id = group_id,
             .applied_index = applied_index,
         }, &handle));

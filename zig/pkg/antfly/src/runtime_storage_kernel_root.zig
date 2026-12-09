@@ -147,6 +147,7 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFilePrepare, "antfly_managed_file_prepare");
     exportInternal(&storage_kernel_exports.managedFileOpen, "antfly_managed_file_open");
     exportInternal(&storage_kernel_exports.managedFileOpenWithGrant, "antfly_managed_file_open_with_grant");
+    exportInternal(&storage_kernel_exports.managedFileOpenCheckpoint, "antfly_managed_file_open_checkpoint");
     exportInternal(&storage_kernel_exports.managedFileAcknowledge, "antfly_managed_file_acknowledge");
     exportInternal(&storage_kernel_exports.managedFileClose, "antfly_managed_file_close");
     exportInternal(&storage_kernel_exports.managedFileAdvanceGrant, "antfly_managed_file_advance_grant");
@@ -154,6 +155,10 @@ comptime {
     exportInternal(&storage_kernel_exports.managedFileApplyRows, "antfly_managed_file_apply_rows");
     exportInternal(&storage_kernel_exports.managedFileApplyVersionedRows, "antfly_managed_file_apply_versioned_rows");
     exportInternal(&storage_kernel_exports.managedFileAppliedReceipt, "antfly_managed_file_applied_receipt");
+    exportInternal(&storage_kernel_exports.managedFileCopyArchive, "antfly_managed_file_copy_archive");
+    exportInternal(&storage_kernel_exports.managedFileExportCheckpoint, "antfly_managed_file_export_checkpoint");
+    exportInternal(&storage_kernel_exports.managedFileStageCheckpoint, "antfly_managed_file_stage_checkpoint");
+    exportInternal(&storage_kernel_exports.managedFileVerifyCheckpoint, "antfly_managed_file_verify_checkpoint");
     exportInternal(&storage_kernel_exports.managedFileRead, "antfly_managed_file_read");
     exportInternal(&storage_kernel_exports.managedFileReadVersioned, "antfly_managed_file_read_versioned");
     exportInternal(&storage_kernel_exports.managedFileReadResultDestroy, "antfly_managed_file_read_result_destroy");
@@ -165,7 +170,9 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreApplyBatch, "antfly_data_apply_store_apply_batch");
     exportInternal(&storage_kernel_exports.dataApplyStoreBuildSnapshot, "antfly_data_apply_store_build_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyStoreInstallSnapshot, "antfly_data_apply_store_install_snapshot");
+    exportInternal(&storage_kernel_exports.dataApplyStoreStageCohort, "antfly_data_apply_store_stage_cohort");
     exportInternal(&storage_kernel_exports.dataApplyStorePrepareSnapshot, "antfly_data_apply_store_prepare_snapshot");
+    exportInternal(&storage_kernel_exports.dataApplyStorePinSnapshot, "antfly_data_apply_store_pin_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyPreparedSnapshotRequiresNative, "antfly_data_apply_prepared_snapshot_requires_native");
     exportInternal(&storage_kernel_exports.dataApplyPreparedSnapshotAttachNative, "antfly_data_apply_prepared_snapshot_attach_native");
     exportInternal(&storage_kernel_exports.dataApplyPreparedSnapshotMaterialize, "antfly_data_apply_prepared_snapshot_materialize");

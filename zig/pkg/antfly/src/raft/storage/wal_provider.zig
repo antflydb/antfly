@@ -28,6 +28,7 @@ pub const ControlledWal = struct {
     record: catalog.ReplicaRecord,
     state: *wal_replica_state.WalReplicaState,
     cohort_voters: ?[]const u64 = null,
+    recovered_checkpoint: ?@import("snapshot_payload_store.zig").PayloadReceipt = null,
     validator_context: *anyopaque,
     validate_recovered_entry: *const fn (*anyopaque, raft_engine.core.Entry) anyerror!void,
 
@@ -199,8 +200,18 @@ pub const WalReplicaProvider = struct {
                 !std.mem.eql(u64, voters, expected) or !std.mem.eql(u64, peers, expected)) return error.InvalidPrimaryKeyPolicyBinding;
             const conf = state.store.conf_state;
             if (((controlled.cohort_voters != null or conf.voters.len != 0) and !std.mem.eql(u64, conf.voters, expected)) or
-                conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave or state.store.snapshot_state.metadata.index != 0)
+                conf.learners.len > 0 or conf.voters_outgoing.len > 0 or conf.learners_next.len > 0 or conf.auto_leave)
                 return error.InvalidPrimaryKeyPolicyBinding;
+            const snapshot = state.store.snapshot_state.metadata;
+            if (controlled.recovered_checkpoint) |receipt| {
+                if (controlled.cohort_voters == null or !state.managed_wal or receipt.manifest_len == 0 or
+                    snapshot.index != receipt.identity.index or snapshot.term != receipt.identity.term or
+                    state.store.compactedIndex() != snapshot.index or state.durableCompletedAppliedIndex() < snapshot.index or
+                    !snapshot.conf_state.eql(conf) or !std.meta.eql(receipt, try state.publishedSnapshotReceipt(receipt.identity)))
+                    return error.InvalidPrimaryKeyPolicyBinding;
+            } else if (snapshot.index != 0 or state.store.compactedIndex() != 0) {
+                return error.InvalidPrimaryKeyPolicyBinding;
+            }
             // The recovered suffix may contain commands this storage-only
             // placement has no authority to apply.
             const applied = state.completedAppliedIndex();

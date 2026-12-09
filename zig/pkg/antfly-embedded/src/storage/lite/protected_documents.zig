@@ -990,14 +990,19 @@ pub const Table = opaque {
             const position = if (expected) |receipt| receipt.position else null;
             _ = try target.importReplicaRows(operator_secret, position, provider, identity, input, max_plaintext_bytes);
         }
-        {
-            const target = try openWithSchema(owner.alloc, owner.io, staging.path, owner.config, true, owner.schema_bytes);
-            defer target.close();
-            try target.verifyArchiveAccess(operator_secret);
-            if (!std.meta.eql(try target.replicaArchiveReceipt(), expected)) return error.InvalidManagedApplyIdentity;
-        }
+        if (!std.meta.eql(try self.verifyReplicaCheckpoint(operator_secret, staging.path), expected)) return error.InvalidManagedApplyIdentity;
         try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, owner.io);
         fs.syncDirPortable(owner.io, parent) catch return error.OutcomeUnknown;
+    }
+
+    pub fn verifyReplicaCheckpoint(self: *Table, operator_secret: []const u8, path: []const u8) !?ColumnTable.AppliedReceipt {
+        const owner = self.state();
+        try requireOperator(owner.config.signing_secret, operator_secret);
+        if (owner.config.replica == null or owner.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        const target = try openWithSchema(owner.alloc, owner.io, path, owner.config, true, owner.schema_bytes);
+        defer target.close();
+        try target.verifyArchiveAccess(operator_secret);
+        return target.replicaArchiveReceipt();
     }
 
     fn recordImportedPosition(target: *State, receipt: db_types.OrderedApplyReceipt) !void {
@@ -1748,6 +1753,10 @@ pub const ColumnTable = opaque {
 
     pub fn stageReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, expected: ?AppliedReceipt, provider: record.KeyProvider, identity: record.Identity, input: *std.Io.Reader, max_plaintext_bytes: u64, destination: []const u8) !void {
         try self.table().stageReplicaCheckpoint(operator_secret, expected, provider, identity, input, max_plaintext_bytes, destination);
+    }
+
+    pub fn verifyReplicaCheckpoint(self: *ColumnTable, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
+        return self.table().verifyReplicaCheckpoint(operator_secret, path);
     }
 
     pub fn finishReplicaImport(self: *ColumnTable, destination: *ColumnTable, source_secret: []const u8, target_secret: []const u8, image_digest: [32]u8, expected: ?db_types.OrderedApplyReceipt) !void {

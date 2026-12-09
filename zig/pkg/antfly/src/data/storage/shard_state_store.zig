@@ -1024,6 +1024,86 @@ pub fn installSnapshotStreamIntoEmptyStore(
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, external_metadata_writes);
 }
 
+/// Fixed managed cohorts carry their primary separately and cannot apply
+/// topology transitions. Restore their projection directly into the private
+/// recipient generation from authenticated frames.
+pub fn stageCohortProjection(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, input: anytype, metadata: []const docstore.KVPair) !void {
+    var magic: [group_snapshot_magic.len]u8 = undefined;
+    try input.read(&magic);
+    if (!std.mem.eql(u8, &magic, group_snapshot_magic) or try input.int(u8) != group_snapshot_version)
+        return error.InvalidGroupStateSnapshot;
+    const start = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(start);
+    const end = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(end);
+    const range: AppliedDataRange = .{ .start = start, .end = end };
+    if (start.len != 0 and end.len != 0 and std.mem.order(u8, start, end) != .lt) return error.InvalidGroupStateSnapshot;
+    var last: ?[]u8 = null;
+    defer if (last) |key| alloc.free(key);
+    var finished = false;
+    while (!finished) {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        var batch_bytes: usize = 0;
+        for (0..128) |_| {
+            switch (try input.int(u8)) {
+                0 => {
+                    finished = true;
+                    break;
+                },
+                1 => {},
+                else => return error.InvalidGroupStateSnapshot,
+            }
+            const row = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            errdefer alloc.free(row);
+            if (!range.contains(row) or (last != null and std.mem.order(u8, last.?, row) != .lt)) return error.InvalidGroupStateSnapshot;
+            const value = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            defer alloc.free(value);
+            const key = try groupDocumentStoreKeyAlloc(alloc, group_id, row);
+            defer alloc.free(key);
+            try txn.put(key, value);
+            if (last) |prior| alloc.free(prior);
+            last = row;
+            batch_bytes += key.len + value.len;
+            if (batch_bytes >= 4 * 1024 * 1024) break;
+        }
+        try txn.commit();
+    }
+    var txn = try store.beginWriteTxn();
+    errdefer txn.abort();
+    const control = try input.int(u8);
+    if (control == 1) {
+        const key = try readCohortBytes(alloc, input, 256);
+        defer alloc.free(key);
+        const value = try readCohortBytes(alloc, input, 2);
+        defer alloc.free(value);
+        const kind = groupControlKind(group_id, key) orelse return error.InvalidGroupStateSnapshot;
+        if (kind != .raft_batch_protocol) return error.InvalidGroupStateSnapshot;
+        try validateGroupControlEntry(alloc, group_id, .{ .key = key, .value = value });
+        if (std.mem.readInt(u16, value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version or try input.int(u8) != 0)
+            return error.InvalidGroupStateSnapshot;
+        try txn.put(key, value);
+    } else if (control != 0) return error.InvalidGroupStateSnapshot;
+    try input.finish();
+    const range_key = try groupRangeKeyAlloc(alloc, group_id);
+    defer alloc.free(range_key);
+    const range_value = try range_state.encodeRangeAlloc(alloc, range);
+    defer alloc.free(range_value);
+    try txn.put(range_key, range_value);
+    for (metadata) |entry| try txn.put(entry.key, entry.value);
+    try txn.commit();
+    try store.sync(true);
+}
+
+fn readCohortBytes(alloc: std.mem.Allocator, input: anytype, limit: usize) ![]u8 {
+    const length = try input.int(u32);
+    if (length > limit) return error.InvalidGroupStateSnapshot;
+    const bytes = try alloc.alloc(u8, length);
+    errdefer alloc.free(bytes);
+    try input.read(bytes);
+    return bytes;
+}
+
 /// The source is the verified, unpublished native generation owned by the
 /// caller. Both projections are prepared from that one checkpoint extraction.
 pub fn installNativeSnapshotStreamIntoEmptyStore(

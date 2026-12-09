@@ -24,9 +24,264 @@ const Allocator = std.mem.Allocator;
 const native_snapshot = @import("../../raft/storage/native_snapshot.zig");
 const shard_state = @import("shard_state_store.zig");
 const protocol = @import("../../common/data_raft_protocol.zig");
+const row_log = @import("../managed_row_log.zig");
 const payload_store = @import("../../raft/storage/snapshot_payload_store.zig");
 const payload_limit = payload_store.max_payload_bytes;
 const witness_limit = @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes;
+const transfer_magic = "AFCOV1\x00\x00";
+const transfer_header_len = transfer_magic.len + @sizeOf(u32);
+
+pub fn isCohortTransfer(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, transfer_magic);
+}
+
+pub const CohortCut = struct {
+    group: u64,
+    term: u64,
+    index: u64,
+    donor: u64,
+    cohort: [32]u8,
+};
+
+pub const CohortFile = struct {
+    bytes: u64,
+    sha256: [32]u8,
+
+    /// Hash a staged inode using bounded memory. Publication must use the
+    /// same immutable staged bytes.
+    pub fn measure(io: std.Io, path: []const u8) !CohortFile {
+        const file = try open(io, path);
+        defer file.close(io);
+        return measureFile(io, file, null);
+    }
+
+    fn open(io: std.Io, path: []const u8) !std.Io.File {
+        return std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    }
+
+    pub fn requireFile(self: CohortFile, io: std.Io, file: std.Io.File) !void {
+        if (!std.meta.eql(self, try measureFile(io, file, self.bytes))) return error.InvalidSnapshot;
+    }
+
+    fn measureFile(io: std.Io, file: std.Io.File, expected_bytes: ?u64) !CohortFile {
+        const before = try file.stat(io);
+        if (before.kind != .file or before.size == 0) return error.InvalidSnapshot;
+        if (before.size > payload_limit) return error.SnapshotPayloadTooLarge;
+        if (expected_bytes) |expected| {
+            if (before.size != expected) return error.InvalidSnapshot;
+        }
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var scratch: [64 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < before.size) {
+            const bytes = scratch[0..@min(scratch.len, before.size - offset)];
+            if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.SourceFileChanged;
+            digest.update(bytes);
+            offset += bytes.len;
+        }
+        const after = try file.stat(io);
+        if (before.size != after.size or !std.meta.eql(before.mtime, after.mtime) or !std.meta.eql(before.ctime, after.ctime))
+            return error.SourceFileChanged;
+        return .{ .bytes = before.size, .sha256 = digest.finalResult() };
+    }
+
+    fn stage(self: CohortFile, io: std.Io, input: *std.Io.Reader, path: []const u8) !std.Io.File {
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+        errdefer {
+            file.close(io);
+            std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        }
+        var digest = std.crypto.hash.sha2.Sha256.init(.{});
+        var scratch: [64 * 1024]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < self.bytes) {
+            const bytes = scratch[0..@min(scratch.len, self.bytes - offset)];
+            try input.readSliceAll(bytes);
+            digest.update(bytes);
+            try file.writePositionalAll(io, bytes, offset);
+            offset += bytes.len;
+        }
+        if (!std.mem.eql(u8, &self.sha256, &digest.finalResult())) return error.InvalidSnapshot;
+        try file.sync(io);
+        return file;
+    }
+};
+
+/// Redacted committed-entry evidence retained for recovery after WAL trim.
+/// The ordered position remains the receipt stored by the Lite primary.
+pub const CohortPrimaryEvidence = struct {
+    position: local.storage_db_types.OrderedApplyReceipt,
+    command_digest: [32]u8,
+    conditional_outcome: ?local.storage_managed_operation.Outcome,
+};
+
+pub const CohortActivation = struct {
+    index: u64,
+    term: u64,
+    protocol: row_log.Activation.Protocol,
+};
+
+/// The signed capability proofs live in the projection. Keep their exact
+/// committed positions so a recipient can check them after WAL compaction.
+pub const CohortDecoderState = struct {
+    initial: ?CohortActivation = null,
+    reaffirmed: ?CohortActivation = null,
+    operation: ?CohortActivation = null,
+    no_match: ?CohortActivation = null,
+
+    fn validate(self: CohortDecoderState, cut: CohortCut) !void {
+        const initial = self.initial orelse {
+            if (self.reaffirmed != null or self.operation != null or self.no_match != null)
+                return error.InvalidSnapshot;
+            return;
+        };
+        if (initial.protocol != .legacy and initial.protocol != .protected_wal) return error.InvalidSnapshot;
+        if (self.reaffirmed != null and initial.protocol != .legacy) return error.InvalidSnapshot;
+        if (self.operation != null and initial.protocol == .legacy and self.reaffirmed == null) return error.InvalidSnapshot;
+        if (self.no_match != null and self.operation == null) return error.InvalidSnapshot;
+        var index: u64 = 0;
+        var term: u64 = 1;
+        for ([_]?CohortActivation{ initial, self.reaffirmed, self.operation, self.no_match }, [_]row_log.Activation.Protocol{ initial.protocol, .reaffirmed_wal, .operation_wal, .no_match_wal }) |activation, expected| {
+            const proof = activation orelse continue;
+            if (proof.protocol != expected or proof.index <= index or proof.index > cut.index or
+                proof.term < term or proof.term > cut.term or (proof.index == cut.index and proof.term != cut.term))
+                return error.InvalidSnapshot;
+            index = proof.index;
+            term = proof.term;
+        }
+    }
+};
+
+pub const CohortManifest = struct {
+    version: u8 = 1,
+    cut: CohortCut,
+    primary_receipt: ?CohortPrimaryEvidence,
+    decoder: CohortDecoderState,
+    projection: CohortFile,
+    primary: CohortFile,
+
+    fn validate(self: CohortManifest) !void {
+        if (self.version != 1 or self.cut.group == 0 or self.cut.term == 0 or self.cut.index == 0 or self.cut.donor == 0 or
+            std.mem.allEqual(u8, &self.cut.cohort, 0) or self.projection.bytes == 0 or self.primary.bytes == 0 or
+            self.projection.bytes > payload_limit or self.primary.bytes > payload_limit - self.projection.bytes)
+            return error.InvalidSnapshot;
+        if (self.primary_receipt) |receipt| {
+            const position = receipt.position;
+            if (position.term == 0 or position.index == 0 or position.term > self.cut.term or position.index > self.cut.index or
+                (position.index == self.cut.index and position.term != self.cut.term))
+                return error.InvalidSnapshot;
+        }
+        try self.decoder.validate(self.cut);
+    }
+
+    fn requireFiles(self: CohortManifest, io: std.Io, projection: std.Io.File, primary: std.Io.File) !void {
+        try self.projection.requireFile(io, projection);
+        try self.primary.requireFile(io, primary);
+    }
+
+    fn stagePayload(self: CohortManifest, io: std.Io, input: *std.Io.Reader, projection_path: []const u8, primary_path: []const u8) !VerifiedCohortFiles {
+        const projection = try self.projection.stage(io, input, projection_path);
+        errdefer {
+            projection.close(io);
+            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+        }
+        const primary = try self.primary.stage(io, input, primary_path);
+        errdefer {
+            primary.close(io);
+            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+        }
+        const trailing: ?u8 = input.peekByte() catch |err| switch (err) {
+            error.EndOfStream => null,
+            else => return err,
+        };
+        if (trailing != null) return error.InvalidSnapshot;
+        return .{ .manifest = self, .projection = projection, .primary = primary };
+    }
+};
+
+/// Owns the exact inodes authenticated against the manifest. Keep the
+/// staging directory private and consume the handles without reopening paths.
+pub const VerifiedCohortFiles = struct {
+    manifest: CohortManifest,
+    projection: std.Io.File,
+    primary: std.Io.File,
+
+    /// The outer Raft artifact carries the sealed application manifest.
+    /// Its body is the projection ciphertext followed by the Lite image.
+    pub fn writePayload(self: VerifiedCohortFiles, io: std.Io, output: *std.Io.Writer) !void {
+        try self.writePayloadWithContext(io, output, .{});
+    }
+
+    fn writePayloadWithContext(self: VerifiedCohortFiles, io: std.Io, output: *std.Io.Writer, context: local.api_operation.RequestContext) !void {
+        var scratch: [64 * 1024]u8 = undefined;
+        for ([_]std.Io.File{ self.projection, self.primary }, [_]CohortFile{ self.manifest.projection, self.manifest.primary }) |file, expected| {
+            var offset: u64 = 0;
+            while (offset < expected.bytes) {
+                try context.ensureActive();
+                const bytes = scratch[0..@min(scratch.len, expected.bytes - offset)];
+                if (try file.readPositionalAll(io, bytes, offset) != bytes.len) return error.SourceFileChanged;
+                try output.writeAll(bytes);
+                offset += bytes.len;
+            }
+        }
+    }
+
+    pub fn deinit(self: *VerifiedCohortFiles, io: std.Io) void {
+        self.primary.close(io);
+        self.projection.close(io);
+        self.* = undefined;
+    }
+};
+
+/// Borrowed source for the Raft artifact writer. The caller keeps the file
+/// handles and sealed application manifest alive until publication returns.
+pub const CohortPayload = struct {
+    io: std.Io,
+    files: VerifiedCohortFiles,
+    sealed_manifest: []const u8,
+
+    pub fn len(self: CohortPayload) u64 {
+        const manifest = self.files.manifest;
+        return manifest.projection.bytes + manifest.primary.bytes;
+    }
+
+    pub fn applicationManifest(self: CohortPayload) []const u8 {
+        return self.sealed_manifest;
+    }
+
+    pub fn writeTo(self: CohortPayload, output: *std.Io.Writer) !void {
+        try self.files.writePayload(self.io, output);
+    }
+
+    pub fn transferBytes(self: CohortPayload) !u64 {
+        if (self.sealed_manifest.len == 0 or self.sealed_manifest.len > witness_limit) return error.InvalidSnapshot;
+        const total = transfer_header_len + self.sealed_manifest.len + self.len();
+        if (total > payload_limit) return error.SnapshotPayloadTooLarge;
+        return total;
+    }
+
+    /// The peer artifact carries its sealed application manifest in-band.
+    /// The local retained artifact stores that manifest in its own envelope.
+    pub fn writeTransfer(self: CohortPayload, output: *std.Io.Writer, context: local.api_operation.RequestContext) !void {
+        _ = try self.transferBytes();
+        try context.ensureActive();
+        try output.writeAll(transfer_magic);
+        try output.writeInt(u32, @intCast(self.sealed_manifest.len), .big);
+        try output.writeAll(self.sealed_manifest);
+        try self.files.writePayloadWithContext(self.io, output, context);
+    }
+};
+
+pub const StagedCohortTransfer = struct {
+    files: VerifiedCohortFiles,
+    sealed_manifest: []u8,
+
+    pub fn deinit(self: *StagedCohortTransfer, a: Allocator, io: std.Io) void {
+        self.files.deinit(io);
+        a.free(self.sealed_manifest);
+        self.* = undefined;
+    }
+};
 
 /// The replica's durable retention record and the consumer's independent
 /// expected reference/term. The application authority supplies group and cut.
@@ -50,6 +305,125 @@ pub const RetainedEvidence = struct {
 pub const Authority = struct {
     scope: [16]u8,
     provider: record.KeyProvider,
+
+    pub fn cohortPrimaryIdentity(self: Authority, cut: CohortCut, key: []u8) !record.Identity {
+        var short: [96]u8 = undefined;
+        const owner = try self.name(&short, cut.group, cut.index);
+        return .{
+            .scope = "antfly/data-raft/cohort-primary/v1",
+            .key = try std.fmt.bufPrint(key, "{s}/term-{d}/donor-{d}/{x}", .{ owner, cut.term, cut.donor, &cut.cohort }),
+            .revision = 1,
+        };
+    }
+
+    fn cohortManifestIdentity(self: Authority, cut: CohortCut, key: []u8) !record.Identity {
+        var short: [96]u8 = undefined;
+        const owner = try self.name(&short, cut.group, cut.index);
+        return .{
+            .scope = "antfly/data-raft/cohort-checkpoint/v1",
+            .key = try std.fmt.bufPrint(key, "{s}/term-{d}/donor-{d}", .{ owner, cut.term, cut.donor }),
+            .revision = 1,
+        };
+    }
+
+    pub fn sealCohortManifest(self: Authority, a: Allocator, io: std.Io, manifest: CohortManifest) ![]u8 {
+        try manifest.validate();
+        const encoded = try std.json.Stringify.valueAlloc(a, manifest, .{});
+        defer a.free(encoded);
+        var key: [160]u8 = undefined;
+        const sealed = try record.seal(a, io, self.provider, try self.cohortManifestIdentity(manifest.cut, &key), encoded);
+        errdefer a.free(sealed);
+        if (sealed.len > witness_limit) return error.SnapshotPayloadTooLarge;
+        return sealed;
+    }
+
+    pub fn openCohortManifest(self: Authority, a: Allocator, expected: CohortCut, encrypted: []const u8) !CohortManifest {
+        if (encrypted.len > witness_limit) return error.SnapshotPayloadTooLarge;
+        var key: [160]u8 = undefined;
+        var bytes = try record.open(a, self.provider, try self.cohortManifestIdentity(expected, &key), encrypted);
+        defer bytes.deinit(a);
+        const parsed = try std.json.parseFromSlice(CohortManifest, a, bytes.bytes, .{});
+        defer parsed.deinit();
+        try parsed.value.validate();
+        if (!std.meta.eql(expected, parsed.value.cut)) return error.InvalidSnapshot;
+        return parsed.value;
+    }
+
+    pub fn openCohortFiles(self: Authority, a: Allocator, io: std.Io, expected: CohortCut, encrypted: []const u8, projection_path: []const u8, primary_path: []const u8) !VerifiedCohortFiles {
+        const manifest = try self.openCohortManifest(a, expected, encrypted);
+        const projection = try CohortFile.open(io, projection_path);
+        errdefer projection.close(io);
+        const primary = try CohortFile.open(io, primary_path);
+        errdefer primary.close(io);
+        try manifest.requireFiles(io, projection, primary);
+        return .{ .manifest = manifest, .projection = projection, .primary = primary };
+    }
+
+    /// Receive an exact, bounded artifact into caller-owned private staging.
+    /// Verify each ciphertext as it is written and keep both open for import.
+    pub fn stageCohortPayload(self: Authority, a: Allocator, io: std.Io, expected: CohortCut, encrypted: []const u8, input: *std.Io.Reader, projection_path: []const u8, primary_path: []const u8) !VerifiedCohortFiles {
+        const manifest = try self.openCohortManifest(a, expected, encrypted);
+        return manifest.stagePayload(io, input, projection_path, primary_path);
+    }
+
+    /// Stage the bounded peer artifact after authenticating its offer.
+    /// Paths must be unused entries in the installer's private directory.
+    pub fn stageCohortTransfer(self: Authority, a: Allocator, io: std.Io, expected: CohortCut, offered_bytes: u64, offered_manifest: [32]u8, input: *std.Io.Reader, projection_path: []const u8, primary_path: []const u8) !StagedCohortTransfer {
+        if (offered_bytes <= transfer_header_len or offered_bytes > payload_limit) return error.InvalidSnapshotRetention;
+        var header: [transfer_header_len]u8 = undefined;
+        try input.readSliceAll(&header);
+        if (!std.mem.eql(u8, header[0..transfer_magic.len], transfer_magic)) return error.InvalidSnapshot;
+        const size = std.mem.readInt(u32, header[transfer_magic.len..], .big);
+        if (size == 0 or size > witness_limit or size >= offered_bytes - transfer_header_len) return error.InvalidSnapshot;
+        const sealed = try a.alloc(u8, size);
+        errdefer a.free(sealed);
+        try input.readSliceAll(sealed);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sealed, &digest, .{});
+        if (!std.mem.eql(u8, &offered_manifest, &digest)) return error.InvalidSnapshotRetention;
+        const manifest = try self.openCohortManifest(a, expected, sealed);
+        if (offered_bytes - transfer_header_len - size != manifest.projection.bytes + manifest.primary.bytes)
+            return error.InvalidSnapshotRetention;
+        return .{
+            .files = try manifest.stagePayload(io, input, projection_path, primary_path),
+            .sealed_manifest = sealed,
+        };
+    }
+
+    /// Recover an independently selected Raft reference. Verify the outer
+    /// retained stream's receipt before returning the staged inner files.
+    pub fn stageRetainedCohort(self: Authority, a: Allocator, io: std.Io, expected: CohortCut, evidence: RetainedEvidence, retained: *payload_store.RetainedReader, context: local.api_operation.RequestContext, projection_path: []const u8, primary_path: []const u8) !VerifiedCohortFiles {
+        const item = evidence.retained;
+        if (expected.term != evidence.expected_term or item.identity.term != expected.term or item.identity.index != expected.index or
+            std.mem.allEqual(u8, &evidence.expected_reference, 0) or !std.mem.eql(u8, &item.reference, &evidence.expected_reference))
+            return error.InvalidSnapshotRetention;
+        const manifest = try self.openCohortManifest(a, expected, item.application_manifest);
+        if (item.payload_len != manifest.projection.bytes + manifest.primary.bytes) return error.InvalidSnapshotRetention;
+        const body = try retained.openManagedBody(a, item, context);
+        defer body.deinit();
+        var staged = manifest.stagePayload(io, &body.interface, projection_path, primary_path) catch |err| {
+            if (err == error.ReadFailed) try body.finish();
+            return err;
+        };
+        errdefer {
+            staged.deinit(io);
+            std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+            std.Io.Dir.cwd().deleteFile(io, projection_path) catch {};
+        }
+        try body.finish();
+        return staged;
+    }
+
+    pub fn restoreCohortProjection(self: Authority, a: Allocator, io: std.Io, group: u64, index: u64, file: std.Io.File, target: *local.storage_docstore.DocStore, metadata: []const local.storage_docstore.KVPair) !void {
+        var file_buffer: [32 * 1024]u8 = undefined;
+        var input = file.reader(io, &file_buffer);
+        var name_buf: [96]u8 = undefined;
+        var frames = try codec.Opener.initScoped(a, self.provider, &input.interface, payloadIdentity(try self.name(&name_buf, group, index)), payload_limit);
+        defer frames.deinit(a);
+        if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
+        var projected: FrameInput = .{ .frames = &frames };
+        try shard_state.stageCohortProjection(target, a, group, &projected, metadata);
+    }
 
     fn name(self: Authority, buffer: []u8, group: u64, index: u64) ![]const u8 {
         if (group == 0 or std.mem.allEqual(u8, &self.scope, 0)) return error.InvalidManagedApplyIdentity;
@@ -146,7 +520,7 @@ const FrameInput = struct {
         return part;
     }
 
-    fn read(self: *FrameInput, dest: []u8) !void {
+    pub fn read(self: *FrameInput, dest: []u8) !void {
         var rest = dest;
         while (rest.len != 0) {
             const part = try self.take(rest.len);
@@ -155,10 +529,14 @@ const FrameInput = struct {
         }
     }
 
-    fn int(self: *FrameInput, comptime T: type) !T {
+    pub fn int(self: *FrameInput, comptime T: type) !T {
         var buf: [@sizeOf(T)]u8 = undefined;
         try self.read(&buf);
         return std.mem.readInt(T, &buf, .little);
+    }
+
+    pub fn finish(self: *FrameInput) !void {
+        if (self.pending.len != 0 or try self.frames.nextFrame() != null) return error.InvalidGroupStateSnapshot;
     }
 
     fn matches(self: *FrameInput, size: usize, expected: []const u8) !bool {

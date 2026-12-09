@@ -4810,16 +4810,6 @@ pub const ControlledRaftHost = struct {
         });
     }
 
-    pub fn cohortReceiver(self: *ControlledRaftHost) @import("../raft/transport/managed_cohort.zig").Receiver {
-        const Adapter = struct {
-            fn accept(ptr: *anyopaque, identity: @import("managed_replica.zig").Replica.PeerIdentity, batch: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
-                const host: *ControlledRaftHost = @ptrCast(@alignCast(ptr));
-                return host.raft.host.enqueueCohortBatch(identity, batch);
-            }
-        };
-        return .{ .ptr = self, .accept = Adapter.accept };
-    }
-
     pub fn deinit(self: *ControlledRaftHost) void {
         self.raft.deinit();
         self.factory.deinit();
@@ -4841,8 +4831,9 @@ pub const ManagedCohortMount = struct {
     alloc: std.mem.Allocator,
     link: cohort.Link,
     host: *ControlledRaftHost,
-    router: *cohort.Router,
+    ranges: *ManagedRaftRanges,
     registration: cohort.Router.Registration,
+    owner_epoch: u64 = 0,
     plan: wire.Plan,
     policy_generation: u64,
     catalog_epoch: u64,
@@ -4851,22 +4842,42 @@ pub const ManagedCohortMount = struct {
     readers: usize = 0,
     activating_conditional_rows: bool = false,
     grant_revision: u64 = 1,
+    checkpoint_offer: ?ManagedRaftRanges.IncomingOffer = null,
+    prepared_checkpoint: ?ManagedRaftRanges.PreparedCheckpoint = null,
+    checkpoint_ack: ?ManagedRaftRanges.CheckpointAck = null,
+    selection_uncertain: std.atomic.Value(bool) = .init(false),
+    pending_compaction: ?ManagedRaftRanges.PendingCompaction = null,
+    compaction_failed: bool = false,
+    compaction_retry_ns: i96 = 0,
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
     }
 
+    fn acceptPeerBatch(ptr: *anyopaque, identity: @import("managed_replica.zig").Replica.PeerIdentity, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
+        const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
+        if (self.selection_uncertain.load(.acquire)) return error.ReadUnavailable;
+        return self.host.raft.host.enqueueCohortBatch(identity, batch);
+    }
+
+    fn acceptCheckpoint(ptr: *anyopaque, identity: @import("managed_replica.zig").Replica.PeerIdentity, offer: cohort.CheckpointOffer) !void {
+        const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
+        try self.ranges.enqueueRecipientCheckpoint(self, .{ .identity = identity, .offer = offer });
+    }
+
     /// The catalog must come from a linearizable metadata read. Its store
     /// directory supplies addresses for the ticket's original voters,
     /// including voters temporarily marked offline.
-    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, router: *cohort.Router, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ManagedCohortMount {
+    pub fn open(a: std.mem.Allocator, io: std.Io, cfg: DataServerConfig, ticket: wire.BootstrapTicket, request: wire.TicketRequest, catalog: *const antfly.metadata_api.AdminSnapshot, ranges: *ManagedRaftRanges, executor: antfly.raft.transport.http_common.RequestExecutor, max_bytes: usize, delivery: http_driver.HttpDriverConfig, file: ?FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ManagedCohortMount {
+        const router = &ranges.router;
         if (router.local_node != request.identity.node_id) return error.Forbidden;
         const destinations = try resolveEndpoints(a, ticket, request, catalog);
         defer a.free(destinations);
         const mount = try a.create(ManagedCohortMount);
         errdefer a.destroy(mount);
         mount.alloc = a;
-        mount.router = router;
+        mount.ranges = ranges;
+        mount.owner_epoch = 0;
         mount.plan = ticket.file.entry.plan;
         const policy = ticket.file.authority.pending.definition.policy;
         mount.policy_generation = policy.generation;
@@ -4876,14 +4887,22 @@ pub const ManagedCohortMount = struct {
         mount.readers = 0;
         mount.activating_conditional_rows = false;
         mount.grant_revision = 1;
+        mount.checkpoint_offer = null;
+        mount.prepared_checkpoint = null;
+        mount.checkpoint_ack = null;
+        mount.selection_uncertain = .init(false);
+        mount.pending_compaction = null;
+        mount.compaction_failed = false;
+        mount.compaction_retry_ns = 0;
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
         // Init can queue initial traffic. Run all network delivery off the
         // Raft owner from the first send, including during host installation.
         try mount.link.startAsyncDelivery(delivery);
-        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, mount.link.transport(), file, observer);
+        mount.host = try cfg.openManagedCohortHost(a, io, ticket, request, &mount.link, file, observer);
         errdefer mount.host.deinit();
-        mount.link.receiver = mount.host.cohortReceiver();
+        mount.physical_file = mount.host.replica.row_owner;
+        mount.link.receiver = .{ .ptr = mount, .accept = acceptPeerBatch, .checkpoint = acceptCheckpoint };
         mount.registration = try router.register(&mount.link);
         return mount;
     }
@@ -4930,7 +4949,7 @@ pub const ManagedCohortMount = struct {
     }
 
     pub fn fileObservation(self: *const ManagedCohortMount, updated_at_ns: u64) ?antfly.metadata.table_manager.RuntimeGroupStatusReport {
-        if (self.physical_file == null) return null;
+        if (self.physical_file == null or self.selection_uncertain.load(.acquire) or self.compaction_failed) return null;
         const Ref = @import("managed_replica.zig").ManagedFileOwnerRef;
         return .{
             .table_id = self.plan.group.namespace.table_id,
@@ -4959,10 +4978,12 @@ pub const ManagedCohortMount = struct {
     pub fn deinit(self: *ManagedCohortMount) void {
         std.debug.assert(self.readers == 0);
         self.link.beginDeliveryShutdown();
-        const removed = self.router.unregister(self.registration);
+        const removed = self.ranges.router.unregister(self.registration);
         std.debug.assert(removed);
+        if (self.pending_compaction) |pending_compaction| pending_compaction.wal.deinit();
+        const owns_primary = self.host.replica.recovered_owner != null;
         self.host.deinit();
-        if (self.physical_file) |file| file.deinit();
+        if (!owns_primary) if (self.physical_file) |file| file.deinit();
         self.link.deinit();
         self.alloc.destroy(self);
     }
@@ -5052,6 +5073,47 @@ pub const ManagedRaftRanges = struct {
     const Executor = antfly.raft.transport.http_common.RequestExecutor;
     const ReadTracker = @import("../raft/read_gate.zig").AppliedReadTracker;
     const ReadRow = @import("managed_replica.zig").ManagedReadRow;
+    const CheckpointAttempt = raft_engine.runtime.snapshot_transport_iface.SnapshotAttemptKey;
+    const Checkpoint = @import("managed_replica.zig").Replica.CohortCheckpoint;
+    const CohortSelection = @import("managed_replica.zig").CohortSelection;
+    const SnapshotPeer = @import("../raft/transport/managed_snapshot_peer.zig");
+    const IncomingOffer = struct {
+        identity: @import("../metadata/store_root_enrollment.zig").Identity,
+        offer: cohort.CheckpointOffer,
+    };
+    const PreparedCheckpoint = struct {
+        source: IncomingOffer,
+        selection: CohortSelection,
+        captured_hard_state: raft_engine.core.HardState,
+        proof: [SnapshotPeer.ReadGrant.proof_len]u8,
+    };
+    const Recipient = struct { mount: *ManagedCohortMount, incoming: IncomingOffer };
+    const Activation = struct { mount: *ManagedCohortMount, prepared: PreparedCheckpoint };
+    const CheckpointAck = struct { selection: CohortSelection, leader_term: u64 };
+    const RetiredHost = struct {
+        host: *ControlledRaftHost,
+        file: ?ManagedCohortMount.FileOwner,
+
+        fn deinit(self: RetiredHost) void {
+            const owns_primary = self.host.replica.recovered_owner != null;
+            self.host.deinit();
+            if (!owns_primary) if (self.file) |file| file.deinit();
+        }
+    };
+    const Donor = struct {
+        mount: *ManagedCohortMount,
+        key: CheckpointAttempt,
+        capture: Checkpoint,
+    };
+    const LocalCompaction = struct {
+        mount: *ManagedCohortMount,
+        epoch: u64,
+        cut: SnapshotPeer.CheckpointCut,
+    };
+    const PendingCompaction = struct {
+        wal: raft_engine.runtime.storage_iface.PendingReadyPersistence,
+        manifest: @import("storage/managed_apply_snapshot.zig").CohortManifest,
+    };
 
     pub const ReadRequest = struct {
         token: ReadTracker.Token,
@@ -5075,6 +5137,11 @@ pub const ManagedRaftRanges = struct {
     mounts: std.AutoArrayHashMapUnmanaged(u64, *ManagedCohortMount) = .empty,
     reads: ReadTracker,
     readers_drained: std.Io.Condition = .init,
+    checkpoint_publishing: bool = false,
+    checkpoint_receiving: bool = false,
+    checkpoint_activating: bool = false,
+    compaction_active: bool = false,
+    next_owner_epoch: u64 = 0,
     executor: HttpExecutor,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
@@ -5099,14 +5166,17 @@ pub const ManagedRaftRanges = struct {
         }
         // Reserve capacity before bootstrap so a published route can't be
         // stranded by allocation failure on insertion.
-        {
+        const owner_epoch = reserve: {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
             try self.mounts.ensureUnusedCapacity(self.alloc, 1);
-        }
-        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, &self.router, executor, max_bytes, .{ .async_send_worker_count = 2 }, file, self.reads.observer());
+            self.next_owner_epoch = try std.math.add(u64, self.next_owner_epoch, 1);
+            break :reserve self.next_owner_epoch;
+        };
+        const mount = try ManagedCohortMount.open(self.alloc, self.io, cfg, ticket, request, catalog, self, executor, max_bytes, .{ .async_send_worker_count = 2 }, file, self.reads.observer());
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        mount.owner_epoch = owner_epoch;
         self.mounts.putAssumeCapacityNoClobber(group, mount);
         return mount.host;
     }
@@ -5115,6 +5185,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(request.range_group) orelse return null;
+        if (mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.ReadUnavailable;
         if (!std.meta.eql(ticket.file.entry.plan, mount.plan) or !std.meta.eql(request.identity, mount.plan.identity) or
             request.metadata_group != mount.plan.group.metadata_group_id or request.reporter != mount.reporter)
             return error.StoreRootEnrollmentChanged;
@@ -5146,6 +5217,7 @@ pub const ManagedRaftRanges = struct {
     const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
 
     fn requirePointMount(mount: *ManagedCohortMount, route: PointRoute) !void {
+        if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
         const plan = mount.plan;
         const mounted = mount.host.replica.cohort orelse return error.InvalidManagedApplyIdentity;
         const policy = route.scope.managed_table orelse return error.InvalidManagedApplyIdentity;
@@ -5200,7 +5272,7 @@ pub const ManagedRaftRanges = struct {
             .group = group,
             .term = status.hard.current_term,
             .index = index orelse return error.ReadUnavailable,
-            .serial = mount.registration.serial,
+            .serial = mount.owner_epoch,
             .digest = digest,
             .conditional = rows[0].condition != null,
         };
@@ -5210,7 +5282,7 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const mount = self.mounts.get(pending.group) orelse return error.ManagedWriteOutcomeUnknown;
-        if (mount.registration.serial != pending.serial) return error.ManagedWriteOutcomeUnknown;
+        if (mount.owner_epoch != pending.serial) return error.ManagedWriteOutcomeUnknown;
         if (mount.host.replica.wal.completedAppliedIndex() < pending.index) return null;
         return try mount.host.replica.verifyCommittedRow(self.alloc, pending.term, pending.index, pending.digest, pending.conditional);
     }
@@ -5367,6 +5439,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     fn proposeMountedRows(self: *ManagedRaftRanges, mount: *ManagedCohortMount, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64, command_digest: ?*[32]u8, operation: ?@import("managed_row_log.zig").Operation) !void {
+        if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
         const group = mount.plan.group.group_id;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
         try validateOperationCut(mount, operation);
@@ -5406,6 +5479,7 @@ pub const ManagedRaftRanges = struct {
     }
 
     fn beginMountedRead(self: *ManagedRaftRanges, mount: *ManagedCohortMount, minimum_index: u64, key: []const u8) !ReadRequest {
+        if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
         const group = mount.plan.group.group_id;
         if (mount.physical_file == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
@@ -5419,7 +5493,7 @@ pub const ManagedRaftRanges = struct {
             .token = registered.token,
             .prefix = .{
                 .incarnation = self.reads.incarnation,
-                .replica_epoch = mount.registration.serial,
+                .replica_epoch = mount.owner_epoch,
                 .term = status.hard.current_term,
                 .minimum_index = @max(1, minimum_index),
             },
@@ -5445,7 +5519,7 @@ pub const ManagedRaftRanges = struct {
         const status = mount.host.raft.host.raftStatus(group) orelse return error.UnknownGroup;
         if (request.quorum == null) request.quorum = self.reads.takeObservedIndex(request.token);
         const completed = mount.host.replica.wal.completedAppliedIndex();
-        const proof = try request.prefix.qualify(self.reads.incarnation, mount.registration.serial, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
+        const proof = try request.prefix.qualify(self.reads.incarnation, mount.owner_epoch, status.hard.current_term, mount.host.raft.host.isLocalLeader(group), request.quorum, completed);
         try mount.host.replica.requireRowKey(key);
         const cut = proof orelse return null;
         const file = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
@@ -5500,6 +5574,342 @@ pub const ManagedRaftRanges = struct {
         return error.ReadUnavailable;
     }
 
+    fn takeDonorCheckpoint(self: *ManagedRaftRanges) !?Donor {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        if (self.checkpoint_publishing) return null;
+        for (self.mounts.values()) |mount| {
+            if (mount.selection_uncertain.load(.acquire) or mount.pending_compaction != null or mount.compaction_failed) continue;
+            const key = mount.link.takeCheckpoint() orelse continue;
+            errdefer mount.link.failCheckpoint(key);
+            const host = mount.host.raft.host;
+            const status = host.raftStatus(key.group_id) orelse return error.UnknownGroup;
+            if (!host.isLocalLeader(key.group_id) or status.hard.current_term != key.term) return error.NotLeader;
+            if (status.applied_index < key.snapshot_index or try host.raftTermAt(key.group_id, key.snapshot_index) != key.snapshot_term)
+                return error.AppliedSnapshotIndexMismatch;
+            const cut_term = try host.raftTermAt(key.group_id, status.applied_index);
+            const capture = try mount.host.replica.pinCohortCheckpoint(.{ .term = cut_term, .index = status.applied_index });
+            self.checkpoint_publishing = true;
+            mount.readers += 1;
+            return .{ .mount = mount, .key = key, .capture = capture };
+        }
+        return null;
+    }
+
+    fn releaseDonorCheckpoint(self: *ManagedRaftRanges, donor: *Donor) void {
+        donor.capture.deinit();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.checkpoint_publishing = false;
+        donor.mount.readers -= 1;
+        if (donor.mount.readers == 0) self.readers_drained.broadcast(self.io);
+    }
+
+    fn announceDonorCheckpoint(self: *ManagedRaftRanges, donor: *const Donor, offer: cohort.CheckpointOffer) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(donor.key.group_id) orelse return error.UnknownGroup;
+        if (mount != donor.mount) return error.StoreRootEnrollmentChanged;
+        const host = mount.host.raft.host;
+        const cut = donor.capture.cut;
+        const status = host.raftStatus(cut.group) orelse return error.UnknownGroup;
+        const peer = @import("../raft/transport/managed_snapshot_peer.zig");
+        _ = try peer.cohortMembership(.{
+            .group = cut.group,
+            .from = cut.donor,
+            .to = donor.key.to,
+            .generation = offer.generation,
+            .bootstrap_read = true,
+            .bootstrap_term = offer.leader_term,
+            .cohort = cut.cohort,
+        }, .source, mount.host.replica.voterIds() orelse return error.InvalidManagedApplyIdentity, status);
+        if (try host.raftTermAt(cut.group, cut.index) != cut.term) return error.AppliedSnapshotIndexMismatch;
+        try mount.link.announceCheckpoint(donor.key, offer);
+    }
+
+    fn requireRecipientOfferLocked(self: *ManagedRaftRanges, mount: *ManagedCohortMount, incoming: IncomingOffer) !raft_engine.core.HardState {
+        const group = mount.plan.group.group_id;
+        if (self.mounts.get(group) != mount or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or
+            mount.pending_compaction != null or mount.compaction_failed) return error.ReadUnavailable;
+        const host = mount.host.raft.host;
+        const status = host.raftStatus(group) orelse return error.UnknownGroup;
+        const durable = mount.host.replica.wal.durable_hard_state;
+        if (durable.current_term != incoming.offer.leader_term or durable.commit_index > incoming.offer.index)
+            return error.ReadUnavailable;
+        try incoming.offer.requireCurrentLeader(incoming.identity.node_id, status);
+        return durable;
+    }
+
+    fn enqueueRecipientCheckpoint(self: *ManagedRaftRanges, mount: *ManagedCohortMount, incoming: IncomingOffer) !void {
+        // This callback holds the cohort channel lock. Never wait for the
+        // progress lane while an authenticated HTTP request owns that lock.
+        if (!self.mutex.tryLock()) return error.ReadUnavailable;
+        defer self.mutex.unlock(self.io);
+        _ = self.requireRecipientOfferLocked(mount, incoming) catch |err| switch (err) {
+            error.InvalidSnapshotRetention => {
+                // A lost acknowledgment can cause the same committed cut to
+                // be offered again. Prove it locally before acknowledging.
+                const group = mount.plan.group.group_id;
+                const term = mount.host.raft.host.raftTermAt(group, incoming.offer.index) catch return err;
+                if (term != incoming.offer.term or mount.host.replica.wal.durableCompletedAppliedIndex() < incoming.offer.index) return err;
+                if (mount.checkpoint_ack == null) {
+                    mount.checkpoint_ack = .{
+                        .selection = .{
+                            .cut = .{ .group = group, .term = term, .index = incoming.offer.index, .donor = incoming.identity.node_id, .cohort = mount.plan.cohort_digest.? },
+                            .manifest_sha256 = incoming.offer.manifest_sha256,
+                        },
+                        .leader_term = incoming.offer.leader_term,
+                    };
+                }
+                return;
+            },
+            else => return err,
+        };
+        if (mount.prepared_checkpoint) |prepared| {
+            if (self.requireRecipientOfferLocked(mount, prepared.source)) |_| {
+                if (std.meta.eql(prepared.source, incoming)) return;
+                return error.ReadUnavailable;
+            } else |_| mount.prepared_checkpoint = null;
+        }
+        if (mount.checkpoint_offer) |queued| {
+            if (std.meta.eql(queued, incoming)) return;
+            return error.ReadUnavailable;
+        }
+        mount.checkpoint_offer = incoming;
+    }
+
+    fn takeRecipientCheckpoint(self: *ManagedRaftRanges) ?Recipient {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        if (self.checkpoint_receiving) return null;
+        for (self.mounts.values()) |mount| {
+            const incoming = mount.checkpoint_offer orelse continue;
+            _ = self.requireRecipientOfferLocked(mount, incoming) catch {
+                mount.checkpoint_offer = null;
+                continue;
+            };
+            self.checkpoint_receiving = true;
+            mount.readers += 1;
+            return .{ .mount = mount, .incoming = incoming };
+        }
+        return null;
+    }
+
+    fn recipientHardState(self: *ManagedRaftRanges, recipient: Recipient) !raft_engine.core.HardState {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.requireRecipientOfferLocked(recipient.mount, recipient.incoming);
+    }
+
+    fn retainPreparedCheckpoint(self: *ManagedRaftRanges, recipient: Recipient, prepared: PreparedCheckpoint) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const state = try self.requireRecipientOfferLocked(recipient.mount, recipient.incoming);
+        if (state.current_term != prepared.captured_hard_state.current_term or state.voted_for != prepared.captured_hard_state.voted_for)
+            return error.InvalidManagedApplyIdentity;
+        recipient.mount.prepared_checkpoint = prepared;
+    }
+
+    fn releaseRecipientCheckpoint(self: *ManagedRaftRanges, recipient: Recipient) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        recipient.mount.checkpoint_offer = null;
+        self.checkpoint_receiving = false;
+        recipient.mount.readers -= 1;
+        if (recipient.mount.readers == 0) self.readers_drained.broadcast(self.io);
+    }
+
+    fn takeCheckpointActivation(self: *ManagedRaftRanges) ?Activation {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        if (self.checkpoint_activating or self.checkpoint_receiving) return null;
+        for (self.mounts.values()) |mount| {
+            const prepared = mount.prepared_checkpoint orelse continue;
+            const state = self.requireRecipientOfferLocked(mount, prepared.source) catch |err| {
+                if (err != error.ReadUnavailable) mount.prepared_checkpoint = null;
+                continue;
+            };
+            if (state.current_term != prepared.captured_hard_state.current_term or state.voted_for != prepared.captured_hard_state.voted_for) {
+                mount.prepared_checkpoint = null;
+                continue;
+            }
+            if (mount.readers != 0) continue;
+            self.checkpoint_activating = true;
+            mount.readers += 1;
+            return .{ .mount = mount, .prepared = prepared };
+        }
+        return null;
+    }
+
+    fn releaseCheckpointActivation(self: *ManagedRaftRanges, activation: *const Activation) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.checkpoint_activating = false;
+        activation.mount.readers -= 1;
+        if (activation.mount.readers == 0) self.readers_drained.broadcast(self.io);
+    }
+
+    fn activatePreparedCheckpoint(self: *ManagedRaftRanges, activation: *const Activation, node: @import("managed_replica.zig").Node, replacement: *ControlledRaftHost) !RetiredHost {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const cut = activation.prepared.selection.cut;
+        const mount = activation.mount;
+        if (mount.readers != 1 or !std.meta.eql(mount.prepared_checkpoint, @as(?PreparedCheckpoint, activation.prepared))) return error.ReadUnavailable;
+        const state = try self.requireRecipientOfferLocked(mount, activation.prepared.source);
+        const current = mount.host.replica.wal.store.hard_state;
+        if (state.current_term != activation.prepared.captured_hard_state.current_term or state.voted_for != activation.prepared.captured_hard_state.voted_for or
+            current.current_term != state.current_term or current.voted_for != state.voted_for or current.commit_index > cut.index)
+            return error.InvalidManagedApplyIdentity;
+        const next_epoch = try std.math.add(u64, self.next_owner_epoch, 1);
+        const file = replacement.replica.row_owner orelse return error.InvalidManagedApplyIdentity;
+        if (replacement.replica.wal.durableCompletedAppliedIndex() != cut.index) return error.InvalidManagedApplyIdentity;
+        const state_machine = replacement.raft.owned_routed_state_machine orelse return error.InvalidManagedApplyIdentity;
+        try file.advanceGrantRevision(mount.grant_revision);
+
+        // While the channel is locked no callback can borrow the old host.
+        // An offer callback takes the range lock only with tryLock.
+        try mount.link.recv_mutex.lock(self.io);
+        defer mount.link.recv_mutex.unlock(self.io);
+        const uncertain = persisted: {
+            node.writeCohortSelection(self.alloc, self.io, mount.plan, activation.prepared.selection) catch |err| {
+                if (err != error.GenerationDurabilityUncertain) return err;
+                break :persisted true;
+            };
+            break :persisted false;
+        };
+        const retired: RetiredHost = .{ .host = mount.host, .file = mount.physical_file };
+        mount.selection_uncertain.store(uncertain, .release);
+        self.reads.retireGroup(cut.group);
+        state_machine.read_state_observer = self.reads.observer();
+        mount.link.resetCheckpointAttempts();
+        self.next_owner_epoch = next_epoch;
+        mount.owner_epoch = next_epoch;
+        mount.host = replacement;
+        mount.physical_file = file;
+        mount.prepared_checkpoint = null;
+        mount.checkpoint_ack = .{ .selection = activation.prepared.selection, .leader_term = activation.prepared.source.offer.leader_term };
+        return retired;
+    }
+
+    fn flushCheckpointAck(self: *ManagedRaftRanges, node: @import("managed_replica.zig").Node) !void {
+        if (!self.mutex.tryLock()) return;
+        defer self.mutex.unlock(self.io);
+        var deferred_error: ?anyerror = null;
+        for (self.mounts.values()) |mount| {
+            const ack = mount.checkpoint_ack orelse continue;
+            if (mount.selection_uncertain.load(.acquire)) {
+                node.writeCohortSelection(self.alloc, self.io, mount.plan, ack.selection) catch |err| {
+                    deferred_error = err;
+                    continue;
+                };
+                mount.selection_uncertain.store(false, .release);
+            }
+            const cut = ack.selection.cut;
+            if (mount.host.replica.wal.durable_hard_state.current_term == ack.leader_term) {
+                mount.link.acknowledgeCheckpoint(cut.donor, ack.leader_term, cut.index) catch |err| {
+                    deferred_error = err;
+                    continue;
+                };
+            }
+            mount.checkpoint_ack = null;
+            return;
+        }
+        if (deferred_error) |err| return err;
+    }
+
+    fn takeLocalCompaction(self: *ManagedRaftRanges) !?LocalCompaction {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock(self.io);
+        if (self.compaction_active) return null;
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        for (self.mounts.values()) |mount| {
+            if (mount.selection_uncertain.load(.acquire) or mount.compaction_failed or mount.physical_file == null or
+                now < mount.compaction_retry_ns) continue;
+            const replica = &mount.host.replica;
+            const voters = replica.voterIds() orelse continue;
+            const host = mount.host.raft.host;
+            const group = mount.plan.group.group_id;
+            const status = host.raftStatus(group) orelse continue;
+            if (!host.isLocalLeader(group)) continue;
+            const conf: raft_engine.core.ConfState = .{ .voters = @constCast(voters) };
+            if (!conf.eql(status.conf_state)) continue;
+            const index = @min(status.applied_index, replica.wal.durableCompletedAppliedIndex());
+            const threshold = host.cfg.runtime.applied_log_retained_entries;
+            if (threshold == 0 or index -| replica.wal.store.compactedIndex() < threshold) continue;
+            const term = try host.raftTermAt(group, index);
+            mount.compaction_retry_ns = now + std.time.ns_per_s;
+            mount.readers += 1;
+            self.compaction_active = true;
+            return .{
+                .mount = mount,
+                .epoch = mount.owner_epoch,
+                .cut = .{ .metadata = .{ .index = index, .term = term, .conf_state = conf }, .leader_term = status.hard.current_term },
+            };
+        }
+        return null;
+    }
+
+    fn releaseLocalCompaction(self: *ManagedRaftRanges, source: LocalCompaction) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.compaction_active = source.mount.pending_compaction != null;
+        source.mount.readers -= 1;
+        if (source.mount.readers == 0) self.readers_drained.broadcast(self.io);
+    }
+
+    fn requireCompactionLeader(self: *ManagedRaftRanges, source: LocalCompaction) !void {
+        const mount = source.mount;
+        const group = mount.plan.group.group_id;
+        if (self.mounts.get(group) != mount or mount.owner_epoch != source.epoch or mount.physical_file == null or
+            mount.selection_uncertain.load(.acquire) or mount.compaction_failed or mount.pending_compaction != null)
+            return error.ReadUnavailable;
+        const host = mount.host.raft.host;
+        const status = host.raftStatus(group) orelse return error.UnknownGroup;
+        if (!host.isLocalLeader(group) or status.hard.current_term != source.cut.leader_term or
+            mount.host.replica.wal.durable_hard_state.current_term != source.cut.leader_term) return error.NotLeader;
+        if (!status.conf_state.eql(source.cut.metadata.conf_state)) return error.StoreRootEnrollmentChanged;
+    }
+
+    fn pinLocalCompaction(self: *ManagedRaftRanges, source: LocalCompaction) !Checkpoint {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.requireCompactionLeader(source);
+        const replica = &source.mount.host.replica;
+        const index = replica.wal.durableCompletedAppliedIndex();
+        if (index < source.cut.metadata.index) return error.AppliedSnapshotIndexMismatch;
+        const term = try replica.wal.store.storage().term(index);
+        return replica.pinCohortCheckpoint(.{ .index = index, .term = term });
+    }
+
+    fn beginLocalCompaction(self: *ManagedRaftRanges, source: LocalCompaction, manifest: @import("storage/managed_apply_snapshot.zig").CohortManifest, receipt: antfly.raft.storage.snapshot_payload_store.PayloadReceipt) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.requireCompactionLeader(source);
+        const mount = source.mount;
+        const host = mount.host.raft.host;
+        var reservation: raft_engine.runtime.storage_iface.PersistenceAdmission = .{ .max_bytes = host.cfg.runtime.max_single_persistence_bytes };
+        const operation = (try mount.host.replica.wal.beginCohortCompaction(.{
+            .index = manifest.cut.index,
+            .term = manifest.cut.term,
+            .conf_state = source.cut.metadata.conf_state,
+        }, receipt, &reservation, null)) orelse return error.ReplicaPersistenceBusy;
+        mount.pending_compaction = .{ .wal = operation, .manifest = manifest };
+    }
+
+    fn finishLocalCompaction(self: *ManagedRaftRanges, mount: *ManagedCohortMount) !void {
+        const pending_compaction = mount.pending_compaction orelse return;
+        defer {
+            pending_compaction.wal.deinit();
+            mount.pending_compaction = null;
+            self.compaction_active = false;
+        }
+        errdefer mount.compaction_failed = true;
+        try pending_compaction.wal.complete();
+        mount.host.replica.cohort_base = pending_compaction.manifest;
+        const grp = mount.host.raft.host.runtime_host.group(pending_compaction.manifest.cut.group) orelse return error.UnknownGroup;
+        try grp.compactAppliedLogTo(pending_compaction.manifest.cut.index);
+    }
+
     /// Called by the serialized control lane when a range must reopen.
     pub fn retire(self: *ManagedRaftRanges, group: u64) bool {
         self.mutex.lockUncancelable(self.io);
@@ -5508,6 +5918,7 @@ pub const ManagedRaftRanges = struct {
             const mounted = (self.mounts.fetchSwapRemove(group) orelse return false).value;
             self.reads.retireGroup(group);
             while (mounted.readers != 0) self.readers_drained.waitUncancelable(self.io, &self.mutex);
+            if (mounted.pending_compaction != null) self.compaction_active = false;
             break :removed mounted;
         };
         mount.deinit();
@@ -5520,6 +5931,14 @@ pub const ManagedRaftRanges = struct {
         if (!self.mutex.tryLock()) return;
         defer self.mutex.unlock(self.io);
         for (self.mounts.values()) |mount| {
+            if (mount.selection_uncertain.load(.acquire) or mount.compaction_failed) continue;
+            if (mount.pending_compaction) |pending_compaction| {
+                if (!pending_compaction.wal.isComplete()) continue;
+                self.finishLocalCompaction(mount) catch |err| {
+                    std.log.err("managed raft compaction could not resume group={d} err={s}", .{ mount.link.group, @errorName(err) });
+                    continue;
+                };
+            }
             const raft = &mount.host.raft;
             _ = (if (tick) raft.runRound(1, 8) else raft.runProgressRoundBounded(32, 8)) catch |err| switch (err) {
                 error.Canceled, error.Cancelled => return err,
@@ -5549,18 +5968,26 @@ pub const DataServerConfig = struct {
         const placement = try @import("managed_replica.zig").StoragePlacement.fromCatalog(authority, catalog, group, node.node_id, node.store_id);
         try placement.requireStorageOnly();
         const replica = try @import("managed_replica.zig").Replica.openPlacement(a, io, node, placement);
-        return self.mountControlledRaftHost(a, io, replica, null, null);
+        return self.mountControlledRaftHost(a, io, replica, null, null, null);
     }
 
     /// The caller owns authentication of its private peer transport and
     /// supplies the store identity to stepFromCohort for each inbound batch.
-    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, transport: raft_engine.runtime.transport_iface.Transport, file: ?ManagedCohortMount.FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
-        var replica = try @import("managed_replica.zig").Replica.openBootstrapTicket(a, io, try self.controlledReplicaNode(), ticket, request);
+    pub fn openManagedCohortHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, link: *@import("../raft/transport/managed_cohort.zig").Link, file: ?ManagedCohortMount.FileOwner, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
+        const Replica = @import("managed_replica.zig").Replica;
+        const node = try self.controlledReplicaNode();
+        if (try node.readCohortSelection(a, io, ticket.file.entry.plan)) |selection| {
+            if (file != null) return error.InvalidManagedApplyIdentity;
+            const keys = self.managed_range_keys orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            const recovered = try Replica.openSelectedBootstrap(a, io, node, ticket, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, selection);
+            return self.mountControlledRaftHost(a, io, recovered, link.transport(), link.snapshotTransport(), observer);
+        }
+        var replica = try Replica.openBootstrapTicket(a, io, node, ticket, request);
         replica.row_owner = file;
-        return self.mountControlledRaftHost(a, io, replica, transport, observer);
+        return self.mountControlledRaftHost(a, io, replica, link.transport(), link.snapshotTransport(), observer);
     }
 
-    fn mountControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, opened: @import("managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
+    fn mountControlledRaftHost(self: DataServerConfig, a: std.mem.Allocator, io: std.Io, opened: @import("managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, snapshot_transport: ?raft_engine.runtime.SnapshotTransport, observer: ?antfly.raft.state_machine.ReadStateObserver) !*ControlledRaftHost {
         const result = a.create(ControlledRaftHost) catch |err| {
             var replica = opened;
             replica.deinit();
@@ -5585,7 +6012,7 @@ pub const DataServerConfig = struct {
                 return err;
             };
         }
-        result.raft = try antfly.raft.ManagedHost.initControlledWithTransport(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica, transport, observer);
+        result.raft = try antfly.raft.ManagedHost.initControlledWithTransport(a, io, dataRaftRuntimeConfig(), self.replica_root_dir, result.factory.iface(), &result.replica, transport, snapshot_transport, observer);
         errdefer result.raft.deinit();
         _ = try result.raft.host.ensureReplica(result.replica.placement.record);
         return result;
@@ -10005,14 +10432,18 @@ pub const DataServer = struct {
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         try context.ensureActive();
-        const file = try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path, keys.grant_secret);
-        errdefer file.deinit();
+        const file = if (try node.readCohortSelection(self.alloc, ranges.io, ticket.file.entry.plan) == null)
+            try @import("managed_replica.zig").ManagedFileOwnerRef.open(self.alloc, ranges.io, node, ticket.file, keys.operator_secret, keys.field_keyring_path, keys.grant_secret)
+        else
+            null;
+        errdefer if (file) |legacy| legacy.deinit();
         _ = try ranges.ensureMounted(.{
             .replica_root_dir = self.write_source.replica_root_dir,
             .store_registration = self.store_registration,
             .primary_key_registry = self.primary_key_registry,
             .snapshot_key_registry = self.snapshot_key_registry,
             .storage_kernel_context_handle = self.storageKernelContextHandle(),
+            .managed_range_keys = keys,
         }, ticket, request, &catalog, ranges.executor.executor(), raft.host.http_host.server.cfg.max_request_bytes, file);
         self.store_status_dirty.store(true, .release);
         // The mounted Lite owner stays private until the serving generation
@@ -10063,6 +10494,306 @@ pub const DataServer = struct {
         });
         if (self.managed_file_sweep.after != null)
             self.managed_file_next_at_ns = now +| 250 * std.time.ns_per_ms;
+    }
+
+    const CohortScratch = struct {
+        path: []u8,
+
+        fn init(a: std.mem.Allocator, io: std.Io, root: []const u8) !CohortScratch {
+            var nonce: [16]u8 = undefined;
+            try io.randomSecure(&nonce);
+            const path = try std.fmt.allocPrint(a, "{s}/.cohort-transfer-{x}", .{ root, &nonce });
+            errdefer a.free(path);
+            try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
+            return .{ .path = path };
+        }
+
+        fn deinit(self: CohortScratch, a: std.mem.Allocator, io: std.Io) void {
+            std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
+            a.free(self.path);
+        }
+    };
+
+    fn runManagedCheckpointDonor(self: *DataServer) !void {
+        const ranges = self.managed_raft_ranges orelse return;
+        const keys = self.managed_range_keys orelse return;
+        if (self.snapshot_key_registry.directory == null) return;
+        const raft = self.data_raft orelse return;
+        const server = raft.host.http_host.server;
+        const store = server.snapshot_store orelse return;
+        const io = ranges.io;
+        var donor = (try ranges.takeDonorCheckpoint()) orelse return;
+        defer ranges.releaseDonorCheckpoint(&donor);
+        errdefer donor.mount.link.failCheckpoint(donor.key);
+        const policy = @import("antfly_local_sources").common_config.primary_key_policy;
+        const plan = donor.mount.plan;
+        var resolved = try self.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
+        defer resolved.deinit(self.alloc);
+        const transfer: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_min,
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        };
+        try context.ensureActive();
+        const cut = donor.capture.cut;
+        const voters = donor.mount.host.replica.voterIds() orelse return error.InvalidManagedApplyIdentity;
+        try raft.host.http_host.transport_stack.snapshot_transport.probeCohortReceiver(
+            try donor.mount.link.checkpointDonorBase(donor.key.to),
+            cut.group,
+            donor.key.to,
+            cut.cohort,
+            .{ .metadata = .{ .term = cut.term, .index = cut.index, .conf_state = .{ .voters = @constCast(voters) } }, .leader_term = donor.key.term },
+            &self.background_jobs_shutdown,
+        );
+        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
+        defer stage.deinit(self.alloc, io);
+        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
+        defer self.alloc.free(primary_path);
+        var materialized = try donor.capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
+        defer materialized.deinit(self.alloc, io);
+        const checkpoint = @import("storage/managed_apply_snapshot.zig");
+        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
+        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
+        var files = try authority.openCohortFiles(self.alloc, io, donor.capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
+        defer files.deinit(io);
+        const offer = try store.publishCohortCheckpoint(self.alloc, .{
+            .io = io,
+            .files = files,
+            .sealed_manifest = materialized.sealed_manifest,
+        }, donor.key.term, voters, server.cfg.max_managed_checkpoint_bytes, server.cfg.max_request_bytes, context);
+        try context.ensureActive();
+        try ranges.announceDonorCheckpoint(&donor, offer);
+    }
+
+    const CohortReceiveStage = struct {
+        const checkpoint = @import("storage/managed_apply_snapshot.zig");
+        const snapshots = raft_engine.runtime.snapshot_transport_iface;
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        authority: checkpoint.Authority,
+        cut: checkpoint.CohortCut,
+        transfer: ManagedPeer.Transfer,
+        offer: @import("../raft/transport/managed_cohort.zig").CheckpointOffer,
+        projection_path: []const u8,
+        primary_path: []const u8,
+        proof: [ManagedPeer.ReadGrant.proof_len]u8 = undefined,
+        staged: ?checkpoint.StagedCohortTransfer = null,
+
+        fn receive(ptr: *anyopaque, req: snapshots.SnapshotFetchRequest, snapshot: raft_engine.core.types.Snapshot) !void {
+            const self: *CohortReceiveStage = @ptrCast(@alignCast(ptr));
+            var owned = snapshot;
+            defer owned.deinit(self.alloc);
+            if (self.staged != null) return error.InvalidSnapshotRetention;
+            const generation = try ManagedPeer.cohortArtifactGeneration(req.locator.snapshot_id);
+            const transfer = try ManagedPeer.ReadGrant.transferFromHeader(req.authorization, req.from, generation);
+            if (!std.meta.eql(transfer, self.transfer)) return error.ManagedSnapshotPeerRejected;
+            self.proof = req.authorization[ManagedPeer.ReadGrant.proofOffset(transfer)..][0..ManagedPeer.ReadGrant.proof_len].*;
+            var reader: std.Io.Reader = .fixed(owned.data);
+            self.staged = try self.authority.stageCohortTransfer(self.alloc, self.io, self.cut, self.offer.bytes, self.offer.manifest_sha256, &reader, self.projection_path, self.primary_path);
+        }
+    };
+
+    fn probeCompactionVoters(self: *DataServer, transport: *antfly.raft.transport.HttpSnapshotTransport, source: ManagedRaftRanges.LocalCompaction, context: antfly.public_api.operation.RequestContext) !void {
+        const plan = source.mount.plan;
+        const commitment = plan.cohort_digest orelse return error.InvalidManagedApplyIdentity;
+        for (source.cut.metadata.conf_state.voters) |voter| {
+            try context.ensureActive();
+            if (voter == plan.identity.node_id) continue;
+            try transport.probeCohortReceiver(try source.mount.link.checkpointDonorBase(voter), plan.group.group_id, voter, commitment, source.cut, &self.background_jobs_shutdown);
+        }
+    }
+
+    fn runManagedCheckpointCompaction(self: *DataServer) !void {
+        const ranges = self.managed_raft_ranges orelse return;
+        const keys = self.managed_range_keys orelse return;
+        if (self.snapshot_key_registry.directory == null) return;
+        const raft = self.data_raft orelse return;
+        const transport = raft.host.http_host.transport_stack.snapshot_transport;
+        const source = (try ranges.takeLocalCompaction()) orelse return;
+        defer ranges.releaseLocalCompaction(source);
+        const io = ranges.io;
+        const plan = source.mount.plan;
+        const context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_min,
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        };
+        try self.probeCompactionVoters(transport, source, context);
+        try context.ensureActive();
+        var capture = try ranges.pinLocalCompaction(source);
+        defer capture.deinit();
+        const policy = @import("antfly_local_sources").common_config.primary_key_policy;
+        var resolved = try self.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
+        defer resolved.deinit(self.alloc);
+        const transfer: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
+        const stage = try CohortScratch.init(self.alloc, io, self.write_source.replica_root_dir);
+        defer stage.deinit(self.alloc, io);
+        const primary_path = try std.fs.path.join(self.alloc, &.{ stage.path, "primary.afe" });
+        defer self.alloc.free(primary_path);
+        var materialized = try capture.materialize(self.alloc, io, keys.operator_secret, primary_path, transfer);
+        defer materialized.deinit(self.alloc, io);
+        const checkpoint = @import("storage/managed_apply_snapshot.zig");
+        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = self.alloc, .io = io, .path = resolved.keyring_path };
+        const authority: checkpoint.Authority = .{ .scope = resolved.scope, .provider = ring.provider() };
+        var files = try authority.openCohortFiles(self.alloc, io, capture.cut, materialized.sealed_manifest, materialized.projection.path, primary_path);
+        defer files.deinit(io);
+        const wal = &source.mount.host.replica.wal;
+        const payload_store = antfly.raft.storage.snapshot_payload_store;
+        const receipt = try payload_store.writeArtifact(self.alloc, io, wal.layout.snapshot_dir, capture.cut.index, capture.cut.term, checkpoint.CohortPayload{
+            .io = io,
+            .files = files,
+            .sealed_manifest = materialized.sealed_manifest,
+        }, wal.snapshot_keyring orelse return error.ManagedApplySnapshotProtectionRequired);
+        errdefer payload_store.delete(self.alloc, io, wal.layout.snapshot_dir, receipt.identity.index, receipt.identity.term);
+        try context.ensureActive();
+        try self.probeCompactionVoters(transport, source, context);
+        try ranges.beginLocalCompaction(source, files.manifest, receipt);
+    }
+
+    fn runManagedCheckpointRecipient(self: *DataServer) !void {
+        const ranges = self.managed_raft_ranges orelse return;
+        const keys = self.managed_range_keys orelse return;
+        if (self.snapshot_key_registry.directory == null) return;
+        const registration = self.store_registration orelse return;
+        const raft = self.data_raft orelse return;
+        const transport = raft.host.http_host.transport_stack.snapshot_transport;
+        const managed_replica = @import("managed_replica.zig");
+        const node: managed_replica.Node = .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .snapshot_registry = self.snapshot_key_registry,
+            .storage_context = self.storageKernelContextHandle(),
+        };
+        try prepareManagedCheckpoint(ranges, node, transport, keys, &self.background_jobs_shutdown);
+    }
+
+    pub fn prepareManagedCheckpoint(ranges: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, transport: *antfly.raft.transport.HttpSnapshotTransport, keys: ManagedRangeKeys, shutdown: ?*const std.atomic.Value(bool)) !void {
+        const credentials = transport.cfg.managed_peer_authority orelse return;
+        const recipient = ranges.takeRecipientCheckpoint() orelse return;
+        defer ranges.releaseRecipientCheckpoint(recipient);
+        const io = ranges.io;
+        const plan = recipient.mount.plan;
+        if (plan.identity.node_id != node.node_id or plan.identity.store_id != node.store_id) return error.StoreRootEnrollmentChanged;
+        const donor = recipient.incoming.identity.node_id;
+        const offer = recipient.incoming.offer;
+        const commitment = plan.cohort_digest orelse return error.InvalidManagedApplyIdentity;
+        const group = plan.group.group_id;
+        const checkpoint = @import("storage/managed_apply_snapshot.zig");
+        const managed_replica = @import("managed_replica.zig");
+        const policy = @import("antfly_local_sources").common_config.primary_key_policy;
+        var resolved = try node.snapshot_registry.resolve(ranges.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
+        defer resolved.deinit(ranges.alloc);
+        const keyring: policy.SnapshotKeyring = .{ .scope = resolved.scope, .keyring_path = resolved.keyring_path };
+        var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = ranges.alloc, .io = io, .path = resolved.keyring_path };
+        const stage = try CohortScratch.init(ranges.alloc, io, node.replica_root_dir);
+        defer stage.deinit(ranges.alloc, io);
+        const projection_path = try std.fs.path.join(ranges.alloc, &.{ stage.path, "projection.afe" });
+        defer ranges.alloc.free(projection_path);
+        const primary_path = try std.fs.path.join(ranges.alloc, &.{ stage.path, "primary.afe" });
+        defer ranges.alloc.free(primary_path);
+        const cut: checkpoint.CohortCut = .{ .group = group, .term = offer.term, .index = offer.index, .donor = donor, .cohort = commitment };
+        var received: CohortReceiveStage = .{
+            .alloc = ranges.alloc,
+            .io = io,
+            .authority = .{ .scope = resolved.scope, .provider = ring.provider() },
+            .cut = cut,
+            .transfer = .{ .group = group, .from = donor, .to = node.node_id, .generation = offer.generation, .bootstrap_read = true, .bootstrap_term = offer.leader_term, .cohort = commitment },
+            .offer = offer,
+            .projection_path = projection_path,
+            .primary_path = primary_path,
+        };
+        defer if (received.staged) |*staged| staged.deinit(ranges.alloc, io);
+        const replica = &recipient.mount.host.replica;
+        const voters = replica.voterIds() orelse return error.InvalidManagedApplyIdentity;
+        try transport.fetchCohortCheckpoint(try recipient.mount.link.checkpointDonorBase(donor), group, donor, commitment, voters, offer, .{
+            .ptr = &received,
+            .vtable = &.{ .receive_snapshot = CohortReceiveStage.receive },
+        }, shutdown);
+        const staged = received.staged orelse return error.InvalidSnapshotRetention;
+        const hard_state = try ranges.recipientHardState(recipient);
+        const selection: managed_replica.CohortSelection = .{ .cut = cut, .manifest_sha256 = offer.manifest_sha256 };
+        const destination = try node.cohortGenerationPath(ranges.alloc, selection);
+        defer ranges.alloc.free(destination);
+        replica.publishCohortGeneration(ranges.alloc, io, node, keys.operator_secret, destination, projection_path, primary_path, cut, hard_state, staged.sealed_manifest, keyring) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        try replica.verifyCohortGeneration(ranges.alloc, io, node, keys.operator_secret, destination, selection, hard_state, keyring);
+        try credentials.verifyGrant(ranges.alloc, received.transfer, &received.proof, .recipient);
+        try ranges.retainPreparedCheckpoint(recipient, .{
+            .source = recipient.incoming,
+            .selection = selection,
+            .captured_hard_state = hard_state,
+            .proof = received.proof,
+        });
+    }
+
+    fn runManagedCheckpointActivation(self: *DataServer) !void {
+        const ranges = self.managed_raft_ranges orelse return;
+        const keys = self.managed_range_keys orelse return;
+        const registration = self.store_registration orelse return;
+        const raft = self.data_raft orelse return;
+        const credentials = raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority orelse return;
+        const managed_replica = @import("managed_replica.zig");
+        const node: managed_replica.Node = .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .snapshot_registry = self.snapshot_key_registry,
+            .storage_context = self.storageKernelContextHandle(),
+        };
+        const context: antfly.public_api.operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        };
+        if (try activateManagedCheckpoint(ranges, node, credentials, keys, .{ .ptr = self, .call = callManagedFileCatalog }, context))
+            self.store_status_dirty.store(true, .release);
+    }
+
+    pub fn activateManagedCheckpoint(ranges: *ManagedRaftRanges, node: @import("managed_replica.zig").Node, credentials: ManagedPeer.Authority, keys: ManagedRangeKeys, catalog: @import("managed_replica.zig").ManagedFileCatalog, context: antfly.public_api.operation.RequestContext) !bool {
+        const io = ranges.io;
+        const managed_replica = @import("managed_replica.zig");
+        ranges.flushCheckpointAck(node) catch |err| switch (err) {
+            error.AsyncSendQueueFull => {},
+            else => std.log.warn("managed checkpoint acknowledgment deferred err={s}", .{@errorName(err)}),
+        };
+        const activation = ranges.takeCheckpointActivation() orelse return false;
+        defer ranges.releaseCheckpointActivation(&activation);
+        const plan = activation.mount.plan;
+        const prepared = activation.prepared;
+        const cut = prepared.selection.cut;
+        const wire = @import("../metadata/managed_table_file.zig");
+        const request = try node.managedRaftBootstrapRequest(ranges.alloc, io, .{
+            .metadata_group_id = plan.group.metadata_group_id,
+            .metadata_incarnation = plan.group.metadata_incarnation,
+        }, cut.group, activation.mount.reporter);
+        const bytes = try catalog.call(catalog.ptr, ranges.alloc, context, .{ .managed_raft_bootstrap_ticket = request });
+        defer ranges.alloc.free(bytes);
+        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, ranges.alloc, bytes, .{});
+        defer ticket.deinit();
+        if (!std.meta.eql(ticket.value.file.entry.plan, plan)) return error.StoreRootEnrollmentChanged;
+        const cfg: DataServerConfig = .{ .replica_root_dir = node.replica_root_dir };
+        const opened = try managed_replica.Replica.openCheckpointBootstrap(ranges.alloc, io, node, ticket.value, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, prepared.selection, prepared.captured_hard_state);
+        const replacement = try cfg.mountControlledRaftHost(ranges.alloc, io, opened, activation.mount.link.transport(), activation.mount.link.snapshotTransport(), null);
+        var installed = false;
+        errdefer if (!installed) replacement.deinit();
+        try credentials.verifyGrant(ranges.alloc, .{
+            .group = cut.group,
+            .from = cut.donor,
+            .to = node.node_id,
+            .generation = prepared.source.offer.generation,
+            .bootstrap_read = true,
+            .bootstrap_term = prepared.source.offer.leader_term,
+            .cohort = cut.cohort,
+        }, &prepared.proof, .recipient);
+        const retired = try ranges.activatePreparedCheckpoint(&activation, node, replacement);
+        installed = true;
+        retired.deinit();
+        return true;
     }
 
     fn runInitialFkRetirementRound(self: *DataServer) !void {
@@ -13136,6 +13867,7 @@ pub const DataServer = struct {
                     .ptr = self,
                     .requires_protection = managedSnapshotGroup,
                     .resolve = if (has_keys) resolveManagedPeer else null,
+                    .resolve_cohort = if (self.managed_range_keys != null and self.snapshot_key_registry.directory != null) resolveManagedCohortPeer else null,
                     .open_checkpoint = if (has_keys) openManagedPeerCheckpoint else null,
                 };
                 raft.host.http_host.server.cfg.managed_peer_authority = authority;
@@ -13455,6 +14187,22 @@ pub const DataServer = struct {
         self.runManagedFileRound() catch |err| switch (err) {
             error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
             else => std.log.warn("managed file work discovery deferred err={s}", .{@errorName(err)}),
+        };
+        self.runManagedCheckpointDonor() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged => {},
+            else => std.log.warn("managed checkpoint publication deferred err={s}", .{@errorName(err)}),
+        };
+        self.runManagedCheckpointRecipient() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SnapshotAdmissionBackpressure => {},
+            else => std.log.warn("managed checkpoint preparation deferred err={s}", .{@errorName(err)}),
+        };
+        self.runManagedCheckpointActivation() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable => {},
+            else => std.log.warn("managed checkpoint activation deferred err={s}", .{@errorName(err)}),
+        };
+        self.runManagedCheckpointCompaction() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.NotLeader, error.ReadUnavailable, error.SourceFileChanged, error.ManagedSnapshotPeerRejected, error.SnapshotTransferProtocolUpgradeRequired, error.ReplicaPersistenceBusy => {},
+            else => std.log.warn("managed checkpoint compaction deferred err={s}", .{@errorName(err)}),
         };
         self.maintainHotStandbyTerminalReclamation(now_ns);
         if (self.hotStandbyStandbyReplicationRetryDue(now_ns)) {
@@ -14683,6 +15431,67 @@ pub const DataServer = struct {
         const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
         return @import("../raft/storage/snapshot_payload_store.zig").PublishedCheckpoint.pin(a, io, state.layout.snapshot_dir, keyring, state.store.snapshot_state.metadata, try state.publishedSnapshotReceipt(state.durable_snapshot));
+    }
+
+    fn resolveManagedCohortPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const wire = @import("../metadata/managed_table_file.zig");
+        const commitment = transfer.cohort orelse return error.ManagedSnapshotPeerRejected;
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        const io = ranges.io;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        const node = if (role == .source) transfer.from else transfer.to;
+        if (node != registration.node_id or !std.mem.eql(u8, registration.role, "data")) return error.ManagedSnapshotPeerRejected;
+        const mounted = acquire: {
+            if (!ranges.mutex.tryLock()) return error.ReadUnavailable;
+            defer ranges.mutex.unlock(io);
+            const mount = ranges.mounts.get(transfer.group) orelse return error.UnknownGroup;
+            const plan = mount.plan;
+            if (mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed or plan.identity.node_id != node or plan.identity.store_id != registration.store_id or
+                !std.meta.eql(plan.cohort_digest, @as(?[32]u8, commitment))) return error.ManagedSnapshotPeerRejected;
+            break :acquire .{ .plan = plan, .reporter = mount.reporter, .epoch = mount.owner_epoch };
+        };
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        const request = try (wire.TicketRequest{
+            .identity = mounted.plan.identity,
+            .metadata_group = mounted.plan.group.metadata_group_id,
+            .range_group = transfer.group,
+            .reporter = mounted.reporter,
+        }).sign(root, .bootstrap);
+        const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) };
+        const bytes = try self.status_source.systemCatalog(a, context, .{ .managed_raft_bootstrap_ticket = request });
+        defer a.free(bytes);
+        if (bytes.len > wire.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(wire.BootstrapTicket, a, bytes, .{});
+        defer ticket.deinit();
+        if (!std.meta.eql(mounted.plan, ticket.value.file.entry.plan)) return error.StoreRootEnrollmentChanged;
+        const cohort = try ticket.value.verifiedCohort(a, request);
+        defer cohort.deinit();
+        var peers: [2]Retention.Enrollment = undefined;
+        for ([_]u64{ transfer.from, transfer.to }, &peers) |id, *identity| {
+            for (cohort.value.replicas) |replica| {
+                if (replica.identity.node_id == id) {
+                    identity.* = replica.identity;
+                    break;
+                }
+            } else return error.ManagedSnapshotPeerRejected;
+            const current = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = identity.* });
+            defer a.free(current);
+            try identity.requireEnrolled(a, current);
+        }
+        const voters = try cohort.value.voterIds(a);
+        defer a.free(voters);
+        const membership = check: {
+            if (!ranges.mutex.tryLock()) return error.ReadUnavailable;
+            defer ranges.mutex.unlock(io);
+            const mount = ranges.mounts.get(transfer.group) orelse return error.UnknownGroup;
+            if (mount.owner_epoch != mounted.epoch or mount.physical_file == null or mount.selection_uncertain.load(.acquire) or mount.compaction_failed) return error.StoreRootEnrollmentChanged;
+            const status = mount.host.raft.host.raftStatus(transfer.group) orelse return error.UnknownGroup;
+            break :check try ManagedPeer.cohortMembership(transfer, role, voters, status);
+        };
+        const ring = try self.snapshot_key_registry.resolve(a, io, .{ .bytes = mounted.plan.primary_policy }, mounted.plan.group);
+        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };
     }
 
     fn resolveManagedPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {

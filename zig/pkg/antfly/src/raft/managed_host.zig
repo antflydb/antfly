@@ -155,10 +155,10 @@ pub const ManagedHost = struct {
     }
 
     pub fn initControlled(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica) !ManagedHost {
-        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null, null);
+        return initControlledWithTransport(alloc, io, runtime, root, factory, replica, null, null, null);
     }
 
-    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, observer: ?state_machine.ReadStateObserver) !ManagedHost {
+    pub fn initControlledWithTransport(alloc: std.mem.Allocator, io: std.Io, runtime: raft_engine.runtime.RuntimeConfig, root: []const u8, factory: host_mod.ReplicaDescriptorFactory, replica: *@import("../data/managed_replica.zig").Replica, transport: ?raft_engine.runtime.transport_iface.Transport, snapshot_transport: ?raft_engine.runtime.SnapshotTransport, observer: ?state_machine.ReadStateObserver) !ManagedHost {
         try replica.placement.requireStorageOnly();
         if ((replica.voterIds() != null) != (transport != null)) return error.InvalidPrimaryKeyPolicyBinding;
         return initStorage(true, alloc, .{ .host = .{
@@ -171,7 +171,7 @@ pub const ManagedHost = struct {
             .io = io,
             .descriptor_factory = factory,
             .data_proposal_admission = replica.proposalAdmission(),
-            .runtime_hooks = .{ .transport = transport },
+            .runtime_hooks = .{ .transport = transport, .snapshot_transport = snapshot_transport },
         }, .read_state_observer = observer }, replica);
     }
 
@@ -1195,6 +1195,7 @@ fn prepareHostDeps(
                         .record = replica.placement.record,
                         .state = &replica.wal,
                         .cohort_voters = replica.voterIds(),
+                        .recovered_checkpoint = try replica.recoveredCheckpointReceipt(),
                         .validator_context = replica,
                         .validate_recovered_entry = @import("../data/managed_replica.zig").Replica.validateRecoveredEntry,
                     } else null,

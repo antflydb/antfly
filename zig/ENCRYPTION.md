@@ -484,12 +484,24 @@ registration. A separate native managed data fixture exercises V2 live upload
 and pinned bootstrap fetch over the same strict TLS profile. It verifies the
 enrolled peer identities, reopens the recovered data under the recipient's own
 keys, and publishes a prepared replica after the donor stops. Production data
-Raft limits automatic log compaction to a stable single replica. Raft checks
-the captured membership before starting a checkpoint and again before
-publishing it. A learner joining during the build leaves the log intact.
-Automatic multi-replica compaction still needs per-group rollout admission
-and cluster recovery qualification.
+Raft limits ordinary automatic log compaction to a stable single replica.
+Raft checks the captured membership before starting a checkpoint and again
+before publishing it. A learner joining during the build leaves the log
+intact. Enrolled fixed cohorts use a separate paired-checkpoint path.
+Production multi-process qualification of that compaction path is pending.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
+
+For enrolled cohorts, a local trim must first publish a complete encrypted
+checkpoint for the same applied term and index. The encrypted WAL checkpoint
+then records the new boundary before removing the older log. Cold reopen
+checks the artifact receipt, sealed application manifest, local donor
+identity, fixed voter set, and Lite primary receipt. The selected owner
+generation stays pinned by its original selection record across local trims.
+The cohort compaction controller probes every remote voter before capture
+and again immediately before publication. Each probe checks the current
+enrolled root, voter set, leader term, paired checkpoint protocol and
+possession of the shared transfer key. The leader checks its current and
+durable term and fixed membership before committing the new WAL boundary.
 
 A separate six-process test provisions a managed document table with the
 strict profile on both Raft and the internal metadata and data APIs. Each
@@ -498,9 +510,9 @@ cohort traffic on its TLS proxies. The test exercises field access with
 and without decryption grants, cold-starts all three data voters, and
 verifies the same row version and revoked grant. After a new grant, it
 recovers the original private value at that version. It checks all three
-replica roots for the plaintext field value. The production fixed-cohort
-owner currently rejects incoming snapshots and requires its local log to
-replay managed rows.
+replica roots for the plaintext field value. Fixed cohorts use the signed
+checkpoint offer and paired artifact flow for snapshot catch-up, with
+ordinary Raft messages carrying the subsequent log entries.
 [Managed enrollment tests](e2e/antfly/test_managed_enrollment.py)
 
 On startup, a managed document or relational replica checks its Lite apply

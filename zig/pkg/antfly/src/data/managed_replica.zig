@@ -28,11 +28,18 @@ const state_machine = @import("../raft/state_machine/mod.zig");
 const managed_file = @import("../metadata/managed_table_file.zig");
 const row_log = @import("managed_row_log.zig");
 const ByteRange = local.storage_byte_range.ByteRange;
+const OrderedApplyReceipt = local.storage_db_types.OrderedApplyReceipt;
+const checkpoint_wire = @import("storage/managed_apply_snapshot.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
 const placement_mod = @import("../metadata/managed_primary_placement.zig");
 pub const StoragePlacement = placement_mod.StoragePlacement;
 pub const Authority = placement_mod.Authority;
+
+pub const CohortSelection = struct {
+    cut: checkpoint_wire.CohortCut,
+    manifest_sha256: [32]u8,
+};
 
 pub const Node = struct {
     node_id: u64,
@@ -41,6 +48,100 @@ pub const Node = struct {
     registry: policy.Registry,
     snapshot_registry: policy.SnapshotRegistry = .{},
     storage_context: ?*anyopaque = null,
+
+    const cohort_selection_name = "cohort-selection.afse";
+
+    pub fn cohortGenerationPath(self: Node, a: std.mem.Allocator, selection: CohortSelection) ![]u8 {
+        const cut = selection.cut;
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, cut.group, self.node_id);
+        defer layout.deinit(a);
+        return std.fmt.allocPrint(a, "{s}/cohort-recovery/cut-{d}-{d}-{d}-{x}", .{ layout.root_dir, cut.index, cut.term, cut.donor, &selection.manifest_sha256 });
+    }
+
+    fn cohortSelectionIdentity(self: Node, plan: managed_file.Plan, output: []u8) !local.common_secret_record.Identity {
+        if (plan.identity.node_id != self.node_id or plan.identity.store_id != self.store_id or plan.cohort_digest == null)
+            return error.InvalidManagedApplyIdentity;
+        const enrollment = try plan.identity.digest();
+        const cohort = plan.cohort_digest.?;
+        const key = try std.fmt.bufPrint(output, "group-{d}/{x}/{x}/{x}", .{ plan.group.group_id, &enrollment, &cohort, &plan.expected.file_id });
+        return .{ .scope = "antfly/managed-cohort/local-selection/v1", .key = key, .revision = 1 };
+    }
+
+    pub fn readCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan) !?CohortSelection {
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        const dir = std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer dir.close(io);
+        const file = dir.openFile(io, cohort_selection_name, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(io);
+        var buffer: [16 * 1024]u8 = undefined;
+        const size = try file.length(io);
+        if (size == 0 or size > buffer.len) return error.InvalidManagedApplyIdentity;
+        const encoded = buffer[0..size];
+        if (try file.readPositionalAll(io, encoded, 0) != encoded.len) return error.InvalidManagedApplyIdentity;
+        const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
+        defer a.free(key_path);
+        var key_bytes: [224]u8 = undefined;
+        const identity = try self.cohortSelectionIdentity(plan, &key_bytes);
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+        var clear = try local.common_secret_record.open(a, keyring.provider(), identity, encoded);
+        defer clear.deinit(a);
+        const parsed = try std.json.parseFromSlice(CohortSelection, a, clear.bytes, .{});
+        defer parsed.deinit();
+        try validateSelection(plan, parsed.value);
+        return parsed.value;
+    }
+
+    fn validateSelection(plan: managed_file.Plan, selection: CohortSelection) !void {
+        const cut = selection.cut;
+        if (cut.group != plan.group.group_id or cut.index == 0 or cut.term == 0 or cut.donor == 0 or
+            !std.meta.eql(plan.cohort_digest, @as(?[32]u8, cut.cohort)) or std.mem.allEqual(u8, &selection.manifest_sha256, 0))
+            return error.InvalidManagedApplyIdentity;
+    }
+
+    pub fn writeCohortSelection(self: Node, a: std.mem.Allocator, io: std.Io, plan: managed_file.Plan, selection: CohortSelection) !void {
+        try validateSelection(plan, selection);
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, self.replica_root_dir, plan.group.group_id, self.node_id);
+        defer layout.deinit(a);
+        const dir = try std.Io.Dir.cwd().openDir(io, layout.root_dir, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const lock_path = try std.fs.path.join(a, &.{ layout.root_dir, ".cohort-selection.lock" });
+        defer a.free(lock_path);
+        const lock = try fs_paths.createFilePortable(io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+        defer lock.close(io);
+        if (try self.readCohortSelection(a, io, plan)) |previous| {
+            if (std.meta.eql(previous, selection)) return fs_paths.syncDirPortable(io, layout.root_dir);
+            if (selection.cut.index <= previous.cut.index or selection.cut.term < previous.cut.term) return error.InvalidManagedApplyIdentity;
+        }
+        const key_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
+        defer a.free(key_path);
+        var key_bytes: [224]u8 = undefined;
+        var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
+        const clear = try std.json.Stringify.valueAlloc(a, selection, .{});
+        defer a.free(clear);
+        const encoded = try local.common_secret_record.seal(a, io, keyring.provider(), try self.cohortSelectionIdentity(plan, &key_bytes), clear);
+        defer a.free(encoded);
+        var nonce: [16]u8 = undefined;
+        try io.randomSecure(&nonce);
+        const temporary = try std.fmt.allocPrint(a, ".cohort-selection-{x}.tmp", .{&nonce});
+        defer a.free(temporary);
+        {
+            const pending = try dir.createFile(io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            errdefer dir.deleteFile(io, temporary) catch {};
+            defer pending.close(io);
+            try pending.writePositionalAll(io, encoded, 0);
+            try pending.sync(io);
+        }
+        errdefer dir.deleteFile(io, temporary) catch {};
+        try dir.rename(temporary, dir, cohort_selection_name, io);
+        fs_paths.syncDirPortable(io, layout.root_dir) catch return error.GenerationDurabilityUncertain;
+    }
 
     pub fn managedFileTicketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
         return self.ticketRequest(a, io, authority, group, reporter, .provision);
@@ -127,7 +228,7 @@ pub const Node = struct {
         if (ticket.reporter != config.reporter) return error.StoreRootEnrollmentChanged;
         try ticket.validate(a);
         _ = try local.storage_db_root_signing_identity.attestedRootGeneration(config.root_selection_generation);
-        const opened = try self.openManagedFile(a, io, ticket, config.keys(), true, true);
+        const opened = try self.openManagedFile(a, io, ticket, config.keys(), true, true, null);
         defer opened.deinit();
         return self.signManagedFile(a, io, ticket, config.operator_secret, opened.owner, config.root_selection_generation);
     }
@@ -141,7 +242,7 @@ pub const Node = struct {
         return root;
     }
 
-    fn openManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileKeys, create_if_missing: bool, read_only_existing: bool) !*OpenedManagedFile {
+    fn openManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileKeys, create_if_missing: bool, read_only_existing: bool, checkpoint_path: ?[]const u8) !*OpenedManagedFile {
         const plan = ticket.entry.plan;
         const identity = plan.identity;
         var root = try self.matchingRoot(a, io, ticket);
@@ -161,7 +262,7 @@ pub const Node = struct {
         defer a.free(parent);
         const directory = try std.fmt.allocPrint(a, "{s}/group-{d}", .{ parent, plan.group.group_id });
         defer a.free(directory);
-        opened.path = try std.fs.path.join(a, &.{ directory, "primary.aflite" });
+        opened.path = if (checkpoint_path) |path| try a.dupe(u8, path) else try std.fs.path.join(a, &.{ directory, "primary.aflite" });
         errdefer a.free(opened.path);
 
         const protected = local.storage_lite_protected_documents;
@@ -420,10 +521,16 @@ pub const ManagedFileOwner = struct {
         create_if_missing: bool = true,
         read_only_existing: bool = false,
         grant_secret: ?[]const u8 = null,
+        checkpoint_path: ?[]const u8 = null,
     };
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, options: Options) !*ManagedFileOwner {
         try ticket.validate(a);
+        if (options.checkpoint_path) |path| {
+            if (options.create_if_missing or !std.fs.path.isAbsolute(path) or path.len >= std.fs.max_path_bytes or
+                std.mem.indexOfScalar(u8, path, 0) != null)
+                return error.InvalidManagedApplyIdentity;
+        }
         if (!std.fs.path.isAbsolute(field_keyring_path) or field_keyring_path.len >= std.fs.max_path_bytes or
             std.mem.indexOfScalar(u8, field_keyring_path, 0) != null) return error.InvalidConfig;
         const mounted = try a.create(ManagedFileOwner);
@@ -441,7 +548,7 @@ pub const ManagedFileOwner = struct {
             .auth_revision = &mounted.auth_revision,
             .sql_catalog_epoch = &mounted.sql_catalog_epoch,
             .field_keys = mounted.fields.provider(),
-        }, options.create_if_missing, options.read_only_existing);
+        }, options.create_if_missing, options.read_only_existing, options.checkpoint_path);
         errdefer mounted.selected.deinit();
         try mounted.selected.confirm(operator_secret, mounted.plan.expected.file_id);
         return mounted;
@@ -503,19 +610,80 @@ pub const ManagedFileOwner = struct {
                 const position = (try owner.orderedApplyReceipt()) orelse return null;
                 return .{ .term = position.term, .index = position.index };
             },
-            .relational => |owner| {
-                const receipt = (try owner.appliedReceipt()) orelse return null;
-                return .{
-                    .term = receipt.position.term,
-                    .index = receipt.position.index,
-                    .proof = if (receipt.proof) |proof| .{
-                        .digest = proof.digest,
-                        .outcome = switch (proof.outcome) {
-                            inline else => |outcome| @field(row_log.Outcome, @tagName(outcome)),
-                        },
-                    } else null,
-                };
-            },
+            .relational => |owner| return convertNativeReceipt(try owner.appliedReceipt()),
+        }
+    }
+
+    fn convertNativeReceipt(value: ?local.storage_lite_protected_documents.ColumnTable.AppliedReceipt) ?AppliedReceipt {
+        const receipt = value orelse return null;
+        return .{
+            .term = receipt.position.term,
+            .index = receipt.position.index,
+            .proof = if (receipt.proof) |proof| .{
+                .digest = proof.digest,
+                .outcome = switch (proof.outcome) {
+                    inline else => |outcome| @field(row_log.Outcome, @tagName(outcome)),
+                },
+            } else null,
+        };
+    }
+
+    pub fn verifyCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
+        return switch (self.selected.owner) {
+            inline else => |owner| convertNativeReceipt(try owner.verifyReplicaCheckpoint(operator_secret, path)),
+        };
+    }
+
+    pub fn copyArchive(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt) !void {
+        switch (self.selected.owner) {
+            inline else => |owner| try owner.copyReplicaArchiveSnapshot(operator_secret, destination, expected),
+        }
+    }
+
+    fn checkpointKeyring(self: *ManagedFileOwner, expected: ?OrderedApplyReceipt, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !local.common_secret_keyring.Keyring {
+        if (cut.group != self.plan.group.group_id or cut.donor == 0 or cut.term == 0 or cut.index == 0 or
+            !std.meta.eql(self.plan.cohort_digest, @as(?[32]u8, cut.cohort))) return error.InvalidManagedApplyIdentity;
+        if (expected) |position| {
+            if (position.term == 0 or position.index == 0 or position.term > cut.term or position.index > cut.index or
+                (position.index == cut.index and position.term != cut.term)) return error.InvalidManagedApplyIdentity;
+        }
+        const scope = try self.plan.group.scope(.{ .bytes = self.plan.primary_policy });
+        if (!std.mem.eql(u8, &scope, &keys.scope)) return error.InvalidManagedApplyIdentity;
+        return .{ .alloc = self.fields.alloc, .io = self.fields.io, .path = keys.keyring_path };
+    }
+
+    pub fn exportCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !void {
+        if (cut.donor != self.plan.identity.node_id) return error.InvalidManagedApplyIdentity;
+        var keyring = try self.checkpointKeyring(expected, cut, keys);
+        const authority: checkpoint_wire.Authority = .{ .scope = keys.scope, .provider = keyring.provider() };
+        var identity: [224]u8 = undefined;
+        switch (self.selected.owner) {
+            inline else => |owner| try owner.exportReplicaCheckpoint(operator_secret, expected, authority.provider, try authority.cohortPrimaryIdentity(cut, &identity), destination),
+        }
+    }
+
+    pub fn stageCheckpoint(self: *ManagedFileOwner, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, primary: checkpoint_wire.CohortFile, receipt: ?checkpoint_wire.CohortPrimaryEvidence, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !void {
+        const expected = if (receipt) |item| item.position else null;
+        var keyring = try self.checkpointKeyring(expected, cut, keys);
+        const authority: checkpoint_wire.Authority = .{ .scope = keys.scope, .provider = keyring.provider() };
+        var identity: [224]u8 = undefined;
+        const file = try std.Io.Dir.cwd().openFile(keyring.io, primary_path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer file.close(keyring.io);
+        try primary.requireFile(keyring.io, file);
+        var buffer: [32 * 1024]u8 = undefined;
+        var reader = file.reader(keyring.io, &buffer);
+        const protected = local.storage_lite_protected_documents;
+        const proof: ?protected.ColumnTable.AppliedReceipt = if (receipt) |item| .{
+            .position = item.position,
+            .proof = if (item.conditional_outcome) |outcome| .{
+                .digest = item.command_digest,
+                .outcome = switch (outcome) {
+                    inline else => |variant| @field(protected.ColumnTable.CommittedOutcome, @tagName(variant)),
+                },
+            } else null,
+        } else null;
+        switch (self.selected.owner) {
+            inline else => |owner| try owner.stageReplicaCheckpoint(operator_secret, proof, authority.provider, try authority.cohortPrimaryIdentity(cut, &identity), &reader.interface, storage.snapshot_payload_store.max_payload_bytes, destination),
         }
     }
 
@@ -635,7 +803,15 @@ pub const ManagedFileOwnerRef = struct {
     native: if (linked) *anyopaque else *ManagedFileOwner,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8) !ManagedFileOwnerRef {
-        if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{ .grant_secret = grant_secret }) };
+        return openAt(a, io, node, ticket, secret, fields, grant_secret, null);
+    }
+
+    fn openAt(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8) !ManagedFileOwnerRef {
+        if (!linked) return .{ .native = try ManagedFileOwner.open(a, io, node, ticket, secret, fields, .{
+            .grant_secret = grant_secret,
+            .create_if_missing = checkpoint_path == null,
+            .checkpoint_path = checkpoint_path,
+        }) };
         const abi = @import("kernel_owner_abi");
         const bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
         defer a.free(bytes);
@@ -650,7 +826,9 @@ pub const ManagedFileOwnerRef = struct {
             .operator_secret = .fromSlice(secret),
             .ticket = .fromSlice(bytes),
         };
-        const status = if (grant_secret) |grant|
+        const status = if (checkpoint_path) |path|
+            abi.antfly_managed_file_open_checkpoint(&request, .fromSlice(path), if (grant_secret) |grant| .fromSlice(grant) else .{}, &handle)
+        else if (grant_secret) |grant|
             abi.antfly_managed_file_open_with_grant(&request, .fromSlice(grant), &handle)
         else
             abi.antfly_managed_file_open(&request, &handle);
@@ -743,6 +921,10 @@ pub const ManagedFileOwnerRef = struct {
         const abi = @import("kernel_owner_abi");
         var result: abi.ManagedFileAppliedReceipt = .{};
         try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_applied_receipt(self.native, &result));
+        return decodeCheckpointReceipt(result);
+    }
+
+    fn decodeCheckpointReceipt(result: @import("kernel_owner_abi").ManagedFileAppliedReceipt) !?AppliedReceipt {
         if (result.index == 0 and result.term == 0) return null;
         if (result.index == 0 or result.term == 0) return error.InvalidManagedApplyIdentity;
         return .{
@@ -753,6 +935,81 @@ pub const ManagedFileOwnerRef = struct {
                 .outcome = std.enums.fromInt(row_log.Outcome, result.proof.outcome) orelse return error.InvalidManagedApplyIdentity,
             },
         };
+    }
+
+    pub fn verifyCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, path: []const u8) !?AppliedReceipt {
+        if (!linked) return self.native.verifyCheckpoint(operator_secret, path);
+        const abi = @import("kernel_owner_abi");
+        var result: abi.ManagedFileAppliedReceipt = .{};
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_verify_checkpoint(self.native, &.{
+            .path = .fromSlice(path),
+            .operator_secret = .fromSlice(operator_secret),
+        }, &result));
+        return decodeCheckpointReceipt(result);
+    }
+
+    pub fn copyArchive(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt) !void {
+        if (expected) |position| {
+            if (position.term == 0 or position.index == 0) return error.InvalidManagedApplyIdentity;
+        }
+        if (!linked) return self.native.copyArchive(operator_secret, destination, expected);
+        const abi = @import("kernel_owner_abi");
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_copy_archive(self.native, &.{
+            .destination = .fromSlice(destination),
+            .operator_secret = .fromSlice(operator_secret),
+            .term = if (expected) |position| position.term else 0,
+            .index = if (expected) |position| position.index else 0,
+        }));
+    }
+
+    pub fn exportCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, expected: ?OrderedApplyReceipt, cut: checkpoint_wire.CohortCut, keys: policy.SnapshotKeyring) !void {
+        if (!linked) return self.native.exportCheckpoint(operator_secret, destination, expected, cut, keys);
+        const abi = @import("kernel_owner_abi");
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_export_checkpoint(self.native, &.{
+            .archive = .{
+                .destination = .fromSlice(destination),
+                .operator_secret = .fromSlice(operator_secret),
+                .term = if (expected) |position| position.term else 0,
+                .index = if (expected) |position| position.index else 0,
+            },
+            .group_id = cut.group,
+            .cut_term = cut.term,
+            .cut_index = cut.index,
+            .donor = cut.donor,
+            .cohort = cut.cohort,
+            .snapshot_scope = keys.scope,
+            .snapshot_keyring = .fromSlice(keys.keyring_path),
+        }));
+    }
+
+    pub fn stageCheckpoint(self: ManagedFileOwnerRef, operator_secret: []const u8, destination: []const u8, primary_path: []const u8, manifest: checkpoint_wire.CohortManifest, keys: policy.SnapshotKeyring) !void {
+        const receipt = manifest.primary_receipt;
+        if (!linked) return self.native.stageCheckpoint(operator_secret, destination, primary_path, manifest.primary, receipt, manifest.cut, keys);
+        const abi = @import("kernel_owner_abi");
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_stage_checkpoint(self.native, &.{
+            .checkpoint = .{
+                .archive = .{
+                    .destination = .fromSlice(destination),
+                    .operator_secret = .fromSlice(operator_secret),
+                    .term = if (receipt) |item| item.position.term else 0,
+                    .index = if (receipt) |item| item.position.index else 0,
+                },
+                .group_id = manifest.cut.group,
+                .cut_term = manifest.cut.term,
+                .cut_index = manifest.cut.index,
+                .donor = manifest.cut.donor,
+                .cohort = manifest.cut.cohort,
+                .snapshot_scope = keys.scope,
+                .snapshot_keyring = .fromSlice(keys.keyring_path),
+            },
+            .primary_path = .fromSlice(primary_path),
+            .primary_bytes = manifest.primary.bytes,
+            .primary_sha256 = manifest.primary.sha256,
+            .receipt_proof = if (receipt) |item| .{
+                .digest = item.command_digest,
+                .outcome = if (item.conditional_outcome) |outcome| @backingInt(outcome) else 0,
+            } else .{},
+        }));
     }
 
     pub fn selectedAcknowledgment(self: ManagedFileOwnerRef, a: std.mem.Allocator, node: Node, ticket: managed_file.Ticket, secret: []const u8) !managed_file.Acknowledgment {
@@ -809,6 +1066,23 @@ pub fn requireProjectionEntry(entry: raft.Entry) !void {
 
 pub const Replica = struct {
     const CohortReplica = @import("../metadata/managed_replica_cohort.zig").Replica;
+    const CohortRoster = struct { alloc: std.mem.Allocator, members: []CohortReplica, voters: []u64 };
+    const RowScope = struct { cohort_digest: [32]u8, kind: row_log.Kind, bounds: ?ByteRange };
+    const BootstrapAdmission = struct {
+        placement: StoragePlacement,
+        cohort: CohortRoster,
+        scope: RowScope,
+
+        fn deinit(self: BootstrapAdmission) void {
+            const a = self.cohort.alloc;
+            a.free(self.cohort.voters);
+            a.free(self.cohort.members);
+            if (self.scope.bounds) |bounds| {
+                a.free(bounds.start);
+                a.free(bounds.end);
+            }
+        }
+    };
     const activation_key = "\x00managed/conditional-decoder";
     const activation_put_prefix = "put:" ++ activation_key ++ "=";
     const reaffirmation_key = "\x00managed/conditional-reaffirm";
@@ -822,8 +1096,8 @@ pub const Replica = struct {
     placement: StoragePlacement,
     wal: storage.WalReplicaState,
     projection: apply.RaftApplyStore,
-    cohort: ?struct { alloc: std.mem.Allocator, members: []CohortReplica, voters: []u64 } = null,
-    row_scope: ?struct { cohort_digest: [32]u8, kind: row_log.Kind, bounds: ?ByteRange } = null,
+    cohort: ?CohortRoster = null,
+    row_scope: ?RowScope = null,
     row_owner: ?ManagedFileOwnerRef = null,
     admitted_row_digest: ?[32]u8 = null,
     admitted_activation_term: ?u64 = null,
@@ -831,6 +1105,8 @@ pub const Replica = struct {
     row_reaffirmation: ?u64 = null,
     row_operation_activation: ?u64 = null,
     row_no_match_activation: ?u64 = null,
+    cohort_base: ?checkpoint_wire.CohortManifest = null,
+    recovered_owner: ?struct { lease: local.storage_db_generation_lifecycle.ReadLease, primary: ManagedFileOwnerRef } = null,
 
     fn reservedActivationKey(key: []const u8) bool {
         return std.mem.eql(u8, key, activation_key) or
@@ -851,6 +1127,17 @@ pub const Replica = struct {
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
         return if (self.cohort) |cohort| cohort.voters else null;
+    }
+
+    /// The ordinary storage-only bootstrap rejects local snapshot state. A
+    /// recovered cohort can admit only the exact WAL anchor already verified
+    /// against the selected pair while opening its owned generation.
+    pub fn recoveredCheckpointReceipt(self: *Replica) !?storage.snapshot_payload_store.PayloadReceipt {
+        const base = self.cohort_base orelse {
+            if (self.recovered_owner != null) return error.InvalidManagedApplyIdentity;
+            return null;
+        };
+        return try self.wal.publishedSnapshotReceipt(.{ .index = base.cut.index, .term = base.cut.term });
     }
 
     pub fn requireCohortMessage(self: *const Replica, group: u64, peer: PeerIdentity, msg: raft.Message) !void {
@@ -881,6 +1168,23 @@ pub const Replica = struct {
     }
 
     pub fn openBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !Replica {
+        const admission = try admitBootstrapTicket(a, io, node, ticket, request);
+        errdefer admission.deinit();
+        var replica = try openBoundPlacement(a, io, node, admission.placement, admission.cohort.voters);
+        errdefer replica.deinit();
+        if (replica.wal.store.compactedIndex() != 0 or replica.wal.durable_snapshot.index != 0) {
+            var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);
+            defer transfer.deinit(a);
+            var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
+            const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = keyring.provider() };
+            replica.cohort_base = try replica.readLocalCohortBase(a, io, authority, admission.scope, admission.cohort.voters);
+        }
+        replica.cohort = admission.cohort;
+        replica.row_scope = admission.scope;
+        return replica;
+    }
+
+    fn admitBootstrapTicket(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest) !BootstrapAdmission {
         const root = try local.storage_db_root_signing_identity.load(a, io, node.replica_root_dir);
         const identity = request.identity;
         if (node.node_id != identity.node_id or node.store_id != identity.store_id or
@@ -923,14 +1227,11 @@ pub const Replica = struct {
             a.free(owned.end);
         };
 
-        var replica = try openBoundPlacement(a, io, node, placement, voters);
-        replica.cohort = .{ .alloc = a, .members = members, .voters = voters };
-        replica.row_scope = .{
-            .cohort_digest = plan.cohort_digest.?,
-            .bounds = bounds,
-            .kind = row_log.Kind.fromDefinition(ticket.file.authority.pending.definition),
+        return .{
+            .placement = placement,
+            .cohort = .{ .alloc = a, .members = members, .voters = voters },
+            .scope = .{ .cohort_digest = plan.cohort_digest.?, .bounds = bounds, .kind = row_log.Kind.fromDefinition(ticket.file.authority.pending.definition) },
         };
-        return replica;
     }
 
     fn openBoundPlacement(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, voters: ?[]const u64) !Replica {
@@ -993,7 +1294,7 @@ pub const Replica = struct {
         if (voters) |expected| {
             const conf = replica.wal.store.conf_state;
             if (!std.mem.eql(u64, conf.voters, expected) or conf.learners.len != 0 or conf.learners_next.len != 0 or
-                conf.voters_outgoing.len != 0 or conf.auto_leave or replica.wal.store.snapshot_state.metadata.index != 0)
+                conf.voters_outgoing.len != 0 or conf.auto_leave)
                 return error.InvalidPrimaryKeyPolicyBinding;
         }
         return replica;
@@ -1099,7 +1400,499 @@ pub const Replica = struct {
         try activation.verify(scope.cohort_digest, term, keys[0..cohort.members.len]);
     }
 
+    /// The host keeps the replica and its mounted Lite owner alive until
+    /// this capture is released. The projection is pinned independently.
+    pub const CohortCheckpoint = struct {
+        const Projection = if (linked) apply.RaftApplyStore.PreparedSnapshot else *apply.RaftApplyStore.PreparedSnapshot;
+        pub const ProjectionFile = if (linked)
+            apply.RaftApplyStore.PreparedSnapshot.MaterializedFile
+        else
+            apply.RaftApplyStore.PreparedSnapshotFile;
+
+        cut: checkpoint_wire.CohortCut,
+        primary: ManagedFileOwnerRef,
+        primary_receipt: ?checkpoint_wire.CohortPrimaryEvidence,
+        decoder: checkpoint_wire.CohortDecoderState,
+        projection: Projection,
+
+        pub const Materialized = struct {
+            projection: ProjectionFile,
+            sealed_manifest: []u8,
+
+            pub fn deinit(self: *Materialized, a: std.mem.Allocator, io: std.Io) void {
+                std.Io.Dir.cwd().deleteFile(io, self.projection.path) catch {};
+                a.free(self.projection.path);
+                a.free(self.projection.application_manifest);
+                a.free(self.sealed_manifest);
+                self.* = undefined;
+            }
+        };
+
+        /// The caller owns the unpublished staging directory and both files
+        /// after success. An intervening primary write aborts the capture.
+        pub fn materialize(self: *CohortCheckpoint, a: std.mem.Allocator, io: std.Io, operator_secret: []const u8, primary_path: []const u8, keys: policy.SnapshotKeyring) !Materialized {
+            const file = try self.projection.materializeFile(a);
+            errdefer {
+                std.Io.Dir.cwd().deleteFile(io, file.path) catch {};
+                a.free(file.path);
+                a.free(file.application_manifest);
+            }
+            const position = if (self.primary_receipt) |receipt| receipt.position else null;
+            try self.primary.exportCheckpoint(operator_secret, primary_path, position, self.cut, keys);
+            errdefer std.Io.Dir.cwd().deleteFile(io, primary_path) catch {};
+            const projection = try checkpoint_wire.CohortFile.measure(io, file.path);
+            if (projection.bytes != file.size) return error.SourceFileChanged;
+            var keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keys.keyring_path };
+            const authority: checkpoint_wire.Authority = .{ .scope = keys.scope, .provider = keyring.provider() };
+            const sealed_manifest = try authority.sealCohortManifest(a, io, .{
+                .cut = self.cut,
+                .primary_receipt = self.primary_receipt,
+                .decoder = self.decoder,
+                .projection = projection,
+                .primary = try checkpoint_wire.CohortFile.measure(io, primary_path),
+            });
+            return .{ .projection = file, .sealed_manifest = sealed_manifest };
+        }
+
+        pub fn deinit(self: *CohortCheckpoint) void {
+            if (linked) self.projection.deinit() else self.projection.destroy();
+            self.* = undefined;
+        }
+    };
+
+    /// The host serializes this call with Raft and apply. Materialization
+    /// can subsequently run outside the Raft progress lane.
+    pub fn pinCohortCheckpoint(self: *Replica, cut: OrderedApplyReceipt) !CohortCheckpoint {
+        const cohort = self.cohort orelse return error.ManagedApplySnapshotProtectionRequired;
+        const scope = self.row_scope orelse return error.ManagedApplySnapshotProtectionRequired;
+        const owner = self.row_owner orelse return error.ManagedApplySnapshotProtectionRequired;
+        const compacted = self.wal.store.compactedIndex();
+        const entries = self.wal.store.entries_state.items;
+        if (cut.index == 0 or cut.term == 0 or self.wal.completedAppliedIndex() != cut.index or
+            cut.index < compacted or cut.index - compacted > entries.len or try self.wal.store.storage().term(cut.index) != cut.term)
+            return error.AppliedSnapshotIndexMismatch;
+
+        const group = self.placement.record.group_id;
+        const projected = (try self.projection.latestBatch(group)) orelse return error.AppliedSnapshotIndexMismatch;
+        if (projected.commit_index != cut.index or projected.last_entry_index != cut.index or projected.last_entry_term != cut.term)
+            return error.AppliedSnapshotIndexMismatch;
+
+        const primary = try owner.appliedReceipt();
+        if (primary) |receipt| {
+            if (receipt.index > cut.index) return error.AppliedSnapshotIndexMismatch;
+        }
+        const primary_evidence = try self.verifyPrimaryProjection(cohort.alloc, cut.index, primary);
+        const inherited: checkpoint_wire.CohortDecoderState = if (self.cohort_base) |base| base.decoder else .{};
+        const decoder: checkpoint_wire.CohortDecoderState = if (scope.kind == .document) .{} else try self.verifiedDecoderStateAfter(cohort.alloc, group, entries[0..@intCast(cut.index - compacted)], compacted, inherited);
+
+        const projection = (if (linked)
+            try self.projection.pinSnapshot(group, cut.index)
+        else
+            try self.projection.pinSnapshotHandle(group, cut.index)) orelse return error.AppliedSnapshotIndexMismatch;
+        return .{
+            .cut = .{ .group = group, .term = cut.term, .index = cut.index, .donor = self.placement.record.local_node_id, .cohort = scope.cohort_digest },
+            .primary = owner,
+            .primary_receipt = primary_evidence,
+            .decoder = decoder,
+            .projection = projection,
+        };
+    }
+
+    /// Publish a complete recovery generation to an unused recipient path.
+    /// The live replica remains admitted through its existing owners until
+    /// the Raft installer selects this generation. The installer serializes
+    /// capture of the recipient's hard state with Raft progress.
+    pub fn publishCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, operator_secret: []const u8, destination: []const u8, projection_input: []const u8, primary_input: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.HardState, sealed_manifest: []const u8, transfer: policy.SnapshotKeyring) !void {
+        const group = self.placement.record.group_id;
+        const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
+        const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
+        if (expected.group != group or node.node_id != self.placement.record.local_node_id or node.store_id != self.placement.store_id or
+            !std.mem.eql(u8, &scope.cohort_digest, &expected.cohort) or
+            std.mem.indexOfScalar(u64, cohort.voters, expected.donor) == null or expected.index < hard_state.commit_index)
+            return error.InvalidManagedApplyIdentity;
+        const primary = self.row_owner orelse return error.InvalidManagedApplyIdentity;
+        var transfer_keyring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
+        const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = transfer_keyring.provider() };
+        const admitted = try authority.openCohortManifest(a, expected, sealed_manifest);
+
+        const binding: policy.Binding = .{
+            .metadata_incarnation = self.placement.authority.metadata_incarnation,
+            .replica_root_incarnation = self.placement.root_incarnation,
+            .group_id = group,
+            .role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = self.placement.namespace } },
+        };
+        var keys = try node.registry.resolve(a, io, self.placement.policy_id, binding);
+        defer keys.deinit(a);
+        const apply_owner = try binding.owner(self.placement.policy_id);
+        var apply_scope: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&apply_scope, apply_owner[0..32]);
+
+        const parent = std.fs.path.dirname(destination) orelse return error.InvalidManagedApplyIdentity;
+        try fs_paths.createDirPathPortable(io, parent);
+        try fs_paths.syncDirPortable(io, std.fs.path.dirname(parent) orelse ".");
+        const lifecycle = local.storage_db_generation_lifecycle;
+        var transition = try lifecycle.beginProcessExclusiveWithIo(destination, io);
+        defer transition.deinit();
+        try transition.reconcilePublished();
+        if (std.Io.Dir.cwd().statFile(io, destination, .{ .follow_symlinks = false })) |_| return error.PathAlreadyExists else |err| if (err != error.FileNotFound) return err;
+        var stage = try transition.beginStaging();
+        defer stage.deinit();
+        const primary_path = try std.fs.path.join(a, &.{ stage.path(), "primary.aflite" });
+        defer a.free(primary_path);
+        const apply_root = try std.fs.path.join(a, &.{ stage.path(), "managed-apply" });
+        defer a.free(apply_root);
+        try primary.stageCheckpoint(operator_secret, primary_path, primary_input, admitted, transfer);
+        {
+            const cfg: apply.RaftApplyStoreConfig = if (linked) .{ .root_dir = apply_root, .context = node.storage_context } else .{ .root_dir = apply_root, .io = io };
+            var candidate = try apply.RaftApplyStore.initManagedKeyringWithSnapshot(a, cfg, group, apply_scope, keys.keyring_path, transfer);
+            defer candidate.deinit();
+            const cut: OrderedApplyReceipt = .{ .term = expected.term, .index = expected.index };
+            try candidate.stageCohortProjection(a, group, cut, projection_input, admitted.projection.bytes, admitted.projection.sha256);
+            try self.requireCheckpointDecoderStateFrom(&candidate, a, admitted.decoder);
+            const watermark = (try candidate.latestBatch(group)) orelse return error.InvalidManagedApplyIdentity;
+            if (watermark.commit_index != expected.index or watermark.last_entry_term != expected.term) return error.InvalidManagedApplyIdentity;
+        }
+        {
+            const dir = try std.Io.Dir.cwd().openDir(io, stage.path(), .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "cohort.manifest", .data = sealed_manifest, .flags = .{ .exclusive = true } });
+        }
+        var inputs = try authority.openCohortFiles(a, io, expected, sealed_manifest, projection_input, primary_input);
+        defer inputs.deinit(io);
+        try self.seedCohortWal(a, io, node, stage.path(), expected, hard_state, .{ .io = io, .files = inputs, .sealed_manifest = sealed_manifest });
+        if (try stage.publishNew() != .durable) return error.GenerationDurabilityUncertain;
+    }
+
+    fn seedCohortWal(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, root: []const u8, expected: checkpoint_wire.CohortCut, hard_state: raft.types.HardState, payload: checkpoint_wire.CohortPayload) !void {
+        const binding: policy.Binding = .{
+            .metadata_incarnation = self.placement.authority.metadata_incarnation,
+            .replica_root_incarnation = self.placement.root_incarnation,
+            .group_id = expected.group,
+            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = self.placement.namespace } },
+        };
+        var keys = try node.registry.resolve(a, io, self.placement.policy_id, binding);
+        defer keys.deinit(a);
+        const log = try std.fs.path.join(a, &.{ root, "raft-log" });
+        defer a.free(log);
+        const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
+        defer a.free(snapshots);
+        var wal = try storage.WalReplicaState.init(a, .{ .root_dir = root, .log_dir = log, .snapshot_dir = snapshots }, .{
+            .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = &keys.owner, .keyring_path = keys.keyring_path, .create_if_missing = true } },
+            .managed_row_log = true,
+        });
+        defer wal.deinit();
+        try wal.seedCohortCheckpoint(.{
+            .term = expected.term,
+            .index = expected.index,
+            .conf_state = .{ .voters = self.cohort.?.voters },
+        }, hard_state, payload);
+    }
+
+    /// Cold-check a published candidate before an installer can select it.
+    /// The recipient's enrolled keys and the independently authorized cut
+    /// must validate the primary, projection and WAL as one generation.
+    pub fn verifyCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, selection: CohortSelection, recipient_state: raft.HardState, transfer: policy.SnapshotKeyring) !void {
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, selection.cut, transfer);
+        defer opened.lease.deinit();
+        defer opened.replica.deinit();
+        try opened.requireSelection(selection, recipient_state);
+    }
+
+    const CheckedCohortGeneration = struct {
+        lease: local.storage_db_generation_lifecycle.ReadLease,
+        replica: Replica,
+        receipt: ?AppliedReceipt,
+        selection: CohortSelection,
+
+        fn requireSelection(self: *const CheckedCohortGeneration, selection: CohortSelection, recipient: raft.HardState) !void {
+            const candidate = self.replica.wal.store.hard_state;
+            if (!std.meta.eql(self.selection, selection) or candidate.current_term != recipient.current_term or
+                candidate.voted_for != recipient.voted_for or candidate.commit_index != selection.cut.index)
+                return error.InvalidManagedApplyIdentity;
+        }
+    };
+
+    pub const RecoveredCohortGeneration = struct {
+        lease: local.storage_db_generation_lifecycle.ReadLease,
+        replica: Replica,
+        primary: ManagedFileOwnerRef,
+
+        pub fn deinit(self: *RecoveredCohortGeneration) void {
+            self.replica.deinit();
+            self.primary.deinit();
+            self.lease.deinit();
+            self.* = undefined;
+        }
+
+        fn intoReplica(self: *RecoveredCohortGeneration) Replica {
+            var replica = self.replica;
+            replica.recovered_owner = .{ .lease = self.lease, .primary = self.primary };
+            self.* = undefined;
+            return replica;
+        }
+    };
+
+    /// Consult the durable selection before opening any legacy owner. The
+    /// current bootstrap ticket supplies the recipient and voter enrollment.
+    pub fn openSelectedBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection) !Replica {
+        const selected = (try node.readCohortSelection(a, io, ticket.file.entry.plan)) orelse return error.InvalidManagedApplyIdentity;
+        if (!std.meta.eql(selection, selected)) return error.InvalidManagedApplyIdentity;
+        return openCheckpointBootstrap(a, io, node, ticket, request, secret, fields, grant_secret, selection, null);
+    }
+
+    /// Open an unpublished owner for the exact prepared cut. The caller
+    /// retains the old owner and publishes the selection only at cutover.
+    pub fn openCheckpointBootstrap(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.BootstrapTicket, request: managed_file.TicketRequest, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, selection: CohortSelection, recipient_state: ?raft.HardState) !Replica {
+        const admission = try admitBootstrapTicket(a, io, node, ticket, request);
+        errdefer admission.deinit();
+        var transfer = try node.snapshot_registry.resolve(a, io, admission.placement.policy_id, ticket.file.entry.plan.group);
+        defer transfer.deinit(a);
+        const root = try node.cohortGenerationPath(a, selection);
+        defer a.free(root);
+        const lifecycle = local.storage_db_generation_lifecycle;
+        var lease = (try lifecycle.acquirePublishedGenerationReadWithIo(a, root, io)) orelse return error.InvalidReplicaState;
+        defer lease.deinit();
+        const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
+        defer a.free(primary_path);
+        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket.file, secret, fields, grant_secret, primary_path);
+        errdefer primary.deinit();
+        var opened = try openCohortFor(a, io, node, admission.placement, admission.cohort, admission.scope, root, selection.cut, .{
+            .scope = transfer.scope,
+            .keyring_path = transfer.keyring_path,
+        }, .{ .recovered = primary });
+        errdefer {
+            opened.replica.deinit();
+            opened.lease.deinit();
+        }
+        if (!std.meta.eql(opened.selection, selection)) return error.InvalidManagedApplyIdentity;
+        if (recipient_state) |state| try opened.requireSelection(selection, state);
+        opened.replica.cohort = admission.cohort;
+        opened.replica.row_scope = admission.scope;
+        opened.replica.row_owner = primary;
+        opened.replica.placement.record.bootstrap_mode = .persisted;
+        var recovered: RecoveredCohortGeneration = .{ .lease = opened.lease, .replica = opened.replica, .primary = primary };
+        return recovered.intoReplica();
+    }
+
+    /// Mount a fully verified generation under its existing enrollment.
+    /// The installer owns the generation and must keep it alive for as long
+    /// as the Raft host borrows either owner.
+    pub fn openCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring) !RecoveredCohortGeneration {
+        return self.openCohortGenerationAt(a, io, node, ticket, secret, fields, grant_secret, root, expected, transfer, null);
+    }
+
+    /// Switch the durable selection only while the installer has quiesced
+    /// the old Raft owner's progress and is ready to replace it.
+    pub fn selectCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, selection: CohortSelection, transfer: policy.SnapshotKeyring) !void {
+        const expected = selection.cut;
+        try ticket.validate(a);
+        if (expected.index < self.wal.store.hard_state.commit_index) return error.InvalidManagedApplyIdentity;
+        const root = try node.cohortGenerationPath(a, selection);
+        defer a.free(root);
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer);
+        defer opened.lease.deinit();
+        defer opened.replica.deinit();
+        try opened.requireSelection(selection, self.wal.store.hard_state);
+        try node.writeCohortSelection(a, io, ticket.entry.plan, opened.selection);
+    }
+
+    pub fn openSelectedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, transfer: policy.SnapshotKeyring) !?RecoveredCohortGeneration {
+        try ticket.validate(a);
+        const selection = (try node.readCohortSelection(a, io, ticket.entry.plan)) orelse return null;
+        const root = try node.cohortGenerationPath(a, selection);
+        defer a.free(root);
+        return try self.openCohortGenerationAt(a, io, node, ticket, secret, fields, grant_secret, root, selection.cut, transfer, selection.manifest_sha256);
+    }
+
+    fn openCohortGenerationAt(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, secret: []const u8, fields: []const u8, grant_secret: ?[]const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, selected_digest: ?[32]u8) !RecoveredCohortGeneration {
+        const plan = ticket.entry.plan;
+        if (plan.group.group_id != expected.group or plan.replica_id != self.placement.record.replica_id or
+            !std.meta.eql(plan.cohort_digest, @as(?[32]u8, expected.cohort))) return error.InvalidManagedApplyIdentity;
+        var opened = try self.openCheckedCohortGeneration(a, io, node, secret, root, expected, transfer);
+        errdefer {
+            opened.replica.deinit();
+            opened.lease.deinit();
+        }
+        if (selected_digest) |digest| {
+            if (!std.crypto.timing_safe.eql([32]u8, digest, opened.selection.manifest_sha256)) return error.InvalidManagedApplyIdentity;
+        }
+        const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
+        defer a.free(primary_path);
+        const primary = try ManagedFileOwnerRef.openAt(a, io, node, ticket, secret, fields, grant_secret, primary_path);
+        errdefer primary.deinit();
+        if (!std.meta.eql(opened.receipt, try primary.appliedReceipt())) return error.InvalidManagedApplyIdentity;
+
+        const cohort = self.cohort.?;
+        var scope = self.row_scope.?;
+        const members = try a.dupe(CohortReplica, cohort.members);
+        errdefer a.free(members);
+        const voters = try a.dupe(u64, cohort.voters);
+        errdefer a.free(voters);
+        if (scope.bounds) |bounds| {
+            const start = try a.dupe(u8, bounds.start);
+            errdefer a.free(start);
+            scope.bounds = .{ .start = start, .end = try a.dupe(u8, bounds.end) };
+        }
+        opened.replica.cohort = .{ .alloc = a, .members = members, .voters = voters };
+        opened.replica.row_scope = scope;
+        opened.replica.row_owner = primary;
+        return .{ .lease = opened.lease, .replica = opened.replica, .primary = primary };
+    }
+
+    fn openCheckedCohortGeneration(self: *Replica, a: std.mem.Allocator, io: std.Io, node: Node, secret: []const u8, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring) !CheckedCohortGeneration {
+        const cohort = self.cohort orelse return error.InvalidManagedApplyIdentity;
+        const scope = self.row_scope orelse return error.InvalidManagedApplyIdentity;
+        const owner = self.row_owner orelse return error.InvalidManagedApplyIdentity;
+        return openCohortFor(a, io, node, self.placement, cohort, scope, root, expected, transfer, .{ .mounted = .{ .owner = owner, .secret = secret } });
+    }
+
+    const CheckpointPrimary = union(enum) {
+        mounted: struct { owner: ManagedFileOwnerRef, secret: []const u8 },
+        recovered: ManagedFileOwnerRef,
+    };
+
+    fn readLocalCohortBase(self: *Replica, a: std.mem.Allocator, io: std.Io, authority: checkpoint_wire.Authority, scope: RowScope, voters: []const u64) !checkpoint_wire.CohortManifest {
+        const snapshot = self.wal.store.snapshot_state.metadata;
+        const boundary = self.wal.store.compactedIndex();
+        const conf = snapshot.conf_state;
+        if (boundary == 0 or snapshot.index != boundary or self.wal.durableCompletedAppliedIndex() < boundary or
+            !std.mem.eql(u64, conf.voters, voters) or conf.voters_outgoing.len != 0 or
+            conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave)
+            return error.InvalidManagedApplyIdentity;
+        const receipt = try self.wal.publishedSnapshotReceipt(.{ .index = boundary, .term = snapshot.term });
+        const wal_keys = self.wal.snapshot_keyring orelse return error.InvalidManagedApplyIdentity;
+        const sealed = try storage.snapshot_payload_store.readBoundApplicationManifest(a, io, self.wal.layout.snapshot_dir, receipt, wal_keys);
+        defer a.free(sealed);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sealed, &digest, .{});
+        if (sealed.len != receipt.manifest_len or !std.crypto.timing_safe.eql([32]u8, digest, receipt.manifest_digest))
+            return error.InvalidManagedApplyIdentity;
+        const base = try authority.openCohortManifest(a, .{
+            .group = self.placement.record.group_id,
+            .term = snapshot.term,
+            .index = boundary,
+            .donor = self.placement.record.local_node_id,
+            .cohort = scope.cohort_digest,
+        }, sealed);
+        if (receipt.payload_len != base.projection.bytes + base.primary.bytes) return error.InvalidManagedApplyIdentity;
+        return base;
+    }
+
+    fn openCohortFor(a: std.mem.Allocator, io: std.Io, node: Node, placement: StoragePlacement, cohort: CohortRoster, scope: RowScope, root: []const u8, expected: checkpoint_wire.CohortCut, transfer: policy.SnapshotKeyring, primary: CheckpointPrimary) !CheckedCohortGeneration {
+        const group = placement.record.group_id;
+        if (expected.group != group or node.node_id != placement.record.local_node_id or node.store_id != placement.store_id or
+            !std.mem.eql(u8, &scope.cohort_digest, &expected.cohort) or std.mem.indexOfScalar(u64, cohort.voters, expected.donor) == null)
+            return error.InvalidManagedApplyIdentity;
+
+        const lifecycle = local.storage_db_generation_lifecycle;
+        var lease = (try lifecycle.acquirePublishedGenerationReadWithIo(a, root, io)) orelse return error.InvalidReplicaState;
+        errdefer lease.deinit();
+        const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const sealed = try dir.readFileAlloc(io, "cohort.manifest", a, .limited(@import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes));
+        defer a.free(sealed);
+        var transfer_keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = transfer.keyring_path };
+        const authority: checkpoint_wire.Authority = .{ .scope = transfer.scope, .provider = transfer_keys.provider() };
+        const manifest = try authority.openCohortManifest(a, expected, sealed);
+
+        var binding: policy.Binding = .{
+            .metadata_incarnation = placement.authority.metadata_incarnation,
+            .replica_root_incarnation = placement.root_incarnation,
+            .group_id = group,
+            .role = .{ .consensus_wal = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } },
+        };
+        var wal_keys = try node.registry.resolve(a, io, placement.policy_id, binding);
+        defer wal_keys.deinit(a);
+        binding.role = .{ .data_apply = .{ .raft_node_id = node.node_id, .namespace = placement.namespace } };
+        const projection_owner = try binding.owner(placement.policy_id);
+        var projection_scope: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&projection_scope, projection_owner[0..32]);
+        const log_dir = try std.fs.path.join(a, &.{ root, "raft-log" });
+        defer a.free(log_dir);
+        const snapshots = try std.fs.path.join(a, &.{ root, "snapshots" });
+        defer a.free(snapshots);
+        const apply_root = try std.fs.path.join(a, &.{ root, "managed-apply" });
+        defer a.free(apply_root);
+        var candidate = try openOwners(a, io, node, placement, .{ .root_dir = root, .log_dir = log_dir, .snapshot_dir = snapshots }, apply_root, &wal_keys, projection_scope, transfer, .{ .managed_row_log = true });
+        errdefer candidate.deinit();
+        const snapshot = candidate.wal.store.snapshot_state.metadata;
+        const conf = snapshot.conf_state;
+        if (snapshot.index < expected.index or snapshot.term < expected.term or candidate.wal.store.compactedIndex() != snapshot.index or
+            candidate.wal.durableCompletedAppliedIndex() < expected.index or candidate.wal.store.hard_state.commit_index < expected.index or
+            try candidate.wal.store.storage().lastIndex() < candidate.wal.store.hard_state.commit_index or !std.mem.eql(u64, conf.voters, cohort.voters) or
+            conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave)
+            return error.InvalidManagedApplyIdentity;
+        var manifest_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sealed, &manifest_digest, .{});
+        candidate.cohort_base = if (snapshot.index == expected.index) selected: {
+            const payload = try candidate.wal.publishedSnapshotReceipt(.{ .term = expected.term, .index = expected.index });
+            if (payload.payload_len != manifest.primary.bytes + manifest.projection.bytes or payload.manifest_len != sealed.len or
+                !std.crypto.timing_safe.eql([32]u8, manifest_digest, payload.manifest_digest)) return error.InvalidManagedApplyIdentity;
+            break :selected manifest;
+        } else try candidate.readLocalCohortBase(a, io, authority, scope, cohort.voters);
+        const receipt = switch (primary) {
+            .mounted => |mounted| receipt: {
+                const primary_path = try std.fs.path.join(a, &.{ root, "primary.aflite" });
+                defer a.free(primary_path);
+                break :receipt try mounted.owner.verifyCheckpoint(mounted.secret, primary_path);
+            },
+            .recovered => |opened| try opened.appliedReceipt(),
+        };
+        {
+            candidate.cohort = cohort;
+            candidate.row_scope = scope;
+            defer {
+                candidate.cohort = null;
+                candidate.row_scope = null;
+            }
+            try candidate.restoreRowStateWithPrimary(receipt);
+        }
+        return .{ .lease = lease, .replica = candidate, .receipt = receipt, .selection = .{ .cut = expected, .manifest_sha256 = manifest_digest } };
+    }
+
+    fn requireCohortPrimaryReceipt(expected: ?checkpoint_wire.CohortPrimaryEvidence, receipt: ?AppliedReceipt) !void {
+        const wanted: ?AppliedReceipt = if (expected) |evidence| .{
+            .term = evidence.position.term,
+            .index = evidence.position.index,
+            .proof = if (evidence.conditional_outcome) |outcome| .{ .digest = evidence.command_digest, .outcome = outcome } else null,
+        } else null;
+        if (!std.meta.eql(receipt, wanted)) return error.InvalidManagedApplyIdentity;
+    }
+
+    fn restoreCohortDecoder(self: *Replica, decoder: checkpoint_wire.CohortDecoderState) void {
+        self.row_activation = if (decoder.initial) |proof| .{ .index = proof.index, .protocol = proof.protocol } else null;
+        self.row_reaffirmation = if (decoder.reaffirmed) |proof| proof.index else null;
+        self.row_operation_activation = if (decoder.operation) |proof| proof.index else null;
+        self.row_no_match_activation = if (decoder.no_match) |proof| proof.index else null;
+    }
+
+    fn verifyPrimaryProjection(self: *Replica, a: std.mem.Allocator, projected_index: u64, primary: ?AppliedReceipt) !?checkpoint_wire.CohortPrimaryEvidence {
+        const compacted = self.wal.store.compactedIndex();
+        const base = self.cohort_base;
+        if (compacted != (if (base) |checkpoint| checkpoint.cut.index else 0)) return error.InvalidManagedApplyIdentity;
+        const inherited = if (base) |checkpoint| checkpoint.primary_receipt else null;
+        const digest = (try requirePrimaryCutAfter(self.wal.store.entries_state.items, compacted, projected_index, primary, inherited)) orelse {
+            if (primary) |receipt| if (receipt.index <= compacted) return inherited;
+            return null;
+        };
+        const receipt = primary.?;
+        const outcome = try self.verifyCommittedRow(a, receipt.term, receipt.index, digest, receipt.proof != null);
+        if (outcome != (if (receipt.proof) |proof| proof.outcome else .applied))
+            return error.InvalidManagedApplyIdentity;
+        return .{
+            .position = .{ .term = receipt.term, .index = receipt.index },
+            .command_digest = digest,
+            .conditional_outcome = if (receipt.proof != null) outcome else null,
+        };
+    }
+
     pub fn restoreRowState(self: *Replica) !void {
+        errdefer self.restoreCohortDecoder(.{});
+        const primary = if (self.row_owner) |owner| try owner.appliedReceipt() else null;
+        try self.restoreRowStateWithPrimary(primary);
+    }
+
+    fn restoreRowStateWithPrimary(self: *Replica, primary: ?AppliedReceipt) !void {
         self.row_activation = null;
         self.row_reaffirmation = null;
         self.row_operation_activation = null;
@@ -1119,29 +1912,27 @@ pub const Replica = struct {
             if (batch.last_entry_index != projected_index or
                 batch.last_entry_term != try storage_iface.term(projected_index)) return error.InvalidManagedApplyIdentity;
         }
-        // Managed row owners retain their complete WAL. The borrowed suffix
-        // lets recovery verify the native receipt without copying row values
-        // or persisting an additional metadata record on each write.
-        if (self.wal.store.compactedIndex() != 0) return error.InvalidManagedApplyIdentity;
+        const compacted = self.wal.store.compactedIndex();
+        const checkpoint = self.cohort_base;
+        if (compacted != (if (checkpoint) |base| base.cut.index else 0) or projected_index < compacted) return error.InvalidManagedApplyIdentity;
         const retained_entries = self.wal.store.entries_state.items;
-        const primary = if (self.row_owner) |owner| try owner.appliedReceipt() else null;
-        if (try requirePrimaryCut(retained_entries, projected_index, primary)) |digest| {
-            const receipt = primary.?;
-            const outcome = try self.verifyCommittedRow(a, receipt.term, receipt.index, digest, receipt.proof != null);
-            if (outcome != (if (receipt.proof) |proof| proof.outcome else .applied))
-                return error.InvalidManagedApplyIdentity;
+        _ = try self.verifyPrimaryProjection(a, projected_index, primary);
+        if (scope.kind == .document) {
+            if (checkpoint) |base| if (!std.meta.eql(base.decoder, checkpoint_wire.CohortDecoderState{})) return error.InvalidManagedApplyIdentity;
+            return;
         }
-        if (scope.kind == .document) return;
-        const applied_entries = retained_entries[0..@intCast(projected_index)];
-        const reaffirmation = try self.projectedActivation(a, group, reaffirmation_key, applied_entries);
-        const operation_activation = try self.projectedActivation(a, group, operation_activation_key, applied_entries);
-        const no_match_activation = try self.projectedActivation(a, group, no_match_activation_key, applied_entries);
-        const activation = (try self.projectedActivation(a, group, activation_key, applied_entries)) orelse {
+        const applied_entries = retained_entries[0..@intCast(projected_index - compacted)];
+        const inherited: checkpoint_wire.CohortDecoderState = if (checkpoint) |base| base.decoder else .{};
+        const decoder = try self.verifiedDecoderStateAfter(a, group, applied_entries, compacted, inherited);
+        const reaffirmation = decoder.reaffirmed;
+        const operation_activation = decoder.operation;
+        const no_match_activation = decoder.no_match;
+        const activation = decoder.initial orelse {
             if (reaffirmation != null or operation_activation != null or no_match_activation != null) return error.InvalidManagedApplyIdentity;
             return requireLegacyRowEncoding(applied_entries);
         };
         if (activation.protocol != .legacy and activation.protocol != .protected_wal) return error.InvalidManagedApplyIdentity;
-        try requireLegacyRowEncoding(applied_entries[0..@intCast(activation.index - 1)]);
+        if (activation.index > compacted) try requireLegacyRowEncoding(applied_entries[0..@intCast(activation.index - compacted - 1)]);
         if (reaffirmation) |proof| {
             if (activation.protocol != .legacy or proof.protocol != .reaffirmed_wal or proof.index <= activation.index)
                 return error.InvalidManagedApplyIdentity;
@@ -1159,16 +1950,17 @@ pub const Replica = struct {
         }
         // The first committed reaffirmation must be represented in the
         // projection, even if a later leader submitted another valid proof.
-        if (self.wal.row_decoder_floor == .reaffirmed or self.wal.row_decoder_floor == .operation or self.wal.row_decoder_floor == .no_match) {
-            for (applied_entries[@intCast(activation.index)..]) |entry| {
+        const after_activation = applied_entries[@intCast(@max(activation.index, compacted) - compacted)..];
+        if (inherited.reaffirmed == null and (checkpoint != null or self.wal.row_decoder_floor == .reaffirmed or self.wal.row_decoder_floor == .operation or self.wal.row_decoder_floor == .no_match)) {
+            for (after_activation) |entry| {
                 if (!row_log.Activation.isReaffirmation(entry.data)) continue;
                 if (reaffirmation == null or entry.index != reaffirmation.?.index) return error.InvalidManagedApplyIdentity;
                 break;
             }
         }
-        if (self.wal.row_decoder_floor == .operation or self.wal.row_decoder_floor == .no_match) {
-            var first_operation_proof: ?u64 = null;
-            for (applied_entries[@intCast(activation.index)..]) |entry| {
+        if (checkpoint != null or self.wal.row_decoder_floor == .operation or self.wal.row_decoder_floor == .no_match) {
+            var first_operation_proof = if (inherited.operation) |proof| @as(?u64, proof.index) else null;
+            for (after_activation) |entry| {
                 if (row_log.hasOperation(entry.data)) {
                     if (first_operation_proof == null) return error.InvalidManagedApplyIdentity;
                 } else if (row_log.Activation.isOperationActivation(entry.data) and first_operation_proof == null) {
@@ -1178,9 +1970,9 @@ pub const Replica = struct {
                 }
             }
         }
-        if (self.wal.row_decoder_floor == .no_match) {
-            var first_no_match_proof: ?u64 = null;
-            for (applied_entries[@intCast(activation.index)..]) |entry| {
+        if (checkpoint != null or self.wal.row_decoder_floor == .no_match) {
+            var first_no_match_proof = if (inherited.no_match) |proof| @as(?u64, proof.index) else null;
+            for (after_activation) |entry| {
                 if (row_log.hasNoMatch(entry.data)) {
                     if (first_no_match_proof == null) return error.InvalidManagedApplyIdentity;
                 } else if (row_log.Activation.isNoMatchActivation(entry.data) and first_no_match_proof == null) {
@@ -1190,34 +1982,84 @@ pub const Replica = struct {
                 }
             }
         }
-        self.row_activation = .{ .index = activation.index, .protocol = activation.protocol };
-        self.row_reaffirmation = if (reaffirmation) |proof| proof.index else null;
-        self.row_operation_activation = if (operation_activation) |proof| proof.index else null;
-        self.row_no_match_activation = if (no_match_activation) |proof| proof.index else null;
+        self.restoreCohortDecoder(decoder);
     }
 
     const ProjectedActivation = struct { index: u64, protocol: row_log.Activation.Protocol };
+    const ActivationEvidence = union(enum) {
+        wal: struct { entries: []const raft.Entry, compacted: u64, inherited: ?checkpoint_wire.CohortActivation },
+        checkpoint: ?checkpoint_wire.CohortActivation,
+    };
 
-    fn projectedActivation(self: *Replica, a: std.mem.Allocator, group: u64, comptime key: []const u8, entries: []const raft.Entry) !?ProjectedActivation {
-        var page = try self.projection.groupStatePageInRange(a, group, .{
+    fn verifiedDecoderState(self: *Replica, a: std.mem.Allocator, group: u64, entries: []const raft.Entry) !checkpoint_wire.CohortDecoderState {
+        return self.verifiedDecoderStateAfter(a, group, entries, 0, .{});
+    }
+
+    fn verifiedDecoderStateAfter(self: *Replica, a: std.mem.Allocator, group: u64, entries: []const raft.Entry, compacted: u64, inherited: checkpoint_wire.CohortDecoderState) !checkpoint_wire.CohortDecoderState {
+        return .{
+            .initial = try self.projectedActivation(a, group, activation_key, .{ .wal = .{ .entries = entries, .compacted = compacted, .inherited = inherited.initial } }),
+            .reaffirmed = try self.projectedActivation(a, group, reaffirmation_key, .{ .wal = .{ .entries = entries, .compacted = compacted, .inherited = inherited.reaffirmed } }),
+            .operation = try self.projectedActivation(a, group, operation_activation_key, .{ .wal = .{ .entries = entries, .compacted = compacted, .inherited = inherited.operation } }),
+            .no_match = try self.projectedActivation(a, group, no_match_activation_key, .{ .wal = .{ .entries = entries, .compacted = compacted, .inherited = inherited.no_match } }),
+        };
+    }
+
+    /// Validate an installed projection against an authenticated manifest.
+    /// Signature checks still use the recipient's own enrolled cohort.
+    pub fn requireCheckpointDecoderState(self: *Replica, a: std.mem.Allocator, expected: checkpoint_wire.CohortDecoderState) !void {
+        return self.requireCheckpointDecoderStateFrom(&self.projection, a, expected);
+    }
+
+    fn requireCheckpointDecoderStateFrom(self: *Replica, projection: *apply.RaftApplyStore, a: std.mem.Allocator, expected: checkpoint_wire.CohortDecoderState) !void {
+        const group = self.placement.record.group_id;
+        _ = try self.projectedActivationFrom(projection, a, group, activation_key, .{ .checkpoint = expected.initial });
+        _ = try self.projectedActivationFrom(projection, a, group, reaffirmation_key, .{ .checkpoint = expected.reaffirmed });
+        _ = try self.projectedActivationFrom(projection, a, group, operation_activation_key, .{ .checkpoint = expected.operation });
+        _ = try self.projectedActivationFrom(projection, a, group, no_match_activation_key, .{ .checkpoint = expected.no_match });
+    }
+
+    fn projectedActivation(self: *Replica, a: std.mem.Allocator, group: u64, comptime key: []const u8, evidence: ActivationEvidence) !?checkpoint_wire.CohortActivation {
+        return self.projectedActivationFrom(&self.projection, a, group, key, evidence);
+    }
+
+    fn projectedActivationFrom(self: *Replica, projection: *apply.RaftApplyStore, a: std.mem.Allocator, group: u64, comptime key: []const u8, evidence: ActivationEvidence) !?checkpoint_wire.CohortActivation {
+        var page = try projection.groupStatePageInRange(a, group, .{
             .start = key,
             .end = key ++ "\x00",
         }, null, 1, row_log.Activation.max_encoded_bytes + 128);
         defer page.deinit(a);
-        if (page.entries.len == 0) return null;
+        if (page.entries.len == 0) {
+            if (evidence == .checkpoint and evidence.checkpoint != null) return error.InvalidManagedApplyIdentity;
+            if (evidence == .wal and evidence.wal.inherited != null) return error.InvalidManagedApplyIdentity;
+            return null;
+        }
         const record = page.entries[0];
         if (!std.mem.eql(u8, record.key, key) or record.value.len <= 8) return error.InvalidManagedApplyIdentity;
         const index = std.mem.readInt(u64, record.value[0..8], .big);
-        // The committed projection can survive a crash before the WAL's
-        // commit cursor is checkpointed. The activation entry itself must
-        // already be present in the WAL and match the projected proof.
-        if (index == 0 or index > entries.len) return error.InvalidManagedApplyIdentity;
+        if (index == 0) return error.InvalidManagedApplyIdentity;
         const activation = try row_log.Activation.decode(record.value[8..]);
-        const entry = entries[@intCast(index - 1)];
-        if (entry.index != index or entry.entry_type != .normal or !std.mem.eql(u8, entry.data, record.value[8..]))
-            return error.InvalidManagedApplyIdentity;
-        try self.verifyActivation(activation, entry.term);
-        return .{ .index = index, .protocol = activation.challenge.protocol };
+        const term = switch (evidence) {
+            .wal => |retained| term: {
+                if (retained.inherited) |proof| {
+                    if (index != proof.index or activation.challenge.protocol != proof.protocol) return error.InvalidManagedApplyIdentity;
+                    break :term proof.term;
+                }
+                // The activation must already be in the WAL even when its
+                // commit cursor is behind the durable projection.
+                if (index <= retained.compacted or index - retained.compacted > retained.entries.len) return error.InvalidManagedApplyIdentity;
+                const entry = retained.entries[@intCast(index - retained.compacted - 1)];
+                if (entry.index != index or entry.entry_type != .normal or !std.mem.eql(u8, entry.data, record.value[8..]))
+                    return error.InvalidManagedApplyIdentity;
+                break :term entry.term;
+            },
+            .checkpoint => |expected| term: {
+                const proof = expected orelse return error.InvalidManagedApplyIdentity;
+                if (index != proof.index or activation.challenge.protocol != proof.protocol) return error.InvalidManagedApplyIdentity;
+                break :term proof.term;
+            },
+        };
+        try self.verifyActivation(activation, term);
+        return .{ .index = index, .term = term, .protocol = activation.challenge.protocol };
     }
 
     fn requireLegacyRowEncoding(entries: []const raft.Entry) !void {
@@ -1231,12 +2073,20 @@ pub const Replica = struct {
     /// the Lite receipt. A receipt ahead of that cut is checked against the
     /// WAL, and the normal apply path publishes its projection on replay.
     fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedReceipt) !?[32]u8 {
-        if (projected > entries.len) return error.InvalidManagedApplyIdentity;
+        return requirePrimaryCutAfter(entries, 0, projected, primary, null);
+    }
+
+    fn requirePrimaryCutAfter(entries: []const raft.Entry, compacted: u64, projected: u64, primary: ?AppliedReceipt, checkpoint: ?checkpoint_wire.CohortPrimaryEvidence) !?[32]u8 {
+        if (projected < compacted or projected - compacted > entries.len) return error.InvalidManagedApplyIdentity;
         var covered_digest: ?[32]u8 = null;
         const applied = if (primary) |position| entry: {
-            if (position.index == 0 or position.index > entries.len or position.term == 0)
+            if (position.index <= compacted) {
+                try requireCohortPrimaryReceipt(checkpoint, primary);
+                break :entry compacted;
+            }
+            if (position.index - compacted > entries.len or position.term == 0)
                 return error.InvalidManagedApplyIdentity;
-            const entry = entries[@intCast(position.index - 1)];
+            const entry = entries[@intCast(position.index - compacted - 1)];
             if (entry.index != position.index or entry.term != position.term or entry.entry_type != .normal or
                 !row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
             if (row_log.hasConditions(entry.data) != (position.proof != null))
@@ -1251,9 +2101,12 @@ pub const Replica = struct {
                 if (position.index <= projected) covered_digest = digest;
             }
             break :entry position.index;
-        } else 0;
+        } else absent: {
+            try requireCohortPrimaryReceipt(checkpoint, null);
+            break :absent compacted;
+        };
         if (applied < projected) {
-            for (entries[@intCast(applied)..@intCast(projected)]) |entry| {
+            for (entries[@intCast(applied - compacted)..@intCast(projected - compacted)]) |entry| {
                 if (row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
             }
         }
@@ -1488,6 +2341,10 @@ pub const Replica = struct {
     pub fn deinit(self: *Replica) void {
         self.wal.deinit();
         self.projection.deinit();
+        if (self.recovered_owner) |*owner| {
+            owner.primary.deinit();
+            owner.lease.deinit();
+        }
         if (self.cohort) |cohort| {
             cohort.alloc.free(cohort.voters);
             cohort.alloc.free(cohort.members);
@@ -1850,7 +2707,14 @@ fn exerciseActivationRecovery(protocol: row_log.Activation.Protocol) !void {
         reopened.row_scope = .{ .cohort_digest = cohort_digest, .kind = .relational, .bounds = .{ .start = "", .end = "" } };
         try reopened.restoreRowState();
         try std.testing.expectEqual(@as(?u64, projected_index), reopened.conditionalActivationIndex());
+        const committed_decoder = try reopened.verifiedDecoderState(a, 31, reopened.wal.store.entries_state.items[0..@intCast(projected_index)]);
+        try reopened.requireCheckpointDecoderState(a, committed_decoder);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, .{}));
+        var wrong_decoder = committed_decoder;
+        wrong_decoder.initial.?.term += 1;
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, wrong_decoder));
         members[0].identity.public_key[0] ^= 1;
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.requireCheckpointDecoderState(a, committed_decoder));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, reopened.restoreRowState());
         try std.testing.expect(reopened.row_activation == null);
         members[0].identity.public_key[0] ^= 1;
@@ -1909,6 +2773,11 @@ test "managed row recovery reconciles the primary receipt with the encrypted WAL
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 4, .{ .term = 1, .index = 2 }));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 4 }));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 3, .{ .term = 2, .index = 3 }));
+    const base_receipt: checkpoint_wire.CohortPrimaryEvidence = .{ .position = .{ .term = 1, .index = 2 }, .command_digest = document_digest, .conditional_outcome = null };
+    try std.testing.expectEqual(null, try Replica.requirePrimaryCutAfter(entries[2..], 2, 3, .{ .term = 1, .index = 2 }, base_receipt));
+    try std.testing.expectEqual(document_digest, (try Replica.requirePrimaryCutAfter(entries[2..], 2, 4, .{ .term = 2, .index = 4 }, base_receipt)).?);
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCutAfter(entries[2..], 2, 4, .{ .term = 1, .index = 2 }, base_receipt));
+    try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCutAfter(entries[2..], 2, 3, null, base_receipt));
     try Replica.requireLegacyRowEncoding(&entries);
     const conditional = try row_log.encode(a, @splat(1), 11, .relational, &.{.{ .key = "row", .json = "{}", .condition = .absent }});
     defer a.free(conditional);

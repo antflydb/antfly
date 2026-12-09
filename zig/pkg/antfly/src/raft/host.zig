@@ -664,8 +664,8 @@ pub const Host = struct {
         const authority = self.deps.managed_bootstrap_authority orelse return error.ManagedSnapshotPeerRejected;
         const req = fetch.request;
         const t = try peer.ReadGrant.transferFromHeader(fetch.authorization, req.from, try peer.artifactGeneration(req.locator.snapshot_id));
-        if (t.group != req.group_id or t.to != self.cfg.local_node_id or t.bootstrap_term != req.term) return error.ManagedSnapshotPeerRejected;
-        try authority.verifyGrantAndCheckpoint(self.alloc, t, fetch.authorization[peer.ReadGrant.proof_offset..], .recipient, .{ .metadata = fetch.snapshot.?.metadata, .leader_term = req.term });
+        if (t.cohort != null or t.group != req.group_id or t.to != self.cfg.local_node_id or t.bootstrap_term != req.term) return error.ManagedSnapshotPeerRejected;
+        try authority.verifyGrantAndCheckpoint(self.alloc, t, fetch.authorization[peer.ReadGrant.proofOffset(t)..], .recipient, .{ .metadata = fetch.snapshot.?.metadata, .leader_term = req.term });
         prepared.managed_fetch_verified = true;
     }
 
@@ -3706,9 +3706,11 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     authority.destination.root_dir = pull_path;
     var donor_auth = configured;
     donor_auth.local_node_id = 1;
+    donor_auth.resolve_cohort = TestAuthority.resolve;
     donor_auth.open_checkpoint = TestAuthority.openCheckpoint;
     var recipient_auth = configured;
     recipient_auth.local_node_id = 2;
+    recipient_auth.resolve_cohort = TestAuthority.resolve;
     var donor = try HttpHost.init(a, .{
         .host = .{ .local_node_id = 1 },
         .listener = if (proxies) |p| httpListenerConfig("127.0.0.1", p.value.donor.listener_port) else .{},
@@ -3803,6 +3805,59 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     authority.mode.store(.normal, .release);
     try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
     try downloader.fetchSnapshot(fetch, target);
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
+    const cohort_offer: @import("transport/managed_cohort.zig").CheckpointOffer = .{
+        .leader_term = fetch.term,
+        .term = meta.term,
+        .index = meta.index,
+        .bytes = ciphertext.len,
+        .generation = try peer.artifactGeneration(&id),
+        .manifest_sha256 = @splat(1),
+    };
+    const cohort_fetcher = recipient.transport_stack.snapshot_transport;
+    const commitment: [32]u8 = @splat(11);
+    const cohort_id = peer.cohortArtifactId(cohort_offer.generation);
+    const cohort_path = try transport.routes.Routes.snapshotFetchPathV2(a, &cohort_id);
+    defer a.free(cohort_path);
+    const cohort_uri = try transport.routes.Routes.join(a, base, cohort_path);
+    defer a.free(cohort_uri);
+    var wrong_route = fetch;
+    wrong_route.locator = .{ .snapshot_id = &cohort_id, .uri = cohort_uri, .format = .chunked_manifest_v2 };
+    try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(wrong_route, target));
+    const artifact_store = donor.server.snapshot_store.?;
+    const mislabelled = try peer.checkpointManifest(a, fetch.group_id, fetch.from, meta, ciphertext.len, snapshot_transfer.digest(ciphertext));
+    try std.testing.expectEqual(cohort_offer.generation, mislabelled.id);
+    try artifact_store.vtable.begin_chunked_snapshot.?(artifact_store.ptr, mislabelled.manifest, &cohort_id);
+    try artifact_store.vtable.put_snapshot_chunk.?(artifact_store.ptr, &cohort_id, mislabelled.id, 0, ciphertext);
+    var misplaced = try artifact_store.vtable.commit_chunked_snapshot.?(artifact_store.ptr, a, &cohort_id, mislabelled.id, false);
+    defer if (misplaced) |*value| value.deinit(a);
+    const probe = try transport.routes.Routes.join(a, base, peer.path);
+    defer a.free(probe);
+    var cancellation: transport.http_common.RequestCancellation = .{};
+    const ordinary_grant = try recipient_auth.negotiateRead(a, recipient.request_executor, probe, .{
+        .group = fetch.group_id,
+        .from = fetch.from,
+        .to = 2,
+        .generation = cohort_offer.generation,
+        .bootstrap_read = true,
+        .bootstrap_term = fetch.term,
+    }, 1000, &cancellation);
+    const ordinary_prefix = peer.ReadGrant.proofOffset(ordinary_grant.transfer);
+    const commitment_hex = std.fmt.bytesToHex(commitment, .lower);
+    const substituted = try std.mem.concat(a, u8, &.{ ordinary_grant.header()[0..ordinary_prefix], &commitment_hex, ordinary_grant.proof() });
+    defer a.free(substituted);
+    var wrong_grant = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = cohort_uri, .headers = &.{
+        .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },
+        .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" },
+        .{ .name = peer.read_grant_header, .value = substituted },
+    } });
+    defer wrong_grant.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), wrong_grant.status);
+    var mismatched_offer = cohort_offer;
+    mismatched_offer.bytes += 1;
+    try std.testing.expectError(error.SnapshotTransferIdentityMismatch, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, mismatched_offer, target, null));
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, cohort_fetcher.fetchCohortCheckpoint(base, fetch.group_id, fetch.from, commitment, meta.conf_state.voters, cohort_offer, target, null));
     try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), authority.opens.load(.acquire));
     try authority.place(0, &.{ 1, 2, 3 }, null);

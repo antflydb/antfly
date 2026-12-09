@@ -347,6 +347,37 @@ pub const WalReplicaState = struct {
             self.durable_completed_applied_index == 0 and (self.storage().lastIndex() catch return false) == 0;
     }
 
+    /// Seed the WAL of a private cohort recovery generation after the
+    /// installer has staged the authenticated primary and apply projection.
+    /// The caller discards the generation on error. This path does not
+    /// replace or trim a live WAL.
+    pub fn seedCohortCheckpoint(self: *WalReplicaState, metadata: raft_engine.core.types.SnapshotMetadata, current: raft_engine.core.types.HardState, artifact: anytype) !void {
+        if (!self.cfg.managed_row_log or !self.emptyForManagedBootstrap() or metadata.index == 0 or metadata.term == 0 or
+            current.commit_index > metadata.index or metadata.conf_state.voters.len == 0 or
+            metadata.conf_state.voters_outgoing.len != 0 or metadata.conf_state.learners.len != 0 or
+            metadata.conf_state.learners_next.len != 0 or metadata.conf_state.auto_leave or
+            artifact.len() == 0 or artifact.applicationManifest().len == 0) return error.InvalidReplicaState;
+        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifact(
+            self.alloc,
+            self.io_impl.io(),
+            self.layout.snapshot_dir,
+            metadata.index,
+            metadata.term,
+            artifact,
+            self.snapshot_keyring,
+        );
+        try self.store.applySnapshot(.{ .metadata = metadata, .data = &.{} });
+        self.store.setHardState(.{
+            .current_term = @max(current.current_term, metadata.term),
+            .voted_for = if (current.current_term >= metadata.term) current.voted_for else null,
+            .commit_index = metadata.index,
+        });
+        self.applied_index = metadata.index;
+        self.completed_applied_index = metadata.index;
+        try self.persistCheckpoint();
+        try self.wal.sync(true);
+    }
+
     pub fn resumeManagedBootstrap(self: *WalReplicaState, pin: BootstrapPin) !bool {
         self.bootstrap_proof_mutex.lockUncancelable(self.io_impl.io());
         defer self.bootstrap_proof_mutex.unlock(self.io_impl.io());
@@ -479,7 +510,8 @@ pub const WalReplicaState = struct {
 
         fn persist(task: *@This()) !void {
             const owner = task.owner;
-            if (task.snapshot) |snapshot| {
+            if (task.snapshot != null and task.payload_receipt == null) {
+                const snapshot = task.snapshot.?;
                 const started = nowNs();
                 defer task.snapshot_ns = elapsedSince(started);
                 if (task.artifact) |artifact| {
@@ -610,6 +642,7 @@ pub const WalReplicaState = struct {
     fn beginReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.cfg.managed_row_log and ready.snapshot != null) return error.ManagedApplySnapshotProtectionRequired;
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -649,6 +682,7 @@ pub const WalReplicaState = struct {
     fn beginCompactSnapshot(ptr: *anyopaque, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, payload: storage_iface.SnapshotMaterialization, compact_index: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (!self.async_enabled) return null;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -672,9 +706,55 @@ pub const WalReplicaState = struct {
         return try task.start();
     }
 
+    /// Commit a paired artifact already sealed and streamed to the local WAL
+    /// snapshot directory. The cohort owner must verify the manifest and its
+    /// rollout authority before calling, and adopt the new decoder base before
+    /// resuming apply. Regular snapshot writers cannot use this path.
+    pub fn beginCohortCompaction(self: *WalReplicaState, metadata: raft_engine.core.types.SnapshotMetadata, receipt: snapshot_payload_store.PayloadReceipt, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
+        if (!self.cfg.managed_row_log or !self.managed_wal) return error.ManagedApplySnapshotProtectionRequired;
+        if (self.asynchronous_failure) |err| return err;
+        if (self.append_in_progress) return error.ReplicaPersistenceBusy;
+        const conf = metadata.conf_state;
+        if (metadata.index <= self.store.compactedIndex() or metadata.index <= self.durable_snapshot.index or
+            metadata.index > self.durable_completed_applied_index or metadata.index > self.store.hard_state.commit_index or
+            metadata.term == 0 or try self.store.storage().term(metadata.index) != metadata.term or
+            conf.voters.len == 0 or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
+            conf.auto_leave or !conf.eql(self.store.conf_state) or
+            !std.meta.eql(receipt.identity, snapshotIdentity(metadata)) or receipt.payload_len == 0 or receipt.manifest_len == 0)
+            return error.InvalidCompactionBoundary;
+        const keys = self.snapshot_keyring orelse return error.ManagedApplySnapshotProtectionRequired;
+        const sealed = try snapshot_payload_store.readBoundApplicationManifest(self.alloc, self.io_impl.io(), self.layout.snapshot_dir, receipt, keys);
+        defer self.alloc.free(sealed);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(sealed, &digest, .{});
+        if (sealed.len != receipt.manifest_len or !std.crypto.timing_safe.eql([32]u8, digest, receipt.manifest_digest))
+            return error.SnapshotPayloadIdentityConflict;
+        const task = try self.alloc.create(AppendTask);
+        task.* = .{
+            .owner = self,
+            .encoded = &.{},
+            .checkpoint = true,
+            .compact_index = metadata.index,
+            .payload_receipt = receipt,
+            .applied = self.applied_index,
+            .completed_applied = self.completed_applied_index,
+            .cleanup = self.cleanup_snapshot,
+            .wake = wake,
+        };
+        errdefer AppendTask.deinit(task);
+        task.snapshot = try (raft_engine.core.types.Snapshot{ .metadata = metadata, .data = &.{} }).clone(self.alloc);
+        task.encoded = try self.encodeCheckpoint(metadata, metadata.index);
+        if (!admission.admits(task.encoded.len +| @sizeOf(AppendTask))) {
+            AppendTask.deinit(task);
+            return null;
+        }
+        return try task.start();
+    }
+
     fn compactSnapshot(ptr: *anyopaque, group_id: u64, snapshot: raft_engine.core.types.Snapshot, compact_index: u64) !void {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const started_ns = nowNs();
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
@@ -700,6 +780,7 @@ pub const WalReplicaState = struct {
     ) !void {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
+        if (self.cfg.managed_row_log) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
         const started_ns = nowNs();
@@ -731,6 +812,7 @@ pub const WalReplicaState = struct {
         diagnostics: ?*storage_iface.ReadyPersistenceDiagnostics,
     ) !void {
         _ = group_id;
+        if (self.cfg.managed_row_log and ready.snapshot != null) return error.ManagedApplySnapshotProtectionRequired;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         self.stats.persist_ready_calls += 1;
         // Commit is a quorum observation, not a new local durability promise.
@@ -928,6 +1010,15 @@ pub const WalReplicaState = struct {
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
         var snapshot = try self.store.storage().snapshot(alloc);
         errdefer snapshot.deinit(alloc);
+        if (self.cfg.managed_row_log and snapshot.metadata.index != 0) {
+            // Raft needs only the authenticated boundary. The cohort sender
+            // publishes the paired checkpoint through its bounded artifact
+            // path, so startup and retries never allocate the transfer body.
+            const receipt = self.durable_snapshot_receipt orelse return error.SnapshotNotPublished;
+            if (!std.meta.eql(receipt.identity, snapshotIdentity(snapshot.metadata)) or receipt.manifest_len == 0 or snapshot.data.len != 0)
+                return error.ManagedApplySnapshotProtectionRequired;
+            return snapshot;
+        }
         if (snapshot.data.len == 0 and snapshot.metadata.index != 0) {
             snapshot.data = try snapshot_payload_store.readPayload(
                 alloc,
@@ -1848,6 +1939,10 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         });
         try std.testing.expect(!state.emptyForManagedBootstrap());
         try state.setAppliedIndex(1);
+        const raw: raft_engine.core.types.Snapshot = .{ .metadata = .{ .index = 1, .term = 2 }, .data = @constCast("projection-only") };
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, state.groupStorage().persistReady(197, .{ .snapshot = raw }));
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, state.groupStorage().compactSnapshot(197, raw, 1));
+        try std.testing.expectEqual(@as(u64, 0), state.store.compactedIndex());
     }
     {
         var log_dir = try std.Io.Dir.cwd().openDir(io, layout.log_dir, .{ .iterate = true });

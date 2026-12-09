@@ -3956,7 +3956,7 @@ pub fn managedFilePrepare(
     return metadataProjectionJson(a, out_receipt, receipt);
 }
 
-fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8) !*ManagedFileHandle {
+fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequest, context: *StorageOwnerContext, open_node: managed_file_replica.Node, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8) !*ManagedFileHandle {
     context.acquire();
     errdefer context.release();
     const io = context.backend_runtime.ptr().filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
@@ -3968,7 +3968,11 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
     var node = open_node;
     node.replica_root_dir = try a.dupe(u8, open_node.replica_root_dir);
     errdefer a.free(node.replica_root_dir);
-    const owner = try managed_file_replica.ManagedFileOwner.open(a, io, node, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), .{ .grant_secret = grant_secret });
+    const owner = try managed_file_replica.ManagedFileOwner.open(a, io, node, ticket.value, request.operator_secret.slice(), request.field_keyring.slice(), .{
+        .grant_secret = grant_secret,
+        .create_if_missing = checkpoint_path == null,
+        .checkpoint_path = checkpoint_path,
+    });
     // The mounted providers retain their selected paths. Subsequent proof
     // requests only reload the enrolled signer from the owned replica root.
     node.registry = .{};
@@ -3977,23 +3981,29 @@ fn openManagedFileHandle(request: *const kernel_owner_abi.ManagedFilePrepareRequ
 }
 
 pub fn managedFileOpen(request: *const kernel_owner_abi.ManagedFilePrepareRequest, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
-    return managedFileOpenImpl(request, null, out_owner);
+    return managedFileOpenImpl(request, null, null, out_owner);
 }
 
 pub fn managedFileOpenWithGrant(request: *const kernel_owner_abi.ManagedFilePrepareRequest, grant_secret: kernel_owner_abi.BorrowedBytes, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (grant_secret.ptr == null or grant_secret.len < 32 or grant_secret.len > 4096) return .invalid_argument;
-    return managedFileOpenImpl(request, grant_secret.slice(), out_owner);
+    return managedFileOpenImpl(request, grant_secret.slice(), null, out_owner);
 }
 
-fn managedFileOpenImpl(request: *const kernel_owner_abi.ManagedFilePrepareRequest, grant_secret: ?[]const u8, out_owner: *?*anyopaque) kernel_owner_abi.Status {
+pub fn managedFileOpenCheckpoint(request: *const kernel_owner_abi.ManagedFilePrepareRequest, path: kernel_owner_abi.BorrowedBytes, grant_secret: kernel_owner_abi.BorrowedBytes, out_owner: *?*anyopaque) callconv(.c) kernel_owner_abi.Status {
+    out_owner.* = null;
+    if (!validCheckpointPath(path) or (grant_secret.len != 0 and (grant_secret.ptr == null or grant_secret.len < 32 or grant_secret.len > 4096))) return .invalid_argument;
+    return managedFileOpenImpl(request, if (grant_secret.len == 0) null else grant_secret.slice(), path.slice(), out_owner);
+}
+
+fn managedFileOpenImpl(request: *const kernel_owner_abi.ManagedFilePrepareRequest, grant_secret: ?[]const u8, checkpoint_path: ?[]const u8, out_owner: *?*anyopaque) kernel_owner_abi.Status {
     out_owner.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     if (request.has_selection_generation != 0 or request.selection_generation != 0) return .invalid_argument;
     const node = managedFileNode(request) orelse return .invalid_argument;
     const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
-    out_owner.* = openManagedFileHandle(request, context, node, grant_secret) catch |err| return storageOwnerStatusFromError(err);
+    out_owner.* = openManagedFileHandle(request, context, node, grant_secret, checkpoint_path) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
@@ -4048,6 +4058,95 @@ pub fn managedFileAppliedReceipt(owner: ?*anyopaque, out_receipt: *kernel_owner_
     out_receipt.* = .{};
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
     const receipt = (handle.owner.appliedReceipt() catch |err| return storageOwnerStatusFromError(err)) orelse return .ok;
+    out_receipt.* = .{ .term = receipt.term, .index = receipt.index };
+    if (receipt.proof) |proof| out_receipt.proof = .{ .digest = proof.digest, .outcome = @backingInt(proof.outcome) };
+    return .ok;
+}
+
+pub fn managedFileCopyArchive(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileArchiveRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if ((request.term == 0) != (request.index == 0) or request.destination.ptr == null or
+        request.destination.len == 0 or request.destination.len >= std.fs.max_path_bytes or
+        request.operator_secret.ptr == null or request.operator_secret.len < 32 or request.operator_secret.len > 4096)
+        return .invalid_argument;
+    const destination = request.destination.slice();
+    if (!std.fs.path.isAbsolute(destination) or std.mem.indexOfScalar(u8, destination, 0) != null) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.copyArchive(request.operator_secret.slice(), destination, if (request.index == 0) null else .{
+        .term = request.term,
+        .index = request.index,
+    }) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+fn validCheckpointPath(path: kernel_owner_abi.BorrowedBytes) bool {
+    return path.ptr != null and path.len != 0 and path.len < std.fs.max_path_bytes and std.fs.path.isAbsolute(path.slice()) and
+        std.mem.indexOfScalar(u8, path.slice(), 0) == null;
+}
+
+fn checkpointRequestError(request: kernel_owner_abi.ManagedFileCheckpointRequest) ?kernel_owner_abi.Status {
+    const archive = request.archive;
+    if (archive.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if ((archive.term == 0) != (archive.index == 0) or archive.operator_secret.ptr == null or
+        archive.operator_secret.len < 32 or archive.operator_secret.len > 4096) return .invalid_argument;
+    if (!validCheckpointPath(archive.destination) or !validCheckpointPath(request.snapshot_keyring)) return .invalid_argument;
+    return null;
+}
+
+pub fn managedFileExportCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileCheckpointRequest) callconv(.c) kernel_owner_abi.Status {
+    if (checkpointRequestError(request.*)) |status| return status;
+    const archive = request.archive;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    handle.owner.exportCheckpoint(archive.operator_secret.slice(), archive.destination.slice(), if (archive.index == 0) null else .{
+        .term = archive.term,
+        .index = archive.index,
+    }, .{
+        .group = request.group_id,
+        .term = request.cut_term,
+        .index = request.cut_index,
+        .donor = request.donor,
+        .cohort = request.cohort,
+    }, .{
+        .scope = request.snapshot_scope,
+        .keyring_path = request.snapshot_keyring.slice(),
+    }) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+pub fn managedFileStageCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileStageCheckpointRequest) callconv(.c) kernel_owner_abi.Status {
+    const checkpoint = request.checkpoint;
+    if (checkpointRequestError(checkpoint)) |status| return status;
+    const archive = checkpoint.archive;
+    if (!validCheckpointPath(request.primary_path) or request.primary_bytes == 0 or (archive.index == 0 and request.receipt_proof.outcome != 0)) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const outcome_type = @import("antfly_local_sources").storage_managed_operation.Outcome;
+    const outcome = if (request.receipt_proof.outcome == 0) null else (std.enums.fromInt(outcome_type, request.receipt_proof.outcome) orelse return .invalid_argument);
+    handle.owner.stageCheckpoint(archive.operator_secret.slice(), archive.destination.slice(), request.primary_path.slice(), .{
+        .bytes = request.primary_bytes,
+        .sha256 = request.primary_sha256,
+    }, if (archive.index == 0) null else .{
+        .position = .{ .term = archive.term, .index = archive.index },
+        .command_digest = request.receipt_proof.digest,
+        .conditional_outcome = outcome,
+    }, .{
+        .group = checkpoint.group_id,
+        .term = checkpoint.cut_term,
+        .index = checkpoint.cut_index,
+        .donor = checkpoint.donor,
+        .cohort = checkpoint.cohort,
+    }, .{
+        .scope = checkpoint.snapshot_scope,
+        .keyring_path = checkpoint.snapshot_keyring.slice(),
+    }) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
+pub fn managedFileVerifyCheckpoint(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileVerifyCheckpointRequest, out_receipt: *kernel_owner_abi.ManagedFileAppliedReceipt) callconv(.c) kernel_owner_abi.Status {
+    out_receipt.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (!validCheckpointPath(request.path) or request.operator_secret.ptr == null or request.operator_secret.len < 32 or request.operator_secret.len > 4096) return .invalid_argument;
+    const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    const receipt = (handle.owner.verifyCheckpoint(request.operator_secret.slice(), request.path.slice()) catch |err| return storageOwnerStatusFromError(err)) orelse return .ok;
     out_receipt.* = .{ .term = receipt.term, .index = receipt.index };
     if (receipt.proof) |proof| out_receipt.proof = .{ .digest = proof.digest, .outcome = @backingInt(proof.outcome) };
     return .ok;
@@ -4217,16 +4316,44 @@ pub fn dataApplyStoreInstallSnapshot(
     return .ok;
 }
 
+pub fn dataApplyStoreStageCohort(store_ptr: ?*anyopaque, request: *const kernel_owner_abi.DataApplyStageCohortRequest) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (!validCheckpointPath(request.projection) or request.group_id == 0 or request.term == 0 or request.index == 0 or request.projection_bytes == 0)
+        return .invalid_argument;
+    const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.stageCohortProjection(handle.alloc, request.group_id, .{ .term = request.term, .index = request.index }, request.projection.slice(), request.projection_bytes, request.projection_sha256) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn dataApplyStorePrepareSnapshot(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
     out_prepared: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, false);
+}
+
+pub fn dataApplyStorePinSnapshot(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
+    out_prepared: *?*anyopaque,
+) callconv(.c) kernel_owner_abi.Status {
+    return dataApplyStorePrepareSnapshotImpl(store_ptr, request, out_prepared, true);
+}
+
+fn dataApplyStorePrepareSnapshotImpl(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.DataApplyPrepareSnapshotRequest,
+    out_prepared: *?*anyopaque,
+    preserve_identities: bool,
+) kernel_owner_abi.Status {
     out_prepared.* = null;
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
     const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
-    const prepared = handle.store.prepareSnapshotHandle(request.group_id, request.applied_index) catch |err|
-        return storageOwnerStatusFromError(err);
+    const prepared = (if (preserve_identities)
+        handle.store.pinSnapshotHandle(request.group_id, request.applied_index)
+    else
+        handle.store.prepareSnapshotHandle(request.group_id, request.applied_index)) catch |err| return storageOwnerStatusFromError(err);
     const value = prepared orelse return .ok;
     const owned = handle.alloc.create(DataApplyPreparedSnapshotHandle) catch {
         value.destroy();

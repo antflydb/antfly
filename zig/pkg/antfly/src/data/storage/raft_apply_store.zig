@@ -934,6 +934,45 @@ pub const RaftApplyStore = struct {
 
     pub const RetainedEvidence = apply_snapshot.RetainedEvidence;
 
+    /// The owner supplies a new private group store and publishes it with
+    /// the staged primary after both are verified. Discard the private store
+    /// on any error, including an invalid final ciphertext frame.
+    pub fn stageCohortProjection(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, cut: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt, path: []const u8, bytes: u64, sha256: [32]u8) !void {
+        try self.requireGroup(group);
+        if (group == 0 or cut.term == 0 or cut.index == 0) return error.InvalidManagedApplyIdentity;
+        const keys = self.managed_keys orelse return error.ManagedApplySnapshotProtectionRequired;
+        const authority = keys.snapshot_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+        const shard = self.batchShard(group);
+        const io = self.runtimeIo();
+        const input = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+        defer input.close(io);
+        const projection: apply_snapshot.CohortFile = .{ .bytes = bytes, .sha256 = sha256 };
+        try projection.requireFile(io, input);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        if (try self.ensureLoaded(shard, group) != null) return error.InvalidManagedApplyIdentity;
+        const candidate = (try self.groupStoreLocked(shard, group, false)) orelse return error.InvalidManagedApplyIdentity;
+        const empty = try raft_state_machine.encodeCommittedEntries(alloc, &.{});
+        defer alloc.free(empty);
+        const batch = try alloc.alloc(u8, 8 + empty.len);
+        defer alloc.free(batch);
+        std.mem.writeInt(u64, batch[0..8], cut.index, .little);
+        @memcpy(batch[8..], empty);
+        var batch_key: [128]u8 = undefined;
+        var coverage_key: [176]u8 = undefined;
+        var cut_key: [128]u8 = undefined;
+        var coverage: [8]u8 = undefined;
+        std.mem.writeInt(u64, &coverage, std.math.add(u64, cut.index, 1) catch return error.InvalidManagedApplyIdentity, .little);
+        var position: [16]u8 = undefined;
+        std.mem.writeInt(u64, position[0..8], cut.index, .little);
+        std.mem.writeInt(u64, position[8..16], cut.term, .little);
+        try authority.restoreCohortProjection(alloc, io, group, cut.index, input, &candidate.store, &.{
+            .{ .key = try keyForGroup(&batch_key, group), .value = batch },
+            .{ .key = try entryIdentityCoverageKeyForGroup(&coverage_key, group), .value = &coverage },
+            .{ .key = try cohortProjectionCutKey(&cut_key, group), .value = &position },
+        });
+    }
+
     pub fn openRetainedSnapshotForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, evidence: RetainedEvidence) !SnapshotInput {
         try self.requireGroup(group_id);
         try evidence.requirePayload(index, encoded);
@@ -2282,7 +2321,23 @@ pub const RaftApplyStore = struct {
         const commit_index = std.mem.readInt(u64, encoded[0..8], .little);
         var summary = try summarizeEntries(self.alloc, encoded[8..]);
         summary.commit_index = commit_index;
-        if (summary.last_entry_index == 0 and commit_index > 0) summary.last_entry_index = commit_index;
+        if (summary.last_entry_index == 0 and commit_index > 0) {
+            summary.last_entry_index = commit_index;
+            if (self.managed_keys != null) {
+                var cut_key: [128]u8 = undefined;
+                const cut = group_store.store.get(self.alloc, try cohortProjectionCutKey(&cut_key, group_id)) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                if (cut) |position| {
+                    defer self.alloc.free(position);
+                    if (position.len != 16 or std.mem.readInt(u64, position[0..8], .little) != commit_index)
+                        return error.InvalidManagedApplyIdentity;
+                    summary.last_entry_term = std.mem.readInt(u64, position[8..16], .little);
+                    if (summary.last_entry_term == 0) return error.InvalidManagedApplyIdentity;
+                }
+            }
+        }
         try shard.batches.put(self.alloc, group_id, summary);
         return shard.batches.getPtr(group_id);
     }
@@ -2304,6 +2359,10 @@ pub const RaftApplyStore = struct {
             .last_entry_term = if (decoded.len > 0) decoded[decoded.len - 1].term else 0,
             .last_entry_index = if (decoded.len > 0) decoded[decoded.len - 1].index else 0,
         };
+    }
+
+    fn cohortProjectionCutKey(buf: []u8, group_id: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:data_raft_cohort_cut:{d}", .{group_id});
     }
 
     const EntryMetadata = struct {

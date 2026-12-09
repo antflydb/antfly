@@ -29,11 +29,24 @@ pub const path = "/raft/v2/snapshot-managed-capability";
 pub const grant_header = "x-antfly-raft-managed-snapshot-grant";
 pub const read_grant_header = "x-antfly-raft-managed-snapshot-reader";
 const artifact_prefix = "managed-79-";
+const cohort_artifact_prefix = "cohort-v1-";
 
 pub const ArtifactId = [artifact_prefix.len + generation.generation_hex_len]u8;
 
 pub fn artifactId(id: generation.Generation) ArtifactId {
     return artifact_prefix.* ++ generation.encodeGeneration(id);
+}
+
+pub fn cohortArtifactId(id: generation.Generation) [cohort_artifact_prefix.len + generation.generation_hex_len]u8 {
+    return cohort_artifact_prefix.* ++ generation.encodeGeneration(id);
+}
+
+pub fn isCohortArtifact(id: []const u8) bool {
+    return std.mem.startsWith(u8, id, cohort_artifact_prefix);
+}
+
+pub fn reservesArtifactId(id: []const u8) bool {
+    return isCohortArtifact(id) or std.mem.startsWith(u8, id, artifact_prefix);
 }
 
 pub fn isArtifactId(id: []const u8) bool {
@@ -49,6 +62,7 @@ pub fn isArtifactId(id: []const u8) bool {
 /// cannot fall through to the legacy reader or initialize a plaintext WAL.
 pub fn requireBootstrapStorage(rec: @import("../storage/catalog.zig").ReplicaRecord, encrypted_wal: bool) !void {
     const locator = rec.snapshot_bootstrap orelse return;
+    if (isCohortArtifact(locator.snapshot_id)) return error.ManagedSnapshotPeerRejected;
     if (!std.mem.startsWith(u8, locator.snapshot_id, artifact_prefix)) return;
     const id = try artifactGeneration(locator.snapshot_id);
     if (std.mem.allEqual(u8, &id, 0) or rec.bootstrap_mode != .fetch_snapshot or rec.backup_restore_bootstrap != null or
@@ -70,6 +84,13 @@ pub fn requireBootstrapStorage(rec: @import("../storage/catalog.zig").ReplicaRec
 pub fn artifactGeneration(id: []const u8) !generation.Generation {
     if (!isArtifactId(id)) return error.ManagedSnapshotPeerRejected;
     return generation.decodeGeneration(id[artifact_prefix.len..]) catch error.ManagedSnapshotPeerRejected;
+}
+
+pub fn cohortArtifactGeneration(id: []const u8) !generation.Generation {
+    if (!isCohortArtifact(id)) return error.ManagedSnapshotPeerRejected;
+    const decoded = generation.decodeGeneration(id[cohort_artifact_prefix.len..]) catch return error.ManagedSnapshotPeerRejected;
+    if (!std.mem.eql(u8, id, &cohortArtifactId(decoded))) return error.ManagedSnapshotPeerRejected;
+    return decoded;
 }
 
 pub const PublishedManifest = struct {
@@ -121,6 +142,7 @@ pub const Transfer = struct {
     generation: generation.Generation,
     bootstrap_read: bool = false,
     bootstrap_term: u64 = 0,
+    cohort: ?[32]u8 = null,
 
     /// Earlier enrolled upload peers use a strict JSON decoder.
     pub fn jsonStringify(self: Transfer, stream: anytype) !void {
@@ -132,8 +154,14 @@ pub const Transfer = struct {
         if (self.bootstrap_read) {
             try stream.objectField("bootstrap_read");
             try stream.write(true);
+        }
+        if (self.bootstrap_read or self.cohort != null) {
             try stream.objectField("bootstrap_term");
             try stream.write(self.bootstrap_term);
+        }
+        if (self.cohort) |commitment| {
+            try stream.objectField("cohort");
+            try stream.write(commitment);
         }
         try stream.endObject();
     }
@@ -145,9 +173,14 @@ pub const Transfer = struct {
         return if (self.bootstrap_read) .source else .recipient;
     }
 
+    fn isCohortProbe(self: Transfer) bool {
+        return self.cohort != null and !self.bootstrap_read;
+    }
+
     fn validate(self: Transfer) !void {
-        if (self.bootstrap_read != (self.bootstrap_term != 0) or !local.common_group_ids.isDataGroupId(self.group) or self.from == 0 or self.to == 0 or self.from == self.to or
+        if ((self.bootstrap_read or self.cohort != null) != (self.bootstrap_term != 0) or !local.common_group_ids.isDataGroupId(self.group) or self.from == 0 or self.to == 0 or self.from == self.to or
             std.mem.allEqual(u8, &self.generation, 0)) return error.InvalidSnapshotRetention;
+        if (self.cohort) |commitment| if (std.mem.allEqual(u8, &commitment, 0)) return error.InvalidSnapshotRetention;
     }
 };
 
@@ -186,11 +219,15 @@ pub const Access = struct {
         std.mem.writeInt(u64, fields[0..8], t.group, .big);
         std.mem.writeInt(u16, fields[8..10], protocol.native_managed_snapshot_protocol_version, .big);
         hash.update(&fields);
-        if (t.bootstrap_read) {
-            hash.update("bootstrap-read");
+        if (t.bootstrap_read or t.isCohortProbe()) {
+            hash.update(if (t.bootstrap_read) "bootstrap-read" else "fixed-cohort-capability");
             var term: [8]u8 = undefined;
             std.mem.writeInt(u64, &term, t.bootstrap_term, .big);
             hash.update(&term);
+        }
+        if (t.cohort) |commitment| {
+            hash.update("fixed-cohort-checkpoint");
+            hash.update(&commitment);
         }
         hash.update(&try self.source.digest());
         hash.update(&try self.recipient.digest());
@@ -210,14 +247,15 @@ pub const Authority = struct {
     requires_protection: *const fn (*anyopaque, u64) anyerror!bool,
     // Registered data nodes can enforce table policy before credentials exist.
     resolve: ?*const fn (*anyopaque, A, Transfer, Role) anyerror!Access = null,
+    resolve_cohort: ?*const fn (*anyopaque, A, Transfer, Role) anyerror!Access = null,
 
     pub fn withCredentials(candidate: ?Authority) ?Authority {
         const authority = candidate orelse return null;
-        return if (authority.resolve != null) authority else null;
+        return if (authority.resolve != null or authority.resolve_cohort != null) authority else null;
     }
 
     fn resolveAccess(self: Authority, a: A, transfer: Transfer, role: Role) !Access {
-        const get = self.resolve orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        const get = (if (transfer.cohort == null) self.resolve else self.resolve_cohort) orelse return error.SnapshotTransferProtocolUpgradeRequired;
         return get(self.ptr, a, transfer, role);
     }
 
@@ -255,8 +293,16 @@ pub const Authority = struct {
     }
 
     pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Signature {
-        if (t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
+        if (t.bootstrap_read or t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
         return (try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation)).signature;
+    }
+
+    /// Prove that this exact voter can decode the cohort snapshot protocol and
+    /// open a capsule with the current transfer key. No artifact needs to be
+    /// present and the probe can never authorize reading or writing one.
+    pub fn probeCohort(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !void {
+        if (!t.isCohortProbe() or t.bootstrap_term != cut.leader_term) return error.ManagedSnapshotPeerRejected;
+        _ = try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation);
     }
 
     const Proof = struct { signature: Signature, receipt: ?Signature };
@@ -307,6 +353,7 @@ pub const Authority = struct {
     }
 
     pub fn verifyGrantAndCheckpoint(self: Authority, a: A, t: Transfer, encoded: []const u8, local_role: Role, cut: ?CheckpointCut) !void {
+        if (t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
         const expected: usize = if (t.bootstrap_read) 256 else 128;
         if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
         var sig: Signature = undefined;
@@ -325,22 +372,45 @@ pub const Authority = struct {
 
 pub const ReadGrant = struct {
     transfer: Transfer,
-    value: [304]u8,
-    pub const proof_offset = 48;
+    value: [368]u8,
+    const legacy_prefix_len = 48;
+    const cohort_prefix_len = legacy_prefix_len + 64;
+    pub const proof_len = 256;
+
+    pub fn header(self: *const ReadGrant) []const u8 {
+        return self.value[0 .. proofOffset(self.transfer) + proof_len];
+    }
+
+    pub fn proof(self: *const ReadGrant) []const u8 {
+        return self.header()[proofOffset(self.transfer)..];
+    }
+
+    pub fn proofOffset(t: Transfer) usize {
+        return if (t.cohort == null) legacy_prefix_len else cohort_prefix_len;
+    }
 
     pub fn init(t: Transfer, signature: Signature, receipt: Signature) ReadGrant {
         var binding: [24]u8 = undefined;
         std.mem.writeInt(u64, binding[0..8], t.group, .big);
         std.mem.writeInt(u64, binding[8..16], t.to, .big);
         std.mem.writeInt(u64, binding[16..24], t.bootstrap_term, .big);
-        return .{ .transfer = t, .value = std.fmt.bytesToHex(binding, .lower) ++ std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower) };
+        var result: ReadGrant = .{ .transfer = t, .value = undefined };
+        result.value[0..legacy_prefix_len].* = std.fmt.bytesToHex(binding, .lower);
+        if (t.cohort) |commitment| result.value[legacy_prefix_len..cohort_prefix_len].* = std.fmt.bytesToHex(commitment, .lower);
+        result.value[proofOffset(t)..][0..proof_len].* = std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower);
+        return result;
     }
 
     pub fn transferFromHeader(bytes: []const u8, donor: u64, id: generation.Generation) !Transfer {
-        if (bytes.len != 304) return error.ManagedSnapshotPeerRejected;
+        if (bytes.len != legacy_prefix_len + proof_len and bytes.len != cohort_prefix_len + proof_len) return error.ManagedSnapshotPeerRejected;
         var binding: [24]u8 = undefined;
-        _ = std.fmt.hexToBytes(&binding, bytes[0..proof_offset]) catch return error.ManagedSnapshotPeerRejected;
-        return .{ .group = std.mem.readInt(u64, binding[0..8], .big), .from = donor, .to = std.mem.readInt(u64, binding[8..16], .big), .generation = id, .bootstrap_read = true, .bootstrap_term = std.mem.readInt(u64, binding[16..24], .big) };
+        _ = std.fmt.hexToBytes(&binding, bytes[0..legacy_prefix_len]) catch return error.ManagedSnapshotPeerRejected;
+        var commitment: [32]u8 = undefined;
+        if (bytes.len == cohort_prefix_len + proof_len)
+            _ = std.fmt.hexToBytes(&commitment, bytes[legacy_prefix_len..cohort_prefix_len]) catch return error.ManagedSnapshotPeerRejected;
+        const transfer: Transfer = .{ .group = std.mem.readInt(u64, binding[0..8], .big), .from = donor, .to = std.mem.readInt(u64, binding[8..16], .big), .generation = id, .bootstrap_read = true, .bootstrap_term = std.mem.readInt(u64, binding[16..24], .big), .cohort = if (bytes.len == cohort_prefix_len + proof_len) commitment else null };
+        transfer.validate() catch return error.ManagedSnapshotPeerRejected;
+        return transfer;
     }
 };
 
@@ -418,6 +488,21 @@ pub fn localMembership(t: Transfer, role: Role, placements: [2][]const u64, stat
     if (!fresh or conf.voters.len > 0) {
         if (!std.mem.eql(u8, &expected, &try membershipDigest(conf.voters, term))) return error.ManagedSnapshotPeerRejected;
     }
+    return expected;
+}
+
+/// A mounted cohort already has an admitted decoder and a fixed voter set.
+/// Both participants must independently observe the same elected donor.
+pub fn cohortMembership(t: Transfer, role: Role, voters: []const u64, status: @import("raft_engine").core.Status) ![32]u8 {
+    try t.validate();
+    const conf = status.conf_state;
+    if (t.cohort == null or status.group_id != t.group or status.hard.current_term != t.bootstrap_term or status.soft.leader_id != t.from or
+        (if (role == .source) status.id != t.from or status.soft.role != .leader else status.id != t.to or status.soft.role != .follower) or
+        conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or
+        std.mem.indexOfScalar(u64, voters, t.from) == null or std.mem.indexOfScalar(u64, voters, t.to) == null)
+        return error.ManagedSnapshotPeerRejected;
+    const expected = try membershipDigest(voters, t.bootstrap_term);
+    if (!std.mem.eql(u8, &expected, &try membershipDigest(conf.voters, t.bootstrap_term))) return error.ManagedSnapshotPeerRejected;
     return expected;
 }
 

@@ -19,6 +19,8 @@ const raft = @import("raft_engine");
 const local = @import("antfly_local_sources");
 const http = @import("http_common.zig");
 const sender_driver = @import("http_driver.zig");
+const snapshot_transfer = @import("snapshot_transfer.zig");
+const snapshots = raft.runtime.snapshot_transport_iface;
 const Identity = @import("../../metadata/store_root_enrollment.zig").Identity;
 const wire = @import("../../metadata/managed_table_file.zig");
 const signing = local.storage_db_root_signing_identity;
@@ -26,6 +28,7 @@ const RowActivation = @import("../../data/managed_row_log.zig").Activation;
 
 pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
+pub const checkpoint_path = "/raft/v2/managed-cohort/checkpoint";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
 pub const row_reaffirmation_path = "/raft/v2/managed-cohort/conditional-row-reaffirmation";
 pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
@@ -35,6 +38,9 @@ const row_reaffirmation_request_domain = "antfly/raft/cohort/conditional-request
 const row_operation_request_domain = "antfly/raft/cohort/conditional-request/v4";
 const row_no_match_request_domain = "antfly/raft/cohort/conditional-request/v5";
 const media_type = "application/octet-stream";
+const checkpoint_media_type = "application/vnd.antfly.raft-cohort-checkpoint";
+const batch_domain = "antfly/raft/cohort/batch/v1";
+const checkpoint_domain = "antfly/raft/cohort/checkpoint/v1";
 const Token = [32]u8;
 const Signature = [64]u8;
 const open_prefix_size = 24 + @sizeOf(Token);
@@ -45,9 +51,76 @@ const activation_request_size = open_prefix_size + 8 + @sizeOf(Signature);
 /// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
 
+/// A small, authenticated handoff for an immutable V2 snapshot transfer.
+/// Artifact bytes travel separately through the chunked transport.
+pub const CheckpointOffer = struct {
+    leader_term: u64,
+    term: u64,
+    index: u64,
+    bytes: u64,
+    generation: [32]u8,
+    manifest_sha256: [32]u8,
+
+    const encoded_size = 96;
+
+    /// Admission and cutover both require the Raft owner's current status.
+    /// A channel authenticates a voter but does not establish its leadership.
+    pub fn requireCurrentLeader(self: CheckpointOffer, sender: u64, status: raft.core.Status) !void {
+        if (sender == 0 or sender == status.id or status.soft.role != .follower or status.soft.leader_id != sender or
+            status.hard.current_term != self.leader_term) return error.NotLeader;
+        if (self.index < status.hard.commit_index or self.index <= status.applied_index)
+            return error.InvalidSnapshotRetention;
+    }
+
+    /// Check the immutable outer transfer before reserving disk or fetching
+    /// its chunks. The inner manifest is checked independently while staging.
+    pub fn requireArtifact(self: CheckpointOffer, manifest: snapshot_transfer.Manifest, generation: snapshot_transfer.Generation, group: u64, sender: u64, voters: []const u64) !void {
+        const conf = manifest.metadata.conf_state;
+        if (manifest.group_id != group or manifest.from != 0 or manifest.to != sender or manifest.request_term != 0 or
+            manifest.metadata.index != self.index or manifest.metadata.term != self.term or manifest.data_len != self.bytes or
+            !std.mem.eql(u8, &generation, &self.generation) or !std.mem.eql(u64, conf.voters, voters) or
+            conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave)
+            return error.SnapshotTransferIdentityMismatch;
+    }
+
+    fn validate(self: CheckpointOffer) !void {
+        if (self.term == 0 or self.term > self.leader_term or self.index == 0 or self.bytes == 0 or
+            self.bytes > @import("../storage/snapshot_payload_store.zig").max_payload_bytes or
+            std.mem.allEqual(u8, &self.generation, 0) or std.mem.allEqual(u8, &self.manifest_sha256, 0)) return error.InvalidSnapshotRetention;
+    }
+
+    fn encode(self: CheckpointOffer) ![encoded_size]u8 {
+        try self.validate();
+        var output: [encoded_size]u8 = undefined;
+        std.mem.writeInt(u64, output[0..8], self.leader_term, .big);
+        std.mem.writeInt(u64, output[8..16], self.term, .big);
+        std.mem.writeInt(u64, output[16..24], self.index, .big);
+        std.mem.writeInt(u64, output[24..32], self.bytes, .big);
+        output[32..64].* = self.generation;
+        output[64..96].* = self.manifest_sha256;
+        return output;
+    }
+
+    fn decode(input: []const u8) !CheckpointOffer {
+        if (input.len != encoded_size) return error.InvalidSnapshotRetention;
+        const offer: CheckpointOffer = .{
+            .leader_term = std.mem.readInt(u64, input[0..8], .big),
+            .term = std.mem.readInt(u64, input[8..16], .big),
+            .index = std.mem.readInt(u64, input[16..24], .big),
+            .bytes = std.mem.readInt(u64, input[24..32], .big),
+            .generation = input[32..64].*,
+            .manifest_sha256 = input[64..96].*,
+        };
+        try offer.validate();
+        return offer;
+    }
+};
+
 pub const Receiver = struct {
     ptr: *anyopaque,
     accept: *const fn (*anyopaque, Identity, raft.runtime.transport_iface.PeerBatch) anyerror!void,
+    /// Queue only. The link holds its channel lock until admission returns.
+    checkpoint: ?*const fn (*anyopaque, Identity, CheckpointOffer) anyerror!void = null,
 };
 
 /// Dispatches private cohort operations on a shared node listener.
@@ -128,6 +201,8 @@ pub const Router = struct {
             open_prefix_size + @sizeOf(Signature)
         else if (std.mem.eql(u8, req.uri, batch_path))
             envelope_size + 1
+        else if (std.mem.eql(u8, req.uri, checkpoint_path))
+            envelope_size + CheckpointOffer.encoded_size
         else if (rowActivationProtocol(req.uri) != null)
             activation_request_size
         else
@@ -165,6 +240,11 @@ fn response(a: std.mem.Allocator, status: u16, body: []const u8) !http.HttpRespo
 }
 
 pub const Link = struct {
+    const CheckpointAttempt = struct {
+        key: snapshots.SnapshotAttemptKey,
+        phase: enum { queued, preparing, delivering, delivered, failed } = .queued,
+    };
+
     const Peer = struct {
         identity: Identity,
         endpoint: ?[]const u8,
@@ -176,6 +256,7 @@ pub const Link = struct {
             channel: ?Token = null,
             sequence: u64 = 0,
         } = .{},
+        checkpoint: ?CheckpointAttempt = null,
     };
 
     alloc: std.mem.Allocator,
@@ -190,6 +271,7 @@ pub const Link = struct {
     receiver: Receiver,
     max_bytes: usize,
     recv_mutex: std.Io.Mutex = .init,
+    checkpoint_mutex: std.Io.Mutex = .init,
     driver: ?*sender_driver.HttpFrameDriver = null,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, root: []const u8, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
@@ -315,12 +397,14 @@ pub const Link = struct {
         return channel ++ signature;
     }
 
-    fn acceptBatch(self: *Link, body: []const u8) !void {
+    fn acceptEnvelope(self: *Link, body: []const u8, checkpoint: bool) !void {
         if (body.len <= envelope_size) return error.Forbidden;
+        if (checkpoint and body.len != envelope_size + CheckpointOffer.encoded_size) return error.Forbidden;
         const prefix_bytes = body[0..batch_prefix_size];
         const peer = try self.sender(prefix_bytes[0..open_prefix_size]);
         const payload = body[envelope_size..];
-        signing.verify(peer.identity.public_key, &self.transcript("antfly/raft/cohort/batch/v1", prefix_bytes, payload), body[batch_prefix_size..envelope_size].*) catch return error.Forbidden;
+        const domain = if (checkpoint) checkpoint_domain else batch_domain;
+        signing.verify(peer.identity.public_key, &self.transcript(domain, prefix_bytes, payload), body[batch_prefix_size..envelope_size].*) catch return error.Forbidden;
         const sequence = std.mem.readInt(u64, prefix_bytes[open_prefix_size..][0..8], .big);
         const channel = prefix_bytes[24..open_prefix_size].*;
 
@@ -333,14 +417,19 @@ pub const Link = struct {
         if (!matches_active and !matches_pending) return error.StaleCohortChannel;
         if (sequence == 0 or (matches_active and sequence <= active.?.sequence)) return error.ReplayedCohortBatch;
 
-        const codec = raft.runtime.BinaryCodec.codec();
-        const decoded = try codec.decodeFrame(self.alloc, .{ .bytes = @constCast(payload), .media_type = media_type });
-        defer codec.freeDecoded(self.alloc, decoded);
-        if (decoded != .raft_peer_batch) return error.Forbidden;
-        const batch = decoded.raft_peer_batch;
-        if (batch.peer_id != self.local_node or batch.groups.len != 1 or batch.groups[0].group_id != self.group or
-            batch.groups[0].messages.len == 0) return error.Forbidden;
-        try self.receiver.accept(self.receiver.ptr, peer.identity, batch);
+        if (checkpoint) {
+            const receive = self.receiver.checkpoint orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+            try receive(self.receiver.ptr, peer.identity, try CheckpointOffer.decode(payload));
+        } else {
+            const codec = raft.runtime.BinaryCodec.codec();
+            const decoded = try codec.decodeFrame(self.alloc, .{ .bytes = @constCast(payload), .media_type = media_type });
+            defer codec.freeDecoded(self.alloc, decoded);
+            if (decoded != .raft_peer_batch) return error.Forbidden;
+            const batch = decoded.raft_peer_batch;
+            if (batch.peer_id != self.local_node or batch.groups.len != 1 or batch.groups[0].group_id != self.group or
+                batch.groups[0].messages.len == 0) return error.Forbidden;
+            try self.receiver.accept(self.receiver.ptr, peer.identity, batch);
+        }
         peer.inbound.active = .{ .channel = channel, .sequence = sequence };
         if (matches_pending) peer.inbound.pending = null;
     }
@@ -374,11 +463,14 @@ pub const Link = struct {
             const result = self.acceptRowActivation(req.body, protocol) catch return response(a, 403, "");
             return response(a, 200, &result);
         }
-        if (!std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
-        self.acceptBatch(req.body) catch |err| switch (err) {
+        const checkpoint = std.mem.eql(u8, req.uri, checkpoint_path);
+        if (!checkpoint and !std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
+        if (checkpoint and self.receiver.checkpoint == null) return response(a, 404, "");
+        self.acceptEnvelope(req.body, checkpoint) catch |err| switch (err) {
             error.StaleCohortChannel => return response(a, 409, "stale channel"),
             error.ReplayedCohortBatch => return response(a, 403, "replayed batch"),
             error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+            error.ReadUnavailable => return response(a, if (checkpoint) 503 else 403, ""),
             else => return response(a, 403, ""),
         };
         return response(a, 202, "");
@@ -455,6 +547,9 @@ pub const Link = struct {
         const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         if (batch.groups.len != 1 or batch.groups[0].group_id != self.group or batch.groups[0].messages.len == 0) return error.InvalidArgument;
+        for (batch.groups[0].messages) |msg| if (msg.msg_type == .snapshot or msg.snapshot != null) {
+            return error.InvalidSnapshotRetention;
+        };
         const codec = raft.runtime.BinaryCodec.codec();
         const frame = try codec.encodePeerBatch(self.alloc, batch);
         defer codec.freeFrame(self.alloc, frame);
@@ -481,23 +576,186 @@ pub const Link = struct {
         }, self.executor, 1_000);
     }
 
+    pub fn checkpointDonorBase(self: *const Link, node: u64) ![]const u8 {
+        const index = findPeer(self.voter_ids, node) orelse return error.Forbidden;
+        return self.peers[index].endpoint orelse error.MissingPeerEndpoint;
+    }
+
+    pub fn acknowledgeCheckpoint(self: *Link, donor: u64, term: u64, index: u64) !void {
+        try self.sendBatch(.{ .peer_id = donor, .groups = &.{.{ .group_id = self.group, .messages = &.{.{
+            .msg_type = .append_entries_response,
+            .from = self.local_node,
+            .to = donor,
+            .term = term,
+            .log_index = index,
+        }} }} });
+    }
+
+    pub fn resetCheckpointAttempts(self: *Link) void {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        for (self.peers) |*peer| peer.checkpoint = null;
+    }
+
+    /// Enqueue the signed offer on the same per-peer sender as Raft batches
+    /// so it shares sequence order without racing the worker's channel state.
+    pub fn announceCheckpoint(self: *Link, key: snapshots.SnapshotAttemptKey, offer: CheckpointOffer) !void {
+        const peer = &self.peers[findPeer(self.voter_ids, key.to) orelse return error.Forbidden];
+        const base = peer.endpoint orelse return error.MissingPeerEndpoint;
+        const driver = self.driver orelse return error.CohortChannelUnavailable;
+        if (offer.leader_term != key.term or offer.index < key.snapshot_index or CheckpointOffer.encoded_size > self.max_bytes - envelope_size)
+            return error.InvalidSnapshotRetention;
+        var attempt: [8]u8 = undefined;
+        std.mem.writeInt(u64, &attempt, key.attempt_generation, .big);
+        var bytes = attempt ++ try offer.encode();
+        {
+            self.checkpoint_mutex.lockUncancelable(self.io);
+            defer self.checkpoint_mutex.unlock(self.io);
+            const queued = if (peer.checkpoint) |*current| current else return error.ReadUnavailable;
+            if (!std.meta.eql(queued.key, key) or queued.phase != .preparing) return error.ReadUnavailable;
+            queued.phase = .delivering;
+        }
+        errdefer self.completeCheckpointDelivery(peer, key.attempt_generation, false);
+        try driver.frameDriver().sendFrame(.{
+            .source_id = self.local_node,
+            .peer_id = key.to,
+            .endpoint = .{ .protocol = .http1, .address = base },
+            .frame = .{ .bytes = &bytes, .media_type = checkpoint_media_type },
+            .group_ids = &.{self.group},
+        });
+    }
+
+    fn submitCheckpoint(ptr: *anyopaque, req: snapshots.SnapshotSendRequest) !snapshots.AsyncSnapshotSubmitResult {
+        const self: *Link = @ptrCast(@alignCast(ptr));
+        if (req.group_id != self.group or req.from != self.local_node or req.to == self.local_node or
+            req.term == 0 or req.snapshot.metadata.index == 0 or req.snapshot.metadata.term == 0 or req.attempt_generation == 0)
+            return error.InvalidSnapshotRetention;
+        const peer = &self.peers[findPeer(self.voter_ids, req.to) orelse return error.Forbidden];
+        const key = snapshots.SnapshotAttemptKey.fromRequest(req);
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        if (peer.checkpoint) |current| {
+            if (std.meta.eql(current.key, key)) return .duplicate;
+            return .{ .retry_later = .{ .retry_after_ms = 25 } };
+        }
+        peer.checkpoint = .{ .key = key };
+        return .accepted;
+    }
+
+    pub fn takeCheckpoint(self: *Link) ?snapshots.SnapshotAttemptKey {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        for (self.peers) |*peer| if (peer.checkpoint) |*attempt| {
+            if (attempt.phase != .queued) continue;
+            attempt.phase = .preparing;
+            return attempt.key;
+        };
+        return null;
+    }
+
+    pub fn failCheckpoint(self: *Link, key: snapshots.SnapshotAttemptKey) void {
+        const peer = &self.peers[findPeer(self.voter_ids, key.to) orelse return];
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        if (peer.checkpoint) |*attempt| {
+            if (std.meta.eql(attempt.key, key) and attempt.phase == .preparing) attempt.phase = .failed;
+        }
+    }
+
+    fn completeCheckpointDelivery(self: *Link, peer: *Peer, generation: u64, delivered: bool) void {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        if (peer.checkpoint) |*attempt| {
+            if (attempt.key.attempt_generation == generation and attempt.phase == .delivering)
+                attempt.phase = if (delivered) .delivered else .failed;
+        }
+    }
+
+    fn canDeliverCheckpoint(self: *Link, peer: *Peer, generation: u64) bool {
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        const attempt = peer.checkpoint orelse return false;
+        return attempt.key.attempt_generation == generation and attempt.phase == .delivering;
+    }
+
+    fn drainCheckpointCompletions(ptr: *anyopaque, out: []snapshots.SnapshotCompletion) usize {
+        const self: *Link = @ptrCast(@alignCast(ptr));
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        var count: usize = 0;
+        for (self.peers) |*peer| {
+            if (count == out.len) break;
+            const attempt = peer.checkpoint orelse continue;
+            if (attempt.phase != .delivered and attempt.phase != .failed) continue;
+            const key = attempt.key;
+            out[count] = .{
+                .group_id = key.group_id,
+                .incarnation = key.incarnation,
+                .from = key.from,
+                .to = key.to,
+                .term = key.term,
+                .attempt_generation = key.attempt_generation,
+                .snapshot_index = key.snapshot_index,
+                .snapshot_term = key.snapshot_term,
+                .status = if (attempt.phase == .delivered) .delivered else .failed,
+            };
+            peer.checkpoint = null;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn cancelCheckpoint(ptr: *anyopaque, key: snapshots.SnapshotAttemptKey) void {
+        const self: *Link = @ptrCast(@alignCast(ptr));
+        const peer = &self.peers[findPeer(self.voter_ids, key.to) orelse return];
+        self.checkpoint_mutex.lockUncancelable(self.io);
+        defer self.checkpoint_mutex.unlock(self.io);
+        if (peer.checkpoint) |attempt| if (std.meta.eql(attempt.key, key)) {
+            peer.checkpoint = null;
+        };
+    }
+
+    /// Raft retains its original attempt identity. Only the fixed-size
+    /// checkpoint offer is sent on the cohort channel.
+    pub fn snapshotTransport(self: *Link) snapshots.SnapshotTransport {
+        return .{
+            .ptr = self,
+            .sender = .{ .asynchronous = .{
+                .submit_snapshot = submitCheckpoint,
+                .drain_completions = drainCheckpointCompletions,
+                .cancel_submission = cancelCheckpoint,
+            } },
+            .vtable = &.{},
+        };
+    }
+
     fn deliver(ptr: *anyopaque, batch: sender_driver.SendBatch, executor: http.RequestExecutor, timeout_ms: u32) anyerror!void {
         const self: *Link = @ptrCast(@alignCast(ptr));
         const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         if (!std.mem.eql(u8, base, batch.base_uri) or batch.source_id != self.local_node) return error.Forbidden;
-        const body = try self.alloc.alloc(u8, envelope_size + batch.body.len);
+        const checkpoint = std.mem.eql(u8, batch.content_type, checkpoint_media_type);
+        const attempt = if (checkpoint) std.mem.readInt(u64, batch.body[0..8], .big) else 0;
+        const payload = if (checkpoint) batch.body[8..] else batch.body;
+        var delivered = false;
+        defer if (checkpoint) self.completeCheckpointDelivery(peer, attempt, delivered);
+        const domain = if (checkpoint) checkpoint_domain else batch_domain;
+        const body = try self.alloc.alloc(u8, envelope_size + payload.len);
         defer self.alloc.free(body);
-        @memcpy(body[envelope_size..], batch.body);
+        @memcpy(body[envelope_size..], payload);
         for (0..2) |_| {
+            if (checkpoint and !self.canDeliverCheckpoint(peer, attempt)) return error.CohortChannelUnavailable;
             if (peer.outbound.channel == null or peer.outbound.sequence == std.math.maxInt(u64)) try self.establish(peer, executor, timeout_ms);
             peer.outbound.sequence += 1;
             body[0..open_prefix_size].* = self.prefix(peer.identity.node_id, peer.outbound.channel.?);
             std.mem.writeInt(u64, body[open_prefix_size..][0..8], peer.outbound.sequence, .big);
-            body[batch_prefix_size..envelope_size].* = try self.signer.sign(&self.transcript("antfly/raft/cohort/batch/v1", body[0..batch_prefix_size], batch.body));
-            var received = try self.sendRequest(executor, timeout_ms, base, batch_path, body, 128);
+            body[batch_prefix_size..envelope_size].* = try self.signer.sign(&self.transcript(domain, body[0..batch_prefix_size], payload));
+            var received = try self.sendRequest(executor, timeout_ms, base, if (checkpoint) checkpoint_path else batch_path, body, 128);
             defer received.deinit(self.alloc);
-            if (received.status == 202) return;
+            if (received.status == 202) {
+                delivered = true;
+                return;
+            }
             if (received.status != 409 or !std.mem.eql(u8, received.body, "stale channel")) return error.CohortChannelRejected;
             peer.outbound.channel = null;
         }
@@ -586,6 +844,151 @@ test "managed cohort router drains one registration while another stays availabl
     defer _ = router.unregister(replacement);
     try std.testing.expect(!router.unregister(first_registration));
     try std.testing.expect(router.unregister(replacement));
+}
+
+test "managed cohort checkpoint offers bind the enrolled sender channel and message type" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Capture = struct {
+        received: ?CheckpointOffer = null,
+
+        fn acceptBatch(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
+            return error.UnexpectedRaftBatch;
+        }
+
+        fn acceptCheckpoint(ptr: *anyopaque, source: Identity, offer: CheckpointOffer) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 3), source.node_id);
+            try std.testing.expect(self.received == null);
+            self.received = offer;
+        }
+    };
+    const seed: [32]u8 = @splat(1);
+    const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    var voters = [_]u64{3};
+    var peers = [_]Link.Peer{.{
+        .identity = .{
+            .metadata_incarnation = @splat(7),
+            .node_id = 3,
+            .store_id = 9,
+            .root_incarnation = 3,
+            .public_key = key,
+        },
+        .endpoint = null,
+    }};
+    var capture: Capture = .{};
+    const leader: Link = .{
+        .alloc = a,
+        .io = io,
+        .signer = .{ .root_incarnation = 3, .public_key = key, .seed = seed },
+        .group = 42,
+        .local_node = 3,
+        .commitment = @splat(22),
+        .peers = &peers,
+        .voter_ids = &voters,
+        .executor = undefined,
+        .receiver = .{ .ptr = &capture, .accept = Capture.acceptBatch, .checkpoint = Capture.acceptCheckpoint },
+        .max_bytes = 1024,
+    };
+    var follower = leader;
+    follower.local_node = 5;
+    var router = Router.init(a, io, follower.local_node);
+    defer router.deinit();
+    const registration = try router.register(&follower);
+    defer _ = router.unregister(registration);
+
+    const open_header = leader.prefix(follower.local_node, @splat(5));
+    const open_signature = try leader.signer.sign(&leader.transcript("antfly/raft/cohort/open/v1", &open_header, ""));
+    const opened = try follower.acceptOpen(&(open_header ++ open_signature));
+    const offer: CheckpointOffer = .{
+        .leader_term = 8,
+        .term = 7,
+        .index = 43,
+        .bytes = 4096,
+        .generation = @splat(0x21),
+        .manifest_sha256 = @splat(0x42),
+    };
+    var status: raft.core.Status = .{
+        .id = follower.local_node,
+        .group_id = follower.group,
+        .soft = .{ .role = .follower, .leader_id = leader.local_node },
+        .hard = .{ .current_term = offer.leader_term, .commit_index = offer.index - 1 },
+        .conf_state = .{ .voters = &voters },
+    };
+    try offer.requireCurrentLeader(leader.local_node, status);
+    status.hard.current_term += 1;
+    try std.testing.expectError(error.NotLeader, offer.requireCurrentLeader(leader.local_node, status));
+    status.hard.current_term -= 1;
+    status.hard.commit_index = offer.index + 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, offer.requireCurrentLeader(leader.local_node, status));
+
+    var artifact: snapshot_transfer.Manifest = .{
+        .group_id = follower.group,
+        .from = 0,
+        .to = leader.local_node,
+        .request_term = 0,
+        .metadata = .{ .index = offer.index, .term = offer.term, .conf_state = .{ .voters = &voters } },
+        .data_len = offer.bytes,
+        .digest = @splat(7),
+    };
+    try offer.requireArtifact(artifact, offer.generation, follower.group, leader.local_node, &voters);
+    var learners = [_]u64{9};
+    artifact.metadata.conf_state.learners = &learners;
+    try std.testing.expectError(error.SnapshotTransferIdentityMismatch, offer.requireArtifact(artifact, offer.generation, follower.group, leader.local_node, &voters));
+    var frame: [envelope_size + CheckpointOffer.encoded_size]u8 = undefined;
+    frame[0..open_prefix_size].* = leader.prefix(follower.local_node, opened[0..32].*);
+    std.mem.writeInt(u64, frame[open_prefix_size..batch_prefix_size], 1, .big);
+    frame[envelope_size..].* = try offer.encode();
+    frame[batch_prefix_size..envelope_size].* = try leader.signer.sign(&leader.transcript(checkpoint_domain, frame[0..batch_prefix_size], frame[envelope_size..]));
+
+    var wrong_type = try router.handle(a, .{ .method = .POST, .uri = batch_path, .body = &frame });
+    defer wrong_type.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), wrong_type.status);
+
+    var tampered = frame;
+    tampered[tampered.len - 1] ^= 1;
+    var invalid = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &tampered });
+    defer invalid.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), invalid.status);
+    try std.testing.expect(capture.received == null);
+
+    var accepted = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &frame });
+    defer accepted.deinit(a);
+    try std.testing.expectEqual(@as(u16, 202), accepted.status);
+    try std.testing.expectEqual(offer, capture.received.?);
+
+    var replay = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &frame });
+    defer replay.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), replay.status);
+    try std.testing.expectEqualStrings("replayed batch", replay.body);
+
+    const snapshot_transport = follower.snapshotTransport();
+    var request: snapshots.SnapshotSendRequest = .{
+        .group_id = follower.group,
+        .incarnation = 2,
+        .from = follower.local_node,
+        .to = leader.local_node,
+        .term = 8,
+        .attempt_generation = 1,
+        .snapshot = .{ .metadata = artifact.metadata },
+    };
+    try std.testing.expect((try snapshot_transport.submitSnapshot(request)) == .accepted);
+    try std.testing.expect((try snapshot_transport.submitSnapshot(request)) == .duplicate);
+    const initial_attempt = follower.takeCheckpoint().?;
+    try std.testing.expectEqual(snapshots.SnapshotAttemptKey.fromRequest(request), initial_attempt);
+    try std.testing.expect(follower.takeCheckpoint() == null);
+    request.attempt_generation += 1;
+    try std.testing.expect((try snapshot_transport.submitSnapshot(request)) == .retry_later);
+    snapshot_transport.cancelSubmission(initial_attempt);
+    try std.testing.expect((try snapshot_transport.submitSnapshot(request)) == .accepted);
+    const replacement = follower.takeCheckpoint().?;
+    follower.failCheckpoint(initial_attempt);
+    var completions: [1]snapshots.SnapshotCompletion = undefined;
+    try std.testing.expectEqual(@as(usize, 0), snapshot_transport.drainCompletions(&completions));
+    follower.failCheckpoint(replacement);
+    try std.testing.expectEqual(@as(usize, 1), snapshot_transport.drainCompletions(&completions));
+    try std.testing.expectEqual(replacement, completions[0].key());
+    try std.testing.expectEqual(.failed, completions[0].status);
 }
 
 test "managed cohort activation requires a valid response from every voter" {

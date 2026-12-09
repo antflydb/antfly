@@ -3866,6 +3866,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed point read requires a service credential",
             "managed coordinator retries only definitely unsubmitted writes",
             "managed cohort activation requires a valid response from every voter",
+            "managed cohort checkpoint offers bind the enrolled sender channel and message type",
             "managed relational activation survives cold reopen and rejects mismatched stores",
             "managed row recovery reconciles the primary receipt with the encrypted WAL projection",
             "managed multi-column row command",
