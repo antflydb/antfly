@@ -580,7 +580,8 @@ static void antfly_metal_jit_exact_pipeline_entry_copy(
 #define ANTFLY_METAL_ROOFLINE_OP_TAIL_LM_HEAD 23u
 #define ANTFLY_METAL_ROOFLINE_OP_TAIL_ARGMAX 24u
 #define ANTFLY_METAL_ROOFLINE_OP_LAYER_OUTPUT_SCALE 25u
-#define ANTFLY_METAL_ROOFLINE_OP_COUNT 26u
+#define ANTFLY_METAL_ROOFLINE_OP_ATTENTION_QKV_LINEAR 26u
+#define ANTFLY_METAL_ROOFLINE_OP_COUNT 27u
 
 #define ANTFLY_METAL_ROOFLINE_LAYER_MODEL 0u
 #define ANTFLY_METAL_ROOFLINE_LAYER_LOCAL 1u
@@ -24091,11 +24092,13 @@ static void antfly_metal_roofline_emit_submitted_frame(
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_TAIL_FINAL_NORM) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_TAIL_LM_HEAD) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_TAIL_ARGMAX);
-    const uint32_t required_common_layer_op_mask =
-        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_PRE_NORM) |
+    const uint32_t separate_qkv_mask =
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_Q_LINEAR) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_K_LINEAR) |
-        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_V_LINEAR) |
+        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_V_LINEAR);
+    const uint32_t fused_qkv_mask = (uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_QKV_LINEAR;
+    const uint32_t required_common_layer_op_mask =
+        ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_ATTENTION_PRE_NORM) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_Q_HEAD_NORM_ROPE) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_K_HEAD_NORM_ROPE) |
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_V_NORM) |
@@ -24115,8 +24118,10 @@ static void antfly_metal_roofline_emit_submitted_frame(
         ((uint32_t)1u << ANTFLY_METAL_ROOFLINE_OP_LAYER_OUTPUT_SCALE);
     bool complete_layer_ops = true;
     for (int32_t layer = 0; layer < 30; ++layer) {
-        const uint32_t required = required_common_layer_op_mask;
-        if ((emitted_layer_op_masks[layer] & required) != required) {
+        const uint32_t emitted = emitted_layer_op_masks[layer];
+        const uint32_t projections = emitted & (separate_qkv_mask | fused_qkv_mask);
+        if ((emitted & required_common_layer_op_mask) != required_common_layer_op_mask ||
+            (projections != separate_qkv_mask && projections != fused_qkv_mask)) {
             complete_layer_ops = false;
             break;
         }
@@ -26000,6 +26005,7 @@ static const char *antfly_metal_roofline_op_name(uint16_t kind) {
         case ANTFLY_METAL_ROOFLINE_OP_TOKEN_EMBEDDING: return "token_embedding";
         case ANTFLY_METAL_ROOFLINE_OP_ATTENTION_PRE_NORM: return "attention_pre_norm";
         case ANTFLY_METAL_ROOFLINE_OP_ATTENTION_Q_LINEAR: return "attention_q_linear";
+        case ANTFLY_METAL_ROOFLINE_OP_ATTENTION_QKV_LINEAR: return "attention_qkv_linear";
         case ANTFLY_METAL_ROOFLINE_OP_ATTENTION_K_LINEAR: return "attention_k_linear";
         case ANTFLY_METAL_ROOFLINE_OP_ATTENTION_V_LINEAR: return "attention_v_linear";
         case ANTFLY_METAL_ROOFLINE_OP_Q_HEAD_NORM_ROPE: return "q_head_norm_rope";
@@ -35212,6 +35218,54 @@ static size_t antfly_metal_short_decode_threads(
     return ANTFLY_METAL_GENERATED_DECODE_THREADS;
 }
 
+static void antfly_metal_roofline_paged_attention_extent(
+    antfly_metal_decode_runtime *runtime,
+    size_t q_len,
+    size_t num_heads,
+    size_t head_dim,
+    size_t kv_tokens,
+    size_t key_row_bytes,
+    size_t v_row_stride,
+    size_t v_element_bytes
+) {
+    if (runtime->active_stage_sample.roofline_enabled != 0 &&
+        runtime->active_stage_sample.roofline_valid != 0 &&
+        runtime->active_stage_sample.roofline_current_op < runtime->active_stage_sample.roofline_op_count)
+    {
+        antfly_metal_roofline_op_capture *roofline_op =
+            &runtime->active_stage_sample.roofline_ops[
+                runtime->active_stage_sample.roofline_current_op];
+        if (roofline_op->kind != ANTFLY_METAL_ROOFLINE_OP_PAGED_ATTENTION ||
+            roofline_op->rank != 4 || kv_tokens > UINT32_MAX)
+        {
+            antfly_metal_roofline_invalidate_frame(
+                &runtime->active_stage_sample,
+                ANTFLY_METAL_ROOFLINE_INVALID_PAGED_METADATA);
+        } else {
+            const uint64_t query_elements = antfly_metal_roofline_saturating_mul_u64(
+                antfly_metal_roofline_saturating_mul_u64(q_len, num_heads), head_dim);
+            const uint64_t query_io_bytes = antfly_metal_roofline_saturating_mul_u64(
+                query_elements, 2u * sizeof(float));
+            const uint64_t v_row_bytes = antfly_metal_roofline_saturating_mul_u64(
+                v_row_stride, v_element_bytes);
+            const uint64_t kv_row_bytes = antfly_metal_roofline_saturating_add_u64(
+                key_row_bytes, v_row_bytes);
+            const uint64_t kv_bytes = antfly_metal_roofline_saturating_mul_u64(
+                kv_tokens, kv_row_bytes);
+            const uint64_t logical_bytes = antfly_metal_roofline_saturating_add_u64(
+                query_io_bytes, kv_bytes);
+            if (logical_bytes == 0 || logical_bytes == UINT64_MAX) {
+                antfly_metal_roofline_invalidate_frame(
+                    &runtime->active_stage_sample,
+                    ANTFLY_METAL_ROOFLINE_INVALID_PAGED_BYTES);
+            } else {
+                roofline_op->shape[2] = (uint32_t)kv_tokens;
+                roofline_op->logical_bytes = logical_bytes;
+            }
+        }
+    }
+}
+
 static int antfly_metal_encode_paged_attention_slot_on_encoder(
     antfly_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,
@@ -35288,40 +35342,9 @@ static int antfly_metal_encode_paged_attention_slot_on_encoder(
             }
         }
     }
-    if (runtime->active_stage_sample.roofline_enabled != 0 &&
-        runtime->active_stage_sample.roofline_valid != 0 &&
-        runtime->active_stage_sample.roofline_current_op < runtime->active_stage_sample.roofline_op_count)
-    {
-        antfly_metal_roofline_op_capture *roofline_op =
-            &runtime->active_stage_sample.roofline_ops[
-                runtime->active_stage_sample.roofline_current_op];
-        if (roofline_op->kind != ANTFLY_METAL_ROOFLINE_OP_PAGED_ATTENTION ||
-            roofline_op->rank != 4 || kv_tokens > UINT32_MAX)
-        {
-            antfly_metal_roofline_invalidate_frame(
-                &runtime->active_stage_sample,
-                ANTFLY_METAL_ROOFLINE_INVALID_PAGED_METADATA);
-        } else {
-            const uint64_t query_elements = antfly_metal_roofline_saturating_mul_u64(
-                antfly_metal_roofline_saturating_mul_u64(q_len, num_heads), head_dim);
-            const uint64_t query_io_bytes = antfly_metal_roofline_saturating_mul_u64(
-                query_elements, 2u * sizeof(float));
-            const uint64_t kv_row_bytes = antfly_metal_roofline_saturating_add_u64(
-                key_row_bytes, runtime->attention_span_slot_v_row_stride[slot]);
-            const uint64_t kv_bytes = antfly_metal_roofline_saturating_mul_u64(
-                kv_tokens, kv_row_bytes);
-            const uint64_t logical_bytes = antfly_metal_roofline_saturating_add_u64(
-                query_io_bytes, kv_bytes);
-            if (logical_bytes == 0 || logical_bytes == UINT64_MAX) {
-                antfly_metal_roofline_invalidate_frame(
-                    &runtime->active_stage_sample,
-                    ANTFLY_METAL_ROOFLINE_INVALID_PAGED_BYTES);
-            } else {
-                roofline_op->shape[2] = (uint32_t)kv_tokens;
-                roofline_op->logical_bytes = logical_bytes;
-            }
-        }
-    }
+    antfly_metal_roofline_paged_attention_extent(
+        runtime, q_len, num_heads, head_dim, kv_tokens, key_row_bytes,
+        runtime->attention_span_slot_v_row_stride[slot], v_element_bytes);
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return failure_code;
     const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);
@@ -73619,6 +73642,9 @@ static int antfly_metal_decode_runtime_encode_paged_attention_slot_ex(
             }
         }
     }
+    antfly_metal_roofline_paged_attention_extent(
+        runtime, q_len, num_heads, head_dim, kv_tokens, key_row_bytes,
+        runtime->attention_span_slot_v_row_stride[slot], v_element_bytes);
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return -9;
     const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);

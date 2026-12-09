@@ -35191,17 +35191,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else {
             const qkv_planned = attention_setup_plan.beforeNext();
             const separate_a4b = layer.moe != null and !use_a4b_packed_qkv;
-            const shared_qkv = if (separate_a4b) try metal_runtime.tryApplySharedInputQuantizedLinearQkv(
-                self.provider_impl,
-                layer.q_linear_slot,
-                layer.k_linear_slot,
-                layer.v_linear_slot,
-                projection_input_mt,
-                1,
-                request.hidden_size,
-                attention_input_size,
-                kv_dim,
-            ) else null;
+            const shared_qkv = if (separate_a4b) shared: {
+                self.beginA4bRooflineOp(
+                    request,
+                    .attention_qkv_linear,
+                    layer_index,
+                    kv_position,
+                    &.{ 1, @intCast(request.hidden_size), @intCast(attention_input_size), @intCast(kv_dim) },
+                    rooflineQ4LinearBytes(1, request.hidden_size, attention_input_size + 2 * kv_dim),
+                );
+                break :shared try metal_runtime.tryApplySharedInputQuantizedLinearQkv(
+                    self.provider_impl,
+                    layer.q_linear_slot,
+                    layer.k_linear_slot,
+                    layer.v_linear_slot,
+                    projection_input_mt,
+                    1,
+                    request.hidden_size,
+                    attention_input_size,
+                    kv_dim,
+                );
+            } else null;
             if (shared_qkv) |qkv| {
                 q_projected = qkv.first;
                 have_q_projected = true;
