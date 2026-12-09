@@ -91,6 +91,11 @@ def main():
         type=Path,
         help="LibriSpeech parquet receipt used by qualify_transcription.py",
     )
+    parser.add_argument(
+        "--distinct-speakers",
+        action="store_true",
+        help="Select the first utterance per speaker in shard order, then apply offset and limit",
+    )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
@@ -115,13 +120,23 @@ def main():
     if digest != source["file"]["lfs"]["sha256"]:
         raise ValueError("Corpus checksum mismatch")
     corpus = pq.read_table(source["cache_path"], columns=["audio", "id", "text"])
-    rows = corpus.slice(args.offset, args.limit).to_pylist()
+    if args.distinct_speakers:
+        speakers = pq.read_table(source["cache_path"], columns=["speaker_id"])
+        first = {}
+        for index, speaker in enumerate(speakers["speaker_id"].to_pylist()):
+            first.setdefault(speaker, index)
+        rows = corpus.take(
+            list(first.values())[args.offset : args.offset + args.limit]
+        ).to_pylist()
+    else:
+        rows = corpus.slice(args.offset, args.limit).to_pylist()
     if len(rows) != args.limit:
         parser.error("requested range exceeds corpus length")
     report = {
         "model": args.model,
         "corpus_sha256": digest,
         "offset": args.offset,
+        "distinct_speakers": args.distinct_speakers,
         "prompt": args.prompt,
         "soundtrack_only": args.soundtrack_only,
         "expected_utterances": args.limit,

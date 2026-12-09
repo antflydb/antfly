@@ -27,7 +27,7 @@ A second run repeated the same prompt sentence 128 times and retained 64 outputs
 
 ## Video and transcription
 
-E2B and E4B returned every word of “The quick brown fox jumps over the lazy dog” from a gray four-frame H.264/AAC MP4 and VP8/Opus WebM. A silent WebM with the same frames produced a no-audio response. The static pictures supply no transcript cues. The Google 26B-A4B QAT checkpoint has a visual projector and no audio tower. It described the static gray video for all three inputs.
+E2B and E4B returned every word of “The quick brown fox jumps over the lazy dog” from a gray four-frame H.264/AAC MP4 and VP8/Opus WebM. A silent WebM with the same frames produced a no-audio response. The static pictures supply no transcript cues. The Google 26B-A4B QAT checkpoint has a visual projector and no audio tower. It described the static gray video for all three inputs. On the final HTTP path it also identified the first and last frame colors correctly in a red-to-blue MP4 and a blue-to-red WebM with the instruction sent before the video.
 
 The HTTP generation endpoint also received the first four utterances of the pinned LibriSpeech dummy clean validation shard as inline video. Each utterance was encoded with black frames and its original speech as H.264/AAC MP4 and VP8/Opus WebM. The four utterances total 33.055 seconds and 83 reference words from one speaker. Normalization uses the existing transcription scorer. Counts include substitutions, insertions and deletions.
 
@@ -42,6 +42,8 @@ An extended HTTP run used the first 16 utterances, 156.08 seconds and 361 refere
 | --- | ---: | ---: |
 | E2B | 28 / 361 (7.8%) | 29 / 361 (8.0%) |
 | E4B | 29 / 361 (8.0%) | 28 / 361 (7.8%) |
+
+The final HTTP parser preserves the position of the video inside the user's content array. Repeating the 16-clip run with the instruction before the video gave E2B 29/361 (8.0%) for MP4 and 28/361 (7.8%) for WebM. E4B had 28/361 (7.8%) and 26/361 (7.2%). Both endpoints accepted H.264/ALAC, VP8/Vorbis and silent WebM, and returned HTTP 400 for truncated WebM. The per-utterance CSV records the order actually rendered in each run.
 
 Dropping the first utterance from each encoding leaves the same 150.225 seconds of speech per model and container. E2B served those 15 MP4 requests in 6.63 s and the 15 WebM requests in 7.01 s. E4B took 11.43 s and 11.70 s. These are serial HTTP round-trip times including frame and audio preparation, decoder prefill and naturally stopped transcripts. The clips contain static black frames. Changing scenes can require more projection work.
 

@@ -14,15 +14,19 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    weights = parser.add_mutually_exclusive_group(required=True)
+    weights.add_argument(
         "--gguf",
-        required=True,
         type=Path,
         help="Decoder-only GGUF in a directory without a projector",
     )
+    weights.add_argument(
+        "--safetensors",
+        type=Path,
+        help="Local Hugging Face checkpoint in its published dtype",
+    )
     parser.add_argument(
         "--metadata",
-        required=True,
         type=Path,
         help="Matching Hugging Face config and tokenizer directory",
     )
@@ -38,6 +42,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.28)
     args = parser.parse_args()
+    if args.gguf and not args.metadata:
+        parser.error("--gguf requires --metadata")
     matches = re.findall(
         r"^prompt_token_ids:((?: [0-9]+)+)$", args.native_log.read_text(), re.MULTILINE
     )
@@ -57,16 +63,31 @@ def main():
 
     import vllm
 
-    with args.gguf.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    checkpoint = args.gguf or args.safetensors
+    metadata = args.metadata or checkpoint
+    engine_options = {}
+    if args.gguf:
+        with args.gguf.open("rb") as source:
+            identity = {
+                "gguf_sha256": hashlib.file_digest(source, "sha256").hexdigest()
+            }
+        engine_options.update(config_format="gguf", load_format="gguf", dtype="half")
+    else:
+        shards = sorted(checkpoint.glob("*.safetensors"))
+        if not shards:
+            parser.error("expected safetensors weights in the checkpoint directory")
+        digests = {}
+        for shard in shards:
+            with shard.open("rb") as source:
+                digests[shard.name] = hashlib.file_digest(source, "sha256").hexdigest()
+        identity = {"safetensors_sha256": digests}
+        engine_options.update(load_format="safetensors", dtype="auto")
     model = vllm.LLM(
-        model=str(args.gguf.absolute()),
-        hf_config_path=str(args.metadata.resolve()),
-        tokenizer=str(args.metadata.resolve()),
-        dtype="half",
+        model=str(checkpoint.absolute()),
+        hf_config_path=str(metadata.resolve()),
+        tokenizer=str(metadata.resolve()),
         kv_cache_dtype="auto",
-        config_format="gguf",
-        load_format="gguf",
+        **engine_options,
         language_model_only=True,
         disable_log_stats=False,
         enable_prefix_caching=False,
@@ -114,7 +135,7 @@ def main():
 
     report = {
         "vllm": vllm.__version__,
-        "gguf_sha256": digest,
+        **identity,
         "context": args.context,
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "prompt_ids": ids,
