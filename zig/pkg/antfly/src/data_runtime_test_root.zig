@@ -1264,6 +1264,11 @@ const QuePaxaWorkHandoff = struct {
     const a = std.testing.allocator;
     const binding = mounted.Binding{ .table = "docs", .table_id = 7, .metadata_group = 9, .metadata_incarnation = "11111111111111111111111111111111".* };
     const group = 77;
+    const return_request: u128 = 7701;
+    const target_voters = [_]u64{ 4, 5, 6 };
+    const Handoff = @import("replication/handoff.zig");
+    const ReturnDraft = @import("replication/return_export.zig").Draft;
+    const raft_engine = @import("raft_engine");
     const members = [_]Member{
         .{ .node_id = 1, .store_id = 11, .root_incarnation = 101, .root_public_key = @splat(51) },
         .{ .node_id = 2, .store_id = 12, .root_incarnation = 102, .root_public_key = @splat(52) },
@@ -1682,25 +1687,28 @@ const QuePaxaWorkHandoff = struct {
         }, .sync_level = .write };
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, finalize, .none, suspended));
         try successor.batchOwned(a, fence, binding.table, finalize, .none, replacement);
+        try std.testing.expectEqual(before_artifact + 7, try voters[1].replica.appliedIndex());
+        const identified = batch("{\"count\":2}", &write);
+        try successor.batchIdentified(a, fence, binding.table, identified, .none, return_request);
+        const command = try raft_batch.encodeIdentifiedRows(a, binding.table, identified);
+        defer a.free(command);
         const applied = try voters[1].replica.appliedIndex();
-        try std.testing.expectEqual(before_artifact + 7, applied);
         for (&voters) |*voter| {
             try voter.expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(applied, try voter.replica.appliedIndex());
         }
 
         for (&voters) |*voter| voter.replica.follower.stop();
-        try verifyReturnQuorum(io, dir, root, catalog, &voters);
+        try verifyReturnQuorum(io, root, catalog, &voters, command);
     }
 
-    fn verifyReturnQuorum(io: std.Io, dir: std.Io.Dir, root: []const u8, catalog: CatalogSource, voters: *[3]Voter) !void {
-        const Handoff = @import("replication/handoff.zig");
+    fn verifyReturnQuorum(io: std.Io, root: []const u8, catalog: CatalogSource, voters: *[3]Voter, command: []const u8) !void {
         const source = voters[1].replica;
         var draft = try source.peer.draftRaftReturn(&source.checkpoint, .{
             .migration = 77,
             .group = group,
             .incarnation = "22222222222222222222222222222222".*,
-            .voters = &.{members[1].node_id},
+            .voters = &target_voters,
             .image_source = members[1].node_id,
         }, .{ .entries = 64, .snapshot_bytes = 4 << 20 });
         defer draft.deinit();
@@ -1728,24 +1736,221 @@ const QuePaxaWorkHandoff = struct {
         const quorum: []const Handoff.Receipt = &.{ producer, witnesses[1] };
         try draft.plan.verifyImage(auth, quorum, draft.image(), draft.receipts);
 
-        try dir.createDirPath(io, "returned-voter");
-        const target = try std.fs.path.join(a, &.{ root, "returned-voter" });
-        defer a.free(target);
-        var machine = try runtime.RaftTableApplyStateMachine.init(a, target, catalog, null);
-        var owner = Bound.init(&machine.write_source) catch |err| {
-            machine.deinit();
-            return err;
-        };
-        defer owner.deinitOwner();
-        defer machine.deinit();
-        try owner.owner.startApplyControl(io);
-        var projection = try ApplyStore.init(a, .{ .root_dir = target, .native_source_delegate = true, .context = owner.context.handle });
-        defer projection.deinit();
-        machine.kernel_owner_source = owner.owner;
-        machine.topology_apply_store = &projection;
-        try machine.stageNativeRaftReturn(members[1].node_id, binding, draft.plan, auth, quorum, draft.image(), draft.receipts);
-        var row = (try owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) orelse return error.MissingDocument;
-        defer row.deinit(a);
-        try std.testing.expectEqualStrings("{\"count\":2}", row.json);
+        var returned: [target_voters.len]ReturnedVoter = @splat(.{});
+        defer for (&returned) |*voter| voter.deinit();
+        for (&returned, target_voters) |*voter, node| {
+            try voter.stage(io, root, catalog, node, &draft, auth, quorum);
+            try voter.open(io, catalog, draft.plan, auth.plan_digest, true);
+            try voter.expectRow("{\"count\":2}");
+        }
+        try connectReturned(&returned);
+        try electReturned(&returned, 0);
+        try returned[0].expectReplay(command, draft.plan.cut - 1);
+        const first = try returned[0].propose(io, "{\"count\":3}");
+        try applyReturned(&returned, first);
+
+        // Cold-start only the other two disks and elect a new leader.
+        for (&returned) |*voter| voter.close();
+        for (returned[1..]) |*voter| {
+            try voter.open(io, catalog, draft.plan, auth.plan_digest, false);
+            try voter.expectRow("{\"count\":3}");
+        }
+        try connectReturned(&returned);
+        try electReturned(&returned, 1);
+        try returned[1].expectReplay(command, draft.plan.cut - 1);
+        const second = try returned[1].propose(io, "{\"count\":4}");
+        try applyReturned(&returned, second);
+        for (returned[1..]) |*voter| try voter.expectRow("{\"count\":4}");
+
+        // The former leader starts from its older disk and catches up over Raft.
+        try returned[0].open(io, catalog, draft.plan, auth.plan_digest, false);
+        try returned[0].expectRow("{\"count\":3}");
+        try connectReturned(&returned);
+        try applyReturned(&returned, second);
+        for (&returned) |*voter| try voter.expectRow("{\"count\":4}");
+    }
+
+    const ReturnedVoter = struct {
+        root: ?[]const u8 = null,
+        catalog_path: ?[]const u8 = null,
+        node: u64 = 0,
+        machine: runtime.RaftTableApplyStateMachine = undefined,
+        owner: Bound = undefined,
+        fallback: raft_engine.core.MemoryStorage = undefined,
+        managed: ?app.raft.ManagedHttpHostService = null,
+        endpoint: ?[]const u8 = null,
+
+        fn initApply(self: *@This(), io: std.Io, catalog: CatalogSource) !void {
+            self.machine = try runtime.RaftTableApplyStateMachine.init(a, self.root.?, catalog, null);
+            self.owner = Bound.init(&self.machine.write_source) catch |err| {
+                self.machine.deinit();
+                return err;
+            };
+            errdefer self.deinitApply();
+            try self.owner.owner.startApplyControl(io);
+            self.machine.kernel_owner_source = self.owner.owner;
+        }
+
+        fn deinitApply(self: *@This()) void {
+            self.machine.deinit();
+            self.owner.deinitOwner();
+        }
+
+        fn stage(self: *@This(), io: std.Io, root: []const u8, catalog: CatalogSource, node: u64, draft: *const ReturnDraft, auth: Handoff.Authorization, seals: []const Handoff.Receipt) !void {
+            self.node = node;
+            self.root = try std.fmt.allocPrint(a, "{s}/returned-{d}", .{ root, node });
+            try std.Io.Dir.cwd().createDirPath(io, self.root.?);
+            self.catalog_path = try std.fs.path.join(a, &.{ self.root.?, "catalog" });
+            try self.initApply(io, catalog);
+            defer self.deinitApply();
+            var projection = try ApplyStore.init(a, .{ .root_dir = self.root.?, .native_source_delegate = true, .context = self.owner.context.handle });
+            defer projection.deinit();
+            self.machine.topology_apply_store = &projection;
+            try self.machine.stageNativeRaftReturn(node, binding, draft.plan, auth, seals, draft.image(), draft.receipts);
+        }
+
+        fn describe(ptr: *anyopaque, record: app.raft.catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{
+                .group = .{
+                    .group_id = record.group_id,
+                    .local_node_id = record.local_node_id,
+                    .raft_config = .{
+                        .id = record.local_node_id,
+                        .group_id = record.group_id,
+                        .peers = &target_voters,
+                        .election_tick = 10,
+                        .heartbeat_tick = 1,
+                    },
+                    .storage = self.fallback.storage(),
+                },
+                .initial_voters = &target_voters,
+                .bootstrap = .persisted,
+            };
+        }
+
+        fn open(self: *@This(), io: std.Io, catalog: CatalogSource, plan: Handoff.ReturnPlan, authorized: [32]u8, create: bool) !void {
+            try self.initApply(io, catalog);
+            errdefer self.deinitApply();
+            self.fallback = raft_engine.core.MemoryStorage.init(a);
+            errdefer self.fallback.deinit();
+            self.managed = try app.raft.ManagedHttpHostService.init(a, .{ .http = .{
+                .host = .{ .local_node_id = self.node, .replica_root_dir = self.root.?, .replica_catalog_path = self.catalog_path.?, .replica_state_backend = .wal },
+                .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = self.root.? } },
+            } }, .{
+                .http = .{ .host = .{
+                    .io = io,
+                    .descriptor_factory = .{ .ptr = self, .vtable = &.{ .build_descriptor = describe } },
+                    .runtime_hooks = .{ .state_machine = self.machine.stateMachine() },
+                } },
+                .data_apply_storage_context = self.owner.context.handle,
+                .native_snapshot_delegate = self.machine.nativeSnapshotDelegate(),
+                .native_raft_returns = &.{.{ .plan = plan, .authorized = authorized }},
+            }, .{}, .{});
+            errdefer {
+                self.managed.?.deinit();
+                self.managed = null;
+            }
+            self.machine.topology_apply_store = self.managed.?.host.owned_data_store;
+            if (create) _ = try self.host().ensureReplica(.{ .local_node_id = self.node, .group_id = group, .replica_id = self.node, .bootstrap_mode = .persisted });
+            try std.testing.expect(self.host().hasReplica(group));
+            try self.managed.?.start();
+            self.endpoint = try self.managed.?.baseUri(a);
+        }
+
+        fn host(self: *@This()) *app.raft.Host {
+            return self.managed.?.host.http_host.host;
+        }
+
+        fn durable(self: *@This()) *app.raft.storage.WalReplicaState {
+            return self.managed.?.host.owned_wal_replica_provider.?.stateForGroup(group).?;
+        }
+
+        fn close(self: *@This()) void {
+            if (self.managed) |*managed| {
+                managed.deinit();
+                self.managed = null;
+                self.fallback.deinit();
+                self.deinitApply();
+            }
+            if (self.endpoint) |uri| a.free(uri);
+            self.endpoint = null;
+        }
+
+        fn deinit(self: *@This()) void {
+            self.close();
+            if (self.catalog_path) |path| a.free(path);
+            if (self.root) |path| a.free(path);
+        }
+
+        fn expectRow(self: *@This(), expected: []const u8) !void {
+            var row = (try self.owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) orelse return error.MissingDocument;
+            defer row.deinit(a);
+            try std.testing.expectEqualStrings(expected, row.json);
+        }
+
+        fn expectReplay(self: *@This(), canonical: []const u8, index: u64) !void {
+            const before = try self.durable().storage().lastIndex();
+            const replay = (try self.host().replayReturnedRequest(group, return_request, canonical)) orelse return error.MissingReturnReceipt;
+            try std.testing.expectEqual(index, try replay.requireSuccess());
+            var write: [1]app.db.types.BatchWrite = undefined;
+            const changed = try raft_batch.encodeIdentifiedRows(a, binding.table, batch("{\"count\":99}", &write));
+            defer a.free(changed);
+            try std.testing.expectError(error.RequestConflict, self.host().replayReturnedRequest(group, return_request, changed));
+            try std.testing.expectEqual(before, try self.durable().storage().lastIndex());
+        }
+
+        fn propose(self: *@This(), io: std.Io, json: []const u8) !u64 {
+            const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(io).nanoseconds));
+            var descriptor = try self.owner.owner.loadDescriptorWithDeadline(a, group, binding.table, self.machine.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
+            defer descriptor.deinit(a);
+            var write: [1]app.db.types.BatchWrite = undefined;
+            const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(batch(json, &write), mounted.row_protocol, now);
+            const entry = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, request, mounted.row_protocol, now, descriptor.view());
+            defer a.free(entry);
+            return (try self.host().proposeAccepted(group, entry)).accepted_index;
+        }
+    };
+
+    fn connectReturned(voters: []ReturnedVoter) !void {
+        for (voters) |*local| {
+            const managed = if (local.managed) |*value| value else continue;
+            for (voters) |*peer| {
+                if (peer == local) continue;
+                const uri = peer.endpoint orelse continue;
+                _ = try managed.host.http_host.upsertResolvedPeerEndpoints(group, peer.node, &.{.{ .protocol = .http, .address = uri, .metadata = "" }});
+            }
+        }
+    }
+
+    fn progressReturned(voters: []ReturnedVoter) !void {
+        for (voters) |*voter| {
+            if (voter.managed) |*managed| _ = try managed.host.runProgressRoundBounded(32, 32);
+        }
+    }
+
+    fn electReturned(voters: []ReturnedVoter, index: usize) !void {
+        const candidate = voters[index].host();
+        try candidate.campaignGroup(group);
+        for (0..64) |_| {
+            try progressReturned(voters);
+            if (candidate.isLocalLeader(group)) return;
+        }
+        return error.RaftReturnElectionDidNotFinish;
+    }
+
+    fn applyReturned(voters: []ReturnedVoter, index: u64) !void {
+        for (0..64) |_| {
+            for (voters) |*voter| {
+                if (voter.managed == null) continue;
+                const host = voter.host();
+                if (host.isLocalLeader(group)) try host.runtime_host.tickGroup(group);
+            }
+            try progressReturned(voters);
+            for (voters) |*voter| {
+                if (voter.managed != null and voter.durable().completedAppliedIndex() < index) break;
+            } else return;
+        }
+        return error.RaftReturnApplyDidNotFinish;
     }
 };

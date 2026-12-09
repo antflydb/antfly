@@ -289,8 +289,11 @@ route before replaying an imported `Idempotency-Key`. A changed payload
 conflicts with the imported receipt. A key absent from the imported set is
 rejected. A normal write without an idempotency key can enter the local
 Raft leader's ordinary apply path. The return guard rejects forwarded Raft
-proposals and keeps the authorized voter set fixed. Multi-voter native
-returns still need qualification.
+proposals and keeps the authorized voter set fixed. The linked-owner test
+(`zig build quepaxa-mounted-table-test`) stages three native Raft voters in
+separate roots. It tests a cold majority election, replay on the new leader,
+and recovery of the former leader over the peer transport. Deployment
+orchestration for staging and switching all voters remains open.
 
 ## Public research-job lifecycle
 
