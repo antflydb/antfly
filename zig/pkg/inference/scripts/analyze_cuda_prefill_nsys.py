@@ -192,9 +192,15 @@ def summarize_decode(
         raise ValueError("decode steps must be positive")
     if skip_tail < 0:
         raise ValueError("decode tail skip must be nonnegative")
-    name, grid = {
-        "antfly": ("termite_argmax_reduce_rows_pairs_f32_w16", None),
-        "llama.cpp": ("mul_mat_vec_q", (262144, 1, 1)),
+    names, grid = {
+        "antfly": (
+            (
+                "antfly_argmax_reduce_rows_pairs_f32_w16",
+                "termite_argmax_reduce_rows_pairs_f32_w16",
+            ),
+            None,
+        ),
+        "llama.cpp": (("mul_mat_vec_q",), (262144, 1, 1)),
     }[engine]
     source = path.resolve()
     connection = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
@@ -204,16 +210,16 @@ def summarize_decode(
             JOIN StringIds AS strings ON strings.id = kernels.shortName
         """
         anchors = connection.execute(
-            "SELECT kernels.end, kernels.globalPid, kernels.deviceId, kernels.contextId "
+            "SELECT kernels.end, kernels.globalPid, kernels.deviceId, kernels.contextId, strings.value "
             + kernels
-            + "WHERE strings.value = ? "
+            + f"WHERE strings.value IN ({', '.join('?' for _ in names)}) "
             + (
                 "AND kernels.gridX = ? AND kernels.gridY = ? AND kernels.gridZ = ? "
                 if grid
                 else ""
             )
             + "ORDER BY kernels.end",
-            (name, *(grid or ())),
+            (*names, *(grid or ())),
         ).fetchall()
         if expected_anchors is not None and len(anchors) != expected_anchors:
             raise ValueError(
@@ -224,7 +230,7 @@ def summarize_decode(
                 f"{steps} complete intervals and {skip_tail} skipped intervals "
                 f"require at least {steps + skip_tail + 1} vocabulary outputs"
             )
-        scopes = {tuple(anchor[1:]) for anchor in anchors}
+        scopes = {tuple(anchor[1:4]) for anchor in anchors}
         if len(scopes) != 1:
             raise ValueError(
                 "vocabulary outputs span more than one CUDA process or context"
@@ -239,11 +245,12 @@ def summarize_decode(
         for begin, finish, label, x, y, z in connection.execute(
             "SELECT kernels.start, kernels.end, strings.value, kernels.gridX, kernels.gridY, kernels.gridZ "
             + kernels
-            + "WHERE kernels.start >= ? AND kernels.end <= ? "
+            + "WHERE kernels.end > ? AND kernels.start < ? "
             + "AND kernels.globalPid = ? AND kernels.deviceId = ? AND kernels.contextId = ?",
             (start, end, *next(iter(scopes))),
         ):
             key = (label, x, y, z)
+            begin, finish = max(begin, start), min(finish, end)
             durations[key] += finish - begin
             launches[key] += 1
             intervals.append((begin, finish))
@@ -252,7 +259,7 @@ def summarize_decode(
             "schema": "antfly.cuda_gemma4_decode_nsys_summary.v1",
             "source": str(source),
             "engine": engine,
-            "anchor": {"kernel": name, "grid": grid, "count": len(anchors)},
+            "anchor": {"kernel": anchors[last][4], "grid": grid, "count": len(anchors)},
             "steps": steps,
             "skipped_tail_steps": skip_tail,
             "elapsed_ms_per_step": (end - start) / interval_ms,

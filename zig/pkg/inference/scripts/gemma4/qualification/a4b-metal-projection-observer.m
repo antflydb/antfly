@@ -123,10 +123,11 @@ static void observe_encoder(Class c) {
     hook(c, bytes, ^(id self, const void *data, NSUInteger length, NSUInteger index) {
       NSMutableDictionary *e = objc_getAssociatedObject(self, &encoder_key);
       NSString *pipeline = objc_getAssociatedObject(self, &pipeline_key);
-      // The Q4 matrix kernels bind termite_metal_linear_params at index 3.
+      // The Q4 matrix kernels bind the linear parameters at index 3.
       // Its first three words are rows, input width, and output width.
       if (e && data && index == 3 && length == 6 * sizeof(uint32_t) &&
-          [pipeline hasPrefix:@"termite_q4_0_linear_mm_sg"]) {
+          ([pipeline hasPrefix:@"antfly_q4_0_linear_mm_sg"] ||
+           [pipeline hasPrefix:@"termite_q4_0_linear_mm_sg"])) {
         uint32_t shape[3];
         memcpy(shape, data, sizeof(shape));
         e[@"dense_shape"] = @[@(shape[0]), @(shape[1]), @(shape[2])];
