@@ -544,10 +544,23 @@ Embedded Zig callers can set `Connection.Options.file_cipher` to
 opening an existing file. Stable snapshots preserve the file suite.
 Rekey can change the suite by writing a new encrypted generation.
 
-LSM WAL records and the local key wrapping implementation use
-XChaCha20-Poly1305. Encrypted LSM run blocks select AES-256-GCM where
-supported. A CNSA 2.0 deployment also needs AES-256 across its required
-storage and wrapping paths, with qualification of deployed key
+Set `ANTFLY_LSM_WAL_CIPHER=aes256-gcm` on a process that mounts managed
+encrypted directories to write version 3 WAL records. The managed
+directory API also accepts `.wal_cipher = .aes256_gcm`. The setting
+covers state and changefeed WAL and the protected vector and posting
+streams that use the same framing. Readers authenticate each record's
+version and position, so older XChaCha20-Poly1305 records and new AES
+records can share a segment during migration. The AES record key comes
+from HKDF-SHA-384 and a fresh random value, with distinct nonces for the
+header and body.
+
+Upgrade directory readers and recovery tools before enabling this
+profile. Selecting `xchacha20-poly1305` applies to subsequent writes.
+Version 3 readers remain necessary while AES records are retained.
+Encrypted LSM run blocks select AES-256-GCM where supported. The local
+key wrapping implementation and encrypted LSM manifests still use
+XChaCha20-Poly1305. A CNSA 2.0 deployment also needs AES-256 across its
+required storage and wrapping paths, with qualification of deployed key
 establishment and signature policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 

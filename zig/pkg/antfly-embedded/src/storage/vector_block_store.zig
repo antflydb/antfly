@@ -7550,6 +7550,7 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(83), @splat(71));
     defer parent.deinit();
+    parent.write_suite = .aes256_gcm;
     var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
     defer other.deinit();
     const marker = "private-vector-patient-unique";
@@ -7571,6 +7572,7 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
         try std.testing.expectEqual(wire, try writer.activeWalWireBytes(path, logical));
         const captured = try storage.readFileRangeAlloc(a, path, 0, @intCast(wire));
         defer a.free(captured);
+        try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, captured[4..6], .little));
         try std.testing.expect(std.mem.indexOf(u8, captured, marker) == null);
         try std.testing.expect(std.mem.indexOf(u8, captured, std.mem.sliceAsBytes(values[0..8])) == null);
         var receipt = writer.manifest.?;

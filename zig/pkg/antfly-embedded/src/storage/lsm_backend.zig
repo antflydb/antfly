@@ -11939,12 +11939,13 @@ fn implementationTests() type {
             try tmp.dir.createDirPath(io, "primary");
             const root = try tmp.dir.realPathFileAlloc(io, "primary", a);
             defer a.free(root);
-            const opts: Options = .{ .directory_key = .{ .io = io, .provider = old.provider(), .owner = "table-784" } };
+            const opts: Options = .{ .directory_key = .{ .io = io, .provider = old.provider(), .owner = "table-784", .wal_cipher = .aes256_gcm } };
             var id: [16]u8 = undefined;
             var before: []u8 = undefined;
             {
                 var db = try Backend.open(a, root, opts);
                 defer db.abandonAfterCrash();
+                try std.testing.expectEqual(.aes256_gcm, db.options.wal_protection.?.write_suite);
                 id = db.options.wal_protection.?.scope_id;
                 before = try a.dupe(u8, db.directory_key_envelope.?);
                 errdefer a.free(before);
@@ -11977,11 +11978,13 @@ fn implementationTests() type {
             try std.testing.expectError(error.Unavailable, Backend.open(a, root, opts));
             var ro = opts;
             ro.directory_key.?.provider = new.provider();
+            ro.directory_key.?.wal_cipher = .xchacha20_poly1305;
             ro.backend = .{ .create_if_missing = false, .read_only = true };
             {
                 var db = try Backend.open(a, root, ro);
                 defer db.close();
                 try std.testing.expectError(error.ReadOnly, db.rewrapDirectoryKey(null));
+                try std.testing.expectEqual(.xchacha20_poly1305, db.options.wal_protection.?.write_suite);
                 try std.testing.expectEqualSlices(u8, &id, &db.options.wal_protection.?.scope_id);
                 var txn = try db.beginRead();
                 defer txn.abort();

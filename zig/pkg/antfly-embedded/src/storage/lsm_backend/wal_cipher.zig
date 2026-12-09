@@ -13,26 +13,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Directory WAL v2. A fixed authenticated header protects the extent before
-//! recovery can use it to classify the tail. Each pair of XChaCha20-Poly1305
-//! messages uses a random nonce prefix and distinct low bits for header/body.
+//! The authenticated WAL header protects the extent before recovery can use
+//! it to classify the tail. Each record has distinct header and body nonces.
 const std = @import("std");
-const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const directory_key = @import("../../common/directory_key.zig");
+const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
-pub const version = 2;
+pub const Suite = directory_key.WalCipher;
+const tag_len = XChaCha.tag_length;
 pub const header_len = 60;
-pub const overhead = header_len + Aead.tag_length;
+pub const overhead = header_len + tag_len;
 pub const Lane = enum(u8) { main, changefeed };
 
 /// The caller owns the unwrapped data key for the lifetime of the WAL owner.
 /// scope_id identifies one physical store incarnation across reopen and copy.
 pub const Protection = struct {
     managed: bool = false,
+    write_suite: Suite = .xchacha20_poly1305,
     index_format: @import("../../common/directory_key.zig").IndexFormat = .primary,
     runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
     scope_id: [16]u8,
-    key: [Aead.key_length]u8,
+    key: [XChaCha.key_length]u8,
 
     /// A table DEK may protect several stores and data formats. Only this
     /// store's domain-separated WAL subkey is retained by its backend.
@@ -67,7 +71,9 @@ pub const Protection = struct {
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {
         var key = self.controlTag(purpose, name);
         defer std.crypto.secureZero(u8, &key);
-        return .initForDirectory(self.io, &key, self.scope_id);
+        var derived = initForDirectory(self.io, &key, self.scope_id);
+        derived.write_suite = self.write_suite;
+        return derived;
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
@@ -146,61 +152,122 @@ fn associated(protection: *const Protection, position: Position, prefix: *const 
     return bytes;
 }
 
+const RecordCipher = struct {
+    suite: Suite,
+    key: [32]u8,
+
+    fn init(protection: *const Protection, suite: Suite, salt: *const [24]u8) RecordCipher {
+        return .{ .suite = suite, .key = switch (suite) {
+            .xchacha20_poly1305 => protection.key,
+            .aes256_gcm => blk: {
+                var extracted = Hkdf.extract(salt, &protection.key);
+                defer std.crypto.secureZero(u8, &extracted);
+                var key: [32]u8 = undefined;
+                Hkdf.expand(&key, "antfly/directory-wal/aes256-gcm/record/v1", extracted);
+                break :blk key;
+            },
+        } };
+    }
+
+    fn deinit(self: *RecordCipher) void {
+        std.crypto.secureZero(u8, &self.key);
+    }
+
+    fn encrypt(self: *const RecordCipher, ciphertext: []u8, tag: *[tag_len]u8, plain: []const u8, aad: []const u8, nonce: [24]u8) void {
+        switch (self.suite) {
+            .xchacha20_poly1305 => XChaCha.encrypt(ciphertext, tag, plain, aad, nonce, self.key),
+            .aes256_gcm => Aes.encrypt(ciphertext, tag, plain, aad, nonce[0..Aes.nonce_length].*, self.key),
+        }
+    }
+
+    fn decrypt(self: *const RecordCipher, plain: []u8, ciphertext: []const u8, tag: [tag_len]u8, aad: []const u8, nonce: [24]u8) !void {
+        switch (self.suite) {
+            .xchacha20_poly1305 => try XChaCha.decrypt(plain, ciphertext, tag, aad, nonce, self.key),
+            .aes256_gcm => try Aes.decrypt(plain, ciphertext, tag, aad, nonce[0..Aes.nonce_length].*, self.key),
+        }
+    }
+};
+
 /// The caller encodes the payload directly in its final allocation.
 pub fn seal(protection: *const Protection, position: Position, magic: u32, sequence: u64, frame: []u8) !void {
-    const data = frame[header_len .. frame.len - Aead.tag_length];
+    const data = frame[header_len .. frame.len - tag_len];
     const len = std.math.cast(u32, data.len) orelse return error.Overflow;
     std.mem.writeInt(u32, frame[0..4], magic, .little);
-    std.mem.writeInt(u16, frame[4..6], version, .little);
+    std.mem.writeInt(u16, frame[4..6], @backingInt(protection.write_suite), .little);
     std.mem.writeInt(u16, frame[6..8], header_len, .little);
     const nonce = frame[8..32];
     try protection.io.randomSecure(nonce);
     nonce[0] &= 0xfe;
+    var crypt = RecordCipher.init(protection, protection.write_suite, nonce);
+    defer crypt.deinit();
     const aad = associated(protection, position, frame[0..8]);
     var metadata: [12]u8 = undefined;
     std.mem.writeInt(u32, metadata[0..4], len, .little);
     std.mem.writeInt(u64, metadata[4..12], sequence, .little);
-    Aead.encrypt(frame[32..44], frame[44..60], &metadata, &aad, nonce.*, protection.key);
+    crypt.encrypt(frame[32..44], frame[44..60], &metadata, &aad, nonce.*);
     var body_nonce = nonce.*;
     body_nonce[0] |= 1;
-    Aead.encrypt(data, frame[frame.len - Aead.tag_length ..][0..Aead.tag_length], data, frame[0..header_len], body_nonce, protection.key);
+    crypt.encrypt(data, frame[frame.len - tag_len ..][0..tag_len], data, frame[0..header_len], body_nonce);
 }
 
 pub const Frame = struct { sequence: u64, payload: []u8, size: usize };
 
-pub const Header = struct { len: usize, sequence: u64 };
-
-/// Validate the encoded length and position before allocating or determining
-/// whether an incomplete final record is a recoverable write interruption.
-pub fn openHeader(protection: *const Protection, position: Position, bytes: []const u8) !?Header {
-    if (bytes.len == 5 and bytes[4] != version) return error.UnsupportedLsmWalVersion;
-    if (bytes.len < 6) return null;
-    if (std.mem.readInt(u16, bytes[4..6], .little) != version) return error.UnsupportedLsmWalVersion;
+fn readSuite(bytes: []const u8) !?Suite {
+    if (bytes.len < 5) return null;
+    const prefix = if (bytes.len == 5) @as(u16, bytes[4]) else std.mem.readInt(u16, bytes[4..6], .little);
+    const suite = std.enums.fromInt(Suite, prefix) orelse return error.UnsupportedLsmWalVersion;
     if (bytes.len == 7 and bytes[6] != header_len) return error.UnsupportedLsmWalHeader;
     if (bytes.len < 8) return null;
     if (std.mem.readInt(u16, bytes[6..8], .little) != header_len) return error.UnsupportedLsmWalHeader;
-    if (bytes.len < header_len) return null;
-    const nonce = bytes[8..32].*;
-    if (nonce[0] & 1 != 0) return error.AuthenticationFailed;
-    const aad = associated(protection, position, bytes[0..8]);
-    var metadata: [12]u8 = undefined;
-    try Aead.decrypt(&metadata, bytes[32..44], bytes[44..60].*, &aad, nonce, protection.key);
-    return .{ .len = std.mem.readInt(u32, metadata[0..4], .little), .sequence = std.mem.readInt(u64, metadata[4..12], .little) };
+    return if (bytes.len < header_len) null else suite;
 }
 
-/// Returns null only for a compatible prefix or an authenticated incomplete
-/// body. A complete record is decrypted in place before its consumer runs.
-pub fn open(protection: *const Protection, position: Position, bytes: []u8) !?Frame {
-    const header = (try openHeader(protection, position, bytes)) orelse return null;
-    const len = header.len;
-    const size = try std.math.add(usize, overhead, len);
-    if (bytes.len < size) return null;
-    const data = bytes[header_len..][0..len];
-    var nonce = bytes[8..32].*;
-    nonce[0] |= 1;
-    Aead.decrypt(data, data, bytes[size - Aead.tag_length ..][0..Aead.tag_length].*, bytes[0..header_len], nonce, protection.key) catch |err| {
-        std.crypto.secureZero(u8, data);
-        return err;
+pub const VerifiedHeader = struct {
+    len: usize,
+    sequence: u64,
+    wire: [header_len]u8,
+    crypt: RecordCipher,
+
+    pub fn deinit(self: *VerifiedHeader) void {
+        self.crypt.deinit();
+    }
+
+    pub fn openBody(self: *const VerifiedHeader, bytes: []u8) !?Frame {
+        const size = try std.math.add(usize, overhead, self.len);
+        if (bytes.len < size) return null;
+        const data = bytes[header_len..][0..self.len];
+        var nonce = self.wire[8..32].*;
+        nonce[0] |= 1;
+        self.crypt.decrypt(data, data, bytes[size - tag_len ..][0..tag_len].*, &self.wire, nonce) catch |err| {
+            std.crypto.secureZero(u8, data);
+            return err;
+        };
+        return .{ .payload = data, .sequence = self.sequence, .size = size };
+    }
+};
+
+/// The authenticated metadata is the only source of the body length.
+/// Keep the record key for callers that read the header and body separately.
+pub fn openHeader(protection: *const Protection, position: Position, bytes: []const u8) !?VerifiedHeader {
+    const suite = (try readSuite(bytes)) orelse return null;
+    const nonce = bytes[8..32];
+    if (nonce[0] & 1 != 0) return error.AuthenticationFailed;
+    var crypt = RecordCipher.init(protection, suite, nonce);
+    errdefer crypt.deinit();
+    const aad = associated(protection, position, bytes[0..8]);
+    var metadata: [12]u8 = undefined;
+    try crypt.decrypt(&metadata, bytes[32..44], bytes[44..60].*, &aad, nonce.*);
+    return .{
+        .len = std.mem.readInt(u32, metadata[0..4], .little),
+        .sequence = std.mem.readInt(u64, metadata[4..12], .little),
+        .wire = bytes[0..header_len].*,
+        .crypt = crypt,
     };
-    return .{ .payload = data, .sequence = header.sequence, .size = size };
+}
+
+/// A compatible torn prefix or an authenticated incomplete body ends the log.
+pub fn open(protection: *const Protection, position: Position, bytes: []u8) !?Frame {
+    var header = (try openHeader(protection, position, bytes)) orelse return null;
+    defer header.deinit();
+    return header.openBody(bytes);
 }

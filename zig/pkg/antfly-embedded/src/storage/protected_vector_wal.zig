@@ -68,7 +68,8 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
         const prefix = @min(n, magic.len);
         if (!std.mem.eql(u8, buffer[0..prefix], magic[0..prefix])) return error.InvalidVectorWalMagic;
         const position = cipher.Position{ .lane = .main, .segment = generation, .offset = logical };
-        const header = (try cipher.openHeader(scope, position, buffer[0..n])) orelse break;
+        var header = (try cipher.openHeader(scope, position, buffer[0..n])) orelse break;
+        defer header.deinit();
         if (header.len == 0 or header.len > chunk_bytes or header.sequence != logical) return error.InvalidVectorWalExtent;
         const size = header.len + cipher.overhead;
         if (size > stat.size - physical) break;
@@ -76,7 +77,7 @@ pub fn readScoped(a: Allocator, scope: *const cipher.Protection, path: []const u
         used = @max(used, size);
         const tail = buffer[cipher.header_len..size];
         if (try file.readPositionalAll(scope.io, tail, physical + cipher.header_len) != tail.len) return error.EndOfStream;
-        const frame = (try cipher.open(scope, position, buffer[0..size])) orelse return error.EndOfStream;
+        const frame = (try header.openBody(buffer[0..size])) orelse return error.EndOfStream;
         if (collect) try payload.appendSlice(a, frame.payload);
         logical += header.len;
         physical += size;

@@ -3039,6 +3039,7 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(91), @splat(7));
     defer parent.deinit();
     parent.index_format = .posting_wal;
+    parent.write_suite = .aes256_gcm;
     const scope = DirectoryScope.init(&parent, "profiles");
     const wrong = DirectoryScope.init(&parent, "profiles-other");
     var store = try Store.openScoped(a, storage, root, false, scope);

@@ -59,6 +59,14 @@ fn verified(alloc: Allocator, managed: envelope.Managed, encoded: []const u8, ma
     if (!std.crypto.timing_safe.eql([64]u8, scope.runMarker(), marker)) return error.AuthenticationFailed;
 }
 
+fn configuredWalCipher(managed: envelope.Managed) !envelope.WalCipher {
+    if (managed.wal_cipher) |suite| return suite;
+    const value = @import("antfly_platform").env.getenvSlice("ANTFLY_LSM_WAL_CIPHER") orelse return .xchacha20_poly1305;
+    if (std.mem.eql(u8, value, "aes256-gcm")) return .aes256_gcm;
+    if (std.mem.eql(u8, value, "xchacha20-poly1305")) return .xchacha20_poly1305;
+    return error.InvalidLsmWalCipher;
+}
+
 pub fn mount(backend: anytype) !void {
     const a = backend.allocator;
     const storage = backend.storage.?;
@@ -73,6 +81,7 @@ pub fn mount(backend: anytype) !void {
         }
     };
     if (backend.options.wal_protection != null) return error.LsmProtectionModeMismatch;
+    const write_suite = try configuredWalCipher(managed);
     if (!storage.vtable.direct_immutable_mapping or storage.vtable.map_fresh_immutable_artifact == null)
         return error.MappedArtifactUnsupported;
 
@@ -94,6 +103,7 @@ pub fn mount(backend: anytype) !void {
     const scope = try a.create(Protection);
     errdefer a.destroy(scope);
     scope.* = .initForManaged(managed.io, &material);
+    scope.write_suite = write_suite;
     errdefer scope.deinit();
 
     const encoded = existing orelse blk: {

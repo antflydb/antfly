@@ -48,6 +48,11 @@ pub const IndexFormat = enum(u8) {
     }
 };
 
+pub const WalCipher = enum(u16) {
+    xchacha20_poly1305 = 2,
+    aes256_gcm = 3,
+};
+
 pub const Managed = struct {
     io: std.Io,
     provider: record.KeyProvider,
@@ -56,6 +61,8 @@ pub const Managed = struct {
     owner: []const u8,
     /// Creation policy. Existing roots take the authenticated on-disk version.
     index_format: IndexFormat = .primary,
+    /// Policy for new records. Existing records identify their own suite.
+    wal_cipher: ?WalCipher = null,
 
     fn identity(self: Managed) record.Identity {
         return .{ .scope = scope, .key = self.owner, .revision = 1 };

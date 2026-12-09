@@ -3097,12 +3097,18 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     const options = AppendOptions{ .protection = &protection };
     const size = try appendStateWithOptions(storage, a, root, &state, true, options);
     try std.testing.expectEqual(encodedStateRecordLenWithProtection(&state, &protection), size);
+    protection.write_suite = .aes256_gcm;
     _ = try appendStateWithOptions(storage, a, root, &state, true, options);
+    // Recovery follows the authenticated frame version even after the writer
+    // preference switches back.
+    protection.write_suite = .xchacha20_poly1305;
 
     const path = try segmentPathAlloc(a, root, 1);
     defer a.free(path);
     const bytes = try storage.readFileAlloc(a, path, 1 << 20);
     defer a.free(bytes);
+    try std.testing.expectEqual(@backingInt(cipher.Suite.xchacha20_poly1305), std.mem.readInt(u16, bytes[4..6], .little));
+    try std.testing.expectEqual(@backingInt(cipher.Suite.aes256_gcm), std.mem.readInt(u16, bytes[size + 4 ..][0..2], .little));
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "sensitive-directory-key") == null);
     try std.testing.expect(!std.mem.eql(u8, bytes[8..32], bytes[size..][8..32]));
@@ -3114,7 +3120,7 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     try std.testing.expectEqualStrings(marker, try restored.get(.{}, "sensitive-directory-key"));
     try std.testing.expectError(error.LsmWalKeyRequired, replayIntoMutable(storage, a, root, &restored));
 
-    for ([_]usize{ 8, 32, 44, cipher.header_len, size - 1 }) |index| {
+    for ([_]usize{ 8, 32, 44, cipher.header_len, size - 1, size + 4, size + 32, bytes.len - 1 }) |index| {
         bytes[index] ^= 1;
         try storage.writeFileAbsolute(path, bytes);
         try std.testing.expectError(error.AuthenticationFailed, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
@@ -3125,6 +3131,10 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
     try std.testing.expectError(error.CorruptLsmWal, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
     try storage.writeFileAbsolute(path, bytes[size..]);
     try std.testing.expectError(error.AuthenticationFailed, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
+    bytes[size + 4] = 4;
+    try storage.writeFileAbsolute(path, bytes[0 .. size + 5]);
+    try std.testing.expectError(error.UnsupportedLsmWalVersion, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader));
+    bytes[size + 4] = @backingInt(cipher.Suite.aes256_gcm);
     try storage.writeFileAbsolute(path, bytes[0 .. bytes.len - 1]);
     const torn = try replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, reader);
     try std.testing.expectEqual(@as(u64, size), torn.torn_tail.?.valid_bytes);
@@ -3140,7 +3150,9 @@ test "lsm wal protected state and changefeed authenticate lengths, payloads and 
         }
     };
     const small = AppendOptions{ .protection = &protection, .segment_bytes = 1 };
-    for (1..3) |seq| _ = try appendReplay(storage, a, root, seq, marker, true, small);
+    _ = try appendReplay(storage, a, root, 1, marker, true, small);
+    protection.write_suite = .aes256_gcm;
+    _ = try appendReplay(storage, a, root, 2, marker, true, small);
     var seen = Collector{};
     try forEachReplayWithProtection(storage, a, root, 1, 0, &protection, &seen, Collector.visit);
     try std.testing.expectEqual(@as(usize, 2), seen.count);
