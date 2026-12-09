@@ -560,7 +560,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
-    const prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
+    var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
         allocator,
         opts.model_dir,
         &messages,
@@ -605,6 +605,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         @intCast(@max(opts.max_tokens, 1)),
         if (draft_model != null and opts.speculation_policy != .off and opts.speculative_k > 0) 1 else 0,
     );
+
+    try prompt_media_admission.accountVisibility(prompt_tokens);
 
     if (opts.print_chat_template_status) {
         print("chat_template={}\n", .{apply_chat_template});
@@ -768,8 +770,27 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
     const budget_limits = try session_factory.resolveBudgetLimitsForSessions(budget_sessions[0..budget_session_count], automatic_limits, try budgetOverrideLimits(opts));
     var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
-    var media_budget_credit = try @import("pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_media_admission));
+    const media_host_bytes = if (prompt_media_admission.unified_video_visibility)
+        prompt_media_admission.host_scratch_bytes
+    else
+        generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_media_admission);
+    var media_budget_credit = try @import("pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, media_host_bytes);
     defer media_budget_credit.deinit();
+    const media_backend_bytes = if (prompt_media_admission.unified_video_visibility) prompt_media_admission.backend_scratch_bytes else 0;
+    const media_device_reservation: runtime.tier.memory.Estimate = .{
+        .prompt_tokens = 0,
+        .retained_tokens = 0,
+        .kv_bytes = 0,
+        .kv_tier = .backend,
+        .scratch_bytes = media_backend_bytes,
+        .scratch_tier = .backend,
+    };
+    try run_budget.reserveEstimate(media_device_reservation);
+    defer run_budget.releaseEstimate(media_device_reservation);
+    const media_amounts: runtime.tier.memory.AdmissionAmounts = .{
+        .host_scratch_bytes = media_host_bytes,
+        .backend_scratch_bytes = media_backend_bytes,
+    };
     const preparation_budget = run_budget;
     print("budget: host={d}MiB backend={d}MiB combined={d}MiB\n", .{
         budget_limits.host_limit_bytes / (1024 * 1024),
@@ -881,7 +902,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         budget_max_tokens,
         &config.prefill_chunk_size,
         &run_budget,
-        media_budget_credit.bytes,
+        media_amounts,
     );
     defer generation_resources.release();
 
@@ -953,7 +974,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             budget_max_tokens,
             &config.prefill_chunk_size,
             &run_budget,
-            media_budget_credit.bytes,
+            media_amounts,
         );
     }
 
@@ -8274,7 +8295,7 @@ fn acquireCliGenerationResources(
     max_tokens: usize,
     chunk: *usize,
     budget: *runtime.tier.memory.RunBudget,
-    media_host_bytes: usize,
+    media_amounts: runtime.tier.memory.AdmissionAmounts,
 ) !model_manager_mod.GenerationAdmissionLease {
     const memory = runtime.tier.memory;
     // Preserve fixed request reservations (including media) when a busy
@@ -8293,7 +8314,7 @@ fn acquireCliGenerationResources(
                 },
             };
         }
-        requests[0].resources.amounts = try requests[0].resources.amounts.merge(.{ .host_scratch_bytes = media_host_bytes });
+        requests[0].resources.amounts = try requests[0].resources.amounts.merge(media_amounts);
         return manager.acquireGenerationResources(requests[0..components.len]) catch |err| {
             if (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded) return err;
             if (chunk.* <= 32) return err;

@@ -716,7 +716,8 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
     // share the same bounded paged-KV contract. Default promotion still
     // requires pure greedy generation and every capture/storage safety gate.
     const planned_replay = self.gemma4.dense_qualified and self.gemma4.native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
-    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
+    const dense_q16_replay = explicit_mode and self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled;
+    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay and !dense_q16_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
         (!explicit_mode and (!allow_default or
             !cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor) or
             !self.capture_gates.persistent_replay or !self.capture_gates.device_scalars or

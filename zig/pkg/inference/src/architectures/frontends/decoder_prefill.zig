@@ -47,13 +47,17 @@ pub const Spec = struct {
     /// borrowed request address. OR visibility retains the ordinary decoder
     /// semantics, including bidirectional media spans inside a causal prefix.
     attn_or_mask: ?[]const u8 = null,
+    frame_visibility_on_sliding_layers: bool = false,
 
     pub fn donorLayers(self: *const Spec) usize {
         return self.config.num_hidden_layers - self.config.num_kv_shared_layers;
     }
     pub fn resolve(self: *Spec) capture.Forward {
         var fingerprint = self.config.fingerprint() ^ 0x70726566696c6c01 ^ @as(u64, @intFromBool(self.output.last_row)) ^ (@as(u64, @intFromBool(self.output.final_norm)) << 1);
-        if (self.attn_or_mask) |mask| fingerprint = std.hash.Wyhash.hash(fingerprint ^ 0x7669736962696c01, mask);
+        if (self.attn_or_mask) |mask| {
+            const mask_policy: u64 = if (self.frame_visibility_on_sliding_layers) 0x7669736962696c02 else 0x7669736962696c01;
+            fingerprint = std.hash.Wyhash.hash(fingerprint ^ mask_policy, mask);
+        }
         return .{ .context = self, .fingerprint = fingerprint, .optimization = .authored_schedule, .device_inputs = .assigned, .output_abi = abi, .validate = validate, .run = run };
     }
 };
@@ -96,7 +100,14 @@ fn run(raw: *anyopaque, cb: *const ops.ComputeBackend, a: std.mem.Allocator, inp
     errdefer if (owns_hidden) cb.free(hidden);
     const ple = if (inputs.len == 2) try inputs[1].value(cb) else null;
     defer if (ple) |value| cb.free(value);
-    const context = gpt.DecodeContext{ .total_sequence_len = spec.rows, .query_sequence_len = spec.rows, .kv_sequence_len = spec.rows, .forward_kv_reuse = scope.context(), .attn_or_mask = spec.attn_or_mask };
+    const context = gpt.DecodeContext{
+        .total_sequence_len = spec.rows,
+        .query_sequence_len = spec.rows,
+        .kv_sequence_len = spec.rows,
+        .forward_kv_reuse = scope.context(),
+        .attn_or_mask = spec.attn_or_mask,
+        .frame_visibility_on_sliding_layers = spec.frame_visibility_on_sliding_layers,
+    };
     owns_hidden = false;
     const final = try gpt.forwardFinalHiddenWithSharedKvOutputAndFinalNorm(cb, a, spec.config, hidden, .{}, 1, spec.rows, &context, ple, null, null, if (spec.output.last_row) .last else .all, spec.output.final_norm);
     outputs[0] = .{ .name = names[0], .value = final.hidden };
@@ -254,6 +265,18 @@ test "functional prefix exports KV and preserves ordinary decoder hidden values"
     var other_mask = masked_spec;
     other_mask.attn_or_mask = &.{ 0, 0, 0, 0 };
     try std.testing.expect(other_mask.resolve().fingerprint != masked_spec.resolve().fingerprint);
+    var frame_mask = masked_spec;
+    frame_mask.frame_visibility_on_sliding_layers = true;
+    try std.testing.expect(frame_mask.resolve().fingerprint != masked_spec.resolve().fingerprint);
+    // With only global layers, a frame-scoped mask gives the unmasked output.
+    const frame_outputs = try run(&frame_mask, &cb, a, &declared);
+    defer a.free(frame_outputs);
+    defer for (frame_outputs) |output| cb.free(output.value);
+    const frame_hidden = try cb.toFloat32(frame_outputs[0].value, a);
+    defer a.free(frame_hidden);
+    const unmasked_hidden = try cb.toFloat32(outputs[0].value, a);
+    defer a.free(unmasked_hidden);
+    try std.testing.expectEqualSlices(f32, unmasked_hidden, frame_hidden);
     const masked_outputs = try run(&masked_spec, &cb, a, &declared);
     defer a.free(masked_outputs);
     defer for (masked_outputs) |output| cb.free(output.value);

@@ -42,6 +42,7 @@ pub const StscEntry = struct {
 };
 
 pub const TrackTables = struct {
+    control: @import("source.zig").Control = .{},
     codec: ?Codec = null,
     sample_rate: u32 = 0,
     channels: u16 = 0,
@@ -68,7 +69,11 @@ pub const TrackTables = struct {
 };
 
 pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudio {
-    var tables = TrackTables{};
+    return demuxControlled(allocator, audio_bytes, .{});
+}
+
+pub fn demuxControlled(allocator: std.mem.Allocator, audio_bytes: []const u8, control: @import("source.zig").Control) !DemuxedAudio {
+    var tables = TrackTables{ .control = control };
     defer tables.deinit(allocator);
 
     try parseTopLevel(allocator, audio_bytes, &tables);
@@ -80,15 +85,15 @@ pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudi
         return error.UnsupportedAudioFormat;
     }
 
-    const access_units = try buildAccessUnits(
+    const edit_trim = try resolveEditListTrim(tables);
+    const access_units = try buildAccessUnitsControlled(
         allocator,
         audio_bytes,
         tables.chunk_offsets.items,
         tables.sample_sizes.items,
         tables.stsc_entries.items,
+        control,
     );
-    const edit_trim = try resolveEditListTrim(tables);
-
     return .{
         .codec = codec,
         .sample_rate = tables.sample_rate,
@@ -150,6 +155,7 @@ pub fn parseTopLevel(
 ) !void {
     var cursor: usize = 0;
     while (cursor < bytes.len) {
+        try tables.control.check();
         const box = try readBox(bytes, cursor);
         switch (box.typ) {
             fourcc("moov") => try parseMoov(allocator, box.payload, tables),
@@ -166,12 +172,13 @@ pub fn parseMoov(
 ) !void {
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         switch (box.typ) {
             fourcc("mvhd") => tables.movie_timescale = try parseMvhdTimescale(box.payload),
             fourcc("udta") => parseUdtaItunSmpb(box.payload, tables) catch {},
             fourcc("trak") => if (tables.codec == null) {
-                var candidate = TrackTables{ .movie_timescale = tables.movie_timescale };
+                var candidate = TrackTables{ .movie_timescale = tables.movie_timescale, .control = tables.control };
                 parseTrak(allocator, box.payload, &candidate) catch |err| switch (err) {
                     error.UnsupportedAudioFormat => {
                         candidate.deinit(allocator);
@@ -243,6 +250,7 @@ pub fn parseTrak(
 
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         switch (box.typ) {
             fourcc("edts") => try parseEdts(allocator, box.payload, tables),
@@ -269,6 +277,7 @@ pub fn parseMdia(
     var media_timescale: u32 = 0;
     var minf_payload: ?[]const u8 = null;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         switch (box.typ) {
             fourcc("mdhd") => media_timescale = try parseMdhdTimescale(box.payload),
@@ -293,6 +302,7 @@ pub fn parseMinf(
 ) !void {
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         if (box.typ == fourcc("stbl")) {
             try parseStbl(allocator, box.payload, tables);
@@ -310,6 +320,7 @@ pub fn parseStbl(
     var cursor: usize = 0;
     var stsd_payload: ?[]const u8 = null;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         switch (box.typ) {
             fourcc("stsd") => stsd_payload = box.payload,
@@ -358,6 +369,7 @@ pub fn parseEdts(
 ) !void {
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try tables.control.check();
         const box = try readBox(payload, cursor);
         if (box.typ == fourcc("elst")) {
             try parseElst(allocator, box.payload, tables);
@@ -388,7 +400,8 @@ pub fn parseElst(
     tables.edit_entries.clearRetainingCapacity();
     try tables.edit_entries.ensureTotalCapacity(allocator, entry_count);
     var cursor: usize = 8;
-    for (0..entry_count) |_| {
+    for (0..entry_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         const entry = try parseElstEntry(version, payload[cursor .. cursor + entry_size]);
         cursor += entry_size;
 
@@ -439,6 +452,7 @@ pub fn parseStsd(payload: []const u8, tables: *TrackTables) !void {
     const selected_description_index = tables.sample_description_index orelse 1;
     var cursor: usize = 8;
     for (0..entry_count) |entry_index_zero_based| {
+        if (entry_index_zero_based % 256 == 0) try tables.control.check();
         if (cursor >= payload.len) return error.UnsupportedAudioFormat;
         const entry = try readBox(payload, cursor);
         const entry_index: u32 = @intCast(entry_index_zero_based + 1);
@@ -516,12 +530,13 @@ pub fn parseStsc(
 ) !void {
     if (payload.len < 8) return error.UnsupportedAudioFormat;
     const entry_count = readU32(payload[4..8]);
-    if (entry_count == 0) return error.UnsupportedAudioFormat;
+    if (entry_count == 0 or tables.stsc_entries.items.len != 0 or entry_count > (payload.len - 8) / 12)
+        return error.UnsupportedAudioFormat;
     var cursor: usize = 8;
     try tables.stsc_entries.ensureTotalCapacity(allocator, entry_count);
     var previous_first_chunk: u32 = 0;
-    for (0..entry_count) |_| {
-        if (cursor + 12 > payload.len) return error.UnsupportedAudioFormat;
+    for (0..entry_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         const first_chunk = readU32(payload[cursor..][0..4]);
         const samples_per_chunk = readU32(payload[cursor + 4 ..][0..4]);
         const sample_description_index = readU32(payload[cursor + 8 ..][0..4]);
@@ -555,14 +570,16 @@ pub fn parseStsz(
     const sample_count = readU32(payload[8..12]);
     try tables.sample_sizes.ensureTotalCapacity(allocator, sample_count);
     if (uniform_size != 0) {
-        for (0..sample_count) |_| {
+        for (0..sample_count) |index| {
+            if (index % 256 == 0) try tables.control.check();
             tables.sample_sizes.appendAssumeCapacity(uniform_size);
         }
         return;
     }
 
     var cursor: usize = 12;
-    for (0..sample_count) |_| {
+    for (0..sample_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         if (cursor + 4 > payload.len) return error.UnsupportedAudioFormat;
         tables.sample_sizes.appendAssumeCapacity(readU32(payload[cursor..][0..4]));
         cursor += 4;
@@ -587,6 +604,7 @@ pub fn parseStz2(
             const packed_len = (sample_count + 1) / 2;
             if (payload.len < 12 + packed_len) return error.UnsupportedAudioFormat;
             for (0..sample_count) |i| {
+                if (i % 256 == 0) try tables.control.check();
                 const packed_byte = payload[12 + i / 2];
                 const size = if ((i & 1) == 0) packed_byte >> 4 else packed_byte & 0x0f;
                 tables.sample_sizes.appendAssumeCapacity(size);
@@ -594,7 +612,8 @@ pub fn parseStz2(
         },
         8 => {
             if (payload.len < 12 + sample_count) return error.UnsupportedAudioFormat;
-            for (payload[12 .. 12 + sample_count]) |size| {
+            for (payload[12 .. 12 + sample_count], 0..) |size, index| {
+                if (index % 256 == 0) try tables.control.check();
                 tables.sample_sizes.appendAssumeCapacity(size);
             }
         },
@@ -602,7 +621,8 @@ pub fn parseStz2(
             const table_len = try std.math.mul(usize, sample_count, 2);
             if (payload.len < 12 + table_len) return error.UnsupportedAudioFormat;
             var cursor: usize = 12;
-            for (0..sample_count) |_| {
+            for (0..sample_count) |index| {
+                if (index % 256 == 0) try tables.control.check();
                 tables.sample_sizes.appendAssumeCapacity(readU16(payload[cursor..][0..2]));
                 cursor += 2;
             }
@@ -619,7 +639,8 @@ pub fn parseStts(
     const entry_count = readU32(payload[4..8]);
     var cursor: usize = 8;
     var total: u64 = 0;
-    for (0..entry_count) |_| {
+    for (0..entry_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         if (cursor + 8 > payload.len) return error.UnsupportedAudioFormat;
         const sample_count = readU32(payload[cursor..][0..4]);
         const sample_delta = readU32(payload[cursor + 4 ..][0..4]);
@@ -701,7 +722,8 @@ pub fn resolveEditListTrim(tables: TrackTables) !EditListTrim {
     var expected_next_media_time: ?u64 = null;
     var saw_gap_after_media = false;
 
-    for (tables.edit_entries.items) |entry| {
+    for (tables.edit_entries.items, 0..) |entry, index| {
+        if (index % 256 == 0) try tables.control.check();
         if (entry.media_time == -1) {
             if (trim_start_frames != null) saw_gap_after_media = true;
             continue;
@@ -747,10 +769,11 @@ pub fn parseStco(
 ) !void {
     if (payload.len < 8) return error.UnsupportedAudioFormat;
     const entry_count = readU32(payload[4..8]);
+    if (tables.chunk_offsets.items.len != 0 or entry_count > (payload.len - 8) / 4) return error.UnsupportedAudioFormat;
     var cursor: usize = 8;
     try tables.chunk_offsets.ensureTotalCapacity(allocator, entry_count);
-    for (0..entry_count) |_| {
-        if (cursor + 4 > payload.len) return error.UnsupportedAudioFormat;
+    for (0..entry_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         tables.chunk_offsets.appendAssumeCapacity(readU32(payload[cursor..][0..4]));
         cursor += 4;
     }
@@ -763,10 +786,11 @@ pub fn parseCo64(
 ) !void {
     if (payload.len < 8) return error.UnsupportedAudioFormat;
     const entry_count = readU32(payload[4..8]);
+    if (tables.chunk_offsets.items.len != 0 or entry_count > (payload.len - 8) / 8) return error.UnsupportedAudioFormat;
     var cursor: usize = 8;
     try tables.chunk_offsets.ensureTotalCapacity(allocator, entry_count);
-    for (0..entry_count) |_| {
-        if (cursor + 8 > payload.len) return error.UnsupportedAudioFormat;
+    for (0..entry_count) |index| {
+        if (index % 256 == 0) try tables.control.check();
         tables.chunk_offsets.appendAssumeCapacity(readU64(payload[cursor..][0..8]));
         cursor += 8;
     }
@@ -779,6 +803,17 @@ pub fn buildAccessUnits(
     sample_sizes: []const u32,
     stsc_entries: []const StscEntry,
 ) ![][]const u8 {
+    return buildAccessUnitsControlled(allocator, bytes, chunk_offsets, sample_sizes, stsc_entries, .{});
+}
+
+fn buildAccessUnitsControlled(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    chunk_offsets: []const u64,
+    sample_sizes: []const u32,
+    stsc_entries: []const StscEntry,
+    control: @import("source.zig").Control,
+) ![][]const u8 {
     const access_units = try allocator.alloc([]const u8, sample_sizes.len);
     errdefer allocator.free(access_units);
 
@@ -787,12 +822,14 @@ pub fn buildAccessUnits(
         const samples_per_chunk = samplesPerChunkForIndex(stsc_entries, @intCast(chunk_index + 1));
         var chunk_cursor: usize = std.math.cast(usize, chunk_offset_u64) orelse return error.UnsupportedAudioFormat;
         for (0..samples_per_chunk) |_| {
+            if (sample_index % 256 == 0) try control.check();
             if (sample_index >= sample_sizes.len) return error.UnsupportedAudioFormat;
             const sample_size = sample_sizes[sample_index];
             const sample_size_usize = std.math.cast(usize, sample_size) orelse return error.UnsupportedAudioFormat;
-            if (chunk_cursor + sample_size_usize > bytes.len) return error.UnsupportedAudioFormat;
-            access_units[sample_index] = bytes[chunk_cursor .. chunk_cursor + sample_size_usize];
-            chunk_cursor += sample_size_usize;
+            const end = std.math.add(usize, chunk_cursor, sample_size_usize) catch return error.UnsupportedAudioFormat;
+            if (end > bytes.len) return error.UnsupportedAudioFormat;
+            access_units[sample_index] = bytes[chunk_cursor..end];
+            chunk_cursor = end;
             sample_index += 1;
         }
     }
@@ -802,12 +839,47 @@ pub fn buildAccessUnits(
 }
 
 pub fn samplesPerChunkForIndex(entries: []const StscEntry, chunk_index_1_based: u32) u32 {
-    var active = entries[0];
-    for (entries[1..]) |entry| {
-        if (chunk_index_1_based < entry.first_chunk) break;
-        active = entry;
+    // The sample-to-chunk table is strictly ordered by first_chunk.
+    var first: usize = 0;
+    var end = entries.len;
+    while (first + 1 < end) {
+        const mid = first + (end - first) / 2;
+        if (entries[mid].first_chunk <= chunk_index_1_based) {
+            first = mid;
+        } else {
+            end = mid;
+        }
     }
-    return active.samples_per_chunk;
+    return entries[first].samples_per_chunk;
+}
+
+test "MP4 sample-to-chunk lookup keeps each run through its last chunk" {
+    const entries = [_]StscEntry{
+        .{ .first_chunk = 1, .samples_per_chunk = 4, .sample_description_index = 1 },
+        .{ .first_chunk = 3, .samples_per_chunk = 2, .sample_description_index = 1 },
+        .{ .first_chunk = 6, .samples_per_chunk = 1, .sample_description_index = 1 },
+    };
+    const expected = [_]u32{ 4, 4, 2, 2, 2, 1, 1 };
+    for (expected, 1..) |count, chunk| {
+        try std.testing.expectEqual(count, samplesPerChunkForIndex(&entries, @intCast(chunk)));
+    }
+}
+
+test "MP4 packet indexing releases its result on cancellation" {
+    const Cancel = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    const entries = [_]StscEntry{.{ .first_chunk = 1, .samples_per_chunk = 1, .sample_description_index = 1 }};
+    try std.testing.expectError(error.Canceled, buildAccessUnitsControlled(
+        std.testing.allocator,
+        "a",
+        &.{0},
+        &.{1},
+        &entries,
+        .{ .check_fn = Cancel.check },
+    ));
 }
 
 pub fn parseEsdsDecoderConfig(children: []const u8) ![]const u8 {
