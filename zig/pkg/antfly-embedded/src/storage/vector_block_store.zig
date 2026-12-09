@@ -5242,7 +5242,7 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
 // Native serving mappings use MADV_RANDOM for point reads. During cold
 // admission the reader walks the key and index regions in order. Allow normal
 // fault-driven readahead for that scan; never prefetch the entire vector arena.
-fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) const u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
+fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
     if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
     std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
     defer std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
