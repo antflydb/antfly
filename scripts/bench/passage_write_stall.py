@@ -598,6 +598,17 @@ def run(args):
 
                             await_ack(future, outstanding)
                         except Exception as exc:
+                            with server.lock:
+                                receipt["failed_write"] = {
+                                    "batch": token,
+                                    "first_key": key,
+                                    "elapsed_ms": (time.monotonic() - sent) * 1000,
+                                    "last_phase": server.phases.get(token),
+                                    "last_admission_blocker": server.admission_blockers.get(
+                                        token
+                                    ),
+                                    "error": str(exc),
+                                }
                             record("error", error=str(exc))
                             raise
                         latencies.append((time.monotonic() - sent) * 1000)
@@ -723,8 +734,9 @@ def run(args):
                     for r in sorted(control_reads, key=lambda x: x["arrival_s"])
                 )
             )
-            if worst := receipt.get("worst_write"):
-                worst["trace"] = write_trace(root / "server.log", worst["batch"])
+            for key in ("worst_write", "failed_write"):
+                if write := receipt.get(key):
+                    write["trace"] = write_trace(root / "server.log", write["batch"])
             budgets = {
                 metric: limit
                 for metric in LATENCY_METRICS
