@@ -60,6 +60,47 @@ pub const DagPublicationActivation = struct {
     }
 };
 
+pub const DagPublicationResolution = struct {
+    entry: types.OrderedApplyReceipt,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    seal: @import("artifact_publication_transport.zig").DagSeal,
+
+    outcome: enum { committed, graph_cycle },
+    commit_version: u64,
+    resolved_participant: ?[]const u8,
+    acceptances: []const types.DagSourceAcceptance,
+
+    pub fn validate(self: DagPublicationResolution) !void {
+        const std = @import("std");
+        const tx = self.seal.upload.transactionId();
+        try (DagPublicationActivation{ .entry = self.entry, .owner = self.owner, .seal = self.seal }).validate();
+        if (self.commit_version == 0 or self.acceptances.len > 64 or
+            (self.outcome == .committed) != (self.acceptances.len != 0))
+            return error.InvalidBatchRequest;
+        for (self.acceptances) |acceptance| {
+            const receipt = acceptance.remote_receipt orelse return error.InvalidBatchRequest;
+            if (acceptance.vote.replacements.len != 0 or acceptance.authority_namespace == null or acceptance.source_coverage == null or
+                receipt.outcome != .accepted or !std.mem.eql(u8, &acceptance.vote.attempt.transaction, &tx) or
+                !std.meta.eql(acceptance.vote.attempt, receipt.attempt) or
+                !std.mem.eql(u8, &acceptance.vote.domain, &receipt.domain))
+                return error.InvalidBatchRequest;
+        }
+    }
+
+    pub fn request(self: DagPublicationResolution) types.ExternalTransactionResolution {
+        return .{
+            .txn_id = self.seal.upload.transactionId(),
+            .owner = self.owner,
+            .status = if (self.outcome == .committed) .committed else .aborted,
+            .commit_version = self.commit_version,
+            .ordered_receipt = self.entry,
+            .resolved_participant = self.resolved_participant,
+            .dag_source_acceptances = self.acceptances,
+            .dag_publication_cycle = self.outcome == .graph_cycle,
+        };
+    }
+};
+
 pub const JournaledFinalizeOutcome = union(enum) {
     accepted,
     rejected: @import("artifact_publication.zig").Rejection,
@@ -68,6 +109,7 @@ pub const JournaledFinalizeOutcome = union(enum) {
 pub const Batch = struct {
     dag_publication_seal: ?DagPublicationSeal = null,
     dag_publication_activation: ?DagPublicationActivation = null,
+    dag_publication_resolution: ?DagPublicationResolution = null,
     journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,

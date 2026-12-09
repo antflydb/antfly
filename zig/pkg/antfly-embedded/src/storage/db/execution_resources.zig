@@ -1336,6 +1336,7 @@ pub const BatchExecutionOptions = struct {
     dag_publication_resolution: ?struct {
         upload: @import("artifact_publication_transport.zig").DagCustody,
         request: types.ExternalTransactionResolution,
+        replication_payload: ?[]const u8 = null,
     } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
