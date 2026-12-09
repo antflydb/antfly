@@ -190,6 +190,7 @@ class McpSchemaFragmentTests(unittest.TestCase):
             item["required"][0] for item in child_mode_rejection["allOf"][1]["anyOf"]
         }
         allowed_child_fields = {
+            "computed",
             "filter_query",
             "table",
             "table_target",
@@ -228,6 +229,8 @@ class McpSchemaFragmentTests(unittest.TestCase):
         self.assertEqual([], list(validator.iter_errors(valid)))
         conditional = {**valid, "select": {"text": {"field": "text"}}, "params": {}}
         self.assertEqual([], list(validator.iter_errors(conditional)))
+        computed = {**valid, "computed": {"snippet": {"field": "text"}}}
+        self.assertEqual([], list(validator.iter_errors(computed)))
         resumed = {**valid, "remote_snapshot": "a" * 64}
         self.assertEqual([], list(validator.iter_errors(resumed)))
         with_read_requirement = copy.deepcopy(valid)
@@ -259,6 +262,14 @@ class McpSchemaFragmentTests(unittest.TestCase):
         invalid_variants = []
         for field, value in (
             ("query", {"match_all": {}}),
+            ("retrievers", {"text": {"text": {"query": {"match_all": {}}}}}),
+            ("fusion", {"method": "rrf"}),
+            ("rerank", [{"graph_metric": {"index": "g", "metric": "pagerank"}}]),
+            ("post_filter", {"eq": [{"literal": 1}, {"literal": 1}]}),
+            (
+                "graph",
+                {"near": {"index": "g", "traverse": {"start": {"keys": ["doc:a"]}}}},
+            ),
             ("filter_query", {"term": {"path": "/tenant", "value": "acme"}}),
             ("offset", 0),
             ("search_before", []),

@@ -2601,7 +2601,18 @@ fn runtimePrefill(
 
     timing_stats.prefill_calls += 1;
     const prepare_started_at = monotonicNowNs();
-    const decode_context = try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
+    // A one-token continuation already has a resident donor prefix. Appending
+    // it as another multi-row prefill invalidates that span before attention
+    // reads it. Advance the same paged state as a normal cached decode.
+    const config_for_prefill = runtime_ctx.definition.configuration.value;
+    const cached_singleton = request.query_seq_len == 1 and request.seq_len > 1 and
+        request.attention_mode == .paged_prefill and request.prepared_rows == null and !request.kv_only and
+        !request.force_host_logits and runtime_ctx.currentTokenCount() != 0 and
+        (config_for_prefill.isGemma4E2bDenseLayout() or config_for_prefill.sharedKvPrefillDonorLayers() != null);
+    const decode_context = if (cached_singleton)
+        (try runtime_ctx.beginDecodeStep(request.seq_len - 1, .paged_decode)).decode_context
+    else
+        try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     const decoder_config = runtime_ctx.definition.configuration.value;
@@ -2657,7 +2668,7 @@ fn runtimePrefill(
         const direct_started_at = monotonicNowNs();
         const config = runtime_ctx.definition.configuration.value;
         if (request.prepared_rows == null and request.kv_only) {
-            if (try decoder_gated_runtime.tryMetalE2bSharedKvPrefill(
+            if (try decoder_gated_runtime.tryMetalSharedKvPrefill(
                 &runtime_ctx.cb,
                 allocator,
                 config,

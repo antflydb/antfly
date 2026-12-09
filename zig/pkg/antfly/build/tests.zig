@@ -131,6 +131,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "postgres libpq prepared replication snapshot",
             "postgres libpq exact cutover authority failure",
             "postgres libpq poll resumes from durable checkpoint",
+            "translate filter",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

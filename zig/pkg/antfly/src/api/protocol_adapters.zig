@@ -90,7 +90,7 @@ const restore_input_schema_json = @embedFile("generated/mcp_restore_input_schema
 const batch_input_schema_json = @embedFile("generated/mcp_batch_input_schema.json");
 
 const agent_queries_schema_json =
-    \\{"type":"array","description":"Retrieval queries in QueryRequest shape. Each needs a table; add semantic_search or full_text_search, indexes, fields and limit as for the query tool.","items":{"type":"object","properties":{"table":{"type":"string"}},"required":["table"]}}
+    \\{"type":"array","description":"Retrieval queries in QueryRequest shape. Each needs a table; add retrievers (text or semantic), fields and limit as for the query tool.","items":{"type":"object","properties":{"table":{"type":"string"}},"required":["table"]}}
 ;
 
 const retrieval_input_schema_json =
@@ -128,26 +128,26 @@ const query_request_description_json =
     \\      "A non-null queryRequest.table is rejected because tableName selects the table-scoped route; null is treated as absent.",
     \\      "Use describe_query_request for this compact schema instead of relying on tools/list to inline the full recursive OpenAPI schema.",
     \\      "For hierarchical documents, the presence of hierarchy selects direct matches unless group_by is present; ancestors only controls projected context.",
-    \\      "Use hierarchy.group_by.level=source or unit with bounded group_by.matches for grouped relevance results; nested matches default to three, cannot exceed 100, and top-level limit does not bound them.",
+    \\      "Use hierarchy.group_by.field=_hierarchy.source or _hierarchy.unit with bounded group_by.matches for grouped relevance results; nested matches default to three, cannot exceed 100, and top-level limit does not bound them.",
     \\      "Read a source's units in order by filtering on _hierarchy.parent and _hierarchy.level and ordering by _hierarchy.position ascending; paginate with the returned two-value _sort/search_after cursor. hierarchy.children is the older spelling.",
     \\      "retrievers names ranked sources (text, semantic, graph_metric, traverse); fusion combines them with weights keyed by retriever name; query beside retrievers only filters.",
     \\      "Hierarchy child cursors are bound to the extraction revision and are rejected when stale.",
     \\      "Aggregations on hierarchy.group_by queries operate on the complete top-level group set; nested matches are evidence and are not aggregation rows.",
     \\      "For source groups, project source fields with top-level fields; hierarchy.ancestors.source is rejected because it would duplicate the grouping-level document.",
     \\      "Never request _chunks.* through MCP because it can expand every child stored on a matched source.",
-    \\      "Structured filter_query.geo_bbox accepts field, min_lat, min_lon, max_lat, and max_lon; min_lon greater than max_lon represents an antimeridian-wrapped box."
+    \\      "Structured query.geo_bbox accepts field, min_lat, min_lon, max_lat, and max_lon; min_lon greater than max_lon represents an antimeridian-wrapped box."
     \\    ]
     \\  },
     \\  "top_level_fields": ["query", "retrievers", "fusion", "rerank", "computed", "post_filter", "graph", "execution", "full_text_search", "full_text_index", "semantic_search", "embedding_template", "indexes", "filter_prefix", "filter_query", "exclusion_query", "aggregations", "embeddings", "search_effort", "fields", "hierarchy", "limit", "offset", "timeout_ms", "order_by", "search_after", "search_before", "distance_under", "distance_over", "merge_config", "count", "profile", "reranker", "graph_queries", "pruner", "join", "foreign_sources"],
     \\  "examples": {
-    \\    "fielded_full_text": {"full_text_search":{"match":"hello","field":"body"},"fields":["title","body"],"limit":5,"timeout_ms":5000},
-    \\    "match_retrieval": {"semantic_search":"How does Antfly index documents?","indexes":["document_vectors"],"hierarchy":{"ancestors":{"source":{"fields":["title","url"]}}},"fields":["text"],"limit":5},
-    \\    "source_with_matches": {"semantic_search":"Antfly indexing","indexes":["document_vectors"],"hierarchy":{"group_by":{"level":"source","matches":{"limit":3,"fields":["text"]}}},"fields":["title","url"],"limit":5},
-    \\    "unit_with_matches": {"semantic_search":"Antfly indexing","indexes":["document_vectors"],"hierarchy":{"group_by":{"level":"unit","matches":{"limit":3,"fields":["text"]}}},"fields":["unit_id","unit_type","provenance.page_number"],"limit":5},
+    \\    "fielded_full_text": {"retrievers":{"text":{"text":{"query":{"match":{"field":"body","text":"hello"}}}}},"fields":["title","body"],"limit":5,"execution":{"timeout_ms":5000}},
+    \\    "match_retrieval": {"retrievers":{"meaning":{"semantic":{"index":"document_vectors","text":"How does Antfly index documents?"}}},"hierarchy":{"ancestors":{"source":{"fields":["title","url"]}}},"fields":["text"],"limit":5},
+    \\    "source_with_matches": {"retrievers":{"meaning":{"semantic":{"index":"document_vectors","text":"Antfly indexing"}}},"hierarchy":{"group_by":{"field":"_hierarchy.source","matches":{"limit":3,"fields":["text"]}}},"fields":["title","url"],"limit":5},
+    \\    "unit_with_matches": {"retrievers":{"meaning":{"semantic":{"index":"document_vectors","text":"Antfly indexing"}}},"hierarchy":{"group_by":{"field":"_hierarchy.unit","matches":{"limit":3,"fields":["text"]}}},"fields":["unit_id","unit_type","provenance.page_number"],"limit":5},
     \\    "browse_units": {"fields":["unit_id","unit_type","text","provenance.page_number","provenance.page_label"],"query":{"bool":{"filter":[{"term":{"field":"_hierarchy.parent","value":"doc:a"}},{"term":{"field":"_hierarchy.level","value":"unit"}}]}},"order_by":[{"field":"_hierarchy.position"}],"limit":20},
     \\    "hybrid": {"retrievers":{"keywords":{"text":{"query":{"match":{"field":"body","text":"raft"}}}},"meaning":{"semantic":{"index":"body_embedding","text":"raft snapshot architecture"}}},"fusion":{"method":"rrf"},"fields":["title","body"],"limit":20,"execution":{"profile":true}},
     \\    "filtered": {"query":{"bool":{"must":[{"match":{"field":"body","text":"computer"}}],"filter":[{"term":{"path":"/tenant","value":"acme"}}]}},"fields":["title","url"],"limit":10},
-    \\    "geo_bbox_filter": {"filter_query":{"geo_bbox":{"field":"location","min_lat":-1,"min_lon":179.5,"max_lat":1,"max_lon":-179.5}},"limit":10}
+    \\    "geo_bbox_filter": {"query":{"geo_bbox":{"field":"location","min_lat":-1,"min_lon":179.5,"max_lat":1,"max_lon":-179.5}},"limit":10}
     \\  }
     \\}
 ;

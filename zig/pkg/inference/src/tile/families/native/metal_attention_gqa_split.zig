@@ -188,12 +188,14 @@ pub const source_0 =
 // Static admission policies preserve historical shader symbols and local names.
 const split_policy = .{
     .windowed = .{
+        .fixed_decode = true,
         .geometry = "const bool legacy_geometry = p.num_heads == 8u && (p.num_kv_heads == 1u || p.num_kv_heads == 2u) && ((hd == 256u && p.sliding_window == 512u) || (hd == 512u && p.sliding_window == 0u)); const bool a4b_geometry = p.num_heads == 16u && ((p.num_kv_heads == 8u && hd == 256u && p.sliding_window == 1024u) || (p.num_kv_heads == 2u && hd == 512u && p.sliding_window == 0u));",
         .token_limit = "",
         .query_limit = "> 2u",
         .reject_geometry = "(!legacy_geometry && !a4b_geometry)",
     },
     .global_f16_h256 = .{
+        .fixed_decode = false,
         .geometry = "const bool lightonocr3_geometry = p.q_len == 1u && hd == 256u && p.sliding_window == 0u && ((p.num_heads == 8u && p.num_kv_heads == 2u) || (p.num_heads == 16u && p.num_kv_heads == 4u));",
         .token_limit = "p.kv_tokens > 16384u || ",
         .query_limit = "!= 1u",
@@ -216,12 +218,28 @@ fn batchStage(comptime name: []const u8, comptime registers: bool) []const u8 {
     , .{ .name = name, .body = splitBody(split_stage, "0u", split_policy.global_f16_h256, registers) });
 }
 
+// The windowed entry validates packed F16 rows before selecting a fixed
+// layout. Keep the runtime-shaped stage for batched queries and other layouts.
+fn fixedDecodeStage(comptime kv: []const u8, comptime width: []const u8, comptime registers: []const u8) []const u8 {
+    return program.render(
+        \\        if (p.num_kv_heads == {{kv}} && hd == {{width}}) {
+        \\            termite_paged_gqa_split_stage_body<{{registers}}, {{kv}}>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, {{width}}, split_count);
+        \\            return;
+        \\        }
+        \\
+    , .{ .kv = kv, .width = width, .registers = registers });
+}
+
+const fixed_decode_stages = "    if (legacy_geometry && p.q_len == 1u) {\n" ++
+    fixedDecodeStage("1u", "256u", "false") ++ fixedDecodeStage("1u", "512u", "false") ++
+    fixedDecodeStage("2u", "256u", "true") ++ fixedDecodeStage("2u", "512u", "true") ++ "    }\n";
+
 const split_stage =
     \\    const uint qi = {{query}}; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;
     \\    {{geometry}}
     \\    if (p.kv_tokens == 0u || {{token_limit}}schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len {{query_limit}} || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || {{reject_geometry}} || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;
     \\{{#registers}}    if (p.num_heads != 16u || p.num_kv_heads != 4u || p.page_size != 16u) return;
-    \\{{/registers}}    termite_paged_gqa_split_stage_body{{specialization}}(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, {{stage_dim}}, split_count);
+    \\{{/registers}}{{fixed_decode}}    termite_paged_gqa_split_stage_body{{specialization}}(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, {{stage_dim}}, split_count);
     \\}
 ;
 
@@ -234,6 +252,7 @@ const split_reduce =
 fn splitBody(comptime source: []const u8, comptime query: []const u8, comptime policy: anytype, comptime registers: bool) []const u8 {
     return program.render(source, .{
         .query = query,
+        .fixed_decode = if (policy.fixed_decode) fixed_decode_stages else "",
         .geometry = policy.geometry,
         .registers = registers,
         .specialization = if (registers) "<true>" else "",

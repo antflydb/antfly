@@ -61,6 +61,12 @@ pub const rerank_order_field = "_rerank_order";
 /// keyed by list (text list name, `$full_text_results`, or index name).
 pub const list_filters_field = "_list_filters";
 
+/// Coordinator-only field carrying aggregations over a named relation rather
+/// than the whole match set: `{name: {"from": <result set>, "aggregation":
+/// {...}}}`. The result set is `$candidates`, `$query_results` (`$hits`),
+/// `$fused_results`, a retriever's result set, or `$graph_results.<name>`.
+pub const relation_aggregations_field = "_relation_aggregations";
+
 const stage_markers = [_][]const u8{
     "\"retrievers\"",
     "\"fusion\"",
@@ -73,6 +79,9 @@ const stage_markers = [_][]const u8{
     "\"$fused\"",
     "\"$retrievers.",
     "\"$graph.",
+    "\"$candidates\"",
+    "\"$matches\"",
+    "\"from\"",
     "_hierarchy.",
     "\"_id\"",
     "\"/_id\"",
@@ -127,6 +136,9 @@ const Lowering = struct {
     evaluate: ?ObjectMap = null,
     /// Computed names that must run before paging inside `evaluate`.
     pre_page: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Field aggregations over a named relation, resolved after retrievers
+    /// and graph operations are known.
+    relation_aggs: ObjectMap = .empty,
 
     fn run(self: *Lowering) Error!bool {
         try self.lowerExecution();
@@ -136,11 +148,13 @@ const Lowering = struct {
         try self.lowerComputed();
         try self.lowerPostFilter();
         try self.lowerOrderBy();
+        try self.takeAggregationSources();
         try self.lowerExpressionAggregations();
         try self.finishEvaluate();
         try self.lowerRetrievers();
         try self.lowerFusion();
         try self.lowerGraph();
+        try self.lowerRelationAggregations();
         try self.lowerHierarchy();
         return self.changed;
     }
@@ -398,6 +412,56 @@ const Lowering = struct {
         try stage.put(self.arena, "order_by", .{ .array = evaluated });
         _ = self.root.orderedRemove("order_by");
         self.changed = true;
+    }
+
+    /// `aggregations.<name>.from` names the relation an aggregation reads.
+    /// `$matches` (every matching document) is the default for field
+    /// aggregations and `$candidates` (the evaluated window, before
+    /// `post_filter`) the only relation computed values exist in. Field
+    /// aggregations over any other relation leave `aggregations` here.
+    fn takeAggregationSources(self: *Lowering) Error!void {
+        const aggs_ptr = self.root.getPtr("aggregations") orelse return;
+        if (aggs_ptr.* != .object) return;
+        var moved = std.ArrayListUnmanaged([]const u8).empty;
+        var it = aggs_ptr.object.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* != .object) continue;
+            const from = entry.value_ptr.object.get("from") orelse continue;
+            if (from != .string or !std.mem.startsWith(u8, from.string, "$")) return error.InvalidQueryRequest;
+            _ = entry.value_ptr.object.orderedRemove("from");
+            self.changed = true;
+            if (computedPath(entry.value_ptr.*) != null) {
+                if (!std.mem.eql(u8, from.string, "$candidates")) return error.UnsupportedQueryRequest;
+                continue;
+            }
+            if (std.mem.eql(u8, from.string, "$matches")) continue;
+            var relation = ObjectMap.empty;
+            try relation.put(self.arena, "from", from);
+            try relation.put(self.arena, "aggregation", entry.value_ptr.*);
+            try self.relation_aggs.put(self.arena, entry.key_ptr.*, .{ .object = relation });
+            try moved.append(self.arena, entry.key_ptr.*);
+        }
+        for (moved.items) |name| _ = aggs_ptr.object.orderedRemove(name);
+        if (aggs_ptr.object.count() == 0) _ = self.root.orderedRemove("aggregations");
+    }
+
+    /// Resolves each relation to the coordinator's result set name.
+    fn lowerRelationAggregations(self: *Lowering) Error!void {
+        if (self.relation_aggs.count() == 0) return;
+        for (self.relation_aggs.values()) |*relation| {
+            const from_ptr = relation.object.getPtr("from").?;
+            const ref = from_ptr.string;
+            const resolved: []const u8 = if (std.mem.eql(u8, ref, "$candidates"))
+                "$candidates"
+            else if (std.mem.startsWith(u8, ref, "$graph.")) blk: {
+                const name = ref["$graph.".len..];
+                const graph = self.root.get("graph_queries") orelse return error.InvalidQueryRequest;
+                if (graph != .object or graph.object.get(name) == null) return error.InvalidQueryRequest;
+                break :blk try std.fmt.allocPrint(self.arena, "$graph_results.{s}", .{name});
+            } else (try self.resultSetFor(ref)) orelse return error.InvalidQueryRequest;
+            from_ptr.* = .{ .string = resolved };
+        }
+        try self.put(relation_aggregations_field, .{ .object = self.relation_aggs });
     }
 
     fn lowerExpressionAggregations(self: *Lowering) Error!void {
@@ -1298,4 +1362,61 @@ test "api query contract shape parses stage requests end to end" {
         try std.testing.expectEqual(parsed.req.list_filters.len, worker.req.list_filters.len);
         try std.testing.expectEqual(parsed.req.graph_retrievers.len, worker.req.graph_retrievers.len);
     }
+}
+
+test "api query contract shape lowers aggregation sources to relation aggregations" {
+    try expectLowered(
+        \\{"retrievers":{
+        \\   "text":{"text":{"query":{"match":{"field":"body","text":"raft"}}}},
+        \\   "vec":{"semantic":{"index":"body_embedding","text":"raft"}}},
+        \\ "graph":{"near":{"index":"cites","traverse":{"start":{"result_ref":"$hits"}}}},
+        \\ "aggregations":{
+        \\   "all":{"type":"terms","field":"tag"},
+        \\   "every":{"type":"terms","field":"tag","from":"$matches"},
+        \\   "page":{"type":"terms","field":"tag","from":"$hits"},
+        \\   "window":{"type":"stats","field":"price","from":"$candidates"},
+        \\   "fused":{"type":"count","field":"price","from":"$fused"},
+        \\   "lexical":{"type":"terms","field":"tag","from":"$retrievers.text"},
+        \\   "semantic":{"type":"terms","field":"tag","from":"$retrievers.vec"},
+        \\   "cited":{"type":"terms","field":"tag","from":"$graph.near"}},
+        \\ "limit":10}
+    ,
+        \\{"limit":10,
+        \\ "aggregations":{"all":{"type":"terms","field":"tag"},"every":{"type":"terms","field":"tag"}},
+        \\ "full_text_search":{"match":{"field":"body","text":"raft"}},
+        \\ "indexes":["body_embedding"],
+        \\ "semantic_search":"raft",
+        \\ "graph_queries":{"near":{"index":"cites","traverse":{"start":{"result_ref":"$query_results"}}}},
+        \\ "_relation_aggregations":{
+        \\   "page":{"from":"$query_results","aggregation":{"type":"terms","field":"tag"}},
+        \\   "window":{"from":"$candidates","aggregation":{"type":"stats","field":"price"}},
+        \\   "fused":{"from":"$fused_results","aggregation":{"type":"count","field":"price"}},
+        \\   "lexical":{"from":"$full_text_results","aggregation":{"type":"terms","field":"tag"}},
+        \\   "semantic":{"from":"$embeddings_results","aggregation":{"type":"terms","field":"tag"}},
+        \\   "cited":{"from":"$graph_results.near","aggregation":{"type":"terms","field":"tag"}}}}
+    );
+}
+
+test "api query contract shape rejects unknown and unsupported aggregation sources" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"aggregations":{"a":{"type":"terms","field":"tag","from":"$retrievers.none"}}}
+        ,
+        \\{"aggregations":{"a":{"type":"terms","field":"tag","from":"$graph.none"}}}
+        ,
+        \\{"aggregations":{"a":{"type":"terms","field":"tag","from":"$elsewhere"}}}
+        ,
+        \\{"aggregations":{"a":{"type":"terms","field":"tag","from":"hits"}}}
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, lowerAlloc(alloc, body));
+    // Computed values exist only in the candidate window.
+    try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,
+        \\{"rerank":[{"evaluate":{"scope":"candidates","candidate_count":20}}],
+        \\ "computed":{"s":{"call":"lower","args":[{"field":"title"}]}},
+        \\ "aggregations":{"a":{"type":"terms","field":"_computed.s","from":"$hits"}}}
+    ));
+    // A graph metric retriever has no ranked list to aggregate.
+    try std.testing.expectError(error.UnsupportedQueryRequest, lowerAlloc(alloc,
+        \\{"retrievers":{"rank":{"graph_metric":{"index":"g","metric":"pagerank"}}},
+        \\ "aggregations":{"a":{"type":"terms","field":"tag","from":"$retrievers.rank"}}}
+    ));
 }

@@ -11144,6 +11144,17 @@ export interface components {
         };
         AggregationRequest: {
             type: components["schemas"]["AggregationType"];
+            /**
+             * @description Relation a top-level aggregation reads, like a CTE name:
+             *     `$matches` (default for field aggregations), every document the request
+             *     matches; `$candidates` (default and only choice for `_computed.<name>`
+             *     aggregations), the candidate window the rerank stages and `post_filter`
+             *     see; `$fused`, the fused window before reranking; `$hits`, the returned
+             *     page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+             *     nodes a graph operation returned in this table. Every aggregation type
+             *     works over every relation.
+             */
+            from?: string;
             /** @description Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation. */
             field?: string;
             /** @description Selection mode for a cardinality aggregation. `auto` (default) uses a materialized HyperLogLog sketch when one applies and is current, else falls back to an exact distinct scan. `exact` always scans. `approximate` requires a sketch and errors if none applies. Ignored for other types. */
@@ -14695,7 +14706,8 @@ export interface components {
              *     including another traversal (cycles are rejected). Each reached node scores 1 / (1 + path distance), the hop
              *     count for unweighted traversals, and the list fuses with the others. Nodes keep
              *     the request's `query` membership filter; nodes in other tables are dropped.
-             *     Runs on each shard from that shard's seeds.
+             *     On a multi-shard table the coordinator runs it across every shard from the
+             *     global list and fuses once.
              */
             traverse?: {
                 [key: string]: unknown;
@@ -14988,11 +15000,10 @@ export interface components {
             };
             fusion?: components["schemas"]["QueryFusion"];
             /**
-             * @description Ordered stages over the fused candidates, each at most once. A
-             *     `graph_metric` blend, when present, comes first; a `model`
-             *     cross-encoder and an `evaluate` stage then run in the order given.
-             *     Replaces `graph_metric_rerank`, `reranker` and the candidate window of
-             *     `evaluate`.
+             * @description Ordered stages over the fused candidates, each at most once, run in the
+             *     order given: a `graph_metric` blend, a `model` cross-encoder and an
+             *     `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+             *     candidate window of `evaluate`.
              */
             rerank?: components["schemas"]["QueryRerankStage"][];
             /**
@@ -26300,6 +26311,10 @@ export interface components {
              * @enum {string}
              */
             origin?: "native" | "transcription" | "interpretation" | "derived" | "estimated";
+            /** @description Accepted reader for this region. Explicit child attribution overrides it. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Evidence that supported this region's accepted text. */
+            reader_evidence?: components["schemas"]["InferenceReaderEvidence"][];
             /**
              * Format: int64
              * @description Start UTF-8 byte offset in the containing page text; null when unmapped.
@@ -26374,6 +26389,26 @@ export interface components {
             /** @description Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom). */
             bbox_1000?: number[];
         };
+        /** @description Configured immutable identity of the reader that supplied the attributed text or evidence. */
+        InferenceReaderAttribution: {
+            /** @description Concrete model identifier including its artifact variant when configured. */
+            model: string;
+            /** @description Configured model revision. */
+            revision: string;
+            /**
+             * @description The coordinator resolved this revision from its immutable binding.
+             * @enum {string}
+             */
+            revision_source: "configured";
+        };
+        InferenceReaderEvidence: {
+            /** @enum {string} */
+            kind: "native_text" | "independent_reader";
+            /** @description Verifier binding, when corroborated by an independent reader. */
+            reader_alias?: string | null;
+            /** @description Concrete verifier identity, when available. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+        };
         InferenceReadResult: {
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
             /** @description Original document source ID. */
@@ -26391,6 +26426,14 @@ export interface components {
             notes?: string;
             /** @enum {string} */
             status?: "complete" | "unresolved" | "truncated";
+            /** @description Reader alias reported for the page. */
+            model?: string | null;
+            /** @description Whole-page reader attribution, when available. Independently revised regions require separate attribution. */
+            reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Default reader for the retained text of a mixed page. Explicit region attribution overrides it. */
+            base_reader_attribution?: components["schemas"]["InferenceReaderAttribution"] | null;
+            /** @description Evidence that supported the accepted page or the retained base text of a mixed page. */
+            reader_evidence?: components["schemas"]["InferenceReaderEvidence"][];
             /**
              * @description Default provenance for page text; mapped region origins override it.
              * @enum {string}
@@ -33014,6 +33057,25 @@ export interface components {
         };
         /** @description A trained extractor request or a constrained generator request. */
         ExtractionInputRequest: components["schemas"]["ExtractionRequest"] | components["schemas"]["GeneratedExtractionRequest"];
+        ExtractionModelAttribution: {
+            /** @description Model selector configured for the producing or verifying leaf. */
+            alias: string;
+            provider: string;
+            /** @description Concrete model and variant when verified or reported by the execution owner. */
+            model: string;
+            revision?: string;
+            /** @enum {string} */
+            revision_source?: "configured" | "verified_installation" | "user_declared";
+            /** @description Model configuration fingerprint captured for the execution. */
+            identity?: string;
+        };
+        ExtractionProvenance: {
+            /** @enum {integer} */
+            version: 1;
+            producer: components["schemas"]["ExtractionModelAttribution"];
+            /** @description Independent models that corroborated the accepted result. */
+            verifiers?: components["schemas"]["ExtractionModelAttribution"][];
+        };
         ExtractionAttributeLabel: {
             label: string;
             confidence: components["schemas"]["ExtractionProbability"];
@@ -33101,6 +33163,8 @@ export interface components {
         };
         ExtractionObject: {
             model?: string;
+            /** @description Model attribution for the accepted extraction row and its fields. */
+            extraction_provenance?: components["schemas"]["ExtractionProvenance"];
             /**
              * @description Generated extraction confidence comes from measured decoder evidence or explicit verdict-only assertions.
              * @enum {string}
@@ -33130,6 +33194,8 @@ export interface components {
             /** @enum {string} */
             object: "extraction";
             model: string;
+            /** @description Shared producing model for direct extraction rows without per-row provenance. */
+            model_attribution?: components["schemas"]["ExtractionModelAttribution"];
             schema_version?: components["schemas"]["ExtractionSchemaVersion"];
             data: components["schemas"]["ExtractionObject"][];
             usage?: {

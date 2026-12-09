@@ -32851,6 +32851,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     self.provider_impl,
                     .{
                         .query_sequence_len = attention.query_sequence_len,
+                        .prefill_output_skip_rows = request.prefill_output_skip_rows,
                         .kv_tokens = paged_layer.token_count,
                         .key_positions = paged_layer.key_positions,
                         .num_heads = request.num_heads,
@@ -37232,6 +37233,40 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         const q_norm_slot = layer.q_head_norm_slot orelse return null;
         const query_value_scale: f32 = @sqrt(@as(f32, @floatFromInt(head_dim)));
+        var qkv_heads: ?metal_runtime.QkvHeadResult = null;
+        defer if (qkv_heads) |*result| {
+            result.q.deinit();
+            result.k.deinit();
+            result.v.deinit();
+        };
+        const register_heads = layer.moe == null and request.global_head_dim != 0 and
+            !request.rope_consecutive_pairs and (head_dim == 256 or head_dim == 512) and
+            request.num_attention_heads == 8 and (layer.kv_heads == 1 or layer.kv_heads == 2) and
+            layer.rope_active_dim <= head_dim and use_layer_planned_block_scope and
+            metal_runtime.antflyQkvHeadsAvailable(self.provider_impl);
+        const fuse_heads = register_heads and !layer.shares_kv;
+        if (fuse_heads) {
+            // Each logical op advances the graph plan once, including a clean pre-encode decline.
+            for (0..3) |_| _ = attention_setup_plan.beforeNext();
+            qkv_heads = try metal_runtime.decoderRuntimeApplyQkvHeads(self.provider_impl, .{
+                .q = q_projected,
+                .k = k_projected.?,
+                .v = v_projected.?,
+                .k_dest = if (kv_suffix_dest) |dest| @as(?MetalTensor, dest.k) else null,
+                .v_dest = if (kv_suffix_dest) |dest| @as(?MetalTensor, dest.v) else null,
+                .q_slot = q_norm_slot,
+                .k_slot = layer.k_head_norm_slot orelse return null,
+                .heads = request.num_attention_heads,
+                .kv_heads = layer.kv_heads,
+                .width = head_dim,
+                .rotary_width = layer.rope_active_dim,
+                .position = attention.total_sequence_len - attention.query_sequence_len,
+                .theta = layer.rope_theta,
+                .freq_scale = request.rope_freq_scale,
+                .q_scale = query_value_scale,
+                .v_eps = request.norm_eps,
+            });
+        }
         self.beginA4bRooflineOp(
             request,
             .q_head_norm_rope,
@@ -37240,8 +37275,22 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             &.{ 1, @intCast(request.num_attention_heads), @intCast(head_dim) },
             rooflineF32Bytes(attention_input_size, 3),
         );
-        _ = attention_setup_plan.beforeNext();
-        var q_for_block = (try self.applyDecodeHeadNormRopeDeviceMt(
+        if (!fuse_heads) _ = attention_setup_plan.beforeNext();
+        // The projected Q is a layer-local temporary with no remaining reader.
+        const shared_q_in_place = layer.shares_kv and register_heads and try self.applyDecodeHeadNormRopeIntoDeviceMt(
+            q_projected,
+            q_norm_slot,
+            request.num_attention_heads,
+            head_dim,
+            layer.rope_active_dim,
+            attention.total_sequence_len - attention.query_sequence_len,
+            layer.rope_theta,
+            request.rope_freq_scale,
+            request.rope_consecutive_pairs,
+            query_value_scale,
+            q_projected,
+        );
+        var q_for_block = if (qkv_heads) |result| try result.q.retainedCopy() else if (shared_q_in_place) try q_projected.retainedCopy() else (try self.applyDecodeHeadNormRopeDeviceMt(
             q_projected,
             q_norm_slot,
             request.num_attention_heads,
@@ -37264,9 +37313,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         }
 
-        var k_for_block: ?MetalTensor = null;
+        var k_for_block: ?MetalTensor = if (qkv_heads) |result| try result.k.retainedCopy() else null;
         defer if (k_for_block) |*tensor| tensor.deinit();
-        var v_for_block: ?MetalTensor = null;
+        var v_for_block: ?MetalTensor = if (qkv_heads) |result| try result.v.retainedCopy() else null;
         defer if (v_for_block) |*tensor| tensor.deinit();
         if (!layer.shares_kv) {
             const k_norm_slot = layer.k_head_norm_slot orelse return null;
@@ -37278,12 +37327,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 &.{ 1, @intCast(layer.kv_heads), @intCast(head_dim) },
                 rooflineF32Bytes(kv_dim, 3),
             );
-            _ = attention_setup_plan.beforeNext();
+            if (!fuse_heads) _ = attention_setup_plan.beforeNext();
             // The A4B parity lane must produce K with the same standalone
             // head-norm/RoPE kernel as the canonical graph before publishing
             // it to the F16 KV cache.  The direct-to-suffix variant differs by
             // a few low bits and that drift is amplified by later MoE routers.
-            if (layer.moe == null or use_a4b_kv_direct_write) {
+            if (qkv_heads == null and (layer.moe == null or use_a4b_kv_direct_write)) {
                 if (kv_suffix_dest) |*dest| {
                     if (try self.applyDecodeHeadNormRopeIntoDeviceMt(
                         k_projected.?,
@@ -37319,7 +37368,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.timing_stats.active_decode_head_norm_ops += 1;
             self.timing_stats.active_decode_rope_ops += 1;
             self.timing_stats.active_decode_head_norm_rope_fused_ops += 1;
-            self.timing_stats.active_decode_head_norm_rope_fused_kernels += 1;
+            if (qkv_heads == null) self.timing_stats.active_decode_head_norm_rope_fused_kernels += 1;
 
             if (request.global_head_dim != 0) {
                 self.beginA4bRooflineOp(
@@ -37331,11 +37380,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     // Value RMS normalization has no learned scale vector.
                     rooflineF32Bytes(kv_dim, 2),
                 );
-                _ = attention_setup_plan.beforeNext();
+                if (!fuse_heads) _ = attention_setup_plan.beforeNext();
                 // As with K above, preserve graph-equivalent V normalization
                 // for A4B and let the common suffix writer perform the cache
                 // publication afterwards.
-                if (layer.moe == null or use_a4b_kv_direct_write) {
+                if (qkv_heads == null and (layer.moe == null or use_a4b_kv_direct_write)) {
                     if (kv_suffix_dest) |*dest| {
                         if (try self.applyDecodeValueNormIntoDeviceMt(
                             v_projected.?,
@@ -40576,6 +40625,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         if (request.output_hidden.* != null) return self.declinePrefillFrameExecute(.output_hidden_set);
 
+        if (request.shared_suffix) |suffix| {
+            if (suffix.first_layer == 0 or suffix.first_layer > request.layers.len or
+                (suffix.first_layer == request.layers.len and request.include_tail) or suffix.skip_rows >= request.rows or
+                request.attention.query_sequence_len != request.rows) return self.declinePrefillFrameExecute(.invalid_shape);
+            for (request.layers[suffix.first_layer..]) |layer| {
+                if (!layer.shares_kv or layer.kv_layer_index >= suffix.first_layer)
+                    return self.declinePrefillFrameExecute(.invalid_shape);
+            }
+        }
+        var suffix_ple: ?ops.CT = null;
+        defer if (suffix_ple) |view| freeTemporaryWorkspaceCtOp(ctx, view);
+        var active_rows = request.rows;
         var hidden = request.hidden;
         var owns_hidden = false;
         errdefer if (owns_hidden) freeTemporaryWorkspaceCtOp(ctx, hidden);
@@ -40625,7 +40686,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const ple_offset = layer_index * request.ple_hidden_size;
             const block_ple_input = try sliceLastDimOp(
                 ctx,
-                request.ple_vectors.?,
+                suffix_ple orelse request.ple_vectors.?,
                 ple_offset,
                 ple_offset + request.ple_hidden_size,
             );
@@ -40634,11 +40695,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var attention = request.attention;
             attention.layer_index = if (layer.shares_kv) layer.kv_layer_index else layer_index;
             attention.skip_kv_write = layer.shares_kv;
+            attention.query_sequence_len = active_rows;
             attention.sliding_window = layer.sliding_window;
 
             const layer_rope_theta = layer.rope_theta;
             const prev_hidden = hidden;
             const block_hidden = (try runGatedDecoderBlockOp(ctx, &.{
+                // Retain the original final partial matrix tile and at least 64 queries.
+                .prefill_output_skip_rows = if (request.shared_suffix) |suffix|
+                    if (layer_index + 1 == suffix.first_layer and active_rows >= 128)
+                        @min(suffix.skip_rows, ((active_rows - 64) / 32) * 32)
+                    else
+                        0
+                else
+                    0,
                 .attention_input = attn_normed,
                 .residual = hidden,
                 .attention = attention,
@@ -40687,6 +40757,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (owns_hidden) freeTemporaryWorkspaceCtOp(ctx, prev_hidden);
             hidden = block_hidden;
             owns_hidden = true;
+            if (request.shared_suffix) |suffix| {
+                if (layer_index + 1 == suffix.first_layer) {
+                    active_rows = request.rows - suffix.skip_rows;
+                    if (suffix.first_layer < request.layers.len) suffix_ple = try sliceRows2DOp(ctx, request.ple_vectors.?, suffix.skip_rows, active_rows, request.layer_count * request.ple_hidden_size);
+                    const available_rows = @divExact(bufElemCount(toBuf(hidden)), request.hidden_size);
+                    if (available_rows < active_rows) return error.InvalidTensorShape;
+                    const view = try sliceRows2DOp(ctx, hidden, available_rows - active_rows, active_rows, request.hidden_size);
+                    if (owns_hidden) freeTemporaryWorkspaceCtOp(ctx, hidden);
+                    hidden = view;
+                    owns_hidden = true;
+                }
+            }
             try self.maybeDumpDecodeStageCt("prefill-output-scale", layer_index, hidden, request.hidden_size);
         }
 

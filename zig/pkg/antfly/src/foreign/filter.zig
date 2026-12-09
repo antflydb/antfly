@@ -16,6 +16,7 @@
 const std = @import("std");
 const source = @import("source.zig");
 const sql = @import("sql.zig");
+const query_predicate = @import("antfly_local_sources").api_query.predicate;
 
 const Allocator = std.mem.Allocator;
 const TranslationError = anyerror;
@@ -45,15 +46,21 @@ pub fn translateAlloc(
         };
     }
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{});
-    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const predicate = try query_predicate.parseSlice(arena.allocator(), filter_query_json);
 
     var generator = SqlGenerator{
         .alloc = alloc,
         .dialect = dialect,
         .known_columns = known_columns,
     };
-    const where_sql = try generator.valueToSqlAlloc(parsed.value);
+    errdefer {
+        for (generator.args.items) |*arg| arg.deinit(alloc);
+        generator.args.deinit(alloc);
+    }
+    const where_sql = try generator.predicateToSqlAlloc(predicate);
+    errdefer alloc.free(where_sql);
     return .{
         .where_sql = where_sql,
         .args = try generator.args.toOwnedSlice(alloc),
@@ -63,10 +70,11 @@ pub fn translateAlloc(
 /// Publication DDL cannot bind parameters. Render the same expression using
 /// PostgreSQL escape-string literals so server settings cannot change quoting.
 pub fn postgresPublicationPredicateAlloc(a: Allocator, json: []const u8, columns: []const source.Column) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
-    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const predicate = try query_predicate.parseSlice(arena.allocator(), json);
     var generator: SqlGenerator = .{ .alloc = a, .dialect = sql.postgresDialect(), .known_columns = columns, .literal_values = true };
-    return generator.valueToSqlAlloc(parsed.value);
+    return generator.predicateToSqlAlloc(predicate);
 }
 
 const SqlGenerator = struct {
@@ -79,6 +87,171 @@ const SqlGenerator = struct {
     fn valueToSqlAlloc(self: *SqlGenerator, value: std.json.Value) TranslationError![]u8 {
         if (value != .object) return error.InvalidQueryRequest;
         return try self.objectToSqlAlloc(value.object);
+    }
+
+    /// Renders the shared typed predicate (`query`, `filter_query` and their
+    /// canonical forms); leaves it keeps verbatim take the legacy translator.
+    fn predicateToSqlAlloc(self: *SqlGenerator, predicate: query_predicate.Predicate) TranslationError![]u8 {
+        return switch (predicate) {
+            .match_all => try self.alloc.dupe(u8, ""),
+            .match_none => try self.alloc.dupe(u8, "FALSE"),
+            .opaque_leaf => |value| try self.valueToSqlAlloc(value),
+            .term => |term| blk: {
+                const field_sql = try self.targetSqlAlloc(term.target);
+                defer self.alloc.free(field_sql);
+                if (term.value == .null) break :blk try std.fmt.allocPrint(self.alloc, "{s} IS NULL", .{field_sql});
+                const placeholder = try self.appendPlaceholderAlloc(term.value);
+                defer self.alloc.free(placeholder);
+                break :blk try std.fmt.allocPrint(self.alloc, "{s} = {s}", .{ field_sql, placeholder });
+            },
+            .terms => |terms| blk: {
+                const field_sql = try self.targetSqlAlloc(terms.target);
+                defer self.alloc.free(field_sql);
+                var placeholders = std.ArrayListUnmanaged([]u8).empty;
+                defer {
+                    for (placeholders.items) |placeholder| self.alloc.free(placeholder);
+                    placeholders.deinit(self.alloc);
+                }
+                var includes_null = false;
+                for (terms.values) |value| {
+                    if (value == .null) {
+                        includes_null = true;
+                        continue;
+                    }
+                    try self.appendOwnedSql(&placeholders, try self.appendPlaceholderAlloc(value));
+                }
+                if (placeholders.items.len == 0) break :blk try std.fmt.allocPrint(self.alloc, "{s} IS NULL", .{field_sql});
+                const joined = try std.mem.join(self.alloc, ", ", placeholders.items);
+                defer self.alloc.free(joined);
+                break :blk if (includes_null)
+                    try std.fmt.allocPrint(self.alloc, "({s} IN ({s}) OR {s} IS NULL)", .{ field_sql, joined, field_sql })
+                else
+                    try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
+            },
+            .range => |range| blk: {
+                const field_sql = try self.targetSqlAlloc(range.target);
+                defer self.alloc.free(field_sql);
+                var parts = std.ArrayListUnmanaged([]u8).empty;
+                defer {
+                    for (parts.items) |part| self.alloc.free(part);
+                    parts.deinit(self.alloc);
+                }
+                if (range.lower) |bound| {
+                    const placeholder = try self.appendPlaceholderAlloc(bound.value);
+                    defer self.alloc.free(placeholder);
+                    try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) ">=" else ">", placeholder }));
+                }
+                if (range.upper) |bound| {
+                    const placeholder = try self.appendPlaceholderAlloc(bound.value);
+                    defer self.alloc.free(placeholder);
+                    try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) "<=" else "<", placeholder }));
+                }
+                break :blk try std.mem.join(self.alloc, " AND ", parts.items);
+            },
+            .exists => |target| blk: {
+                const field_sql = try self.targetSqlAlloc(target);
+                defer self.alloc.free(field_sql);
+                break :blk try std.fmt.allocPrint(self.alloc, "{s} IS NOT NULL", .{field_sql});
+            },
+            .prefix => |prefix| blk: {
+                const field_sql = try self.targetSqlAlloc(prefix.target);
+                defer self.alloc.free(field_sql);
+                const escaped = try escapeLikeAlloc(self.alloc, prefix.value);
+                defer self.alloc.free(escaped);
+                const placeholder = try self.appendPlaceholderValueAlloc(.{ .string = try std.fmt.allocPrint(self.alloc, "{s}%", .{escaped}) });
+                defer self.alloc.free(placeholder);
+                break :blk try std.fmt.allocPrint(self.alloc, "{s} LIKE {s} ESCAPE '\\'", .{ field_sql, placeholder });
+            },
+            .doc_ids => |ids| blk: {
+                const field_sql = try self.targetSqlAlloc(.{ .field = "_id" });
+                defer self.alloc.free(field_sql);
+                var placeholders = std.ArrayListUnmanaged([]u8).empty;
+                defer {
+                    for (placeholders.items) |placeholder| self.alloc.free(placeholder);
+                    placeholders.deinit(self.alloc);
+                }
+                for (ids) |id| try self.appendOwnedSql(&placeholders, try self.appendPlaceholderValueAlloc(.{ .string = try self.alloc.dupe(u8, id) }));
+                const joined = try std.mem.join(self.alloc, ", ", placeholders.items);
+                defer self.alloc.free(joined);
+                break :blk try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
+            },
+            .boolean => |boolean| try self.booleanPredicateToSqlAlloc(boolean),
+        };
+    }
+
+    /// `must` and `filter` conjoin; `should` is required (one match) only
+    /// when nothing else constrains the clause or `minimum_should_match` asks;
+    /// each `must_not` child is negated.
+    fn booleanPredicateToSqlAlloc(self: *SqlGenerator, boolean: @FieldType(query_predicate.Predicate, "boolean")) TranslationError![]u8 {
+        var parts = std.ArrayListUnmanaged([]u8).empty;
+        defer {
+            for (parts.items) |part| self.alloc.free(part);
+            parts.deinit(self.alloc);
+        }
+        for ([_][]const query_predicate.Predicate{ boolean.must, boolean.filter }) |group| {
+            for (group) |child| {
+                const clause = try self.predicateToSqlAlloc(child);
+                defer self.alloc.free(clause);
+                if (clause.len > 0) try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "({s})", .{clause}));
+            }
+        }
+        const has_required = boolean.must.len > 0 or boolean.filter.len > 0;
+        const semantic_floor: u32 = if (!has_required and boolean.should.len > 0) 1 else 0;
+        const minimum = @max(boolean.minimum orelse 0, semantic_floor);
+        if (minimum > boolean.should.len) return error.InvalidQueryRequest;
+        if (minimum > 0) {
+            var alternatives = std.ArrayListUnmanaged([]u8).empty;
+            defer {
+                for (alternatives.items) |item| self.alloc.free(item);
+                alternatives.deinit(self.alloc);
+            }
+            for (boolean.should) |child| {
+                const clause = try self.predicateToSqlAlloc(child);
+                defer self.alloc.free(clause);
+                const condition = if (clause.len == 0) "TRUE" else clause;
+                const alternative = if (minimum == 1)
+                    try std.fmt.allocPrint(self.alloc, "({s})", .{condition})
+                else
+                    try std.fmt.allocPrint(self.alloc, "(CASE WHEN {s} THEN 1 ELSE 0 END)", .{condition});
+                try self.appendOwnedSql(&alternatives, alternative);
+            }
+            const joined = try std.mem.join(self.alloc, if (minimum == 1) " OR " else " + ", alternatives.items);
+            defer self.alloc.free(joined);
+            const required = if (minimum == 1)
+                try std.fmt.allocPrint(self.alloc, "({s})", .{joined})
+            else
+                try std.fmt.allocPrint(self.alloc, "({s} >= {d})", .{ joined, minimum });
+            try self.appendOwnedSql(&parts, required);
+        }
+        for (boolean.must_not) |child| {
+            const clause = try self.predicateToSqlAlloc(child);
+            defer self.alloc.free(clause);
+            try self.appendOwnedSql(&parts, if (clause.len == 0) try self.alloc.dupe(u8, "FALSE") else try std.fmt.allocPrint(self.alloc, "({s}) IS NOT TRUE", .{clause}));
+        }
+        return try std.mem.join(self.alloc, " AND ", parts.items);
+    }
+
+    fn appendOwnedSql(self: *SqlGenerator, list: *std.ArrayListUnmanaged([]u8), part: []u8) !void {
+        errdefer self.alloc.free(part);
+        try list.append(self.alloc, part);
+    }
+
+    /// A predicate's column. `_id` names the source's id column; JSON
+    /// pointers have no column.
+    fn targetSqlAlloc(self: *SqlGenerator, target: query_predicate.Target) TranslationError![]u8 {
+        const name = switch (target) {
+            .field => |field| if (std.mem.eql(u8, field, "_id")) (self.idColumn() orelse return error.UnsupportedQueryRequest) else field,
+            .path => return error.UnsupportedQueryRequest,
+        };
+        try self.validateField(name);
+        return try self.dialect.quote_identifier(self.alloc, name);
+    }
+
+    fn idColumn(self: *const SqlGenerator) ?[]const u8 {
+        for (self.known_columns) |column| if (std.mem.eql(u8, column.name, "id")) return column.name;
+        for (self.known_columns) |column| if (std.mem.eql(u8, column.name, "_id")) return column.name;
+        for (self.known_columns) |column| if (std.mem.endsWith(u8, column.name, "_id")) return column.name;
+        return null;
     }
 
     fn objectToSqlAlloc(self: *SqlGenerator, obj: std.json.ObjectMap) TranslationError![]u8 {
@@ -338,8 +511,12 @@ const SqlGenerator = struct {
             try escaped.append(self.alloc, '\'');
             return escaped.toOwnedSlice(self.alloc);
         }
+        var owned = value;
+        errdefer owned.deinit(self.alloc);
+        const placeholder = try sql.placeholderAlloc(self.alloc, self.dialect.placeholder_style, self.args.items.len + 1);
+        errdefer self.alloc.free(placeholder);
         try self.args.append(self.alloc, value);
-        return try sql.placeholderAlloc(self.alloc, self.dialect.placeholder_style, self.args.items.len);
+        return placeholder;
     }
 
     fn validateField(self: *SqlGenerator, field_name: []const u8) !void {
@@ -381,7 +558,12 @@ fn parameterValueFromJsonAlloc(alloc: Allocator, value: std.json.Value) !sql.Par
         .bool => |flag| .{ .bool = flag },
         .integer => |number| .{ .integer = number },
         .float => |number| .{ .float = number },
-        .number_string => |text| .{ .string = try alloc.dupe(u8, text) },
+        // PostgreSQL infers the parameter type from the column. Preserve the
+        // exact text for decimals and integers outside i64.
+        .number_string => |text| if (std.fmt.parseInt(i64, text, 10)) |integer|
+            .{ .integer = integer }
+        else |_|
+            .{ .string = try alloc.dupe(u8, text) },
         .string => |text| .{ .string = try alloc.dupe(u8, text) },
         else => error.UnsupportedQueryRequest,
     };
@@ -593,4 +775,94 @@ test "translate filter rejects unknown fields when columns are known" {
             &columns,
         ),
     );
+}
+
+test "translate filter renders the canonical query grammar" {
+    const alloc = std.testing.allocator;
+    const columns = [_]source.Column{
+        .{ .name = @constCast("customer_id"), .data_type = @constCast("text"), .nullable = false },
+        .{ .name = @constCast("tier"), .data_type = @constCast("text"), .nullable = false },
+        .{ .name = @constCast("name"), .data_type = @constCast("text"), .nullable = false },
+        .{ .name = @constCast("lifetime_value"), .data_type = @constCast("integer"), .nullable = true },
+    };
+
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"filter":[{"term":{"field":"tier","value":"gold"}},{"range":{"lifetime_value":{"gte":700,"lt":1000}}}],
+        \\ "should":[{"prefix":{"field":"name","value":"Ali"}},{"terms":{"field":"name","values":["Charlie","Eve"]}}],
+        \\ "minimum_should_match":1,
+        \\ "must_not":[{"exists":{"field":"lifetime_value"}},{"prefix":{"field":"_id","value":"cust-9"}}]}}
+    , &columns);
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "(\"tier\" = $1) AND (\"lifetime_value\" >= $2 AND \"lifetime_value\" < $3) AND ((\"name\" LIKE $4 ESCAPE '\\') OR (\"name\" IN ($5, $6))) AND (\"lifetime_value\" IS NOT NULL) IS NOT TRUE AND (\"customer_id\" LIKE $7 ESCAPE '\\') IS NOT TRUE",
+        translated.where_sql,
+    );
+    try std.testing.expectEqual(@as(usize, 7), translated.args.len);
+    try std.testing.expectEqual(@as(i64, 700), translated.args[1].integer);
+    try std.testing.expectEqualStrings("Ali%", translated.args[3].string);
+
+    // With other clauses and no minimum, `should` only ranks and adds nothing.
+    var optional = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"filter":{"term":{"field":"tier","value":"gold"}},"should":[{"term":{"field":"name","value":"Ali"}}]}}
+    , &columns);
+    defer optional.deinit(alloc);
+    try std.testing.expectEqualStrings("(\"tier\" = $1)", optional.where_sql);
+
+    try std.testing.expectError(error.UnsupportedQueryRequest, translateAlloc(alloc, sql.postgresDialect(),
+        \\{"term":{"path":"/tier","value":"gold"}}
+    , &columns));
+    try std.testing.expectError(error.UnknownColumn, translateAlloc(alloc, sql.postgresDialect(),
+        \\{"term":{"field":"missing","value":"gold"}}
+    , &columns));
+}
+
+test "translate filter preserves bound arguments for match-all alternatives" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"should":[{"term":{"field":"price","value":12345678901234567890.123456789}},{"match_all":{}}]}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("((\"price\" = $1) OR (TRUE))", translated.where_sql);
+    try std.testing.expectEqual(@as(usize, 1), translated.args.len);
+    try std.testing.expectEqualStrings("12345678901234567890.123456789", translated.args[0].string);
+}
+
+test "translate filter honors multiple required alternatives" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"should":[{"term":{"field":"x","value":1}},{"match_all":{}},{"exists":{"field":"y"}}],"minimum_should_match":2}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("((CASE WHEN \"x\" = $1 THEN 1 ELSE 0 END) + (CASE WHEN TRUE THEN 1 ELSE 0 END) + (CASE WHEN \"y\" IS NOT NULL THEN 1 ELSE 0 END) >= 2)", translated.where_sql);
+}
+
+test "translate filter requires should matches alongside exclusions" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"should":[{"term":{"field":"tier","value":"gold"}}],"must_not":[{"term":{"field":"name","value":"Alice"}}]}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("((\"tier\" = $1)) AND (\"name\" = $2) IS NOT TRUE", translated.where_sql);
+}
+
+test "translate filter matches null values using SQL null tests" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"filter":[{"term":{"field":"date","value":null}},{"terms":{"field":"tag","values":["blue",null]}}]}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("(\"date\" IS NULL) AND ((\"tag\" IN ($1) OR \"tag\" IS NULL))", translated.where_sql);
+    try std.testing.expectEqualStrings("blue", translated.args[0].string);
+}
+
+test "translate filter releases SQL and parameters on allocation failure" {
+    const Check = struct {
+        fn run(alloc: Allocator) !void {
+            var translation = try translateAlloc(alloc, sql.postgresDialect(),
+                \\{"bool":{"filter":[{"terms":{"field":"tag","values":["blue","green"]}},{"range":{"price":{"gte":1,"lt":5}}}],"should":[{"match_all":{}},{"prefix":{"field":"tag","value":"bl"}}],"minimum_should_match":2,"must_not":[{"exists":{"field":"archived"}}]}}
+            , &.{});
+            defer translation.deinit(alloc);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

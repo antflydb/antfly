@@ -147,14 +147,14 @@ The `query` tool takes a `tableName` and either shorthand arguments (`fullTextSe
 {
   "tableName": "docs",
   "queryRequest": {
-    "full_text_search": { "match": "renewal terms", "field": "title" },
+    "retrievers": { "text": { "text": { "query": { "match": { "field": "title", "text": "renewal terms" } } } } },
     "fields": ["title"],
     "limit": 5
   }
 }
 ```
 
-Agents do best with a discovery pass first: `describe_mcp_capabilities`, then `describe_table` and `sample_documents` to learn the schema, then `describe_query_request` for the compact query contract, then `query`. Semantic search through `query` needs `indexes`, as it does over REST.
+Agents do best with a discovery pass first: `describe_mcp_capabilities`, then `describe_table` and `sample_documents` to learn the schema, then `describe_query_request` for the compact query contract, then `query`. Semantic search through `query` uses a `semantic` retriever that names its index, as it does over REST.
 
 ### The Tool Set
 

@@ -26,17 +26,18 @@ curl -X POST http://127.0.0.1:8080/db/v1/agents/retrieval \
     "query": "Checkout fails with a 502 after entering card details",
     "queries": [{
       "table": "tickets",
-      "filter_query": {"query": "status:resolved"},
-      "semantic_search": "Checkout fails with a 502 after entering card details",
-      "indexes": ["subject_body"],
+      "query": {"term": {"field": "status", "value": "resolved"}},
+      "retrievers": {
+        "similar": {"semantic": {"index": "subject_body", "text": "Checkout fails with a 502 after entering card details"}}
+      },
       "fields": ["subject", "team", "resolution"],
       "limit": 20,
-      "reranker": {
+      "rerank": [{"model": {
         "provider": "antfly",
         "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0",
         "field": "body",
         "candidate_count": 50
-      },
+      }}],
       "pruner": {"min_absolute_score": 0.1, "min_score_ratio": 0.6}
     }],
     "generator": {"provider": "antfly", "model": "ggml-org/gemma-4-E4B-it-GGUF"},
@@ -141,17 +142,18 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "tickets",
-    "filter_query": {"query": "status:resolved"},
-    "semantic_search": "Checkout fails with a 502 after entering card details",
-    "indexes": ["subject_body"],
+    "query": {"term": {"field": "status", "value": "resolved"}},
+    "retrievers": {
+      "similar": {"semantic": {"index": "subject_body", "text": "Checkout fails with a 502 after entering card details"}}
+    },
     "fields": ["subject", "team", "resolution"],
     "limit": 20,
-    "reranker": {
+    "rerank": [{"model": {
       "provider": "antfly",
       "model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0",
       "field": "body",
       "candidate_count": 50
-    },
+    }}],
     "pruner": {"min_absolute_score": 0.1, "min_score_ratio": 0.6}
   }'
 ```
