@@ -978,7 +978,24 @@ def assert_initial_placement(
                 ), result
             previous_label = label
 
-            status, body = json_request(index_url, "DELETE", timeout=35)
+            # This test is the only writer of the named index. Check its
+            # incarnation before retrying an explicitly unapplied deletion.
+            deadline = time.monotonic() + 35
+            while True:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, (status, body)
+                status, body = json_request(index_url, "DELETE", timeout=remaining)
+                if status != 503:
+                    break
+                outcome = json.loads(body)
+                if outcome.get("error") != "metadata_mutation_not_applied" or (
+                    outcome.get("retryable") is not True
+                ):
+                    break
+                assert (
+                    catalog_indexes()[index_name]["_index_incarnation"] == incarnation
+                )
+                time.sleep(0.2)
             assert status == 201, (status, body)
             assert index_name not in catalog_indexes()
         status, body = json_request(index_url, "DELETE", timeout=35)
