@@ -287,8 +287,10 @@ record and its staged WAL and native checkpoint.
 The server checks that the elected local Raft replica still owns the catalog
 route before replaying an imported `Idempotency-Key`. A changed payload
 conflicts with the imported receipt. A key absent from the imported set is
-rejected. This path currently serves imported receipts, with fresh writes
-and multi-voter native returns still subject to qualification.
+rejected. A normal write without an idempotency key can enter the local
+Raft leader's ordinary apply path. The return guard rejects forwarded Raft
+proposals and keeps the authorized voter set fixed. Multi-voter native
+returns still need qualification.
 
 ## Public research-job lifecycle
 

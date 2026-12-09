@@ -17,6 +17,7 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 const handoff = @import("../replication/handoff.zig");
+const request_identity = @import("../replication/request_identity.zig");
 const writes = @import("../common/replicated_write.zig");
 
 pub const Invocation = union(enum) {
@@ -132,10 +133,19 @@ pub const Guard = struct {
                 .conf_change, .conf_change_v2 => return error.MembershipChangeFenced,
                 .normal => if (entry.data.len == 0) continue,
             }
-            const id = context.request_id orelse return error.ReturnRequestIdentityRequired;
-            if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
-            if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)
-                return error.ReturnRequestAlreadyApplied;
+            if (self.application.format == .native and context.origin != .local)
+                return error.ReturnRequestIdentityRequired;
+            if (context.request_id) |id| {
+                if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
+                if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)
+                    return error.ReturnRequestAlreadyApplied;
+                // A fresh client key needs a Raft-side durable result. Until
+                // then, identified native requests can only replay imports.
+                if (self.application.format == .native) return error.IdentifiedBatchUnsupported;
+            } else {
+                if (self.application.format != .native or try request_identity.fromAdmitted(entry.data) != null)
+                    return error.ReturnRequestIdentityRequired;
+            }
         }
         if (self.downstream) |next| try next.check(next.ptr, context);
     }

@@ -1037,80 +1037,79 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     defer target_apply.deinit();
                     try target_bound.owner.startApplyControl(io);
                     target_apply.kernel_owner_source = target_bound.owner;
-                    var target_projection = try host.DataApplyStore.init(a, .{ .root_dir = target, .native_source_delegate = true, .context = target_bound.context.handle });
-                    var projection_open = true;
-                    defer if (projection_open) target_projection.deinit();
-                    target_apply.topology_apply_store = &target_projection;
-                    target_projection.native_snapshot_delegate = target_apply.nativeSnapshotDelegate();
-
-                    const WalState = app.raft.storage.WalReplicaState;
-                    var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
-                    defer layout.deinit(a);
-                    if (stage_attempt == 0) {
-                        const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
-                        source_catalog.reject_publication.store(true, .release);
-                        defer source_catalog.reject_publication.store(false, .release);
-                        try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
-                        try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
-                        return;
-                    }
-                    try target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
-                    const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
-                    try std.testing.expectEqual(signed.plan.cut, current.commit_index);
                     const group = signed.plan.target_group;
-                    try target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index);
-                    try std.testing.expectError(error.IncompleteHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index + 1));
-                    try std.testing.expectError(error.ConflictingHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, @splat(42), current.commit_index));
-                    for (signed.receipts) |original| {
-                        const digest = original.request_digest orelse continue;
-                        const replayed = (try target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = digest })) orelse return error.MissingHandoffOrigin;
-                        defer replayed.deinit(a);
-                        try std.testing.expectEqual(original.index, replayed.index);
-                        try std.testing.expectEqualSlices(u8, original.outcome, replayed.outcome());
-                        var different = digest;
-                        different[0] ^= 1;
-                        try std.testing.expectError(error.RequestConflict, target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = different }));
-                    }
-                    var restored = (try target_bound.owner.readSource().lookupGroupLocal(a, signed.plan.target_group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
-                    defer restored.deinit(a);
-                    try std.testing.expectEqualStrings("{\"count\":25}", restored.json);
-
-                    {
-                        const builder = host.dataApplySnapshotBuilder(&target_projection);
-                        const capture = (try builder.prepareSnapshot(signed.plan.target_group, signed.plan.cut)) orelse return error.IncompleteHandoff;
-                        defer capture.deinit();
-                        var materialized = try capture.materialize(a);
-                        defer materialized.deinit(a);
-                        try std.testing.expect(materialized == .artifact);
-                        const bytes = try materialized.artifact.readAll(a);
-                        defer a.free(bytes);
-                        try @import("data/native_raft_return.zig").verifyProjection(a, signed.plan.target_group, signed.plan.cut, approval.plan_digest, bytes);
-                    }
-
-                    try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
-                    const RawAdmission = struct {
-                        pub fn verifyRaftReturn(_: @This(), _: u64, _: u64, _: [32]u8, _: u64) !void {
-                            return error.WrongHandoffApplication;
-                        }
-                    };
-                    try std.testing.expectError(error.ConflictingHandoff, WalState.initReturning(a, target, node, .{}, signed.plan, approval.plan_digest, RawAdmission{}));
-                    const prepared = try @import("data/native_raft_return.zig").derive(a, signed.plan, approval.plan_digest, signed.image(), signed.receipts);
-                    defer prepared.deinit(a);
-                    const persisted = try @import("raft/storage/snapshot_payload_store.zig").readAlloc(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
-                    defer a.free(persisted);
-                    try std.testing.expectEqualSlices(u8, prepared.image.bytes, persisted);
-
-                    if (stage_attempt != 2) return;
-                    target_projection.deinit();
-                    projection_open = false;
-                    target_apply.topology_apply_store = null;
-
                     const authorization_path = try std.fs.path.join(a, &.{ target, "return-authorizations.json" });
                     defer a.free(authorization_path);
-                    const hex = std.fmt.bytesToHex(approval.plan_digest, .lower);
-                    const json = try std.json.Stringify.valueAlloc(a, &.{.{ .plan = signed.plan, .authorized = &hex }}, .{});
-                    defer a.free(json);
-                    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = authorization_path, .data = json });
+                    if (stage_attempt < 3) {
+                        var target_projection = try host.DataApplyStore.init(a, .{ .root_dir = target, .native_source_delegate = true, .context = target_bound.context.handle });
+                        defer target_projection.deinit();
+                        target_apply.topology_apply_store = &target_projection;
+                        target_projection.native_snapshot_delegate = target_apply.nativeSnapshotDelegate();
+
+                        const WalState = app.raft.storage.WalReplicaState;
+                        var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
+                        defer layout.deinit(a);
+                        if (stage_attempt == 0) {
+                            const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
+                            source_catalog.reject_publication.store(true, .release);
+                            defer source_catalog.reject_publication.store(false, .release);
+                            try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                            try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                            return;
+                        }
+                        try target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
+                        const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
+                        try std.testing.expectEqual(signed.plan.cut, current.commit_index);
+                        try target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index);
+                        try std.testing.expectError(error.IncompleteHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, approval.plan_digest, current.commit_index + 1));
+                        try std.testing.expectError(error.ConflictingHandoff, target_projection.verifyRaftReturnReceipts(group, signed.plan.cut, @splat(42), current.commit_index));
+                        for (signed.receipts) |original| {
+                            const digest = original.request_digest orelse continue;
+                            const replayed = (try target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = digest })) orelse return error.MissingHandoffOrigin;
+                            defer replayed.deinit(a);
+                            try std.testing.expectEqual(original.index, replayed.index);
+                            try std.testing.expectEqualSlices(u8, original.outcome, replayed.outcome());
+                            var different = digest;
+                            different[0] ^= 1;
+                            try std.testing.expectError(error.RequestConflict, target_projection.raftReturnReceiptMatching(a, group, approval.plan_digest, original.request, .{ .logical = different }));
+                        }
+                        var restored = (try target_bound.owner.readSource().lookupGroupLocal(a, signed.plan.target_group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
+                        defer restored.deinit(a);
+                        try std.testing.expectEqualStrings("{\"count\":25}", restored.json);
+
+                        {
+                            const builder = host.dataApplySnapshotBuilder(&target_projection);
+                            const capture = (try builder.prepareSnapshot(signed.plan.target_group, signed.plan.cut)) orelse return error.IncompleteHandoff;
+                            defer capture.deinit();
+                            var materialized = try capture.materialize(a);
+                            defer materialized.deinit(a);
+                            try std.testing.expect(materialized == .artifact);
+                            const bytes = try materialized.artifact.readAll(a);
+                            defer a.free(bytes);
+                            try @import("data/native_raft_return.zig").verifyProjection(a, signed.plan.target_group, signed.plan.cut, approval.plan_digest, bytes);
+                        }
+
+                        try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                        const RawAdmission = struct {
+                            pub fn verifyRaftReturn(_: @This(), _: u64, _: u64, _: [32]u8, _: u64) !void {
+                                return error.WrongHandoffApplication;
+                            }
+                        };
+                        try std.testing.expectError(error.ConflictingHandoff, WalState.initReturning(a, target, node, .{}, signed.plan, approval.plan_digest, RawAdmission{}));
+                        const prepared = try @import("data/native_raft_return.zig").derive(a, signed.plan, approval.plan_digest, signed.image(), signed.receipts);
+                        defer prepared.deinit(a);
+                        const persisted = try @import("raft/storage/snapshot_payload_store.zig").readAlloc(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
+                        defer a.free(persisted);
+                        try std.testing.expectEqualSlices(u8, prepared.image.bytes, persisted);
+
+                        if (stage_attempt != 2) return;
+
+                        const hex = std.fmt.bytesToHex(approval.plan_digest, .lower);
+                        const json = try std.json.Stringify.valueAlloc(a, &.{.{ .plan = signed.plan, .authorized = &hex }}, .{});
+                        defer a.free(json);
+                        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = authorization_path, .data = json });
+                    }
+                    target_apply.topology_apply_store = null;
 
                     var dummy = raft_engine.core.MemoryStorage.init(a);
                     defer dummy.deinit();
@@ -1138,7 +1137,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     target_apply.topology_apply_store = managed.host.owned_data_store;
                     const raft_host = managed.host.http_host.host;
                     const target_record: app.raft.catalog.ReplicaRecord = .{ .group_id = group, .local_node_id = node, .replica_id = 1, .bootstrap_mode = .persisted };
-                    {
+                    if (stage_attempt == 2) {
                         const primary = try app.metadata.groupDbPathFromReplicaRoot(a, target, group);
                         defer a.free(primary);
                         const hidden = try std.fmt.allocPrint(a, "{s}.displaced", .{primary});
@@ -1175,11 +1174,60 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     try std.testing.expectError(error.RequestConflict, server.replayNativeReturnBatch(a, return_fence, shard_binding.table, changed, .none, return_request));
                     try std.testing.expectError(error.IdentifiedBatchUnsupported, server.replayNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request + 1));
                     try std.testing.expectEqual(before, try reader.cfg.storage.lastIndex());
+                    if (stage_attempt == 3) {
+                        var reopened_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
+                        defer reopened_row.deinit(a);
+                        try std.testing.expectEqualStrings("{\"count\":26}", reopened_row.json);
+                        return;
+                    }
+
+                    const fresh: app.db.types.BatchRequest = .{
+                        .writes = &.{.{ .key = "zulu", .value = "{\"count\":26}" }},
+                        .sync_level = .write,
+                        .source_producer = .ordinary,
+                    };
+                    const wall_ns: u64 = @intCast(@max(1, std.Io.Clock.real.now(io).nanoseconds));
+                    var descriptor_owner = try target_bound.owner.loadDescriptorWithDeadline(a, group, shard_binding.table, target_apply.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
+                    defer descriptor_owner.deinit(a);
+                    const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(fresh, mounted.row_protocol, wall_ns);
+                    const fresh_entry = try runtime.DataServer.encodeAdmittedTableBatch(a, shard_binding.table, request, mounted.row_protocol, wall_ns, descriptor_owner.view());
+                    defer a.free(fresh_entry);
+
+                    const before_append = reader.raw_node.raft.log.lastIndex();
+                    var forwarded_entries = [_]raft_engine.core.Entry{.{ .data = fresh_entry }};
+                    try std.testing.expectError(error.ReturnRequestIdentityRequired, reader.raw_node.step(.{
+                        .msg_type = .propose,
+                        .from = node + 1,
+                        .to = node,
+                        .entries = &forwarded_entries,
+                    }));
+                    const old_identity = try @import("replication/request_identity.zig").addToBatch(a, @splat(61), fresh_entry);
+                    defer a.free(old_identity);
+                    try std.testing.expectError(error.ReturnRequestIdentityRequired, raft_host.proposeAccepted(group, old_identity));
+                    try std.testing.expectError(error.IdentifiedBatchUnsupported, raft_host.proposeIdentified(group, .{ .request_id = return_request + 1, .bytes = fresh_entry }));
+                    try std.testing.expectEqual(before_append, reader.raw_node.raft.log.lastIndex());
+
+                    const accepted = try raft_host.proposeAccepted(group, fresh_entry);
+                    try std.testing.expectEqual(before_append + 1, accepted.accepted_index);
+                    const durable = managed.host.owned_wal_replica_provider.?.states.get(group) orelse return error.UnknownGroup;
+                    const apply_started = std.Io.Clock.now(.awake, io);
+                    while (durable.completedAppliedIndex() < accepted.accepted_index) {
+                        _ = try raft_host.runRound(1, 16);
+                        if (apply_started.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000)
+                            return error.ReturnedWriteApplyTimeout;
+                        try io.sleep(.fromMilliseconds(1), .awake);
+                    }
+                    try std.testing.expectEqual(accepted.accepted_index, (try managed.host.owned_data_store.?.latestBatch(group)).?.commit_index);
+                    var updated_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
+                    defer updated_row.deinit(a);
+                    try std.testing.expectEqualStrings("{\"count\":26}", updated_row.json);
+                    try server.replayNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
+                    try std.testing.expectEqual(accepted.accepted_index, try reader.cfg.storage.lastIndex());
                 }
             };
             // Recreate every destination application and storage handle
-            // before retrying the same stage.
-            for (0..3) |stage_attempt| {
+            // before retrying the same stage and after the first new write.
+            for (0..4) |stage_attempt| {
                 var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, return_binding, &draft, authorization, &.{seal}, stage_attempt, full_fence, publish });
                 try receiving.await(worker_io);
             }
