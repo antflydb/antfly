@@ -81,6 +81,7 @@ pub const Reader = struct {
     /// inherited audience and the source owner can attest it.
     artifact_inputs_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
+    capture_document_rows: bool = false,
     /// Storage-engine evaluation of lowered row filters (`{"row":...}` tree
     /// nodes). Required when a declaration has any.
     row_filter: ?ctx.RowFilter = null,
@@ -134,6 +135,9 @@ pub const Limits = struct {
     /// plus a floor. Exceeding it fails explicitly instead of truncating.
     scan_factor: u32 = 8,
     scan_floor: u32 = 1024,
+    /// Enabled only by local publishers until the replicated intent and
+    /// standby protocols can retain this evidence.
+    capture_document_rows: bool = false,
 };
 
 pub const Resolution = struct {
@@ -363,7 +367,13 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                 const members = try a.alloc(ctx.ConsumedInput, 1);
                 members[0] = member;
                 resolved[i] = .{ .bound = bound, .members = members, .present = true };
-                try inputs.append(a, .{ .source = source_name, .table_id = table_identity, .key = key, .revision = member.revision() });
+                try inputs.append(a, .{
+                    .source = source_name,
+                    .table_id = table_identity,
+                    .key = key,
+                    .revision = member.revision(),
+                    .row_digest = if (limits.capture_document_rows) store.sourceRowDigest(raw) else null,
+                });
             },
             .query => {
                 var ordered = false;
@@ -450,6 +460,20 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             hash.update(&.{0});
         }
         rendered.fingerprint = hash.finalResult();
+    }
+    if (limits.capture_document_rows) {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-row-images-v1\x00");
+        hash.update(&rendered.fingerprint);
+        var captured = false;
+        for (inputs.items) |input| {
+            hash.update(&.{@intFromBool(input.row_digest != null)});
+            if (input.row_digest) |digest| {
+                hash.update(&digest);
+                captured = true;
+            }
+        }
+        if (captured) rendered.fingerprint = hash.finalResult();
     }
     return .{
         .arena = arena,

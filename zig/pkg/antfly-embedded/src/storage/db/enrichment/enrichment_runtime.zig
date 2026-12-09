@@ -20241,6 +20241,9 @@ fn captureContextSources(
     defer alloc.free(tuples);
     var capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
     const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+    const limits: context_resolution.Limits = .{
+        .capture_document_rows = reader.capture_document_rows and runtime.index_manager.context_committer == null,
+    };
     // Traversal discovers subscriptions only while reading (graph nodes and
     // members, top-N boundaries). Register what was discovered, then re-read
     // and require an identical result: any change between the first read
@@ -20248,7 +20251,7 @@ fn captureContextSources(
     // change finds the registration and advances the fenced generation.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
             error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding, error.ContextGraphUnavailable, error.ContextSearchUnavailable => {
                 recordContextFailure(runtime, request, artifact_name, capture, tuples, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
                 recordIsolatedRequestErrorNamed(runtime, window, request, @errorName(err), scope.attemptNumber(runtime)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -20264,7 +20267,7 @@ fn captureContextSources(
             alloc.free(tuples);
             tuples = merged;
             capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
-            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
                 error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding => continue,
                 else => return err,
             };

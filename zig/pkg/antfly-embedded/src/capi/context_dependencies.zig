@@ -87,6 +87,12 @@ fn identityForDb(alloc: std.mem.Allocator, handle: *h.Handle, db: *db_mod.DB) !?
 const Host = struct {
     handle: *h.Handle,
     registry: reader_mod.Registry(db_mod.DB),
+
+    fn reader(self: *Host) resolution.Reader {
+        var out = self.registry.reader();
+        out.capture_document_rows = true;
+        return out;
+    }
 };
 
 fn resolveDb(ptr: *anyopaque, identity: []const u8) ?*db_mod.DB {
@@ -108,7 +114,7 @@ fn deliver(ptr: *anyopaque, alloc: std.mem.Allocator, dependent: []const u8, not
 fn registryFor(root: *h.Handle, db: *db_mod.DB, identity: []const u8) !resolution.Reader {
     for (root.context_dependency_hosts.items) |ptr| {
         const existing: *Host = @ptrCast(@alignCast(ptr));
-        if (existing.registry.own == db and std.mem.eql(u8, existing.registry.own_table_id, identity)) return existing.registry.reader();
+        if (existing.registry.own == db and std.mem.eql(u8, existing.registry.own_table_id, identity)) return existing.reader();
     }
     const host = try root.alloc.create(Host);
     errdefer root.alloc.destroy(host);
@@ -116,7 +122,7 @@ fn registryFor(root: *h.Handle, db: *db_mod.DB, identity: []const u8) !resolutio
     errdefer root.alloc.free(own_table_id);
     host.* = .{ .handle = root, .registry = .{ .ptr = root, .own = db, .own_table_id = own_table_id, .resolve_fn = resolveDb, .request_fn = executeRequest } };
     try root.context_dependency_hosts.append(root.alloc, host);
-    return host.registry.reader();
+    return host.reader();
 }
 
 fn tableNameForDb(root: *h.Handle, db: *db_mod.DB) ?[]const u8 {
@@ -799,6 +805,17 @@ test "capi Lite cross-table context sources invalidate dependents in another tab
         const json = try dependenciesJsonAlloc(a, &handle.db, "doc:a", "summary", 4);
         defer a.free(json);
         try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"current\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"row_digest\"") == null);
+        const raw = (try handle.db.contextDependencyManifest(a, "doc:a", "summary", 1)).?;
+        defer a.free(raw);
+        var manifest = try store.decodeManifestAlloc(a, raw);
+        defer manifest.deinit();
+        const object = manifest.value().object;
+        try std.testing.expectEqual(@as(i64, store.manifest_format_with_row_digests), object.get("format").?.integer);
+        const row = (try orgs.get(a, "org:1")).?;
+        defer a.free(row);
+        const input = object.get("inputs").?.array.items[0];
+        try std.testing.expectEqual(store.sourceRowDigest(row), (try store.manifestRowDigest(input)).?);
     }
 
     // Unconsumed field in the foreign table: no rebuild.

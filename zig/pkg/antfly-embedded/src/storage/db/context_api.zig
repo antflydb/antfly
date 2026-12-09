@@ -43,7 +43,19 @@ pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
             defer alloc.free(manifest);
             if (!first) try out.append(alloc, ',');
             first = false;
-            try out.appendSlice(alloc, manifest);
+            if (std.mem.indexOf(u8, manifest, "\"row_digest\":") != null) {
+                var decoded = try store.decodeManifestAlloc(alloc, manifest);
+                defer decoded.deinit();
+                const obj = &decoded.parsed.value.object;
+                const format = obj.getPtr("format") orelse return error.InvalidDependencyState;
+                if (format.* != .integer or format.integer != store.manifest_format_with_row_digests) return error.InvalidDependencyState;
+                try store.validateManifestRowDigests(obj.*, true);
+                for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
+                format.* = .{ .integer = if (obj.contains("inherited_source_table_ids")) store.manifest_format_with_inherited_audience else store.manifest_format };
+                const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
+                defer alloc.free(public);
+                try out.appendSlice(alloc, public);
+            } else try out.appendSlice(alloc, manifest);
             emitted += 1;
         }
     }

@@ -13045,7 +13045,7 @@ pub const ApiHttpServer = struct {
             row_filter_json,
         );
         defer prepared.deinit();
-        return try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared);
+        return try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null);
     }
 
     fn docMatchesPreparedRowFilter(
@@ -13054,9 +13054,14 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         key: []const u8,
         prepared: *const search_pattern_filter.PreparedPatternFilter,
+        expected_row: ?[32]u8,
     ) !bool {
         var response = (try source.lookup(self.alloc, table_name, key, .{}, .read_index)) orelse return false;
         defer response.deinit(self.alloc);
+        if (expected_row) |expected| {
+            const actual = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store.sourceRowDigest(response.json);
+            if (!std.crypto.timing_safe.eql([32]u8, actual, expected)) return false;
+        }
         return try prepared.matchesStored(self.alloc, key, response.json);
     }
 
@@ -13113,7 +13118,7 @@ pub const ApiHttpServer = struct {
             if (line.len == 0) continue;
             const key = try scanLineKey(alloc, line);
             defer alloc.free(key);
-            if (!(try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared))) continue;
+            if (!(try self.docMatchesPreparedRowFilter(source, table_name, key, &prepared, null))) continue;
             try out.appendSlice(alloc, line);
             try out.append(alloc, '\n');
         }
@@ -19219,7 +19224,7 @@ pub const ApiHttpServer = struct {
                         continue;
                     }
                     if (allowed.contains(id)) continue;
-                    lineage.add(a, id, "") catch |err| switch (err) {
+                    lineage.add(a, id, "", null) catch |err| switch (err) {
                         error.NotFound => return error.Forbidden,
                         else => return err,
                     };
@@ -22286,7 +22291,7 @@ pub const ApiHttpServer = struct {
     const ArtifactLineage = struct {
         const Tables = std.AutoHashMapUnmanaged(u64, []const u8);
         const Source = struct {
-            keys: std.StringHashMapUnmanaged(void) = .empty,
+            keys: std.StringHashMapUnmanaged(?[32]u8) = .empty,
             has_unscoped_reason: bool = false,
         };
         const Sources = std.StringArrayHashMapUnmanaged(Source);
@@ -22302,7 +22307,7 @@ pub const ApiHttpServer = struct {
             return lineage;
         }
 
-        fn add(self: *ArtifactLineage, a: std.mem.Allocator, identity: []const u8, key: ?[]const u8) !void {
+        fn add(self: *ArtifactLineage, a: std.mem.Allocator, identity: []const u8, key: ?[]const u8, row_digest: ?[32]u8) !void {
             const id = @import("context_host.zig").parseIdentity(identity) orelse return error.InvalidDependencyState;
             const physical = self.tables.get(id) orelse return error.NotFound;
             const source = try self.sources.getOrPut(a, physical);
@@ -22310,7 +22315,16 @@ pub const ApiHttpServer = struct {
             if (key) |row| {
                 if (row.len == 0) {
                     source.value_ptr.has_unscoped_reason = true;
-                } else try source.value_ptr.keys.put(a, row, {});
+                } else {
+                    const entry = try source.value_ptr.keys.getOrPut(a, row);
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = row_digest;
+                    } else if (row_digest) |digest| {
+                        if (entry.value_ptr.*) |previous| {
+                            if (!std.crypto.timing_safe.eql([32]u8, previous, digest)) source.value_ptr.has_unscoped_reason = true;
+                        } else entry.value_ptr.* = digest;
+                    }
+                }
             }
         }
 
@@ -22329,7 +22343,8 @@ pub const ApiHttpServer = struct {
                 if (table != .string) return error.InvalidDependencyState;
                 const key = if (row_keys) item.object.get("key") orelse return error.InvalidDependencyState else null;
                 if (key) |value| if (value != .string) return error.InvalidDependencyState;
-                try self.add(a, table.string, if (key) |value| value.string else null);
+                const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+                try self.add(a, table.string, if (key) |value| value.string else null, try store.manifestRowDigest(item));
             }
         }
 
@@ -22339,25 +22354,28 @@ pub const ApiHttpServer = struct {
             if (value.string.len == 0) return;
             const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, value.string, .{});
             if (frontier != .object) return error.InvalidDependencyState;
-            for (frontier.object.keys()) |table| try self.add(a, table, null);
+            for (frontier.object.keys()) |table| try self.add(a, table, null, null);
         }
 
         fn addManifest(self: *ArtifactLineage, a: std.mem.Allocator, version: std.json.Value) !void {
             if (version != .object) return error.InvalidDependencyState;
             const format = version.object.get("format") orelse return error.InvalidDependencyState;
             const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
-            if (format != .integer or (format.integer != store.manifest_format and format.integer != store.manifest_format_with_inherited_audience))
+            if (format != .integer or (format.integer != store.manifest_format and format.integer != store.manifest_format_with_inherited_audience and
+                format.integer != store.manifest_format_with_row_digests))
                 return error.InvalidDependencyState;
+            try store.validateManifestRowDigests(version.object, format.integer == store.manifest_format_with_row_digests);
             const inherited = version.object.get("inherited_source_table_ids");
-            if (format.integer == store.manifest_format_with_inherited_audience) {
-                const identities = inherited orelse return error.InvalidDependencyState;
+            if (format.integer == store.manifest_format_with_inherited_audience and inherited == null) return error.InvalidDependencyState;
+            if (inherited) |identities| {
+                if (format.integer == store.manifest_format) return error.InvalidDependencyState;
                 if (identities != .array or identities.array.items.len == 0) return error.InvalidDependencyState;
                 for (identities.array.items) |identity| {
                     if (identity != .string) return error.InvalidDependencyState;
                     if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
-                    try self.add(a, identity.string, "");
+                    try self.add(a, identity.string, "", null);
                 }
-            } else if (inherited != null) return error.InvalidDependencyState;
+            }
             try self.addEntries(a, version.object, "inputs", true);
             try self.addEntries(a, version.object, "absent", true);
             try self.addEntries(a, version.object, "queries", false);
@@ -22421,10 +22439,10 @@ pub const ApiHttpServer = struct {
             const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
             var prepared = try search_pattern_filter.PreparedPatternFilter.init(a, filter);
             defer prepared.deinit();
-            var rows = source.keys.keyIterator();
-            while (rows.next()) |key| {
+            var rows = source.keys.iterator();
+            while (rows.next()) |row| {
                 try request.ensureActive();
-                if (!try self.docMatchesPreparedRowFilter(reads, physical, key.*, &prepared)) return error.NotFound;
+                if (!try self.docMatchesPreparedRowFilter(reads, physical, row.key_ptr.*, &prepared, row.value_ptr.*)) return error.NotFound;
             }
         }
     }

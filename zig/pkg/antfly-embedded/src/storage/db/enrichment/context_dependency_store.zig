@@ -97,6 +97,7 @@ pub const default_retain_versions: u32 = 16;
 pub const state_format: u8 = 1;
 pub const manifest_format: u32 = 1;
 pub const manifest_format_with_inherited_audience: u32 = 2;
+pub const manifest_format_with_row_digests: u32 = 3;
 
 pub const Error = error{
     DependencyGenerationSuperseded,
@@ -644,7 +645,22 @@ pub const ManifestInput = struct {
     table_id: []const u8,
     key: []const u8,
     revision: Digest,
+    /// Commits the source row before projection or generated inputs are
+    /// attached. The projection revision alone omits row-policy fields.
+    row_digest: ?Digest = null,
 };
+
+pub fn sourceRowDigest(raw: []const u8) Digest {
+    var hash = Sha256.init(.{});
+    hash.update("antfly-context-source-row-v1\x00");
+    hash.update(raw);
+    return hash.finalResult();
+}
+
+fn hasRowDigests(inputs: []const ManifestInput) bool {
+    for (inputs) |input| if (input.row_digest != null) return true;
+    return false;
+}
 
 pub const ManifestQuery = struct {
     source: []const u8,
@@ -679,10 +695,12 @@ pub const Manifest = struct {
 };
 
 pub fn encodeManifestAlloc(alloc: Allocator, m: Manifest) ![]u8 {
+    const row_digests = hasRowDigests(m.inputs);
+    if (hasRowDigests(m.absent) or (row_digests and m.output_digest == null)) return error.InvalidDependencyState;
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.print(alloc, "{{\"format\":{d},\"version\":{d},\"generation\":{d},\"input_fingerprint\":\"sha256:{x}\",\"config_digest\":\"sha256:{x}\",\"published_at_ms\":{d},\"producer_recipe\":", .{
-        if (m.inherited_source_table_ids.len == 0) manifest_format else manifest_format_with_inherited_audience,
+        if (row_digests) manifest_format_with_row_digests else if (m.inherited_source_table_ids.len == 0) manifest_format else manifest_format_with_inherited_audience,
         m.version,
         m.generation,
         &m.input_fingerprint,
@@ -712,7 +730,9 @@ pub fn encodeManifestAlloc(alloc: Allocator, m: Manifest) ![]u8 {
             try ctx.appendJsonString(alloc, &out, input.table_id);
             try out.appendSlice(alloc, ",\"key\":");
             try ctx.appendJsonString(alloc, &out, input.key);
-            try out.print(alloc, ",\"revision\":\"sha256:{x}\"}}", .{&input.revision});
+            try out.print(alloc, ",\"revision\":\"sha256:{x}\"", .{&input.revision});
+            if (input.row_digest) |digest| try out.print(alloc, ",\"row_digest\":\"sha256:{x}\"", .{&digest});
+            try out.append(alloc, '}');
         }
         try out.append(alloc, ']');
     }
@@ -803,17 +823,20 @@ pub fn loadBoundManifest(
     if (manifest.version != state.published_version) return error.InvalidDependencyState;
     const object = manifest.value().object;
     const format = object.get("format") orelse return error.InvalidDependencyState;
-    if (format != .integer or (format.integer != manifest_format and format.integer != manifest_format_with_inherited_audience))
+    if (format != .integer or (format.integer != manifest_format and format.integer != manifest_format_with_inherited_audience and
+        format.integer != manifest_format_with_row_digests))
         return error.InvalidDependencyState;
+    try validateManifestRowDigests(object, format.integer == manifest_format_with_row_digests);
     const inherited = object.get("inherited_source_table_ids");
-    if (format.integer == manifest_format_with_inherited_audience) {
-        const identities = inherited orelse return error.InvalidDependencyState;
+    if (format.integer == manifest_format_with_inherited_audience and inherited == null) return error.InvalidDependencyState;
+    if (inherited) |identities| {
+        if (format.integer == manifest_format) return error.InvalidDependencyState;
         if (identities != .array or identities.array.items.len == 0) return error.InvalidDependencyState;
         for (identities.array.items) |identity| {
             if (identity != .string) return error.InvalidDependencyState;
             try validateInheritedAudienceIdentity(identity.string);
         }
-    } else if (inherited != null) return error.InvalidDependencyState;
+    }
     const encoded = object.get("output_digest") orelse return null;
     if (encoded != .string or !std.mem.startsWith(u8, encoded.string, "sha256:")) return error.InvalidDependencyState;
     const expected = parseRevision(encoded.string) orelse return error.InvalidDependencyState;
@@ -827,6 +850,19 @@ pub fn loadBoundManifest(
         defer alloc.free(ids);
         for (ids, identities.array.items) |*id, identity| id.* = identity.string;
         if (!try publicationAudienceQualified(alloc, reader, artifact, ids)) return null;
+    }
+    if (format.integer == manifest_format_with_row_digests) {
+        const frontier = object.get("frontier") orelse return error.InvalidDependencyState;
+        if (frontier != .string) return error.InvalidDependencyState;
+        var sources = try std.json.parseFromSlice(std.json.Value, alloc, frontier.string, .{});
+        defer sources.deinit();
+        if (sources.value != .object or sources.value.object.count() == 0) return error.InvalidDependencyState;
+        if (!try publicationAudienceQualified(alloc, reader, artifact, sources.value.object.keys())) return null;
+        for (object.get("inputs").?.array.items) |input| {
+            if (try manifestRowDigest(input) == null) continue;
+            const identity = input.object.get("table_id") orelse return error.InvalidDependencyState;
+            if (identity != .string or !sources.value.object.contains(identity.string)) return error.InvalidDependencyState;
+        }
     }
     transfer = true;
     return raw;
@@ -1258,6 +1294,7 @@ fn digestOf(hex: []const u8) !Digest {
 /// Plan the intent for `output_digest` (pivot carriers expanded against the
 /// leader's pivots, so replicas promote plain tuples).
 pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, input: PublishInput) !void {
+    if (hasRowDigests(input.inputs) or hasRowDigests(input.absent)) return error.InvalidContextIntent;
     if (input.inherited_source_table_ids.len != 0) {
         if (!input.record_publication_audience) return error.InvalidDependencyState;
         for (input.inherited_source_table_ids) |identity| try validateInheritedAudienceIdentity(identity);
@@ -1510,6 +1547,28 @@ pub fn parseRevision(text: []const u8) ?Digest {
     var out: Digest = undefined;
     _ = std.fmt.hexToBytes(&out, hex) catch return null;
     return out;
+}
+
+pub fn manifestRowDigest(input: std.json.Value) !?Digest {
+    if (input != .object) return error.InvalidDependencyState;
+    const value = input.object.get("row_digest") orelse return null;
+    if (value != .string or !std.mem.startsWith(u8, value.string, "sha256:")) return error.InvalidDependencyState;
+    return parseRevision(value.string) orelse return error.InvalidDependencyState;
+}
+
+pub fn validateManifestRowDigests(manifest: std.json.ObjectMap, expected: bool) !void {
+    var has_digests = false;
+    inline for (.{ "inputs", "absent" }) |field| {
+        const inputs = manifest.get(field) orelse return error.InvalidDependencyState;
+        if (inputs != .array) return error.InvalidDependencyState;
+        for (inputs.array.items) |input| {
+            if (try manifestRowDigest(input) != null) {
+                if (comptime std.mem.eql(u8, field, "absent")) return error.InvalidDependencyState;
+                has_digests = true;
+            }
+        }
+    }
+    if (has_digests != expected) return error.InvalidDependencyState;
 }
 
 pub const InvalidationTarget = struct {

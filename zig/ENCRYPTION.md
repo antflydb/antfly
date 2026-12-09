@@ -1119,6 +1119,17 @@ identify source tables.
 Serving a derived value to a row-filtered reader requires lineage that
 identifies the consumed rows.
 
+Embedded producers that read a document by key store a commitment to the
+whole source row with the output in manifest format 3. The projection
+revision still identifies the fields used by the producer. Changing the
+captured row changes the publication fingerprint even if its projected
+fields are identical. A point read that applies a source row filter
+checks the commitment and filter against the same source lookup. Public
+dependency reports omit the whole-row commitments. Upgrade readers of
+these embedded artifacts before using format 3. Replicated producers
+continue to use the existing wire formats while the ordered intent and
+standby paths gain support for the new evidence.
+
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer
 inputs across tables, requires read permission on each source, and denies
