@@ -29,6 +29,8 @@ pub const Query = struct {
     ticket: @import("managed_table_file.zig").TicketRequest,
     peer: u64,
     cohort: [32]u8,
+    include_activation_intent: ?bool = null,
+    activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
 };
 
 pub const Authority = struct {
@@ -36,6 +38,8 @@ pub const Authority = struct {
 
     cohort: [32]u8,
     policy_revision: ?u64,
+    next_activation_voter: ?u64 = null,
+    pending_activation: ?@import("../raft/transport/managed_checkpoint_activation.zig").Cut = null,
     local: ?@import("store_root_enrollment.zig").PqPin,
     remote: ?@import("store_root_enrollment.zig").PqPin,
 };
@@ -119,6 +123,11 @@ fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
     const group = std.fmt.parseInt(u64, tail, 16) catch return error.InvalidCheckpointProofPolicy;
     if (!group_ids.isDataGroupId(group)) return error.InvalidCheckpointProofPolicy;
     return group;
+}
+
+pub fn validateSnapshotRow(prefix: []const u8, cluster: incarnation.MetadataClusterIncarnation, row_key: []const u8, raw: []const u8) !void {
+    const group = (try dataGroupForKey(prefix, row_key)) orelse return error.InvalidCheckpointProofPolicy;
+    _ = try readActivation(.{ .metadata_incarnation = cluster, .data_group = group }, raw);
 }
 
 /// Resolve the floor for a live route from the current catalog image.

@@ -1442,7 +1442,9 @@ pub const MetadataHttpClient = struct {
         const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
         if (budget_ms == 0) return error.Timeout;
         if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{
+            .emit_null_optional_fields = input != .managed_checkpoint_authority,
+        });
         defer self.alloc.free(body);
         if (body.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
         const uri = try join(self.alloc, base_uri, "/internal/v1/system-catalog");
@@ -1504,6 +1506,8 @@ pub const MetadataHttpClient = struct {
             403 => error.Forbidden,
             409 => if ((input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
+            else if (input == .managed_checkpoint_authority and std.mem.eql(u8, response.body, "CheckpointActivationChanged"))
+                error.CheckpointActivationChanged
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
@@ -1531,6 +1535,11 @@ pub const MetadataHttpClient = struct {
         const incarnation: metadata_api.MetadataClusterIncarnation = raw_incarnation[0..32].*;
         if (!@import("antfly_local_sources").metadata_incarnation.isValid(incarnation)) return error.InvalidMetadataIncarnation;
         const group_id = std.fmt.parseInt(u64, group, 10) catch return error.MetadataGroupMismatch;
+        if (input == .managed_checkpoint_authority) {
+            const ticket = input.managed_checkpoint_authority.ticket;
+            if (group_id != ticket.metadata_group) return error.MetadataGroupMismatch;
+            if (!std.mem.eql(u8, &incarnation, &ticket.identity.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        }
         if (input.schemaValidationLookup()) |lookup| {
             if (group_id != lookup.group) return error.MetadataGroupMismatch;
             if (!std.mem.eql(u8, &incarnation, &lookup.metadata_incarnation)) return error.MetadataIncarnationMismatch;
@@ -1881,6 +1890,11 @@ pub const MetadataHttpClient = struct {
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
+        if (input == .activate_managed_checkpoint_policy and response.status == 409) {
+            if (std.mem.eql(u8, response.body, "CheckpointActivationChanged")) return error.CheckpointActivationChanged;
+            if (std.mem.eql(u8, response.body, "CheckpointPolicyAlreadyActivated")) return error.CheckpointPolicyAlreadyActivated;
+            if (std.mem.eql(u8, response.body, "IncompleteCheckpointActivation")) return error.IncompleteCheckpointActivation;
+        }
         if (input == .policy_definition_mutate or input == .policy_publication_begin or input == .policy_publication_mutate) {
             // These diagnostics are definite only with the authenticated
             // not-proposed acknowledgement above. A matching error body on

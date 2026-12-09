@@ -23962,19 +23962,21 @@ pub const RaftApplyStore = struct {
         const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key_buf, group))) orelse return error.StoreRootEnrollmentChanged;
         const cluster = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
         var result: [2]?store_root_enrollment.PqPin = undefined;
-        for (identities, &result) |identity, *pin| {
-            if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster)) return error.StoreRootEnrollmentChanged;
-            const current = (try self.loadStoreHeaderTxn(txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
-            defer metadata_table_manager.freeStore(self.alloc, current);
-            if (!current.live or current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
-                !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
-            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-            pin.* = if (try self.storeRootPqKeyTxn(txn, group, enrolled)) |public|
-                .{ .key_id = enrolled.pq_key_id.?, .public_key = public.* }
-            else
-                null;
-        }
+        for (identities, &result) |identity, *pin| pin.* = try self.resolveStoreRootPqPinTxn(txn, group, cluster, identity);
         return result;
+    }
+
+    fn resolveStoreRootPqPinTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, cluster: [32]u8, identity: store_root_enrollment.Identity) !?store_root_enrollment.PqPin {
+        if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster)) return error.StoreRootEnrollmentChanged;
+        const current = (try self.loadStoreHeaderTxn(txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
+        defer metadata_table_manager.freeStore(self.alloc, current);
+        if (!current.live or current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
+            !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        return if (try self.storeRootPqKeyTxn(txn, group, enrolled)) |public|
+            .{ .key_id = enrolled.pq_key_id.?, .public_key = public.* }
+        else
+            null;
     }
 
     fn requireNativeTablePlacementTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, record: metadata.TableRecord) !void {
@@ -26274,7 +26276,8 @@ pub const RaftApplyStore = struct {
 
     fn managedCheckpointAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: checkpoint_policy.Query) ![]u8 {
         try query.ticket.verify(.bootstrap);
-        if (query.peer == 0 or query.peer == query.ticket.identity.node_id) return error.StoreRootEnrollmentChanged;
+        const include_intent = query.include_activation_intent == true;
+        if (query.peer == 0) return error.StoreRootEnrollmentChanged;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -26285,20 +26288,59 @@ pub const RaftApplyStore = struct {
         if (!std.crypto.timing_safe.eql([32]u8, query.cohort, commitment)) return error.StoreRootEnrollmentChanged;
         var members = try ticket.verifiedCohort(a, query.ticket);
         defer members.deinit();
+        if (query.peer == query.ticket.identity.node_id and
+            (members.value.replicas.len != 1 or (!include_intent and query.activation == null)))
+            return error.StoreRootEnrollmentChanged;
         const peer = for (members.value.replicas) |member| {
             if (member.identity.node_id == query.peer) break member.identity;
         } else return error.StoreRootEnrollmentChanged;
-        const pins = try self.resolveStoreRootPqPinsTxn(&txn, group, .{ query.ticket.identity, peer });
         var buf: [96]u8 = undefined;
         const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = query.ticket.identity.metadata_incarnation, .data_group = query.ticket.range_group };
+        const pins = if (query.peer == query.ticket.identity.node_id) pins: {
+            const raw_cluster = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group))) orelse return error.StoreRootEnrollmentChanged;
+            const cluster = (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation;
+            const pin = try self.resolveStoreRootPqPinTxn(&txn, group, cluster, peer);
+            break :pins [2]?store_root_enrollment.PqPin{ pin, pin };
+        } else try self.resolveStoreRootPqPinsTxn(&txn, group, .{ query.ticket.identity, peer });
         const raw = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, scope.data_group));
         const activation = try checkpoint_policy.readActivation(scope, raw);
+        const pending = if ((include_intent or query.activation != null) and activation == null)
+            try checkpoint_rollout.readIntent(a, &txn, group, scope.data_group)
+        else
+            null;
+        const current_intent = if (pending) |cut| current: {
+            if ((cut.leader != query.peer and cut.leader != query.ticket.identity.node_id) or
+                !std.mem.eql(u8, &cut.cohort, &commitment) or
+                !std.mem.eql(u8, &cut.metadata_incarnation, &scope.metadata_incarnation))
+                break :current null;
+            const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse break :current null;
+            if (revision.len != @sizeOf(u64) or std.mem.readInt(u64, revision[0..8], .little) != cut.catalog_revision)
+                break :current null;
+            _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.managed_checkpoint_pq_version);
+            break :current cut;
+        } else null;
+        if (query.activation) |expected| {
+            const actual = current_intent orelse return error.CheckpointActivationChanged;
+            if (!std.meta.eql(expected, actual)) return error.CheckpointActivationChanged;
+        }
         if (activation != null and (pins[0] == null or pins[1] == null)) return error.StoreRootEnrollmentChanged;
-        return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
+        const summary = .{
             .cohort = commitment,
-            .policy_revision = if (activation) |current| current.revision else null,
+            .policy_revision = if (activation) |active| active.revision else null,
             .local = pins[0],
             .remote = pins[1],
+        };
+        if (!include_intent) return std.json.Stringify.valueAlloc(alloc, summary, .{});
+        return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
+            .cohort = summary.cohort,
+            .policy_revision = summary.policy_revision,
+            .local = summary.local,
+            .remote = summary.remote,
+            .pending_activation = current_intent,
+            .next_activation_voter = if (current_intent != null)
+                try checkpoint_rollout.nextVoter(&txn, group, scope.data_group, members.value.replicas)
+            else
+                null,
         }, .{});
     }
 
@@ -63332,10 +63374,22 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
         defer activation.deinit();
         const raw_cluster = seen.get(try metadataIncarnationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        const cluster = (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation;
         if (activation.value.version < topology_protocol.managed_checkpoint_pq_version or
             activation.value.version > topology_protocol.current_version or
-            !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation))
+            !std.meta.eql(activation.value.incarnation, cluster))
             return error.InvalidMetadataSnapshot;
+        for (rows) |row| {
+            if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+            if (std.mem.startsWith(u8, row.key, floor_prefix)) {
+                checkpoint_policy.validateSnapshotRow(floor_prefix, cluster, row.key, row.value) catch return error.InvalidMetadataSnapshot;
+            } else if (std.mem.startsWith(u8, row.key, rollout_prefix)) {
+                checkpoint_rollout.validateSnapshotRow(alloc, group_id, cluster, row.key, row.value, &seen) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMetadataSnapshot,
+                };
+            }
+        }
     }
     var root_enrollment_buf: [96]u8 = undefined;
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);

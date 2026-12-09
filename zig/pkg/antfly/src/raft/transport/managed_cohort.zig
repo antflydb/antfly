@@ -21,6 +21,7 @@ const http = @import("http_common.zig");
 const sender_driver = @import("http_driver.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const checkpoint_proof = @import("managed_checkpoint_proof.zig");
+const activation_proof = @import("managed_checkpoint_activation.zig");
 const snapshots = raft.runtime.snapshot_transport_iface;
 const Identity = @import("../../metadata/store_root_enrollment.zig").Identity;
 const wire = @import("../../metadata/managed_table_file.zig");
@@ -30,6 +31,7 @@ const RowActivation = @import("../../data/managed_row_log.zig").Activation;
 pub const open_path = "/raft/v2/managed-cohort/open";
 pub const batch_path = "/raft/v2/managed-cohort/batch";
 pub const checkpoint_path = "/raft/v2/managed-cohort/checkpoint";
+pub const checkpoint_activation_path = "/raft/v2/managed-cohort/checkpoint-activation";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
 pub const row_reaffirmation_path = "/raft/v2/managed-cohort/conditional-row-reaffirmation";
 pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
@@ -42,12 +44,15 @@ const media_type = "application/octet-stream";
 const checkpoint_media_type = "application/vnd.antfly.raft-cohort-checkpoint";
 const batch_domain = "antfly/raft/cohort/batch/v1";
 const checkpoint_domain = "antfly/raft/cohort/checkpoint/v1";
+const checkpoint_activation_domain = "antfly/raft/cohort/checkpoint-activation/v1";
 const Token = [32]u8;
 const Signature = [64]u8;
 const open_prefix_size = 24 + @sizeOf(Token);
 const batch_prefix_size = open_prefix_size + 8;
 const envelope_size = batch_prefix_size + @sizeOf(Signature);
 const activation_request_size = open_prefix_size + 8 + @sizeOf(Signature);
+const checkpoint_activation_classical_end = open_prefix_size + activation_proof.Cut.encoded_size + @sizeOf(Signature);
+const checkpoint_activation_request_size = checkpoint_activation_classical_end + checkpoint_proof.hybrid_size;
 
 /// Link initialization copies each endpoint address.
 pub const Endpoint = struct { node_id: u64, base_uri: []const u8 };
@@ -144,6 +149,7 @@ pub const Receiver = struct {
     accept: *const fn (*anyopaque, Identity, raft.runtime.transport_iface.PeerBatch) anyerror!void,
     /// Queue only. The link holds its channel lock until admission returns.
     checkpoint: ?*const fn (*anyopaque, Identity, CheckpointOffer) anyerror!void = null,
+    approve_checkpoint_activation: ?*const fn (*anyopaque, Identity, activation_proof.Cut) anyerror!activation_proof.Approval = null,
 };
 
 /// Dispatches private cohort operations on a shared node listener.
@@ -226,6 +232,8 @@ pub const Router = struct {
             envelope_size + 1
         else if (std.mem.eql(u8, req.uri, checkpoint_path))
             envelope_size + CheckpointOffer.encoded_size
+        else if (std.mem.eql(u8, req.uri, checkpoint_activation_path))
+            checkpoint_activation_request_size
         else if (rowActivationProtocol(req.uri) != null)
             activation_request_size
         else
@@ -431,6 +439,62 @@ pub const Link = struct {
         };
     }
 
+    fn activationTranscript(self: *const Link, header: []const u8, payload: []const u8, classical: Signature, keys: *const CheckpointAuthority.Keys) checkpoint_proof.Transcript {
+        return .{
+            .purpose = .checkpoint_activation_request,
+            .sender_key_id = keys.sender_id,
+            .recipient_key_id = keys.recipient_id,
+            .route_digest = checkpoint_proof.routeDigest(.checkpoint_activation_request, &.{ &self.commitment, header, payload }),
+            .classical_signature = classical,
+        };
+    }
+
+    fn acceptCheckpointActivation(self: *Link, body: []const u8) !activation_proof.Approval {
+        const receive = self.receiver.approve_checkpoint_activation orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        const authority = self.checkpoint_authority orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (body.len != checkpoint_activation_request_size) return error.Forbidden;
+        const header = body[0..open_prefix_size];
+        const peer = try self.sender(header);
+        const payload = body[open_prefix_size..][0..activation_proof.Cut.encoded_size];
+        const cut = try activation_proof.Cut.decode(payload);
+        const local_identity = try self.localIdentity();
+        if (cut.leader != peer.identity.node_id or cut.data_group != self.group or !std.mem.eql(u8, &cut.cohort, &self.commitment) or
+            !std.mem.eql(u8, &cut.metadata_incarnation, &local_identity.metadata_incarnation) or !std.mem.eql(u8, header[24..], &cut.nonce))
+            return error.Forbidden;
+        const classical = body[checkpoint_activation_classical_end - @sizeOf(Signature) ..][0..@sizeOf(Signature)].*;
+        try signing.verify(peer.identity.public_key, &self.transcript(checkpoint_activation_domain, header, payload), classical);
+        const binding = try authority.resolve(authority.ptr, self.group, self.commitment, peer.identity, local_identity);
+        const keys = if (binding.keys) |*value| value else return error.InvalidCheckpointVerifier;
+        const activation_proof_transcript = self.activationTranscript(header, payload, classical, keys);
+        try checkpoint_proof.verifyExtension(body[checkpoint_activation_classical_end..], .mldsa87_required, .{ .transcript = activation_proof_transcript, .public = &keys.sender_public });
+        return receive(self.receiver.ptr, peer.identity, cut);
+    }
+
+    /// The metadata apply path verifies the returned vote against the current
+    /// roster and pin before retaining it.
+    pub fn requestCheckpointActivation(self: *Link, executor: http.RequestExecutor, cut: activation_proof.Cut, node: u64, timeout_ms: u32) !activation_proof.Approval {
+        const authority = self.checkpoint_authority orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        if (cut.leader != self.local_node or cut.data_group != self.group or node == self.local_node or
+            !std.mem.eql(u8, &cut.cohort, &self.commitment)) return error.Forbidden;
+        const source = try self.localIdentity();
+        const peer = &self.peers[findPeer(self.voter_ids, node) orelse return error.Forbidden];
+        const base = peer.endpoint orelse return error.MissingPeerEndpoint;
+        const binding = try authority.resolve(authority.ptr, self.group, self.commitment, source, peer.identity);
+        const keys = if (binding.keys) |*value| value else return error.InvalidCheckpointVerifier;
+        const header = self.prefix(node, cut.nonce);
+        const payload = try cut.encode();
+        const classical = try self.signer.sign(&self.transcript(checkpoint_activation_domain, &header, &payload));
+        const activation_proof_transcript = self.activationTranscript(&header, &payload, classical, keys);
+        const signature = try authority.sign(authority.ptr, source, activation_proof_transcript);
+        var extension: [checkpoint_proof.hybrid_size]u8 = undefined;
+        checkpoint_proof.encodeHybrid(&signature, &extension);
+        const body = header ++ payload ++ classical ++ extension;
+        var response_value = try self.sendRequest(executor, timeout_ms, base, checkpoint_activation_path, &body, activation_proof.Approval.encoded_size);
+        defer response_value.deinit(self.alloc);
+        if (response_value.status != 200) return error.CohortChannelRejected;
+        return activation_proof.Approval.decode(response_value.body);
+    }
+
     fn localIdentity(self: *const Link) !Identity {
         const index = findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden;
         return self.peers[index].identity;
@@ -526,6 +590,15 @@ pub const Link = struct {
         if (rowActivationProtocol(req.uri)) |protocol| {
             const result = self.acceptRowActivation(req.body, protocol) catch return response(a, 403, "");
             return response(a, 200, &result);
+        }
+        if (std.mem.eql(u8, req.uri, checkpoint_activation_path)) {
+            if (self.receiver.approve_checkpoint_activation == null) return response(a, 404, "");
+            const approval = self.acceptCheckpointActivation(req.body) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled, error.Cancelled => return err,
+                error.ReadUnavailable, error.MetadataUnavailable => return response(a, 503, ""),
+                else => return response(a, 403, ""),
+            };
+            return response(a, 200, &approval.encode());
         }
         const checkpoint = std.mem.eql(u8, req.uri, checkpoint_path);
         if (!checkpoint and !std.mem.eql(u8, req.uri, batch_path)) return response(a, 404, "");
@@ -925,6 +998,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     const io = std.testing.io;
     const Capture = struct {
         received: ?CheckpointOffer = null,
+        approved: bool = false,
 
         fn acceptBatch(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
             return error.UnexpectedRaftBatch;
@@ -935,6 +1009,24 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
             try std.testing.expectEqual(@as(u64, 3), source.node_id);
             try std.testing.expect(self.received == null);
             self.received = offer;
+        }
+        fn approve(ptr: *anyopaque, source: Identity, cut: activation_proof.Cut) !activation_proof.Approval {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 3), source.node_id);
+            try std.testing.expectEqual(@as(u64, 8), cut.leader_term);
+            self.approved = true;
+            const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(1));
+            const pq_key = try checkpoint_proof.MLDSA87.KeyPair.generateDeterministic(@splat(14));
+            const voter: activation_proof.Voter = .{
+                .node = 5,
+                .store = 11,
+                .physical_root = 5,
+                .reporter = 19,
+                .classical_key = ed.public_key.toBytes(),
+                .pq_key_id = checkpoint_proof.keyId(&pq_key.public_key.toBytes()),
+            };
+            const message = try voter.message(cut);
+            return .{ .classical = (try ed.sign(&message, null)).toBytes(), .pq = (try pq_key.signWithContext(&message, null, activation_proof.context)).toBytes() };
         }
     };
     const PqAuthority = struct {
@@ -963,7 +1055,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     var voters = [_]u64{ 3, 5 };
     var peers = [_]Link.Peer{ .{
         .identity = .{
-            .metadata_incarnation = @splat(7),
+            .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
             .node_id = 3,
             .store_id = 9,
             .root_incarnation = 3,
@@ -972,7 +1064,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
         .endpoint = null,
     }, .{
         .identity = .{
-            .metadata_incarnation = @splat(7),
+            .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
             .node_id = 5,
             .store_id = 11,
             .root_incarnation = 5,
@@ -1093,6 +1185,43 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     try follower.acceptEnvelope(&hybrid, true);
     try std.testing.expectEqual(offer, capture.received.?);
     try std.testing.expectError(error.ReplayedCohortBatch, follower.acceptEnvelope(&hybrid, true));
+
+    follower.receiver.approve_checkpoint_activation = Capture.approve;
+    const cut: activation_proof.Cut = .{
+        .metadata_incarnation = peers[0].identity.metadata_incarnation,
+        .data_group = leader.group,
+        .catalog_revision = 17,
+        .leader_term = 8,
+        .leader = leader.local_node,
+        .cohort = leader.commitment,
+        .nonce = @splat(11),
+    };
+    const cut_header = leader.prefix(follower.local_node, cut.nonce);
+    const cut_bytes = try cut.encode();
+    const request_ed = try leader.signer.sign(&leader.transcript(checkpoint_activation_domain, &cut_header, &cut_bytes));
+    const binding = try authority.resolve(authority.ptr, leader.group, leader.commitment, peers[0].identity, peers[1].identity);
+    const request_proof = leader.activationTranscript(&cut_header, &cut_bytes, request_ed, &binding.keys.?);
+    const request_pq = try authority.sign(authority.ptr, peers[0].identity, request_proof);
+    checkpoint_proof.encodeHybrid(&request_pq, &extension);
+    const approval_frame = cut_header ++ cut_bytes ++ request_ed ++ extension;
+    var dropped_proof = try router.handle(a, .{ .method = .POST, .uri = checkpoint_activation_path, .body = approval_frame[0..checkpoint_activation_classical_end] });
+    defer dropped_proof.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), dropped_proof.status);
+    try std.testing.expect(!capture.approved);
+    var approved = try router.handle(a, .{ .method = .POST, .uri = checkpoint_activation_path, .body = &approval_frame });
+    defer approved.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), approved.status);
+    try std.testing.expect(capture.approved);
+    const approval = try activation_proof.Approval.decode(approved.body);
+    const recipient_voter: activation_proof.Voter = .{
+        .node = 5,
+        .store = 11,
+        .physical_root = 5,
+        .reporter = 19,
+        .classical_key = peers[1].identity.public_key,
+        .pq_key_id = pq.recipient,
+    };
+    _ = try activation_proof.verify(cut, recipient_voter, &pq_recipient.public_key.toBytes(), &approval);
 
     const snapshot_transport = follower.snapshotTransport();
     var request: snapshots.SnapshotSendRequest = .{

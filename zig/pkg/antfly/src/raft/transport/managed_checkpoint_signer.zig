@@ -25,6 +25,10 @@ const proof = @import("managed_checkpoint_proof.zig");
 pub const RetainedFloor = struct {
     newest: std.atomic.Value(u64) = .init(0),
 
+    pub fn activated(self: *const RetainedFloor) bool {
+        return self.newest.load(.acquire) != 0;
+    }
+
     pub fn observe(self: *RetainedFloor, durable_revision: ?u64) !proof.Floor {
         if (durable_revision) |revision| {
             if (revision == 0) return error.InvalidCheckpointProofPolicy;
@@ -32,7 +36,7 @@ pub const RetainedFloor = struct {
                 return error.CheckpointProofDowngrade;
             return .mldsa87_required;
         }
-        if (self.newest.load(.acquire) != 0) return error.CheckpointProofDowngrade;
+        if (self.activated()) return error.CheckpointProofDowngrade;
         return .legacy_allowed;
     }
 };

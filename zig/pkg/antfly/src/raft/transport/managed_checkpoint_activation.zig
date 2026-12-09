@@ -32,19 +32,42 @@ pub const Cut = struct {
     cohort: [32]u8,
     nonce: [32]u8,
 
-    fn digest(self: Cut) !proof.RouteDigest {
+    pub const encoded_size = 128;
+
+    pub fn encode(self: Cut) ![encoded_size]u8 {
         if (self.data_group == 0 or self.catalog_revision == 0 or self.leader_term == 0 or self.leader == 0 or
             std.mem.allEqual(u8, &self.metadata_incarnation, 0) or std.mem.allEqual(u8, &self.cohort, 0) or
             std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidCheckpointActivation;
+        var output: [encoded_size]u8 = undefined;
+        output[0..32].* = self.metadata_incarnation;
+        std.mem.writeInt(u64, output[32..40], self.data_group, .big);
+        std.mem.writeInt(u64, output[40..48], self.catalog_revision, .big);
+        std.mem.writeInt(u64, output[48..56], self.leader_term, .big);
+        std.mem.writeInt(u64, output[56..64], self.leader, .big);
+        output[64..96].* = self.cohort;
+        output[96..128].* = self.nonce;
+        return output;
+    }
+
+    pub fn decode(bytes: []const u8) !Cut {
+        if (bytes.len != encoded_size) return error.InvalidCheckpointActivation;
+        const cut: Cut = .{
+            .metadata_incarnation = bytes[0..32].*,
+            .data_group = std.mem.readInt(u64, bytes[32..40], .big),
+            .catalog_revision = std.mem.readInt(u64, bytes[40..48], .big),
+            .leader_term = std.mem.readInt(u64, bytes[48..56], .big),
+            .leader = std.mem.readInt(u64, bytes[56..64], .big),
+            .cohort = bytes[64..96].*,
+            .nonce = bytes[96..128].*,
+        };
+        _ = try cut.encode();
+        return cut;
+    }
+
+    fn digest(self: Cut) !proof.RouteDigest {
         var hash = std.crypto.hash.sha2.Sha384.init(.{});
         hash.update("antfly/raft/checkpoint-policy-activation-cut/v1");
-        hash.update(&self.metadata_incarnation);
-        updateNumber(&hash, u64, self.data_group);
-        updateNumber(&hash, u64, self.catalog_revision);
-        updateNumber(&hash, u64, self.leader_term);
-        updateNumber(&hash, u64, self.leader);
-        hash.update(&self.cohort);
-        hash.update(&self.nonce);
+        hash.update(&try self.encode());
         return hash.finalResult();
     }
 };
@@ -82,6 +105,17 @@ fn updateNumber(hash: *std.crypto.hash.sha2.Sha384, comptime T: type, value: T) 
 pub const Approval = struct {
     classical: proof.ClassicalSignature,
     pq: proof.Signature,
+
+    pub const encoded_size = @sizeOf(proof.ClassicalSignature) + @sizeOf(proof.Signature);
+
+    pub fn encode(self: *const Approval) [encoded_size]u8 {
+        return self.classical ++ self.pq;
+    }
+
+    pub fn decode(bytes: []const u8) !Approval {
+        if (bytes.len != encoded_size) return error.InvalidCheckpointActivation;
+        return .{ .classical = bytes[0..64].*, .pq = bytes[64..][0..@sizeOf(proof.Signature)].* };
+    }
 };
 
 /// A persisted result of authenticating an approval. Bind it to the exact
@@ -130,6 +164,9 @@ test "managed checkpoint activation requires fresh approvals from every voter" {
         .cohort = @splat(8),
         .nonce = @splat(23),
     };
+    const encoded = try cut.encode();
+    try t.expectEqual(cut, try Cut.decode(&encoded));
+    try t.expectError(error.InvalidCheckpointActivation, Cut.decode(encoded[0..127]));
     var voters: [3]Voter = undefined;
     var approved: [3]Verified = undefined;
     for (&voters, &approved, 1..) |*voter, *verified, offset| {

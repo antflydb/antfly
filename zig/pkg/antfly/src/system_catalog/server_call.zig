@@ -527,6 +527,7 @@ pub const Call = union(enum) {
     pub fn tracksSQLSubmission(self: @This()) bool {
         return switch (self) {
             .restore_coordinator_apply, .restore_coordinator_ack, .backup_cohort_write, .sql_graph_preparation_admit => true,
+            .activate_managed_checkpoint_policy => true,
             .managed_table_file => |command| command == .acknowledge,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,

@@ -704,8 +704,11 @@ read and the prepared key at the current physical root. A mounted
 group rejects delayed or missing policy revisions after observing a
 strict revision. Compatibility with an older catalog requires a
 fresh read of its decoder version and exact bootstrap ticket.
-Snapshot grants and cutover use the same authority. The combined
-hosted paths still need native qualification.
+Snapshot grants and cutover use the same authority. The native recovery
+suite exercises hybrid offer and grant negotiation, downgrade rejection,
+and recovery with the retained policy floor. Qualify strict activation
+with a deployed multi-process cohort across upgrade, leader replacement,
+and cold restore before enabling it in production.
 [Checkpoint proof format](pkg/antfly/src/raft/transport/managed_checkpoint_proof.zig) · [Checkpoint proof policy](pkg/antfly/src/metadata/managed_checkpoint_policy.zig)
 
 For chunked transfers, verify ML-DSA-87 during grant negotiation. Give
@@ -733,9 +736,34 @@ The metadata transition stores the individual receipts and publishes
 the floor in one Raft transaction. Metadata snapshots retain the
 rollout records and cannot remove or rewind an activated floor.
 Hosted checkpoint offers, capability probes and read grants honor
-the floor. Live collection of the activation approvals still needs
-to be connected to the data Raft owner.
+the floor. Voters accept a hybrid-signed approval request only for
+a current metadata activation intent. Signing checks the installed
+Raft owner, durable term and applied frontier on both sides of the
+metadata read. After an administrator commits an activation intent,
+the mounted leader discovers it through a scoped metadata read. It
+requests and commits one missing approval per round, skips approvals
+already retained, and rechecks the local owner and term before each
+submission. Metadata revalidates the complete set when publishing
+the policy floor. Single-voter cohorts record the leader’s own approval.
 [Checkpoint activation approvals](pkg/antfly/src/raft/transport/managed_checkpoint_activation.zig)
+
+Prepare and enroll each voter's verifier before requesting activation.
+Run the first command on the admitted physical data root. Run the two
+metadata commands with a cluster-admin token for the same metadata
+incarnation.
+
+```sh
+antfly internal store-root prepare-pq-enrollment \
+  --replica-root-dir "$REPLICA_ROOT" --metadata-incarnation "$METADATA_INCARNATION" \
+  --node-id "$NODE_ID" --store-id "$STORE_ID" > store-root-proof.json
+antfly internal store-root enroll --file store-root-proof.json
+antfly internal store-root status --file store-root-proof.json
+```
+
+The proof contains the verifier fingerprint, public key, and signatures
+binding both keys to the exact metadata cluster, node, store and physical
+root. Private signing checkpoints stay on the data owner and must be
+recoverable alongside the metadata enrollment.
 
 Bind the verifier generation to the admitted physical root and cohort.
 Rotate the sender and verifier under a committed policy that survives

@@ -62,6 +62,17 @@ fn intentKey(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
     return buf[0 .. base.len + ending.len];
 }
 
+pub fn readIntent(a: A, txn: anytype, metadata_group: u64, data_group: u64) !?activation.Cut {
+    var buf: [112]u8 = undefined;
+    const raw = (try optional(txn, try intentKey(&buf, metadata_group, data_group))) orelse return null;
+    var parsed = try std.json.parseFromSlice(activation.Cut, a, raw, .{});
+    defer parsed.deinit();
+    const cut = parsed.value;
+    _ = try cut.encode();
+    if (cut.data_group != data_group) return error.InvalidCheckpointActivation;
+    return cut;
+}
+
 fn approvalKey(buf: []u8, metadata_group: u64, group: u64, node: u64) ![]const u8 {
     const base = try prefix(buf, metadata_group);
     const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}:approval:{x:0>16}", .{ group, node });
@@ -73,6 +84,47 @@ fn optional(txn: anytype, key: []const u8) !?[]const u8 {
         error.NotFound => null,
         else => return err,
     };
+}
+
+/// Query one outstanding voter at a time so a leadership change or a retry
+/// does not recollect approvals already committed for this intent.
+pub fn nextVoter(txn: anytype, metadata_group: u64, data_group: u64, replicas: anytype) !?u64 {
+    var buf: [144]u8 = undefined;
+    for (replicas) |replica| {
+        const node = replica.identity.node_id;
+        const raw = (try optional(txn, try approvalKey(&buf, metadata_group, data_group, node))) orelse return node;
+        if ((try decodeReceipt(raw)).node != node) return error.InvalidCheckpointActivation;
+    }
+    return null;
+}
+
+/// Restores may retain an intent invalidated by later catalog work. Its
+/// records must still be canonical, belong to this cluster and agree on the
+/// group. A committed proof floor and pending rollout cannot coexist.
+pub fn validateSnapshotRow(a: A, metadata_group: u64, cluster: [32]u8, row_key: []const u8, value: []const u8, rows: anytype) !void {
+    var key_buf: [144]u8 = undefined;
+    const row_prefix = try prefix(&key_buf, metadata_group);
+    if (!std.mem.startsWith(u8, row_key, row_prefix)) return error.InvalidCheckpointActivation;
+    const tail = row_key[row_prefix.len..];
+    if (tail.len < 16) return error.InvalidCheckpointActivation;
+    const group = std.fmt.parseInt(u64, tail[0..16], 16) catch return error.InvalidCheckpointActivation;
+    const intent = try intentKey(&key_buf, metadata_group, group);
+    if (!std.mem.eql(u8, row_key, intent)) {
+        const receipt = try decodeReceipt(value);
+        if (receipt.node == 0 or rows.get(intent) == null) return error.InvalidCheckpointActivation;
+        if (!std.mem.eql(u8, row_key, try approvalKey(&key_buf, metadata_group, group, receipt.node)))
+            return error.InvalidCheckpointActivation;
+        return;
+    }
+
+    const floor = try policy.key(&key_buf, metadata_group, group);
+    if (rows.get(floor) != null) return error.InvalidCheckpointActivation;
+    var parsed = try std.json.parseFromSlice(activation.Cut, a, value, .{});
+    defer parsed.deinit();
+    const cut = parsed.value;
+    _ = try cut.encode();
+    if (cut.data_group != group or !std.mem.eql(u8, &cut.metadata_incarnation, &cluster))
+        return error.InvalidCheckpointActivation;
 }
 
 fn deleteIfPresent(txn: anytype, key: []const u8) !void {
@@ -126,9 +178,8 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
     if (observe and command == .publish) return error.MetadataMutationOutcomeUnknown;
     var intent_buf: [112]u8 = undefined;
     const intent = try intentKey(&intent_buf, metadata_group, current.group);
-    const prior = if (try optional(txn, intent)) |raw| try std.json.parseFromSlice(activation.Cut, a, raw, .{}) else null;
-    defer if (prior) |parsed| parsed.deinit();
-    const same_intent = if (prior) |parsed| std.meta.eql(parsed.value, cut) else false;
+    const prior = try readIntent(a, txn, metadata_group, current.group);
+    const same_intent = if (prior) |saved| std.meta.eql(saved, cut) else false;
 
     var approval_buf: [144]u8 = undefined;
     switch (command) {
@@ -235,6 +286,10 @@ test "checkpoint policy activation persists each verified vote until every curre
     var current: Current = .{ .cluster = cut.metadata_incarnation, .group = cut.data_group, .cohort = cut.cohort, .catalog_revision = cut.catalog_revision, .commit_index = 51, .voters = &voters };
     try t.expectError(error.MetadataMutationOutcomeUnknown, apply(a, &memory, 1, current, .{ .begin = cut }, true));
     try apply(a, &memory, 1, current, .{ .begin = cut }, false);
+    try t.expectEqual(cut, (try readIntent(a, &memory, 1, cut.data_group)).?);
+    const Node = struct { identity: struct { node_id: u64 } };
+    const replicas = [_]Node{ .{ .identity = .{ .node_id = voters[0].node } }, .{ .identity = .{ .node_id = voters[1].node } } };
+    try t.expectEqual(@as(?u64, voters[0].node), try nextVoter(&memory, 1, cut.data_group, &replicas));
     try apply(a, &memory, 1, current, .{ .begin = cut }, true);
     try t.expectError(error.IncompleteCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
     for (voters, &public, approvals) |voter, *key, signed| {
@@ -243,6 +298,19 @@ test "checkpoint policy activation persists each verified vote until every curre
         try apply(a, &memory, 1, current, command, false);
         try apply(a, &memory, 1, current, command, true);
     }
+    try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut.data_group, &replicas));
+    var keys = memory.rows.iterator();
+    while (keys.next()) |entry| {
+        try validateSnapshotRow(a, 1, cut.metadata_incarnation, entry.key_ptr.*, entry.value_ptr.*, &memory.rows);
+    }
+    var snapshot_key_buf: [144]u8 = undefined;
+    const intent_key = try intentKey(&snapshot_key_buf, 1, cut.data_group);
+    const intent = try a.dupe(u8, try memory.get(intent_key));
+    defer a.free(intent);
+    try t.expectError(error.InvalidCheckpointActivation, validateSnapshotRow(a, 1, @splat(19), intent_key, intent, &memory.rows));
+    const saved_receipt = try memory.get(try approvalKey(&snapshot_key_buf, 1, cut.data_group, voters[0].node));
+    const foreign_key = try approvalKey(&snapshot_key_buf, 1, cut.data_group, voters[1].node);
+    try t.expectError(error.InvalidCheckpointActivation, validateSnapshotRow(a, 1, cut.metadata_incarnation, foreign_key, saved_receipt, &memory.rows));
     voters[1].reporter += 1;
     try t.expectError(error.InvalidCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
     voters[1].reporter -= 1;
@@ -255,5 +323,8 @@ test "checkpoint policy activation persists each verified vote until every curre
     const decoded = try policy.Activation.decode(floor);
     try t.expectEqual(current.commit_index, decoded.revision);
     try t.expectEqual(@as(usize, 1), memory.rows.count());
+    const restored_intent_key = try intentKey(&snapshot_key_buf, 1, cut.data_group);
+    try t.expectError(error.InvalidCheckpointActivation, validateSnapshotRow(a, 1, cut.metadata_incarnation, restored_intent_key, intent, &memory.rows));
+    try t.expectEqual(@as(?activation.Cut, null), try readIntent(a, &memory, 1, cut.data_group));
     try t.expectError(error.CheckpointProofDowngrade, policy.requireRetained(decoded.scope, floor, null, current.commit_index + 1));
 }
