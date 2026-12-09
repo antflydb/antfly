@@ -864,6 +864,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         rows,
                         opts.durable_rows,
                         opts.restore_timestamps,
+                        opts.restore_ttl_sources,
                         historical_restore or opts.preserve_logical_values,
                     );
                     // Authorize the exact old/postimage pair before exposing
@@ -919,8 +920,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     effect.store_key = try encodeStoreLookupKeyAlloc(self, effects_alloc, write.key);
                                     if (shouldWriteTimestamp(write.key)) {
                                         const write_timestamp_ns = try relational_row_codec.rowWriteTimestampNsTrusted(row.packed_row);
+                                        const restored_version = if (opts.restore_timestamps) |versions| versions.get(write.key) else null;
+                                        const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                                         effect.timestamp_key = try makeTimestampKey(effects_alloc, write.key);
-                                        effect.timestamp_value = try @import("../ttl.zig").encodeTimestampAlloc(effects_alloc, ordered_relational_version orelse write_timestamp_ns, write_timestamp_ns);
+                                        effect.timestamp_value = try @import("../ttl.zig").encodeTimestampAlloc(effects_alloc, ordered_relational_version orelse restored_version orelse write_timestamp_ns, restored_source orelse write_timestamp_ns);
                                     }
                                 }
                                 // Receipt validation ran against the pinned plan
@@ -2188,9 +2191,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     };
                     const restored_source = if (opts.restore_ttl_sources) |sources| sources.get(write.key) else null;
                     const restored_version = if (opts.restore_timestamps) |timestamps| timestamps.get(write.key) else null;
+                    const restored_row_timestamp = if (restored_source) |source| std.math.cast(u64, source) else null;
                     const resolved_write_timestamp_ns: ?i128 = if (!use_preprepared_rows and shouldWriteTimestamp(write.key))
                         if (prepared_relational) |*prepared|
-                            if (restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
+                            if (restored_row_timestamp orelse restored_version) |version| @as(i128, version) else try resolveWriteTimestampFromValue(self, batch_timestamp_ns, prepared.parsedValue())
                         else if (restored_source) |source| source else if (opts.restore_ttl_sources != null and restored_version != null and restored_version.? == 0) 0 else try resolveWriteTimestampNs(self, restored_version orelse batch_timestamp_ns, write.value)
                     else
                         null;
@@ -2273,7 +2277,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         errdefer if (!use_preprepared_rows) S.ownerField(self, "alloc").*.free(timestamp_key);
                         const timestamp_value = if (use_preprepared_rows) preparation.effects.?[i].timestamp_value.? else blk: {
                             break :blk if (prepared_relational != null)
-                                try @import("../ttl.zig").encodeTimestampAlloc(S.ownerField(self, "alloc").*, ordered_relational_version orelse @intCast(resolved_write_timestamp_ns.?), resolved_write_timestamp_ns.?)
+                                try @import("../ttl.zig").encodeTimestampAlloc(S.ownerField(self, "alloc").*, ordered_relational_version orelse restored_version orelse @intCast(resolved_write_timestamp_ns.?), restored_source orelse resolved_write_timestamp_ns.?)
                             else if (!document_revisions and restored_version == null)
                                 try encodeTimestampValue(S.ownerField(self, "alloc").*, std.math.cast(u64, resolved_write_timestamp_ns.?) orelse return error.InvalidArgument)
                             else

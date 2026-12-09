@@ -84083,6 +84083,7 @@ test "prepared relational batch uses bounded parallel workers safely" {
         &rows,
         null,
         null,
+        null,
         false,
     );
     for (rows) |row| {
