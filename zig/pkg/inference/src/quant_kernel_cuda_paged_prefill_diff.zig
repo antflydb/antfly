@@ -28,9 +28,9 @@ const cuda_buffer = @import("ops/cuda/buffer.zig");
 const cuda_context = @import("ops/cuda/context.zig");
 const cuda_driver = @import("ops/cuda/driver.zig");
 
-const baseline_kernel_name = "termite_gqa_attention_prefill_turboquant_fast_f32";
-const exact_kernel_name = "termite_gqa_attention_prefill_tiled_f16_exact_f32";
-const warp_kernel_name = "termite_gqa_attention_prefill_tiled_f16_warp_f32";
+const baseline_kernel_name = "antfly_gqa_attention_prefill_turboquant_fast_f32";
+const exact_kernel_name = "antfly_gqa_attention_prefill_tiled_f16_exact_f32";
+const warp_kernel_name = "antfly_gqa_attention_prefill_tiled_f16_warp_f32";
 
 const num_heads: usize = 8;
 const num_kv_heads: usize = 1;

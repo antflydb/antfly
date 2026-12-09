@@ -15,7 +15,7 @@
 // Dev-only generated kernel candidate from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_k/rows_1/none/mmv
 // kernel_id=antfly_q4_k_mmv_f32_v1
-// production_baseline=termite_linear_q4_k_f32_tile4
+// production_baseline=antfly_linear_q4_k_f32_tile4
 // production_enabled=false
 // Decode candidate for Q4_K-backed Gemma 4 projections. It remains dev-only
 // until target-specific microbench and full-model promotion gates pass.

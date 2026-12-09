@@ -2,7 +2,7 @@
 // plan_id=cuda/attention/decode_1x/splitk-online/sm89/hd512/gqa8/split64/t128/page16/swa0/f32q-f16kv-f32o
 // source_id=antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1
 // kernel_id=antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1
-// production_baseline=termite_gqa_attention_decode_turboquant_fast_f32
+// production_baseline=antfly_gqa_attention_decode_turboquant_fast_f32
 // runtime_default_enabled=false
 // exact_token_parity_qualified=false
 #include "../../../graph/templates/cuda_attention_scalar_phases.cuh"

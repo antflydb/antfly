@@ -555,15 +555,15 @@ def run_teacher_case(
 ) -> dict[str, Any]:
     dump_base.parent.mkdir(parents=True, exist_ok=True)
     extra = {
-        "TERMITE_METAL_DISABLE_SPLIT_SWA_KV_RING": "1",
-        "TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS": ",".join(
+        "ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING": "1",
+        "ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS": ",".join(
             str(value) for value in continuation_ids
         ),
-        "TERMITE_METAL_DUMP_GENERATE_LOGITS_F32": str(dump_base),
+        "ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32": str(dump_base),
     }
     if mode == "candidate":
-        extra["TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK"] = candidate_format
-        extra["TERMITE_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS"] = "1"
+        extra["ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK"] = candidate_format
+        extra["ANTFLY_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS"] = "1"
     elif mode != "baseline":
         raise ContractError(f"invalid mode: {mode}")
     command = generate_command(
@@ -632,7 +632,7 @@ def verify_ring_prefill_identity(
     output, elapsed = run_logged(
         command,
         env=clean_environment(
-            {"TERMITE_METAL_DUMP_GENERATE_LOGITS_F32": str(dump_base)}
+            {"ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32": str(dump_base)}
         ),
         log_path=log_path,
         timeout_seconds=timeout_seconds,

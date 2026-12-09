@@ -14,7 +14,7 @@
 // limitations under the License.
 
 struct q4_0_grouped_plane {
-    termite_metal_linear_params linear;
+    antfly_metal_linear_params linear;
     uint first_row;
     uint expert;
 };
@@ -32,9 +32,9 @@ template<bool Routed> inline void grouped_q4_project(
     weights += ulong(plane.expert) * expert_bytes;
     const uint3 position(group.x, tile.y, 0);
     if ((plane.linear.rows & 31u) != 0) {
-        termite_q4_0_matrix_aligned_impl<1, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);
+        antfly_q4_0_matrix_aligned_impl<1, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);
     } else {
-        termite_q4_0_matrix_aligned_impl<0, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);
+        antfly_q4_0_matrix_aligned_impl<0, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);
     }
 }
 
@@ -104,8 +104,8 @@ kernel void q4_0_f32_routed_pair_32x64(
     const uint src = route_rows[first_row + min(uint(tid / 4u), nr - 1u)] / 8u;
     device const float *input_lane = input + src * plane.linear.in_dim + 8u * (tid % 4u);
     const uint offset = (col + tid / 2u) * plane.linear.row_blocks * 18u;
-    device const termite_block_q4_0 *a = (device const termite_block_q4_0 *)(first + ulong(plane.expert) * first_stride + offset);
-    device const termite_block_q4_0 *b = (device const termite_block_q4_0 *)(second + ulong(plane.expert) * second_stride + offset);
+    device const antfly_block_q4_0 *a = (device const antfly_block_q4_0 *)(first + ulong(plane.expert) * first_stride + offset);
+    device const antfly_block_q4_0 *b = (device const antfly_block_q4_0 *)(second + ulong(plane.expert) * second_stride + offset);
     threadgroup half *wa = (threadgroup half *)scratch;
     threadgroup half *xx = (threadgroup half *)(scratch + 4096);
     threadgroup half *wb = (threadgroup half *)(scratch + 8192);
@@ -117,10 +117,10 @@ kernel void q4_0_f32_routed_pair_32x64(
     const short il = short(tid % 2u);
     for (uint block = 0; block < plane.linear.row_blocks; ++block) {
         half4x4 da, db;
-        termite_dequantize_q4_0_4x4_half(a + block, il, da);
-        termite_dequantize_q4_0_4x4_half(b + block, il, db);
+        antfly_dequantize_q4_0_4x4_half(a + block, il, da);
+        antfly_dequantize_q4_0_4x4_half(b + block, il, db);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) {
+        ANTFLY_FOR_UNROLL(short i = 0; i < 16; ++i) {
             const uint slot = 64u * (8u * (2u * il + i / 8) + tid / 16u) + 8u * (i % 8) + (tid / 2u) % 8u;
             wa[slot] = da[i / 4][i % 4];
             wb[slot] = db[i / 4][i % 4];
@@ -128,19 +128,19 @@ kernel void q4_0_f32_routed_pair_32x64(
         const uint input_slot = 64u * (4u * (tid % 4u) + tid / 32u) + 8u * ((tid / 4u) % 8u);
         *(threadgroup half2x4 *)(xx + input_slot) = (half2x4)(*(device const float2x4 *)(input_lane + block * 32u));
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        TERMITE_FOR_UNROLL(short k = 0; k < 4; ++k) {
+        ANTFLY_FOR_UNROLL(short k = 0; k < 4; ++k) {
             simdgroup_half8x8 w[4], x[2];
             const uint wslot = 512u * k + 256u * (simd % 2u);
             const uint xslot = 256u * k + 128u * (simd / 2u);
             simdgroup_barrier(mem_flags::mem_none);
-            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wa + wslot + 64u * i, 8);
+            ANTFLY_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wa + wslot + 64u * i, 8);
             simdgroup_barrier(mem_flags::mem_none);
-            TERMITE_FOR_UNROLL(short i = 0; i < 2; ++i) simdgroup_load(x[i], xx + xslot + 64u * i, 8);
+            ANTFLY_FOR_UNROLL(short i = 0; i < 2; ++i) simdgroup_load(x[i], xx + xslot + 64u * i, 8);
             simdgroup_barrier(mem_flags::mem_none);
-            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_a[i], x[i / 4], w[i % 4], acc_a[i]);
-            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wb + wslot + 64u * i, 8);
+            ANTFLY_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_a[i], x[i / 4], w[i % 4], acc_a[i]);
+            ANTFLY_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wb + wslot + 64u * i, 8);
             simdgroup_barrier(mem_flags::mem_none);
-            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_b[i], x[i / 4], w[i % 4], acc_b[i]);
+            ANTFLY_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_b[i], x[i / 4], w[i % 4], acc_b[i]);
         }
     }
     store_q4_projection_tile(acc_a, first_output, (threadgroup float *)scratch, first_row, col, nr, plane.linear.out_dim, tid, simd);

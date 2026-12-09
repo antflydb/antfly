@@ -533,7 +533,7 @@ def main():
     provenance["inherited_tuning"] = {
         key: value
         for key, value in os.environ.items()
-        if key.startswith(("ANTFLY_INFERENCE_CUDA_", "ANTFLY_CUDA_", "TERMITE_CUDA_"))
+        if key.startswith(("ANTFLY_INFERENCE_CUDA_", "ANTFLY_CUDA_"))
     }
     expected = {
         "model": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",

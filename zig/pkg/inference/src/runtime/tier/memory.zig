@@ -1531,6 +1531,9 @@ pub const AdmissionController = struct {
     /// Opt-in fault injection for live server regression tests. Production
     /// callers leave this at zero, so normal admission behavior is unchanged.
     forced_run_denials_for_testing: std.atomic.Value(usize) = .init(0),
+    /// Tests that exercise policy rather than host pressure replace the OS
+    /// sample with a fixed one; production reads the live probe.
+    live_memory_for_testing: if (builtin.is_test) ?SystemMemoryInfo else void = if (builtin.is_test) null else {},
 
     const CapacityWaiter = struct {
         link: std.DoublyLinkedList.Node = .{},
@@ -1548,6 +1551,14 @@ pub const AdmissionController = struct {
     pub fn deinit(self: *AdmissionController) void {
         self.configureResourceBudget(null) catch
             @panic("admission controller deinitialized with active resource leases");
+    }
+
+    pub fn configureLiveMemoryForTesting(self: *AdmissionController, info: SystemMemoryInfo) void {
+        comptime std.debug.assert(builtin.is_test);
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        self.live_memory_for_testing = info;
+        self.endLiveEpoch();
     }
 
     pub fn configureForcedRunDenialsForTesting(
@@ -2268,6 +2279,7 @@ pub const AdmissionController = struct {
         }
 
         fn read(_: @This(), controller: *const AdmissionController) ?SystemMemoryInfo {
+            if (comptime builtin.is_test) if (controller.live_memory_for_testing) |info| return info;
             return currentSystemMemoryInfoForLimit(controller.process_memory_limit_bytes, controller.process_memory_limit_provenance);
         }
     };

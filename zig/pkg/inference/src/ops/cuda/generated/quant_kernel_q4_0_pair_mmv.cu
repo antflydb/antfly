@@ -15,7 +15,7 @@
 // Promoted generated kernel from graph/quant_kernel_compiler.zig.
 // plan_id=cuda/q4_0/rows_1/pair/mmv
 // kernel_id=antfly_q4_0_pair_mmv_f32_v1
-// production_baseline=termite_linear_q4_0_pair_nobias_f32_tile4_w4
+// production_baseline=antfly_linear_q4_0_pair_nobias_f32_tile4_w4
 // production_enabled=true
 // Qualified on sequential benchmark evidence vs the handwritten CUDA baseline;
 // runtime dispatch requires ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_PAIR=1.

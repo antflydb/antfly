@@ -23,7 +23,7 @@ The app has no live inference connection and requires no model weights, API keys
 
 ## Evidence and maintenance
 
-- `generator/` extracts op enum members, Metal kernel declarations and the Metal production schedule table from the local Zig checkout. Kernel families are inferred labels. It also scans `TERMITE_`/`ANTFLY_` names, but only to verify that a flag a page cites really exists; that scan is no longer published as a browsable index.
+- `generator/` extracts op enum members, Metal kernel declarations and the Metal production schedule table from the local Zig checkout. Kernel families are inferred labels. It also scans `ANTFLY_` names, but only to verify that a flag a page cites really exists; that scan is no longer published as a browsable index.
 - `data/curated/*.model.json` supplies representative graphs and model-specific explanations. A variant can override `stats`, `repeatOverrides`, and `stageOverrides` (stage fields, with a merged `repeat` object). Shapes, fusion routes and configuration examples still need review against the applicable model artifact and runtime path.
 - `data/curated/links.json` supplies named source links used by chapter prose. Links carry a repository path only; generation verifies that every linked file exists. There are no line numbers, anchors or code snippets, so ordinary edits to the runtime never invalidate the snapshot.
 - `data/curated/frames/` contains representative planned scenarios. They are validated before export. Historical measurements and schematic scopes must be labelled accordingly; only captured frames can claim capture evidence, and those require a source and machine.

@@ -212,14 +212,14 @@ export function Qwen3VlChapters({ spec }: ChaptersProps) {
       >
         <Scene id="notes" graphic={<VlSpineNotesFigure />}>
           <p>
-            Qwen3-VL-specific integration: <code>termite_apply_mrope</code>, the Conv3D/merger
-            vision path, and DeepStack injection. Attention, quantized linear primitives and frame
-            planning are shared, while the VL-specific fast paths ship behind their own flags:
+            Qwen3-VL-specific integration: <code>antfly_apply_mrope</code>, the Conv3D/merger vision
+            path, and DeepStack injection. Attention, quantized linear primitives and frame planning
+            are shared, while the VL-specific fast paths ship behind their own flags:
           </p>
           <p>
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME" defaultOn={false} />{" "}
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN" defaultOn={false} />{" "}
-            <EnvFlagChip name="TERMITE_QWEN3VL_PROFILE" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME" defaultOn={false} />{" "}
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN" defaultOn={false} />{" "}
+            <EnvFlagChip name="ANTFLY_QWEN3VL_PROFILE" defaultOn={false} />
           </p>
           <p>
             Current admission checks required artifacts, tensors, serving role and backend support;

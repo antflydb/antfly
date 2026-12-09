@@ -6,7 +6,7 @@
 #include <mma.h>
 
 // Same 64x32 output tile, BF16 rounding and chronological 16-wide WMMA
-// accumulation as termite_qtc_hmma_tile. Stage two K slices together and
+// accumulation as antfly_qtc_hmma_tile. Stage two K slices together and
 // load weights along their contiguous K dimension. No persistent workspace.
 // Launch: 256 threads, ceil(out_dim/32) x ceil(rows/64), in_dim % 32 == 0.
 template <unsigned K = 32>

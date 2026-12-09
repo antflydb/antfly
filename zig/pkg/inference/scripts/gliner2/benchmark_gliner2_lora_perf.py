@@ -221,7 +221,7 @@ def main() -> int:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/private/tmp/termite-gliner2-lora-perf-runs"),
+        default=Path("/private/tmp/antfly-inference-gliner2-lora-perf-runs"),
     )
     parser.add_argument("--timeout-seconds", type=int, default=900)
     parser.add_argument("--allow-failures", action="store_true")
@@ -233,22 +233,22 @@ def main() -> int:
     parser.add_argument(
         "--op-stats",
         action="store_true",
-        help="Set TERMITE_METAL_PARTITION_OP_STATS=1 for each comparison run",
+        help="Set ANTFLY_METAL_PARTITION_OP_STATS=1 for each comparison run",
     )
     parser.add_argument(
         "--op-runs",
         action="store_true",
-        help="Set TERMITE_METAL_PARTITION_OP_RUNS=1 for grouped-dot candidate summaries",
+        help="Set ANTFLY_METAL_PARTITION_OP_RUNS=1 for grouped-dot candidate summaries",
     )
     parser.add_argument(
         "--loop-profile",
         action="store_true",
-        help="Set TERMITE_METAL_PARTITION_LOOP_PROFILE=1 for executor loop timing summaries",
+        help="Set ANTFLY_METAL_PARTITION_LOOP_PROFILE=1 for executor loop timing summaries",
     )
     parser.add_argument(
         "--hazard-profile",
         action="store_true",
-        help="Set TERMITE_METAL_PLANNED_ACCESS_PROFILE=1 for planned-access hazard timing summaries",
+        help="Set ANTFLY_METAL_PLANNED_ACCESS_PROFILE=1 for planned-access hazard timing summaries",
     )
     parser.add_argument("--max-zig-median-ms", type=float, default=None)
     parser.add_argument("--max-zig-python-step-ratio-median", type=float, default=None)
@@ -347,13 +347,13 @@ def main() -> int:
     runs: list[dict[str, Any]] = []
     run_env: dict[str, str] = {}
     if args.op_stats:
-        run_env["TERMITE_METAL_PARTITION_OP_STATS"] = "1"
+        run_env["ANTFLY_METAL_PARTITION_OP_STATS"] = "1"
     if args.op_runs:
-        run_env["TERMITE_METAL_PARTITION_OP_RUNS"] = "1"
+        run_env["ANTFLY_METAL_PARTITION_OP_RUNS"] = "1"
     if args.loop_profile:
-        run_env["TERMITE_METAL_PARTITION_LOOP_PROFILE"] = "1"
+        run_env["ANTFLY_METAL_PARTITION_LOOP_PROFILE"] = "1"
     if args.hazard_profile:
-        run_env["TERMITE_METAL_PLANNED_ACCESS_PROFILE"] = "1"
+        run_env["ANTFLY_METAL_PLANNED_ACCESS_PROFILE"] = "1"
     for idx in range(1, args.runs + 1):
         run_args = (
             args_with_seed(forwarded, seeds[idx - 1])

@@ -42,7 +42,7 @@ const backend_contracts = @import("../graph/backend_contracts.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 
 pub fn directQuantEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_NATIVE_DISABLE_DIRECT_QUANT");
+    return !platform.env.getenvBool("ANTFLY_NATIVE_DISABLE_DIRECT_QUANT");
 }
 
 pub fn glinerBaseWeightKey(full_name: []const u8) []const u8 {
@@ -2270,11 +2270,11 @@ pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) voi
 /// Admission and upload resolve identical architecture geometry before any
 /// device-weight discount. An unrelated table name is never enough to offload.
 pub fn cudaPleHostBytes(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest) !usize {
-    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/ple_host.zig").requested());
+    return cudaPleHostBytesForPolicy(allocator, model_path, manifest, @import("../ops/cuda/families/gemma4/ple_host.zig").requested());
 }
 
 pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []const u8, manifest: manifest_mod.ModelManifest, enabled: bool) !usize {
-    const ple = @import("../ops/cuda/ple_host.zig");
+    const ple = @import("../ops/cuda/families/gemma4/ple_host.zig");
     if (!enabled or !manifest.usesGgufWeights()) return 0;
     var mapped = try c_file.MmapRegion.init(allocator, manifest.gguf_path.?);
     mapped.preserveFileCacheOnDeinit();

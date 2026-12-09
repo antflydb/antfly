@@ -15,10 +15,10 @@
 // Generated Metal attention artifact from graph/quant_kernel_compiler.zig.
 // plan_id=metal/attention/decode_1x
 // kernel_id=antfly_paged_attention_1x_generated_msl_v1
-// production_baseline=termite_paged_attention_kv_1x
+// production_baseline=antfly_paged_attention_kv_1x
 // production_enabled=false
 // Descriptor-driven paged decode attention (first op_kind=.attention route).
-// Production decode attention stays on the hand-written termite_paged_attention_kv_1x
+// Production decode attention stays on the hand-written antfly_paged_attention_kv_1x
 // until this candidate clears its bit-identical model-token acceptance gate.
 
 #include <metal_stdlib>

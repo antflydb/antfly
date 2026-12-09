@@ -41,6 +41,7 @@ pub const CUgraphExecUpdateResult = c_uint;
 pub const CUgraphInstantiateResult = c_uint;
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
+pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
 pub const CU_EVENT_DEFAULT: c_uint = 0;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 
@@ -299,7 +300,9 @@ pub const CudaDriver = struct {
     /// Capacity of the device selected by CudaContext.initDefault. No context
     /// is created and no caller thread context is changed.
     pub fn defaultDeviceMemory(self: *const CudaDriver) Error!struct { total_bytes: usize, unified: bool } {
-        try self.check(self.fns.cuInit(0));
+        const initialized = self.fns.cuInit(0);
+        if (initialized == CUDA_ERROR_NO_DEVICE) return error.NoCudaDevices;
+        try self.check(initialized);
         var device: CUdevice = 0;
         try self.check(self.fns.cuDeviceGet(&device, 0));
         var bytes: usize = 0;

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 struct ExpertPlane {
-  termite_metal_linear_params linear;
+  antfly_metal_linear_params linear;
   uint start;
   uint id;
 };
@@ -27,9 +27,9 @@ kernel void single_expert(device const float *input [[buffer(0)]],
                           ushort sg [[simdgroup_index_in_threadgroup]],
                           uint3 tg [[threadgroup_position_in_grid]]) {
   if ((e.linear.rows & 31u) == 0)
-    termite_q4_0_matrix_aligned_impl<0>(input, weight, output, e.linear,
+    antfly_q4_0_matrix_aligned_impl<0>(input, weight, output, e.linear,
                                         scratch, tid, sg, tg);
   else
-    termite_q4_0_matrix_aligned_impl<1>(input, weight, output, e.linear,
+    antfly_q4_0_matrix_aligned_impl<1>(input, weight, output, e.linear,
                                         scratch, tid, sg, tg);
 }

@@ -60,7 +60,8 @@ def main():
     image = C.create_string_buffer(
         (
             args.ptx
-            or Path(__file__).resolve().parents[2] / "src/ops/cuda/glide_delta.ptx"
+            or Path(__file__).resolve().parents[2]
+            / "src/ops/cuda/families/qwen35/glide/delta.ptx"
         ).read_bytes()
     )
     check(driver.cuModuleLoadDataEx(C.byref(module), image, 0, None, None))

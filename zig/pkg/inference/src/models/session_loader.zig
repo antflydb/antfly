@@ -283,7 +283,7 @@ fn loadPreferredWithArtifactsImpl(
         // Once opted-in Metal residency is attempted, preserve its actionable
         // admission/load error rather than silently publishing a CPU session.
         if (laya_resident_attempted) return first_err orelse error.UnsupportedLayaArtifact;
-        if (backend == .metal and laya_candidate and !laya_packed and @import("../ops/laya_metal.zig").enabled()) laya_resident_attempted = true;
+        if (backend == .metal and laya_candidate and !laya_packed and @import("../ops/metal/families/laya.zig").enabled()) laya_resident_attempted = true;
         if (control) |active| try active.check();
         if (host.unhealthy_fn(host.context, model_dir, backend)) {
             rememberPreferredLoadError(&first_err, error.ModelBackendUnhealthy);

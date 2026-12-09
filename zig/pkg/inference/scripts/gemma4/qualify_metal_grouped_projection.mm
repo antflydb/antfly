@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
       shortRows = buf(experts * 8 * sizeof(Tile));
       zeroIds = buf(8 * sizeof(uint32_t));
       memset(zeroIds.contents, 0, zeroIds.length);
-      indexed = pipe(@"termite_q4_0_linear_id");
+      indexed = pipe(@"antfly_q4_0_linear_id");
       indexedShort = pipe(@"q4_0_routed_short_projection");
       indexedRouted = indexedShort;
       matrixRouted = pipe(@"q4_0_f32_routed_projection_32x64");

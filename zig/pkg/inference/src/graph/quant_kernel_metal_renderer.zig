@@ -85,7 +85,7 @@ pub const helper_qk_gelu = HelperFragment{
 // ---- Attention helper fragments ------------------------------------------
 // The generated decode-attention kernel is self-contained: it emits its own
 // params struct + paging helper rather than referencing the hand-written
-// `termite_metal_paged_attention_params` / `termite_attention_page_token` in
+// `antfly_metal_paged_attention_params` / `antfly_attention_page_token` in
 // metal_kernels.m. This is mandatory, not stylistic — the runtime region
 // (`quant-kernel-codegen:begin..end`) and the hand-written attention kernels
 // compile into the SAME Metal library, and the hand-written `page_token` is
@@ -349,7 +349,7 @@ pub fn renderPrefillFlashKernel(
 /// The self-contained helper fragments an attention kernel references, in
 /// dependency order (the paging helper takes the params struct by reference, so
 /// the struct must be emitted first). The flash-prefill kernel binds and
-/// reinterprets the same `termite_metal_paged_attention_params` bytes at
+/// reinterprets the same `antfly_metal_paged_attention_params` bytes at
 /// buffer(6) as decode_1x, so it emits the same two self-contained fragments.
 pub const helper_attention_online_row32 = HelperFragment{
     .name = "antfly_attention_online_row32",
@@ -435,7 +435,7 @@ fn renderAttentionBody(
     }
 }
 
-/// Paged decode attention (`termite_paged_attention_kv_1x`): one threadgroup per
+/// Paged decode attention (`antfly_paged_attention_kv_1x`): one threadgroup per
 /// (query, head). Grid `(q_len, num_heads)`, NT threads. NSG = NT/32 simdgroups
 /// each score a strided subset of KV tokens (32 lanes reduce the head_dim dot
 /// with `simd_sum`); a threadgroup tree finds the softmax max, a second tree the
@@ -453,7 +453,7 @@ fn renderPagedAttention1xBody(
     schedule: KernelSchedule,
     abi: AttentionSourceAbi,
 ) !void {
-    const params_name = if (abi == .runtime) "termite_metal_paged_attention_params" else "antfly_paged_attention_1x_params";
+    const params_name = if (abi == .runtime) "antfly_metal_paged_attention_params" else "antfly_paged_attention_1x_params";
     try appendFmt(allocator, out, "kernel void {s}(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant {s} &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {{\n", .{ kernel_id, params_name });
     try appendFmt(allocator, out, "    antfly_paged_decode_body<{s}, {d}u>(q, encoded_key, v_bytes, block_table, sinks, output, p, shmem, tid, lane, sgitg, tg);\n", .{ params_name, schedule.threads_per_threadgroup });
     try out.appendSlice(allocator, "}\n");
@@ -465,8 +465,8 @@ const compatibility_prefill_source = @embedFile("templates/metal_paged_prefill_c
 fn renderCompatibilityPrefillBody(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), kernel_id: []const u8, abi: AttentionSourceAbi) !void {
     try appendFmt(allocator, out, "#define ANTFLY_COMPAT_PREFILL_KERNEL {s}\n#define ANTFLY_COMPAT_PREFILL_PARAMS {s}\n#define ANTFLY_COMPAT_PAGE_TOKEN {s}\n", .{
         kernel_id,
-        if (abi == .runtime) "termite_metal_paged_attention_params" else "antfly_paged_attention_1x_params",
-        if (abi == .runtime) "termite_attention_page_token" else "antfly_paged_attention_1x_page_token",
+        if (abi == .runtime) "antfly_metal_paged_attention_params" else "antfly_paged_attention_1x_params",
+        if (abi == .runtime) "antfly_attention_page_token" else "antfly_paged_attention_1x_page_token",
     });
     const body = try attention_phases.expand(allocator, compatibility_prefill_source);
     defer allocator.free(body);
@@ -491,13 +491,13 @@ pub fn renderCompatibilityAttention(allocator: std.mem.Allocator, kernel_id: []c
 pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try renderPagedAttention1xBody(allocator, &out, "termite_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
     try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
-    try renderCompatibilityPrefillBody(allocator, &out, "termite_paged_attention_kv_prefill_sg", .runtime);
+    try renderCompatibilityPrefillBody(allocator, &out, "antfly_paged_attention_kv_prefill_sg", .runtime);
     return out.toOwnedSlice(allocator);
 }
 
-/// Flash-style paged prefill attention (`termite_paged_attention_kv_prefill_sg`):
+/// Flash-style paged prefill attention (`antfly_paged_attention_kv_prefill_sg`):
 /// an 8-query tile per threadgroup, 4 simdgroups / 128 threads, simdgroup-MMA for
 /// Q·Kᵀ and P·V with an online (running max/sum) softmax. f16 paged KV
 /// (`format==3`), GQA, causal + sliding masking; no sinks, no softcap. For
@@ -742,7 +742,7 @@ pub const RegionKernel = struct {
 pub fn renderFlorenceNr4Compatibility(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "kernel void termite_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n");
+    try out.appendSlice(allocator, "kernel void antfly_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n");
     try renderMatmulComputation(allocator, &out, decoderFor(.q4_k).?, .{
         .threads_per_threadgroup = 128,
         .cols_per_threadgroup = 16,
@@ -1067,7 +1067,7 @@ test "metal renderer renders every production route and passes structure checks"
             else => return error.UnsupportedEpilogueForTest,
         }
         // No leftover per-format gelu/half duplication: v2 uses shared vocabulary.
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_q8_0_block_scale"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_q8_0_block_scale"));
     }
 }
 
@@ -1288,14 +1288,14 @@ test "metal renderer renders the decode-1x paged attention kernel self-contained
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "device const uint *block_table [[buffer(3)]]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "constant antfly_paged_attention_1x_params &p [[buffer(6)]]"));
     // Self-contained: emits its own params struct + paging helper (no external
-    // dependency on the hand-written termite_* copies), each exactly once.
+    // dependency on the hand-written antfly_* copies), each exactly once.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float softcap; uint swa_scan_clamp;"));
     // Never references the hand-written names (would collide in the shared library
     // and would use-before-declaration in the runtime region).
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_attention_page_token"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_attention_page_token"));
     // f16 paged KV + causal/sliding mask + softmax structure markers.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "if (qi >= p.q_len || h >= p.num_heads || p.format != 3u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "simd_sum(acc) * scale"));
@@ -1347,8 +1347,8 @@ test "metal renderer renders the low-memory flash-prefill baseline self-containe
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
     // Never references the hand-written names.
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
-    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_attention_page_token"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_attention_page_token"));
     // This production candidate is specialized for Gemma4's 256-wide local
     // heads; K/V load directly from page-local tiles with no KC*hd gather.
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "p.head_dim != 256u"));
@@ -1502,7 +1502,7 @@ test "metal renderer compatibility attention retains standalone ABI and legacy p
         defer a.free(source);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "struct antfly_paged_attention_1x_params {"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "inline uint antfly_paged_attention_1x_page_token("));
-        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "termite_metal_paged_attention_params"));
+        try std.testing.expect(!std.mem.containsAtLeast(u8, source, 1, "antfly_metal_paged_attention_params"));
         switch (kind) {
             .decode_1x => {
                 try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>"));

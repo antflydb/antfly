@@ -165,7 +165,7 @@ fn parseArgs(init: std.process.Init) !BenchConfig {
 
 fn printUsage() !void {
     std.debug.print(
-        \\Usage: termite-linalg-bench [options]
+        \\Usage: antfly-inference-linalg-bench [options]
         \\  --warmup-iters N
         \\  --measure-iters N
         \\  --dot-len N

@@ -350,7 +350,7 @@ Backend status:
   backend from `[type_emb; 0]`. On Metal (and WebGPU) the scorer head scores
   on the device from gathered marker and anchor rows; the pointer head and
   other backends read the hidden state back and score on the host.
-- **Fused Metal kernels:** the resident Laya kernels (`ops/laya_metal.zig`)
+- **Fused Metal kernels:** the resident Laya kernels (`ops/metal/families/laya.zig`)
   are not used for packed rows (see roadmap step 1c).
 - **CUDA:** does not select the Laya profile for packed configs, just as it
   does not for `max_len > 512`.
@@ -412,7 +412,7 @@ the encoder and the decision head goes through it.
   64-query block it merges the block's ranges and multiplies only those key
   chunks. Within a chunk, keys outside a query's own ranges or window get a
   zero weight.
-- **Metal (`termite_sdpa_f32_segments`):** one threadgroup per (query, head)
+- **Metal (`antfly_sdpa_f32_segments`):** one threadgroup per (query, head)
   walks the query's ranges in 256-key chunks with an online softmax, so work
   and threadgroup memory depend only on visible keys. Ranges and positions go
   to the GPU in a single staged blob. Outside a command frame, the runtime

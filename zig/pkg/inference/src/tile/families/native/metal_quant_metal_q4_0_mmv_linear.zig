@@ -19,7 +19,7 @@ const program = @import("../../native_program.zig");
 
 pub const source_0 =
     program.join(&.{
-        \\           TERMITE_MSL_ABI_QUANT_REDUCE(termite_q4_0_linear_1x_reduce_nr4_nsg4_nq8) "\n"
+        \\           ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q4_0_linear_1x_reduce_nr4_nsg4_nq8) "\n"
         \\
         ,
         program.metal(
@@ -31,7 +31,7 @@ pub const source_0 =
             \\
         ),
 
-        \\           TERMITE_MSL_ABI_QUANT_LINEAR_SIMD(termite_q4_0_linear_1x_packed_t4_nsg4) "\n"
+        \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SIMD(antfly_q4_0_linear_1x_packed_t4_nsg4) "\n"
         \\
         ,
         program.metal(
@@ -47,62 +47,62 @@ pub const source_0 =
 pub const source_1 =
     program.join(&.{
         program.metal(
-            \\kernel void termite_q4_0_linear_1x_reduce_sumsq(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], device float *sumsq [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-            \\    termite_q4_0_scalar_sumsq_impl<float, float>(input, weight, output, p, sumsq, shmem, lane, sgitg, tg);
+            \\kernel void antfly_q4_0_linear_1x_reduce_sumsq(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], device float *sumsq [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    antfly_q4_0_scalar_sumsq_impl<float, float>(input, weight, output, p, sumsq, shmem, lane, sgitg, tg);
             \\}
-            \\kernel void termite_q4_0_linear_1x_reduce_out_f16(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device half *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-            \\    termite_q4_0_scalar_packed16_impl<16u, 4u, float, half>(input, weight, output, p, shmem, lane, sgitg, tg);
-            \\}
-            \\
-        ),
-
-        \\           TERMITE_MSL_ABI_QUANT_F16_REDUCE(termite_q4_0_linear_1x_reduce_in_f16) "\n"
-        \\
-        ,
-        program.metal(
-            \\    termite_q4_0_scalar_packed16_impl<8u, 4u, half, float>(input, weight, output, p, shmem, lane, sgitg, tg);
+            \\kernel void antfly_q4_0_linear_1x_reduce_out_f16(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device half *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    antfly_q4_0_scalar_packed16_impl<16u, 4u, float, half>(input, weight, output, p, shmem, lane, sgitg, tg);
             \\}
             \\
         ),
 
-        \\           TERMITE_MSL_ABI_QUANT_F16_REDUCE(termite_q4_0_linear_1x_reduce_in_f16_small) "\n"
+        \\           ANTFLY_MSL_ABI_QUANT_F16_REDUCE(antfly_q4_0_linear_1x_reduce_in_f16) "\n"
         \\
         ,
         program.metal(
-            \\    termite_q4_0_scalar_packed16_impl<4u, 2u, half, float>(input, weight, output, p, shmem, lane, sgitg, tg);
+            \\    antfly_q4_0_scalar_packed16_impl<8u, 4u, half, float>(input, weight, output, p, shmem, lane, sgitg, tg);
             \\}
-            \\kernel void termite_q4_0_linear_1x_reduce_in_f16_sumsq(device const half *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], device float *sumsq [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-            \\    termite_q4_0_scalar_sumsq_impl<half, float>(input, weight, output, p, sumsq, shmem, lane, sgitg, tg);
+            \\
+        ),
+
+        \\           ANTFLY_MSL_ABI_QUANT_F16_REDUCE(antfly_q4_0_linear_1x_reduce_in_f16_small) "\n"
+        \\
+        ,
+        program.metal(
+            \\    antfly_q4_0_scalar_packed16_impl<4u, 2u, half, float>(input, weight, output, p, shmem, lane, sgitg, tg);
             \\}
-            \\kernel void termite_q4_0_linear_1x_reduce_in_f16_out_f16(device const half *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device half *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
-            \\    termite_q4_0_scalar_packed16_impl<8u, 4u, half, half>(input, weight, output, p, shmem, lane, sgitg, tg);
+            \\kernel void antfly_q4_0_linear_1x_reduce_in_f16_sumsq(device const half *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], device float *sumsq [[buffer(4)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    antfly_q4_0_scalar_sumsq_impl<half, float>(input, weight, output, p, sumsq, shmem, lane, sgitg, tg);
+            \\}
+            \\kernel void antfly_q4_0_linear_1x_reduce_in_f16_out_f16(device const half *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device half *output [[buffer(2)]], constant antfly_metal_linear_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {
+            \\    antfly_q4_0_scalar_packed16_impl<8u, 4u, half, half>(input, weight, output, p, shmem, lane, sgitg, tg);
             \\}
             \\
         ),
     });
 
 pub const source_2 =
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SCALAR(termite_q4_1_linear) "\n"
-    \\           "    termite_legacy_linear<termite_legacy_q4_1, 20u>(input, weight, output, p, gid);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SCALAR(antfly_q4_1_linear) "\n"
+    \\           "    antfly_legacy_linear<antfly_legacy_q4_1, 20u>(input, weight, output, p, gid);\n"
     \\           "}\n"
     \\
 ;
 
 pub const source_3 =
-    \\           TERMITE_MSL_ABI_QUANT_REDUCE(termite_q4_1_linear_1x_reduce) "\n"
-    \\           "    termite_legacy_reduce<termite_legacy_q4_1, 20u, 4u, 2u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q4_1_linear_1x_reduce) "\n"
+    \\           "    antfly_legacy_reduce<antfly_legacy_q4_1, 20u, 4u, 2u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SCALAR(termite_q5_0_linear) "\n"
-    \\           "    termite_legacy_linear<termite_legacy_q5_0, 22u>(input, weight, output, p, gid);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SCALAR(antfly_q5_0_linear) "\n"
+    \\           "    antfly_legacy_linear<antfly_legacy_q5_0, 22u>(input, weight, output, p, gid);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_QUANT_REDUCE(termite_q5_0_linear_1x_reduce) "\n"
-    \\           "    termite_legacy_reduce<termite_legacy_q5_0, 22u, 2u, 4u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q5_0_linear_1x_reduce) "\n"
+    \\           "    antfly_legacy_reduce<antfly_legacy_q5_0, 22u, 2u, 4u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_QUANT_LINEAR_SCALAR(termite_q5_1_linear) "\n"
-    \\           "    termite_legacy_linear<termite_legacy_q5_1, 24u>(input, weight, output, p, gid);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_LINEAR_SCALAR(antfly_q5_1_linear) "\n"
+    \\           "    antfly_legacy_linear<antfly_legacy_q5_1, 24u>(input, weight, output, p, gid);\n"
     \\           "}\n"
-    \\           TERMITE_MSL_ABI_QUANT_REDUCE(termite_q5_1_linear_1x_reduce) "\n"
-    \\           "    termite_legacy_reduce<termite_legacy_q5_1, 24u, 2u, 4u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
+    \\           ANTFLY_MSL_ABI_QUANT_REDUCE(antfly_q5_1_linear_1x_reduce) "\n"
+    \\           "    antfly_legacy_reduce<antfly_legacy_q5_1, 24u, 2u, 4u>(input, weight, output, p, shmem, lane, sgitg, tg);\n"
     \\           "}\n"
     \\
 ;

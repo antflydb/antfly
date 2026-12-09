@@ -50,11 +50,11 @@ fn cudaReplayLastLogitsEnabled() bool {
 }
 
 fn debugStage(comptime format: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) std.debug.print("gen_debug: " ++ format ++ "\n", args);
+    if (platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) std.debug.print("gen_debug: " ++ format ++ "\n", args);
 }
 
 pub fn singletonScheduledGemmaPrefillFrameEnabled() bool {
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME");
 }
 
 pub fn shouldUseSingletonScheduledGemmaPrefillFrame(
@@ -272,7 +272,7 @@ pub const Executor = struct {
         }
         if (comptime build_options.enable_metal) {
             if (self.context.cb.kind() == .metal and self.context.gpt_config.hasQwen35VisionArchitectureContract() and
-                !platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_STEP_POOL"))
+                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_STEP_POOL"))
             {
                 const Scope = struct {
                     executor: *Executor,
@@ -284,7 +284,7 @@ pub const Executor = struct {
                     }
                 };
                 var scope = Scope{ .executor = self, .claimed = claimed, .publication = publication };
-                @import("../backends/metal_runtime.zig").termite_metal_with_autorelease_pool(&scope, Scope.run);
+                @import("../backends/metal_runtime.zig").antfly_metal_with_autorelease_pool(&scope, Scope.run);
                 return;
             }
         }
@@ -2083,7 +2083,7 @@ pub const Executor = struct {
                             M.noteLightOnGpuGreedyStream(self.context.cb, frames, on_frame)
                         else
                             M.noteLightOnSingleFrame(self.context.cb, frames, on_frame);
-                        if (platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+                        if (platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
                             std.debug.print("LIGHTONOCR3 profile_decode_rows={d}\n", .{claimed.len});
                         try self.context.cb.checkExecutionControl();
                         return .{ .logits = null, .greedy_tokens = tokens, .max_query_seq_len = 1 };

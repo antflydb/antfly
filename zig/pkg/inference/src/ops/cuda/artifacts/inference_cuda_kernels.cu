@@ -68,11 +68,11 @@ static __device__ __forceinline__ float antfly_warp_reduce_sum(float value) {
     return value;
 }
 
-__device__ __forceinline__ float termite_half_to_float(unsigned short h) {
+__device__ __forceinline__ float antfly_half_to_float(unsigned short h) {
     return __half2float(__ushort_as_half(h));
 }
 
-__device__ __forceinline__ float termite_warp_reduce_sum(float v) {
+__device__ __forceinline__ float antfly_device_warp_reduce_sum(float v) {
     v += __shfl_down_sync(0xffffffffu, v, 16);
     v += __shfl_down_sync(0xffffffffu, v, 8);
     v += __shfl_down_sync(0xffffffffu, v, 4);
@@ -81,19 +81,19 @@ __device__ __forceinline__ float termite_warp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float termite_q4_0_value_nibble(
+__device__ __forceinline__ float antfly_q4_0_value_nibble(
     const unsigned char* bp,
     unsigned int q_offset,
     unsigned int high_nibble
 ) {
     unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-    float d = termite_half_to_float(h);
+    float d = antfly_half_to_float(h);
     unsigned char packed = bp[q_offset];
     int q = high_nibble != 0u ? (int)(packed >> 4) : (int)(packed & 0x0fu);
     return (float)(q - 8) * d;
 }
 
-__device__ __forceinline__ float termite_q4_0_value(const unsigned char *block, int lane) {
+__device__ __forceinline__ float antfly_q4_0_value(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 2;
     int v2 = 15;
@@ -115,7 +115,7 @@ __device__ __forceinline__ float termite_q4_0_value(const unsigned char *block, 
     return v17;
 }
 
-__device__ __forceinline__ float termite_q8_0_value(const unsigned char *block, int lane) {
+__device__ __forceinline__ float antfly_q8_0_value(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 0;
     float v2 = antfly_half_le_to_float(block + v1);
@@ -127,7 +127,7 @@ __device__ __forceinline__ float termite_q8_0_value(const unsigned char *block, 
     return v7;
 }
 
-__device__ __forceinline__ float termite_q4k_value(const unsigned char *block, int lane) {
+__device__ __forceinline__ float antfly_q4k_value(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 5;
     int v2 = int(unsigned(v0) >> v1);
@@ -188,7 +188,7 @@ __device__ __forceinline__ float termite_q4k_value(const unsigned char *block, i
     return v56;
 }
 
-__device__ __forceinline__ int termite_q4k_scale(const unsigned char *block, int lane) {
+__device__ __forceinline__ int antfly_q4k_scale(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 4;
     int v2 = v0 < v1;
@@ -213,7 +213,7 @@ __device__ __forceinline__ int termite_q4k_scale(const unsigned char *block, int
     return v20;
 }
 
-__device__ __forceinline__ int termite_q4k_min(const unsigned char *block, int lane) {
+__device__ __forceinline__ int antfly_q4k_min(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 4;
     int v2 = v0 < v1;
@@ -235,7 +235,7 @@ __device__ __forceinline__ int termite_q4k_min(const unsigned char *block, int l
     return v17;
 }
 
-__device__ __forceinline__ float termite_q6k_value(const unsigned char *block, int lane) {
+__device__ __forceinline__ float antfly_q6k_value(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 4;
     int v2 = int(unsigned(v0) >> v1);
@@ -286,7 +286,7 @@ __device__ __forceinline__ float termite_q6k_value(const unsigned char *block, i
     return v46;
 }
 
-__device__ __forceinline__ int termite_q6k_quant_i32(const unsigned char *block, int lane) {
+__device__ __forceinline__ int antfly_q6k_quant_i32(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 4;
     int v2 = int(unsigned(v0) >> v1);
@@ -328,7 +328,7 @@ __device__ __forceinline__ int termite_q6k_quant_i32(const unsigned char *block,
     return v37;
 }
 
-__device__ __forceinline__ float termite_q6k_sub_scale_f32(const unsigned char *block, int lane) {
+__device__ __forceinline__ float antfly_q6k_sub_scale_f32(const unsigned char *block, int lane) {
     int v0 = lane;
     int v1 = 208;
     float v2 = antfly_half_le_to_float(block + v1);
@@ -340,7 +340,7 @@ __device__ __forceinline__ float termite_q6k_sub_scale_f32(const unsigned char *
     return v7;
 }
 
-__device__ __forceinline__ float termite_decoder_activation_f32(float x, unsigned int activation) {
+__device__ __forceinline__ float antfly_decoder_activation_precise_f32(float x, unsigned int activation) {
     if (activation <= 1u) return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
     if (activation == 2u) return x / (1.0f + expf(-x));
     if (activation == 3u) return fmaxf(x, 0.0f);
@@ -362,7 +362,7 @@ static __device__ __forceinline__ float antfly_warp_reduce_sum_f32(float value) 
     return value;
 }
 
-__device__ __forceinline__ float termite_warp_reduce_sum_f32(float value) {
+__device__ __forceinline__ float antfly_device_warp_reduce_sum_f32(float value) {
     value += __shfl_down_sync(0xffffffffu, value, 16);
     value += __shfl_down_sync(0xffffffffu, value, 8);
     value += __shfl_down_sync(0xffffffffu, value, 4);
@@ -371,15 +371,15 @@ __device__ __forceinline__ float termite_warp_reduce_sum_f32(float value) {
     return value;
 }
 
-__device__ __forceinline__ float termite_block_reduce_sum_f32(float value, float* warp_sums) {
+__device__ __forceinline__ float antfly_block_reduce_sum_f32(float value, float* warp_sums) {
     unsigned int lane = threadIdx.x & 31u;
     unsigned int warp = threadIdx.x >> 5;
     unsigned int warp_count = (blockDim.x + 31u) >> 5;
-    value = termite_warp_reduce_sum_f32(value);
+    value = antfly_device_warp_reduce_sum_f32(value);
     if (lane == 0u) warp_sums[warp] = value;
     __syncthreads();
     value = (warp == 0u && lane < warp_count) ? warp_sums[lane] : 0.0f;
-    if (warp == 0u) value = termite_warp_reduce_sum_f32(value);
+    if (warp == 0u) value = antfly_device_warp_reduce_sum_f32(value);
     return value;
 }
 
@@ -449,42 +449,42 @@ __device__ __forceinline__ float antfly_q6_k_sub_scale_f32(const unsigned char *
 
 // quant-kernel-codegen:end shared CUDA helpers
 
-__device__ __forceinline__ void termite_store_half_bytes(unsigned char* dst, float value);
-__device__ __forceinline__ float termite_warp_reduce_max_f32(float v);
-__device__ __forceinline__ float termite_tq_decode_polar4_scalar(unsigned char code);
-__device__ __forceinline__ float termite_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index);
-__device__ __forceinline__ unsigned int termite_tq_physical_token(
+__device__ __forceinline__ void antfly_store_half_bytes(unsigned char* dst, float value);
+__device__ __forceinline__ float antfly_device_warp_reduce_max_f32(float v);
+__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code);
+__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index);
+__device__ __forceinline__ unsigned int antfly_tq_physical_token(
     unsigned int logical_token,
     const unsigned int* block_table,
     unsigned int block_count,
     unsigned int page_size_tokens,
     unsigned int physical_token_capacity
 );
-__device__ __forceinline__ float termite_tq_f16_value(const unsigned char* row, unsigned int value_index);
+__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index);
 
 // tile-codegen:begin elementwise.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_fill_f32(float* dst, unsigned int n, float value) {
+extern "C" __global__ void antfly_fill_f32(float* dst, unsigned int n, float value) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = value;
 }
 // tile-codegen:end elementwise.direct.0 family
 
 // tile-codegen:begin tensor.layout.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_copy_f32(float* dst, const float* src, unsigned int n) {
+extern "C" __global__ void antfly_copy_f32(float* dst, const float* src, unsigned int n) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
 // tile-codegen:end tensor.layout.direct.0 family
 
 // tile-codegen:begin tensor.layout.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_copy_u8(unsigned char* dst, const unsigned char* src, unsigned int n) {
+extern "C" __global__ void antfly_copy_u8(unsigned char* dst, const unsigned char* src, unsigned int n) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
 // tile-codegen:end tensor.layout.direct.1 family
 
 // tile-codegen:begin elementwise.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_scale_f32(
+extern "C" __global__ void antfly_scale_f32(
     float* dst,
     const float* input,
     unsigned int n,
@@ -496,7 +496,7 @@ extern "C" __global__ void termite_scale_f32(
 // tile-codegen:end elementwise.direct.1 family
 
 // tile-codegen:begin elementwise.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_scalar_f32(
+extern "C" __global__ void antfly_add_scalar_f32(
     float* dst,
     const float* input,
     unsigned int n,
@@ -508,7 +508,7 @@ extern "C" __global__ void termite_add_scalar_f32(
 // tile-codegen:end elementwise.direct.2 family
 
 // tile-codegen:begin elementwise.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_binary_scalar_f32(
+extern "C" __global__ void antfly_binary_scalar_f32(
     float* dst,
     const float* input,
     const float* scalar,
@@ -531,7 +531,7 @@ extern "C" __global__ void termite_binary_scalar_f32(
 // tile-codegen:end elementwise.direct.3 family
 
 // tile-codegen:begin elementwise.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_mul_scalar_f32(
+extern "C" __global__ void antfly_add_mul_scalar_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -544,7 +544,7 @@ extern "C" __global__ void termite_add_mul_scalar_f32(
 // tile-codegen:end elementwise.direct.4 family
 
 // tile-codegen:begin elementwise.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_weighted_scalars_f32(
+extern "C" __global__ void antfly_add_weighted_scalars_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -558,7 +558,7 @@ extern "C" __global__ void termite_add_weighted_scalars_f32(
 // tile-codegen:end elementwise.direct.5 family
 
 // tile-codegen:begin quant_cuda.dense_f32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_f32(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+extern "C" __global__ void antfly_linear_f32(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -573,7 +573,7 @@ extern "C" __global__ void termite_linear_f32(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     dst[idx] = acc;
 }
 
-extern "C" __global__ void termite_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
+extern "C" __global__ void antfly_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     unsigned int global = blockIdx.x;
     unsigned int total = rows * out_dim;
     if (global >= total) return;
@@ -599,7 +599,7 @@ extern "C" __global__ void termite_linear_f32_tiled(ANTFLY_CUDA_LINEAR_F32_PARAM
     if (tid == 0u) dst[global] = partial[0];
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial);
+__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial);
 extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
     __shared__ float partial[256];
     float sum = 0.0f;
@@ -608,7 +608,7 @@ extern "C" __global__ void antfly_linear_f32_tree_k2816(ANTFLY_CUDA_LINEAR_F32_P
         const unsigned i = threadIdx.x + j * 256;
         sum += input[i] * weight[(size_t)blockIdx.x * 2816 + i];
     }
-    sum = termite_rms_sum_tree_256_f32(sum, partial);
+    sum = antfly_rms_sum_tree_256_f32(sum, partial);
     if (threadIdx.x == 0) dst[blockIdx.x] = sum;
 }
 extern "C" __global__ void antfly_linear_f32_m32n32k32_k2816_n128(ANTFLY_CUDA_LINEAR_F32_PARAMS) {
@@ -649,11 +649,11 @@ extern "C" __global__ void antfly_linear_f32_m32n32k32_k2816_n128(ANTFLY_CUDA_LI
 #endif
 // tile-codegen:end quant_cuda.dense_f32.0 family
 
-__device__ __forceinline__ float termite_bf16_to_f32(unsigned short value) {
+__device__ __forceinline__ float antfly_bf16_to_f32(unsigned short value) {
     return __uint_as_float(((unsigned int)value) << 16);
 }
 
-__device__ __forceinline__ unsigned short termite_f32_to_bf16(float value) {
+__device__ __forceinline__ unsigned short antfly_f32_to_bf16(float value) {
     unsigned int bits = __float_as_uint(value);
     unsigned int lsb = (bits >> 16) & 1u;
     unsigned int rounding_bias = 0x7fffu + lsb;
@@ -661,14 +661,14 @@ __device__ __forceinline__ unsigned short termite_f32_to_bf16(float value) {
 }
 
 // tile-codegen:begin tensor.layout.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_f32_to_bf16(
+extern "C" __global__ void antfly_f32_to_bf16(
     unsigned short* dst,
     const float* input,
     unsigned int count
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
-    dst[idx] = termite_f32_to_bf16(input[idx]);
+    dst[idx] = antfly_f32_to_bf16(input[idx]);
 }
 // tile-codegen:end tensor.layout.direct.2 family
 
@@ -676,7 +676,7 @@ extern "C" __global__ void termite_f32_to_bf16(
 // the operand consumed by the FP16 tensor-core GEMM. This gives FP16 GGUF
 // models tensor-core throughput without changing residual/norm accumulation.
 // tile-codegen:begin tensor.layout.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_f32_to_f16(
+extern "C" __global__ void antfly_f32_to_f16(
     unsigned short* dst,
     const float* input,
     unsigned int count
@@ -689,7 +689,7 @@ extern "C" __global__ void termite_f32_to_f16(
 // tile-codegen:end tensor.layout.direct.3 family
 
 // tile-codegen:begin tensor.layout.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_f32_to_i32(
+extern "C" __global__ void antfly_f32_to_i32(
     int* dst,
     const float* input,
     unsigned int count
@@ -704,7 +704,7 @@ extern "C" __global__ void termite_f32_to_i32(
 // buffers after rounding. Preserve that contract on-device so integer casts
 // used by imported training graphs do not force a host round-trip.
 // tile-codegen:begin elementwise.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_round_f32(
+extern "C" __global__ void antfly_round_f32(
     float* dst,
     const float* input,
     unsigned int count
@@ -716,7 +716,7 @@ extern "C" __global__ void termite_round_f32(
 // tile-codegen:end elementwise.direct.6 family
 
 template<bool Bf16>
-__device__ __forceinline__ void termite_linear_u16_weight_f32_tiled_impl(
+__device__ __forceinline__ void antfly_linear_u16_weight_f32_tiled_impl(
     float* dst,
     const float* input,
     const unsigned short* weight,
@@ -733,7 +733,7 @@ __device__ __forceinline__ void termite_linear_u16_weight_f32_tiled_impl(
     __shared__ float partial[256];
     float acc = 0.0f;
     for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
-        acc += input[row * in_dim + i] * (Bf16 ? termite_bf16_to_f32(weight[col * in_dim + i]) : __half2float(__ushort_as_half(weight[col * in_dim + i])));
+        acc += input[row * in_dim + i] * (Bf16 ? antfly_bf16_to_f32(weight[col * in_dim + i]) : __half2float(__ushort_as_half(weight[col * in_dim + i])));
     }
     partial[tid] = acc;
     __syncthreads();
@@ -745,8 +745,8 @@ __device__ __forceinline__ void termite_linear_u16_weight_f32_tiled_impl(
 }
 
 // tile-codegen:begin quant_cuda.dense_f32.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
-    termite_linear_u16_weight_f32_tiled_impl<true>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
+    antfly_linear_u16_weight_f32_tiled_impl<true>(dst, input, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.dense_f32.1 family
 
@@ -756,13 +756,13 @@ extern "C" __global__ void termite_linear_bf16_weight_f32_tiled(ANTFLY_CUDA_LINE
 // remain the fast path, while an unsupported heuristic degrades to correct
 // device-resident execution instead of failing the request.
 // tile-codegen:begin quant_cuda.dense_f32.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_f16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
-    termite_linear_u16_weight_f32_tiled_impl<false>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_f16_weight_f32_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_TILED_PARAMS) {
+    antfly_linear_u16_weight_f32_tiled_impl<false>(dst, input, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.dense_f32.2 family
 
 // tile-codegen:begin argmax.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_argmax_last_row_f32(
+extern "C" __global__ void antfly_argmax_last_row_f32(
     unsigned int* dst,
     const float* input,
     unsigned int rows,
@@ -777,7 +777,7 @@ extern "C" __global__ void termite_argmax_last_row_f32(
     if (tid == 0u) dst[0] = best_indices[0];
 }
 
-extern "C" __global__ void termite_argmax_rows_f32(
+extern "C" __global__ void antfly_argmax_rows_f32(
     unsigned int* dst,
     const float* input,
     unsigned int row_start,
@@ -794,7 +794,7 @@ extern "C" __global__ void termite_argmax_rows_f32(
     if (tid == 0u) dst[row_local] = best_indices[0];
 }
 
-extern "C" __global__ void termite_argmax_rows_suppress_f32(
+extern "C" __global__ void antfly_argmax_rows_suppress_f32(
     unsigned int* dst,
     const float* input,
     const int* suppress_token_ids,
@@ -809,12 +809,12 @@ extern "C" __global__ void termite_argmax_rows_suppress_f32(
     unsigned int row_local = blockIdx.x;
     if (row_local >= row_count) return;
     const float* row_ptr = input + (row_start + row_local) * dim;
-#define TERMITE_ARGMAX_SUPPRESS
+#define ANTFLY_ARGMAX_SUPPRESS
 #include "../kernels/scalar_argmax_fold.cuh"
     if (tid == 0u) dst[row_local] = best_indices[0];
 }
 
-extern "C" __global__ void termite_argmax_last_row_suppress_f32(
+extern "C" __global__ void antfly_argmax_last_row_suppress_f32(
     unsigned int* dst,
     const float* input,
     const int* suppress_token_ids,
@@ -827,13 +827,13 @@ extern "C" __global__ void termite_argmax_last_row_suppress_f32(
     unsigned int tid = threadIdx.x;
     unsigned int row = rows == 0u ? 0u : rows - 1u;
     const float* row_ptr = input + row * dim;
-#define TERMITE_ARGMAX_SUPPRESS
+#define ANTFLY_ARGMAX_SUPPRESS
 #include "../kernels/scalar_argmax_fold.cuh"
     if (tid == 0u) dst[0] = best_indices[0];
 }
 // tile-codegen:end argmax.0 family
 
-__device__ __forceinline__ float termite_mtp_load_preproject_weight(
+__device__ __forceinline__ float antfly_mtp_load_preproject_weight(
     const void* weight,
     unsigned int index,
     unsigned int dtype
@@ -845,7 +845,7 @@ __device__ __forceinline__ float termite_mtp_load_preproject_weight(
 }
 
 // tile-codegen:begin selection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_MTP_PREPROJECT_F32_PARAMS) {
+extern "C" __global__ void antfly_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_MTP_PREPROJECT_F32_PARAMS) {
     __shared__ float partial[256];
     unsigned int row = blockIdx.x;
     unsigned int tid = threadIdx.x;
@@ -861,8 +861,8 @@ extern "C" __global__ void termite_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_
             first = activation[i];
             second = target_embedding[i];
         }
-        sum += first * termite_mtp_load_preproject_weight(weight, row_base + i, weight_dtype);
-        sum += second * termite_mtp_load_preproject_weight(weight, row_base + backbone_hidden + i, weight_dtype);
+        sum += first * antfly_mtp_load_preproject_weight(weight, row_base + i, weight_dtype);
+        sum += second * antfly_mtp_load_preproject_weight(weight, row_base + backbone_hidden + i, weight_dtype);
     }
     partial[tid] = sum;
     __syncthreads();
@@ -877,12 +877,12 @@ extern "C" __global__ void termite_gemma4_mtp_preproject_f32(ANTFLY_CUDA_GEMMA4_
 }
 // tile-codegen:end selection.direct.0 family
 
-struct termite_mtp_logits_score {
+struct antfly_mtp_logits_score {
     const float* logits;
     __device__ __forceinline__ float operator()(unsigned int token) const { return logits[token]; }
 };
 template<typename ScoreAt>
-__device__ __forceinline__ void termite_mtp_rank_and_select(unsigned int* dst,
+__device__ __forceinline__ void antfly_mtp_rank_and_select(unsigned int* dst,
     ScoreAt score_at, const float* centroid_scores, const float* token_ordering,
     unsigned int vocab_size, unsigned int num_centroids, unsigned int top_k,
     unsigned int use_inverse_ordering, unsigned int cluster_size) {
@@ -976,7 +976,7 @@ __device__ __forceinline__ void termite_mtp_rank_and_select(unsigned int* dst,
 }
 
 template<typename ScoreAt>
-__device__ __forceinline__ void termite_mtp_masked_select_impl(
+__device__ __forceinline__ void antfly_mtp_masked_select_impl(
     unsigned int* dst,
     const float* assistant_hidden,
     ScoreAt score_at,
@@ -1006,23 +1006,23 @@ __device__ __forceinline__ void termite_mtp_masked_select_impl(
         unsigned int row_base = centroid * hidden_size;
         float sum = 0.0f;
         for (unsigned int i = 0u; i < hidden_size; ++i) {
-            sum += assistant_hidden[i] * termite_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
+            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
         }
         centroid_scores[centroid] = sum;
     }
     __syncthreads();
 
-    termite_mtp_rank_and_select(dst, score_at, centroid_scores, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
+    antfly_mtp_rank_and_select(dst, score_at, centroid_scores, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
 }
 
 // tile-codegen:begin selection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
-    termite_mtp_masked_select_impl(dst, assistant_hidden, termite_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
+extern "C" __global__ void antfly_gemma4_mtp_masked_select_f32(ANTFLY_CUDA_GEMMA4_MTP_MASKED_SELECT_F32_PARAMS) {
+    antfly_mtp_masked_select_impl(dst, assistant_hidden, antfly_mtp_logits_score{logits}, centroid_weight, token_ordering, hidden_size, vocab_size, num_centroids, top_k, use_inverse_ordering, centroid_weight_dtype);
 }
 // tile-codegen:end selection.direct.1 family
 
 // tile-codegen:begin selection.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_centroid_scores_hidden_f32(
+extern "C" __global__ void antfly_gemma4_mtp_centroid_scores_hidden_f32(
     float* centroid_scores,
     const float* assistant_hidden,
     const void* centroid_weight,
@@ -1038,7 +1038,7 @@ extern "C" __global__ void termite_gemma4_mtp_centroid_scores_hidden_f32(
     unsigned int row_base = centroid * hidden_size;
     float sum = 0.0f;
     for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-        sum += assistant_hidden[i] * termite_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
+        sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(centroid_weight, row_base + i, centroid_weight_dtype);
     }
     partial[tid] = sum;
     __syncthreads();
@@ -1054,7 +1054,7 @@ extern "C" __global__ void termite_gemma4_mtp_centroid_scores_hidden_f32(
 // tile-codegen:end selection.direct.2 family
 
 // tile-codegen:begin selection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_centroid_topk_u32(
+extern "C" __global__ void antfly_gemma4_mtp_centroid_topk_u32(
     unsigned int* top_centroids,
     const float* centroid_scores,
     unsigned int num_centroids,
@@ -1091,7 +1091,7 @@ extern "C" __global__ void termite_gemma4_mtp_centroid_topk_u32(
 // tile-codegen:end selection.direct.3 family
 
 // tile-codegen:begin selection.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
+extern "C" __global__ void antfly_gemma4_mtp_restricted_lm_head_scores_f32(
     float* partial_values,
     unsigned int* partial_tokens,
     const float* assistant_hidden,
@@ -1122,7 +1122,7 @@ extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
     if (valid) {
         unsigned int row_base = token * hidden_size;
         for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
-            sum += assistant_hidden[i] * termite_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
+            sum += assistant_hidden[i] * antfly_mtp_load_preproject_weight(lm_head_weight, row_base + i, lm_head_dtype);
         }
     }
     partial[tid] = sum;
@@ -1142,7 +1142,7 @@ extern "C" __global__ void termite_gemma4_mtp_restricted_lm_head_scores_f32(
 // tile-codegen:end selection.direct.4 family
 
 // tile-codegen:begin selection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_reduce_token_scores_f32(
+extern "C" __global__ void antfly_gemma4_mtp_reduce_token_scores_f32(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_tokens,
@@ -1183,7 +1183,7 @@ extern "C" __global__ void termite_gemma4_mtp_reduce_token_scores_f32(
 // tile-codegen:end selection.direct.5 family
 
 // tile-codegen:begin selection.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_masked_argmax_f32(
+extern "C" __global__ void antfly_gemma4_mtp_masked_argmax_f32(
     unsigned int* dst,
     const float* logits,
     const float* centroid_logits,
@@ -1205,11 +1205,11 @@ extern "C" __global__ void termite_gemma4_mtp_masked_argmax_f32(
         return;
     }
 
-    termite_mtp_rank_and_select(dst, termite_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
+    antfly_mtp_rank_and_select(dst, antfly_mtp_logits_score{logits}, centroid_logits, token_ordering, vocab_size, num_centroids, top_k, use_inverse_ordering, cluster_size);
 }
 // tile-codegen:end selection.direct.7 family
 
-__device__ bool termite_gemma4_mtp_token_is_eos_u32(unsigned int token, const int* eos_token_ids, unsigned int eos_count) {
+__device__ bool antfly_gemma4_mtp_token_is_eos_u32(unsigned int token, const int* eos_token_ids, unsigned int eos_count) {
     for (unsigned int i = 0u; i < eos_count; ++i) {
         int eos = eos_token_ids[i];
         if (eos >= 0 && token == (unsigned int)eos) return true;
@@ -1218,7 +1218,7 @@ __device__ bool termite_gemma4_mtp_token_is_eos_u32(unsigned int token, const in
 }
 
 // tile-codegen:begin selection.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
+extern "C" __global__ void antfly_gemma4_mtp_verify_commit_u32(
     unsigned int* result,
     const unsigned int* target_choices,
     const long long* draft_tokens,
@@ -1250,7 +1250,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
         if (target_choice == draft) {
             matched_drafts += 1u;
             accepted += 1u;
-            if (termite_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
+            if (antfly_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
                 hit_eos = 1u;
                 break;
             }
@@ -1258,7 +1258,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
             correction_added = 1u;
             correction_token = target_choice;
             accepted = matched_drafts + 1u;
-            if (termite_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
+            if (antfly_gemma4_mtp_token_is_eos_u32(target_choice, eos_token_ids, eos_count)) {
                 hit_eos = 1u;
             }
             break;
@@ -1270,7 +1270,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
         had_bonus = 1u;
         bonus_token = target_choices[draft_count];
         accepted += 1u;
-        if (termite_gemma4_mtp_token_is_eos_u32(bonus_token, eos_token_ids, eos_count)) {
+        if (antfly_gemma4_mtp_token_is_eos_u32(bonus_token, eos_token_ids, eos_count)) {
             hit_eos = 1u;
         }
     } else if (can_bonus != 0u) {
@@ -1297,7 +1297,7 @@ extern "C" __global__ void termite_gemma4_mtp_verify_commit_u32(
 // tile-codegen:end selection.direct.8 family
 
 // tile-codegen:begin quant_cuda.dense_f32.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_bias_f32(
+extern "C" __global__ void antfly_linear_bias_f32(
     float* dst,
     const float* input,
     const float* weight,
@@ -1322,7 +1322,7 @@ extern "C" __global__ void termite_linear_bias_f32(
 // tile-codegen:end quant_cuda.dense_f32.3 family
 
 // tile-codegen:begin elementwise.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_bias_rows_f32(
+extern "C" __global__ void antfly_add_bias_rows_f32(
     float* dst,
     const float* bias,
     unsigned int rows,
@@ -1340,7 +1340,7 @@ extern "C" __global__ void termite_add_bias_rows_f32(
 // is already resident in F32; apply bias and ReLU in-place so large prefill
 // shapes do not make a second full-tensor allocation and memory pass.
 // tile-codegen:begin elementwise.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_bias_relu_rows_f32(
+extern "C" __global__ void antfly_add_bias_relu_rows_f32(
     float* dst,
     const float* bias,
     unsigned int rows,
@@ -1357,7 +1357,7 @@ extern "C" __global__ void termite_add_bias_relu_rows_f32(
 
 // tile-codegen:begin projection.epilogue family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template <unsigned int ROWS_PER_BLOCK, unsigned int COLS, unsigned int MODE>
-__device__ void termite_linear_bias_f32_tile_rows_cols(
+__device__ void antfly_linear_bias_f32_tile_rows_cols(
     float* dst,
     const float* input,
     const float* weight,
@@ -1422,7 +1422,7 @@ __device__ void termite_linear_bias_f32_tile_rows_cols(
 // tile-codegen:end projection.epilogue family
 
 // tile-codegen:begin quant_cuda.linear_f32_tile.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_bias_f32_tile4_r2(
+extern "C" __global__ void antfly_linear_bias_f32_tile4_r2(
     float* dst,
     const float* input,
     const float* weight,
@@ -1431,10 +1431,10 @@ extern "C" __global__ void termite_linear_bias_f32_tile4_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_linear_bias_f32_tile_rows_cols<2u, 4u, 0u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, 0u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_bias_relu_f32_tile4_r2(
+extern "C" __global__ void antfly_linear_bias_relu_f32_tile4_r2(
     float* dst,
     const float* input,
     const float* weight,
@@ -1443,10 +1443,10 @@ extern "C" __global__ void termite_linear_bias_relu_f32_tile4_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_linear_bias_f32_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_bias_gelu_f32_tile4_r2(
+extern "C" __global__ void antfly_linear_bias_gelu_f32_tile4_r2(
     float* dst,
     const float* input,
     const float* weight,
@@ -1455,10 +1455,10 @@ extern "C" __global__ void termite_linear_bias_gelu_f32_tile4_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_linear_bias_f32_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_bias_add_f32_tile4_r2(
+extern "C" __global__ void antfly_linear_bias_add_f32_tile4_r2(
     float* dst,
     const float* input,
     const float* weight,
@@ -1468,13 +1468,13 @@ extern "C" __global__ void termite_linear_bias_add_f32_tile4_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_linear_bias_f32_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+    antfly_linear_bias_f32_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.linear_f32_tile.0 family
 
 // Projection count is an unrolled specialization, never a runtime loop.
 template<unsigned int Count>
-__device__ __forceinline__ void termite_linear_grouped_bias_tile4_r2(
+__device__ __forceinline__ void antfly_linear_grouped_bias_tile4_r2(
     float* const (&outputs)[Count], const float* input,
     const float* const (&weights)[Count], const float* const (&biases)[Count],
     unsigned int rows, unsigned int in_dim, unsigned int out_dim)
@@ -1556,18 +1556,18 @@ __device__ __forceinline__ void termite_linear_grouped_bias_tile4_r2(
 }
 
 // tile-codegen:begin quant_cuda.linear_f32_tile.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_pair_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_PAIR_BIAS_F32_TILE4_R2_PARAMS) {
+extern "C" __global__ void antfly_linear_pair_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_PAIR_BIAS_F32_TILE4_R2_PARAMS) {
     float* outputs[] = {dst_a, dst_b};
     const float* weights[] = {weight_a, weight_b};
     const float* biases[] = {bias_a, bias_b};
-    termite_linear_grouped_bias_tile4_r2<2>(outputs, input, weights, biases, rows, in_dim, out_dim);
+    antfly_linear_grouped_bias_tile4_r2<2>(outputs, input, weights, biases, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_triple_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_TRIPLE_BIAS_F32_TILE4_R2_PARAMS) {
+extern "C" __global__ void antfly_linear_triple_bias_f32_tile4_r2(ANTFLY_CUDA_LINEAR_TRIPLE_BIAS_F32_TILE4_R2_PARAMS) {
     float* outputs[] = {dst_a, dst_b, dst_c};
     const float* weights[] = {weight_a, weight_b, weight_c};
     const float* biases[] = {bias_a, bias_b, bias_c};
-    termite_linear_grouped_bias_tile4_r2<3>(outputs, input, weights, biases, rows, in_dim, out_dim);
+    antfly_linear_grouped_bias_tile4_r2<3>(outputs, input, weights, biases, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.linear_f32_tile.1 family
 
@@ -1576,7 +1576,7 @@ extern "C" __global__ void termite_linear_triple_bias_f32_tile4_r2(ANTFLY_CUDA_L
 // tile-codegen:begin normalization.epilogue family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Keep the original 256-thread reduction tree, but publish its final five
 // levels with warp shuffles instead of block-wide barriers.
-__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial) {
+__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial) {
     const unsigned tid = threadIdx.x;
     partial[tid] = value;
     __syncthreads();
@@ -1599,7 +1599,7 @@ __device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float
 // the reduction. Each lane accumulates in exactly the original order.
 // Op 0: weighted RMS; 1: weighted RMS + residual; 2: scale after residual.
 template <unsigned Op>
-__device__ __forceinline__ void termite_rms_register_2560_f32(
+__device__ __forceinline__ void antfly_rms_register_2560_f32(
     float* dst, const float* input, const float* weight,
     const float* residual, const float* scalar, float eps
 ) {
@@ -1617,7 +1617,7 @@ __device__ __forceinline__ void termite_rms_register_2560_f32(
     float sum = 0.0f;
 #pragma unroll
     for (unsigned j = 0u; j < 10u; ++j) sum += values[j] * values[j];
-    const float sumsq = termite_rms_sum_tree_256_f32(sum, partial);
+    const float sumsq = antfly_rms_sum_tree_256_f32(sum, partial);
     // Match the historical runtime-divisor rounding, even though this shape
     // is specialized: a constant reciprocal multiply is not equivalent.
     float mean;
@@ -1638,7 +1638,7 @@ __device__ __forceinline__ void termite_rms_register_2560_f32(
 // the reduction. Each lane accumulates in exactly the original order.
 // Op 0: weighted RMS; 1: weighted RMS + residual; 2: scale after residual.
 template <unsigned Op>
-__device__ __forceinline__ void termite_rms_register_2816_f32(
+__device__ __forceinline__ void antfly_rms_register_2816_f32(
     float* dst, const float* input, const float* weight,
     const float* residual, const float* scalar, float eps
 ) {
@@ -1656,7 +1656,7 @@ __device__ __forceinline__ void termite_rms_register_2816_f32(
     float sum = 0.0f;
 #pragma unroll
     for (unsigned j = 0u; j < 11u; ++j) sum += values[j] * values[j];
-    const float sumsq = termite_rms_sum_tree_256_f32(sum, partial);
+    const float sumsq = antfly_rms_sum_tree_256_f32(sum, partial);
     // Match the historical runtime-divisor rounding, even though this shape
     // is specialized: a constant reciprocal multiply is not equivalent.
     float mean;
@@ -1673,7 +1673,7 @@ __device__ __forceinline__ void termite_rms_register_2816_f32(
 }
 #endif
 template<bool Weighted, bool Residual, bool Bf16, int ScaleStage>
-__device__ __forceinline__ void termite_rms_norm_impl(
+__device__ __forceinline__ void antfly_rms_norm_impl(
     float* dst, unsigned short* dst_bf16, const float* input,
     const float* weight, const float* residual, const float* scalar,
     unsigned int rows, unsigned int dim, float eps)
@@ -1695,62 +1695,62 @@ __device__ __forceinline__ void termite_rms_norm_impl(
         if (Residual) value = value + residual[idx];
         if (ScaleStage == 2) value = value * output_scale;
         dst[idx] = value;
-        if (Bf16) dst_bf16[idx] = termite_f32_to_bf16(value);
+        if (Bf16) dst_bf16[idx] = antfly_f32_to_bf16(value);
     }
 }
 // tile-codegen:end normalization.epilogue family
 
 // tile-codegen:begin rms_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rms_norm_f32(ANTFLY_CUDA_RMS_NORM_PARAMS) {
+extern "C" __global__ void antfly_rms_norm_f32(ANTFLY_CUDA_RMS_NORM_PARAMS) {
     if (blockIdx.x >= rows) return;
     if (dim == 2560u && blockDim.x == 256u) {
-        termite_rms_register_2560_f32<0u>(dst, input, weight, nullptr, nullptr, eps);
+        antfly_rms_register_2560_f32<0u>(dst, input, weight, nullptr, nullptr, eps);
         return;
     }
-    termite_rms_norm_impl<true, false, false, 0>(dst, nullptr, input, weight, nullptr, nullptr, rows, dim, eps);
+    antfly_rms_norm_impl<true, false, false, 0>(dst, nullptr, input, weight, nullptr, nullptr, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_f32_bf16(ANTFLY_CUDA_RMS_NORM_F32_BF16_PARAMS) {
-    termite_rms_norm_impl<true, false, true, 0>(dst, dst_bf16, input, weight, nullptr, nullptr, rows, dim, eps);
+extern "C" __global__ void antfly_rms_norm_f32_bf16(ANTFLY_CUDA_RMS_NORM_F32_BF16_PARAMS) {
+    antfly_rms_norm_impl<true, false, true, 0>(dst, dst_bf16, input, weight, nullptr, nullptr, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_add_f32(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
+extern "C" __global__ void antfly_rms_norm_add_f32(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
     if (blockIdx.x >= rows) return;
     if (dim == 2560u && blockDim.x == 256u) {
-        termite_rms_register_2560_f32<1u>(dst, input, weight, residual, nullptr, eps);
+        antfly_rms_register_2560_f32<1u>(dst, input, weight, residual, nullptr, eps);
         return;
     }
-    termite_rms_norm_impl<true, true, false, 0>(dst, nullptr, input, weight, residual, nullptr, rows, dim, eps);
+    antfly_rms_norm_impl<true, true, false, 0>(dst, nullptr, input, weight, residual, nullptr, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_add_f32_bf16(ANTFLY_CUDA_RMS_NORM_ADD_F32_BF16_PARAMS) {
-    termite_rms_norm_impl<true, true, true, 0>(dst, dst_bf16, input, weight, residual, nullptr, rows, dim, eps);
+extern "C" __global__ void antfly_rms_norm_add_f32_bf16(ANTFLY_CUDA_RMS_NORM_ADD_F32_BF16_PARAMS) {
+    antfly_rms_norm_impl<true, true, true, 0>(dst, dst_bf16, input, weight, residual, nullptr, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_add_mul_scalar_f32(ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS) {
-    termite_rms_norm_impl<true, true, false, 1>(dst, nullptr, input, weight, residual, scalar, rows, dim, eps);
+extern "C" __global__ void antfly_rms_norm_add_mul_scalar_f32(ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS) {
+    antfly_rms_norm_impl<true, true, false, 1>(dst, nullptr, input, weight, residual, scalar, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_add_output_scale_f32(ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS) {
+extern "C" __global__ void antfly_rms_norm_add_output_scale_f32(ANTFLY_CUDA_RMS_NORM_ADD_MUL_SCALAR_PARAMS) {
     if (blockIdx.x >= rows) return;
     if (dim == 2560u && blockDim.x == 256u) {
-        termite_rms_register_2560_f32<2u>(dst, input, weight, residual, scalar, eps);
+        antfly_rms_register_2560_f32<2u>(dst, input, weight, residual, scalar, eps);
         return;
     }
-    termite_rms_norm_impl<true, true, false, 2>(dst, nullptr, input, weight, residual, scalar, rows, dim, eps);
+    antfly_rms_norm_impl<true, true, false, 2>(dst, nullptr, input, weight, residual, scalar, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_rms_norm_bare_f32(ANTFLY_CUDA_RMS_NORM_BARE_PARAMS) {
-    termite_rms_norm_impl<false, false, false, 0>(dst, nullptr, input, nullptr, nullptr, nullptr, rows, dim, eps);
+extern "C" __global__ void antfly_rms_norm_bare_f32(ANTFLY_CUDA_RMS_NORM_BARE_PARAMS) {
+    antfly_rms_norm_impl<false, false, false, 0>(dst, nullptr, input, nullptr, nullptr, nullptr, rows, dim, eps);
 }
 
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 extern "C" __global__ void antfly_rms_norm_f32_register_2816(ANTFLY_CUDA_RMS_NORM_PARAMS) {
-    termite_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
+    antfly_rms_register_2816_f32<0>(dst, input, weight, nullptr, nullptr, eps);
 }
 extern "C" __global__ void antfly_rms_norm_add_f32_register_2816(ANTFLY_CUDA_RMS_NORM_ADD_PARAMS) {
-    termite_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
+    antfly_rms_register_2816_f32<1>(dst, input, weight, residual, nullptr, eps);
 }
 #endif
 // tile-codegen:end rms_norm.0 family
@@ -1759,7 +1759,7 @@ extern "C" __global__ void antfly_rms_norm_add_f32_register_2816(ANTFLY_CUDA_RMS
 // the denominator reduction while preserving the ordinary RMSNorm reduction
 // order, then materialize the three independently weighted outputs.
 // tile-codegen:begin rms_norm.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
+extern "C" __global__ void antfly_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GEMMA4_A4B_RMS_NORM_TRIPLE_PARAMS) {
     const unsigned int row = blockIdx.x;
     if (row >= rows) return;
     const unsigned int tid = threadIdx.x;
@@ -1780,7 +1780,7 @@ extern "C" __global__ void termite_gemma4_a4b_rms_norm_triple_f32(ANTFLY_CUDA_GE
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 __device__ __forceinline__ float antfly_register_row_rms_inverse_2816(
     float partial_sum, float* partial, float eps) {
-    const float sum = termite_rms_sum_tree_256_f32(partial_sum, partial);
+    const float sum = antfly_rms_sum_tree_256_f32(partial_sum, partial);
     float mean;
     asm volatile("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"(2816.0f));
     return rsqrtf(mean + eps);
@@ -1817,7 +1817,7 @@ extern "C" __global__ void antfly_rms_norm_triple_f32_register_2816(ANTFLY_CUDA_
 // The output buffer temporarily holds the rounded combined value so the final
 // denominator and result match the materialized unfused chain.
 // tile-codegen:begin elementwise.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_parallel_ffn_post_residual_f32(
+extern "C" __global__ void antfly_gemma4_a4b_parallel_ffn_post_residual_f32(
     float* dst,
     const float* shared,
     const float* shared_weight,
@@ -1909,7 +1909,7 @@ extern "C" __global__ void antfly_parallel_ffn_post_residual_f32_register_2816(
 // tile-codegen:end elementwise.direct.9 family
 
 template<bool Add>
-__device__ __forceinline__ void termite_layer_norm_impl(
+__device__ __forceinline__ void antfly_layer_norm_impl(
     float* dst, const float* input, const float* residual, const float* gamma,
     const float* beta, unsigned int rows, unsigned int dim, float eps)
 {
@@ -1929,17 +1929,17 @@ __device__ __forceinline__ void termite_layer_norm_impl(
 }
 
 // tile-codegen:begin layer_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_layer_norm_f32(ANTFLY_CUDA_LAYER_NORM_PARAMS) {
-    termite_layer_norm_impl<false>(dst, input, nullptr, gamma, beta, rows, dim, eps);
+extern "C" __global__ void antfly_layer_norm_f32(ANTFLY_CUDA_LAYER_NORM_PARAMS) {
+    antfly_layer_norm_impl<false>(dst, input, nullptr, gamma, beta, rows, dim, eps);
 }
 
-extern "C" __global__ void termite_add_layer_norm_f32(ANTFLY_CUDA_ADD_LAYER_NORM_PARAMS) {
-    termite_layer_norm_impl<true>(dst, a, b, gamma, beta, rows, dim, eps);
+extern "C" __global__ void antfly_add_layer_norm_f32(ANTFLY_CUDA_ADD_LAYER_NORM_PARAMS) {
+    antfly_layer_norm_impl<true>(dst, a, b, gamma, beta, rows, dim, eps);
 }
 // tile-codegen:end layer_norm.0 family
 
 // tile-codegen:begin elementwise.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_elementwise_f32(
+extern "C" __global__ void antfly_elementwise_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -1956,13 +1956,13 @@ extern "C" __global__ void termite_elementwise_f32(
     } else if (op == 1u) {
         out = x * y;
     } else if (op == 2u) {
-        out = termite_decoder_activation_f32(x, 2u);
+        out = antfly_decoder_activation_precise_f32(x, 2u);
     } else if (op == 3u) {
-        out = termite_decoder_activation_f32(x, 0u);
+        out = antfly_decoder_activation_precise_f32(x, 0u);
     } else if (op == 4u) {
         out = fmaxf(x, 0.0f);
     } else if (op == 5u) {
-        out = termite_decoder_activation_f32(x, 4u);
+        out = antfly_decoder_activation_precise_f32(x, 4u);
     } else if (op == 6u) {
         out = 1.0f / (1.0f + expf(-x));
     } else if (op == 7u) {
@@ -2021,7 +2021,7 @@ extern "C" __global__ void termite_elementwise_f32(
 // tile-codegen:end elementwise.direct.10 family
 
 // tile-codegen:begin tensor.layout.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_elementwise_broadcast_f32(
+extern "C" __global__ void antfly_elementwise_broadcast_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -2071,7 +2071,7 @@ extern "C" __global__ void termite_elementwise_broadcast_f32(
 // tile-codegen:end tensor.layout.direct.5 family
 
 // tile-codegen:begin tensor.layout.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_where_f32(
+extern "C" __global__ void antfly_primitive_where_f32(
     float* output,
     const float* cond,
     const float* on_true,
@@ -2089,7 +2089,7 @@ extern "C" __global__ void termite_primitive_where_f32(
 //   rhs [batch, n, k] when rhs_contract_last != 0, otherwise [batch, k, n]
 //   out [batch, m, n]
 // tile-codegen:begin projection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITIVE_BATCHED_DOT_PARAMS) {
+extern "C" __global__ void antfly_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITIVE_BATCHED_DOT_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int output_count = batch_count * m * n;
     if (idx >= output_count) return;
@@ -2120,7 +2120,7 @@ extern "C" __global__ void termite_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITI
 // tile-codegen:end projection.direct.0 family
 
 // tile-codegen:begin elementwise.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_silu_multiply_f32(
+extern "C" __global__ void antfly_silu_multiply_f32(
     float* dst,
     const float* gate,
     const float* up,
@@ -2129,12 +2129,12 @@ extern "C" __global__ void termite_silu_multiply_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float x = gate[i];
-    dst[i] = (termite_decoder_activation_f32(x, 2u)) * up[i];
+    dst[i] = (antfly_decoder_activation_precise_f32(x, 2u)) * up[i];
 }
 // tile-codegen:end elementwise.direct.11 family
 
 // tile-codegen:begin elementwise.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_activation_multiply_f32(
+extern "C" __global__ void antfly_activation_multiply_f32(
     float* dst,
     const float* gate,
     const float* up,
@@ -2144,13 +2144,13 @@ extern "C" __global__ void termite_activation_multiply_f32(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float x = gate[i];
-    float act = termite_decoder_activation_f32(x, activation);
+    float act = antfly_decoder_activation_precise_f32(x, activation);
     dst[i] = act * up[i];
 }
 // tile-codegen:end elementwise.direct.12 family
 
 // tile-codegen:begin tensor.layout.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_activation_multiply_slice_last_dim_f32(
+extern "C" __global__ void antfly_activation_multiply_slice_last_dim_f32(
     float* dst,
     const float* gate,
     const float* source,
@@ -2165,7 +2165,7 @@ extern "C" __global__ void termite_activation_multiply_slice_last_dim_f32(
     if (i >= count) return;
     unsigned int row = i / out_cols;
     unsigned int col = i - row * out_cols;
-    dst[i] = termite_decoder_activation_f32(gate[i], activation) * source[row * source_cols + start + col];
+    dst[i] = antfly_decoder_activation_precise_f32(gate[i], activation) * source[row * source_cols + start + col];
 }
 // tile-codegen:end tensor.layout.direct.7 family
 
@@ -2174,10 +2174,10 @@ extern "C" __global__ void termite_activation_multiply_slice_last_dim_f32(
 // [0, f) hold the gate projection and columns [f, 2*f) hold the up
 // projection. dst is contiguous [rows, f] with
 // dst[r][c] = act(fused[r][c]) * fused[r][f + c]. Activation ids match
-// termite_activation_multiply_f32 (0/1 gelu tanh, 2 silu, 3 relu,
+// antfly_activation_multiply_f32 (0/1 gelu tanh, 2 silu, 3 relu,
 // 4 quick gelu, else relu^2).
 // tile-codegen:begin projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_activation_multiply_fused_gate_up_f32(
+extern "C" __global__ void antfly_activation_multiply_fused_gate_up_f32(
     float* dst,
     const float* fused,
     unsigned int rows,
@@ -2190,20 +2190,20 @@ extern "C" __global__ void termite_activation_multiply_fused_gate_up_f32(
     unsigned int row = i / f;
     unsigned int col = i - row * f;
     const float* fused_row = fused + (size_t)row * (2u * f);
-    dst[i] = termite_decoder_activation_f32(fused_row[col], activation) * fused_row[f + col];
+    dst[i] = antfly_decoder_activation_precise_f32(fused_row[col], activation) * fused_row[f + col];
 }
 // tile-codegen:end projection.direct.1 family
 
 // One storage-conversion owner for typed embedding and primitive gather.
 template<unsigned int Format, typename Storage>
-__device__ __forceinline__ float termite_dense_storage_f32(const Storage* values, unsigned long long at) {
+__device__ __forceinline__ float antfly_dense_storage_f32(const Storage* values, unsigned long long at) {
     if (Format == 0u) return values[at];
-    if (Format == 1u) return termite_bf16_to_f32(values[at]);
+    if (Format == 1u) return antfly_bf16_to_f32(values[at]);
     return __half2float(reinterpret_cast<const __half*>(values)[at]);
 }
 
 template<unsigned int Format, typename Weight, typename Index>
-__device__ __forceinline__ void termite_embedding_dense_impl(
+__device__ __forceinline__ void antfly_embedding_dense_impl(
     float* dst, const Weight* weight, const Index* ids,
     unsigned int total, unsigned int dim, float scale)
 {
@@ -2214,12 +2214,12 @@ __device__ __forceinline__ void termite_embedding_dense_impl(
     unsigned int col = idx - row * dim;
     unsigned long long id = sizeof(Index) == 4 ? (unsigned long long)((unsigned int)ids[row]) : (unsigned long long)ids[row];
     unsigned long long at = id * dim + col;
-    float value = termite_dense_storage_f32<Format>(weight, at);
+    float value = antfly_dense_storage_f32<Format>(weight, at);
     dst[idx] = value * scale;
 }
 
 // tile-codegen:begin reduce.embedding_lookup family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_embedding_lookup_f32(
+extern "C" __global__ void antfly_embedding_lookup_f32(
     float* dst,
     const float* weight,
     const long long* ids,
@@ -2227,18 +2227,18 @@ extern "C" __global__ void termite_embedding_lookup_f32(
     unsigned int dim,
     float scale
 ) {
-    termite_embedding_dense_impl<0u>(dst, weight, ids, total, dim, scale);
+    antfly_embedding_dense_impl<0u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_bf16_weight_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_BF16_WEIGHT_F32_PARAMS) {
-    termite_embedding_dense_impl<1u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_bf16_weight_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_BF16_WEIGHT_F32_PARAMS) {
+    antfly_embedding_dense_impl<1u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_f16_weight_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_BF16_WEIGHT_F32_PARAMS) {
-    termite_embedding_dense_impl<2u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_f16_weight_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_BF16_WEIGHT_F32_PARAMS) {
+    antfly_embedding_dense_impl<2u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_f32(
+extern "C" __global__ void antfly_embedding_lookup_i32_f32(
     float* dst,
     const float* weight,
     const int* ids,
@@ -2246,10 +2246,10 @@ extern "C" __global__ void termite_embedding_lookup_i32_f32(
     unsigned int dim,
     float scale
 ) {
-    termite_embedding_dense_impl<0u>(dst, weight, ids, total, dim, scale);
+    antfly_embedding_dense_impl<0u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_bf16_weight_f32(
+extern "C" __global__ void antfly_embedding_lookup_i32_bf16_weight_f32(
     float* dst,
     const unsigned short* weight,
     const int* ids,
@@ -2257,10 +2257,10 @@ extern "C" __global__ void termite_embedding_lookup_i32_bf16_weight_f32(
     unsigned int dim,
     float scale
 ) {
-    termite_embedding_dense_impl<1u>(dst, weight, ids, total, dim, scale);
+    antfly_embedding_dense_impl<1u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_f16_weight_f32(
+extern "C" __global__ void antfly_embedding_lookup_i32_f16_weight_f32(
     float* dst,
     const unsigned short* weight,
     const int* ids,
@@ -2268,12 +2268,12 @@ extern "C" __global__ void termite_embedding_lookup_i32_f16_weight_f32(
     unsigned int dim,
     float scale
 ) {
-    termite_embedding_dense_impl<2u>(dst, weight, ids, total, dim, scale);
+    antfly_embedding_dense_impl<2u>(dst, weight, ids, total, dim, scale);
 }
 // tile-codegen:end reduce.embedding_lookup family
 
 // tile-codegen:begin tensor.layout.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_take_rows_f32(
+extern "C" __global__ void antfly_take_rows_f32(
     float* dst,
     const float* input,
     const unsigned int* row_ids,
@@ -2292,7 +2292,7 @@ extern "C" __global__ void termite_take_rows_f32(
 // tile-codegen:end tensor.layout.direct.8 family
 
 // tile-codegen:begin sequence.transforms.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_gather_concat_relu_f32(
+extern "C" __global__ void antfly_gliner_gather_concat_relu_f32(
     float* dst,
     const float* start,
     const float* end,
@@ -2318,7 +2318,7 @@ extern "C" __global__ void termite_gliner_gather_concat_relu_f32(
 // tile-codegen:end sequence.transforms.direct.0 family
 
 // tile-codegen:begin tensor.layout.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_slice_last_dim_f32(
+extern "C" __global__ void antfly_slice_last_dim_f32(
     float* dst,
     const float* input,
     unsigned int rows,
@@ -2336,7 +2336,7 @@ extern "C" __global__ void termite_slice_last_dim_f32(
 // tile-codegen:end tensor.layout.direct.9 family
 
 // tile-codegen:begin sequence.transforms.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_word_embeddings_f32(
+extern "C" __global__ void antfly_gliner_word_embeddings_f32(
     float* dst,
     const float* hidden,
     const long long* words_mask,
@@ -2366,7 +2366,7 @@ extern "C" __global__ void termite_gliner_word_embeddings_f32(
 // tile-codegen:end sequence.transforms.direct.1 family
 
 // tile-codegen:begin tensor.layout.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_repeat_first_row_f32(
+extern "C" __global__ void antfly_repeat_first_row_f32(
     float* dst,
     const float* src,
     unsigned int rows,
@@ -2382,7 +2382,7 @@ extern "C" __global__ void termite_repeat_first_row_f32(
 // tile-codegen:end tensor.layout.direct.10 family
 
 // tile-codegen:begin sequence.transforms.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_gru_combine_f32(
+extern "C" __global__ void antfly_gliner_gru_combine_f32(
     float* dst,
     const float* label_embeddings,
     const float* gi,
@@ -2406,7 +2406,7 @@ extern "C" __global__ void termite_gliner_gru_combine_f32(
 // tile-codegen:end sequence.transforms.direct.2 family
 
 // tile-codegen:begin tensor.layout.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_concat_lastdim_f32(
+extern "C" __global__ void antfly_concat_lastdim_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -2429,7 +2429,7 @@ extern "C" __global__ void termite_concat_lastdim_f32(
 // tile-codegen:end tensor.layout.direct.11 family
 
 // tile-codegen:begin convolution.direct family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
+extern "C" __global__ void antfly_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = batch * out_channels * out_h * out_w;
     if (idx >= total) return;
@@ -2463,7 +2463,7 @@ extern "C" __global__ void termite_conv2d_f32(ANTFLY_CUDA_CONV2D_F32_PARAMS) {
 // tile-codegen:end convolution.direct family
 
 // tile-codegen:begin attention.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_attention_f32(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int hidden = num_heads * head_dim;
     unsigned int total = batch * seq_len * hidden;
@@ -2703,7 +2703,7 @@ static __device__ __forceinline__ void paged_attention_f16_query_pair(
     for (unsigned row = 0; row < query_tile; ++row)
         warp_max[row] = masked_score;
     for (unsigned ki = begin[0] + warp; ki < end[query_tile - 1]; ki += warps) {
-        unsigned physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens,
+        unsigned physical = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens,
                                                       physical_token_capacity);
         float key_values[16];
         if (physical != ~0u) {
@@ -2780,7 +2780,7 @@ static __device__ __forceinline__ void paged_attention_f16_query_pair(
         for (unsigned base = begin[0]; base < end[query_tile - 1]; base += 32) {
             unsigned key = base + lane,
                      lane_token = key < end[query_tile - 1]
-                                      ? termite_tq_physical_token(key, block_table, block_count,
+                                      ? antfly_tq_physical_token(key, block_table, block_count,
                                                                   page_size_tokens, physical_token_capacity)
                                       : ~0u;
             for (unsigned j = 0; j < 32 && base + j < end[query_tile - 1]; ++j) {
@@ -2859,7 +2859,7 @@ static __device__ __forceinline__ void paged_values_f16_f32(
     for (unsigned base = begin[0]; base < stop; base += 32) {
         const unsigned key = base + lane;
         const unsigned physical = key < stop
-                                      ? termite_tq_physical_token(key, block_table, block_count,
+                                      ? antfly_tq_physical_token(key, block_table, block_count,
                                                                   page_size_tokens, physical_token_capacity)
                                       : ~0u;
         float local[QueryRows];
@@ -2948,7 +2948,7 @@ extern "C" __global__ void antfly_paged_values_f16_q4_c256_f32(ANTFLY_CUDA_PAGED
 
 
 // tile-codegen:begin attention.block.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     constexpr bool Local = false;
     const unsigned int radius = 0u;
 #include "../kernels/block_local_attention.cuh"
@@ -2968,7 +2968,7 @@ extern "C" __global__ void termite_attention_f32_block(ANTFLY_CUDA_DENSE_ATTENTI
 // intentionally empty there.  Runtime dispatch requires SM80+ before it can
 // select this kernel.
 // tile-codegen:begin attention.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_qwen3vl_vision_attention_tc_bf16_m32n16(
+extern "C" __global__ __launch_bounds__(256) void antfly_qwen3vl_vision_attention_tc_bf16_m32n16(
     float* dst,
     const float* q,
     const float* k,
@@ -2993,7 +2993,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_qwen3vl_vision_attenti
 // semantics match exactly (non-causal, unmasked, unbiased, head-major S=256
 // and D=64); other attention routes retain the generic implementation.
 // tile-codegen:begin attention.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     (void)mask;
     (void)bias;
     (void)causal;
@@ -3097,7 +3097,7 @@ extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64(ANTFLY_C
 // fill the GPU.  The reduction tree deliberately mirrors the single-query
 // generic kernel so encoder embeddings remain bit-stable.
 template<unsigned int Queries, typename Index>
-__device__ __forceinline__ void termite_bert_prefill_hd64_impl(
+__device__ __forceinline__ void antfly_bert_prefill_hd64_impl(
     float* dst,
     const float* q,
     const float* k,
@@ -3214,8 +3214,8 @@ __device__ __forceinline__ void termite_bert_prefill_hd64_impl(
 }
 
 // tile-codegen:begin attention.f32_hd64_prefill.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_q8(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    termite_bert_prefill_hd64_impl<8, unsigned int>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
+extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_q8(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+    antfly_bert_prefill_hd64_impl<8, unsigned int>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
 }
 // tile-codegen:end attention.f32_hd64_prefill.0 family
 
@@ -3223,8 +3223,8 @@ extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_q8(ANTFL
 // per-row arithmetic and reduction order, but doubles query rows per launch
 // block to reduce grid traffic and improve occupancy on encoder prefill.
 // tile-codegen:begin attention.f32_hd64_prefill.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_q16(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
-    termite_bert_prefill_hd64_impl<16, unsigned long long>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
+extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_q16(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+    antfly_bert_prefill_hd64_impl<16, unsigned long long>(dst, q, k, v, mask, bias, batch, seq_len, num_heads, head_dim, causal, has_mask, bias_mode, head_major);
 }
 // tile-codegen:end attention.f32_hd64_prefill.1 family
 
@@ -3235,7 +3235,7 @@ extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_q16(ANTF
 // terms, so value/probability narrowing does not change the result. Online
 // softmax and output stay f32. This is separate from the exact q8 path above.
 // tile-codegen:begin attention.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_mma(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_attention_f32_bert_prefill_s256_hd64_mma(ANTFLY_CUDA_DENSE_ATTENTION_PARAMS) {
     (void)mask;
     (void)bias;
     (void)causal;
@@ -3402,7 +3402,7 @@ extern "C" __global__ void termite_attention_f32_bert_prefill_s256_hd64_mma(ANTF
 // tile-codegen:end attention.direct.3 family
 
 // tile-codegen:begin attention.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_cross_attention_f32(
+extern "C" __global__ void antfly_cross_attention_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -3460,7 +3460,7 @@ extern "C" __global__ void termite_cross_attention_f32(
 // tile-codegen:end attention.direct.4 family
 
 // tile-codegen:begin attention.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_cross_attention_q1_f32(
+extern "C" __global__ void antfly_cross_attention_q1_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -3547,7 +3547,7 @@ extern "C" __global__ void termite_cross_attention_q1_f32(
 // tile-codegen:end attention.direct.5 family
 
 // tile-codegen:begin tensor.layout.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_token_to_nchw_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F32_PARAMS) {
+extern "C" __global__ void antfly_token_to_nchw_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = batch * height * width * channels;
     if (idx >= total) return;
@@ -3563,7 +3563,7 @@ extern "C" __global__ void termite_token_to_nchw_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F
 // tile-codegen:end tensor.layout.direct.12 family
 
 // tile-codegen:begin tensor.layout.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_nchw_to_token_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F32_PARAMS) {
+extern "C" __global__ void antfly_nchw_to_token_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = batch * height * width * channels;
     if (idx >= total) return;
@@ -3579,7 +3579,7 @@ extern "C" __global__ void termite_nchw_to_token_f32(ANTFLY_CUDA_TOKEN_TO_NCHW_F
 // tile-codegen:end tensor.layout.direct.13 family
 
 // tile-codegen:begin tensor.layout.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_pack_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32_PARAMS) {
+extern "C" __global__ void antfly_pack_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int windows_h = padded_h / window_size;
     unsigned int windows_w = padded_w / window_size;
@@ -3601,7 +3601,7 @@ extern "C" __global__ void termite_pack_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32
 // tile-codegen:end tensor.layout.direct.14 family
 
 // tile-codegen:begin tensor.layout.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_unpad_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32_PARAMS) {
+extern "C" __global__ void antfly_unpad_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = batch * height * width * dim;
     if (idx >= total) return;
@@ -3619,7 +3619,7 @@ extern "C" __global__ void termite_unpad_windows_f32(ANTFLY_CUDA_PACK_WINDOWS_F3
 // tile-codegen:end tensor.layout.direct.15 family
 
 // tile-codegen:begin attention.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_channel_scores_softmax_f32(
+extern "C" __global__ void antfly_channel_scores_softmax_f32(
     float* scores,
     const float* qkv,
     unsigned int batch,
@@ -3704,7 +3704,7 @@ extern "C" __global__ void termite_channel_scores_softmax_f32(
 // tile-codegen:end attention.direct.6 family
 
 // tile-codegen:begin attention.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_channel_apply_f32(
+extern "C" __global__ void antfly_channel_apply_f32(
     float* dst,
     const float* qkv,
     const float* scores,
@@ -3734,14 +3734,14 @@ extern "C" __global__ void termite_channel_apply_f32(
 }
 // tile-codegen:end attention.direct.7 family
 
-__device__ float termite_load_tail_weight_f32(const void* ptr, unsigned int dtype, unsigned int offset) {
+__device__ float antfly_load_tail_weight_f32(const void* ptr, unsigned int dtype, unsigned int offset) {
     if (dtype == 1u) return __half2float(reinterpret_cast<const __half*>(ptr)[offset]);
     if (dtype == 2u) return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(ptr)[offset]);
     return reinterpret_cast<const float*>(ptr)[offset];
 }
 
 // tile-codegen:begin elementwise.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_FLORENCE_VISION_TAIL_SOURCES_F32_PARAMS) {
+extern "C" __global__ void antfly_florence_vision_tail_sources_f32(ANTFLY_CUDA_FLORENCE_VISION_TAIL_SOURCES_F32_PARAMS) {
     unsigned int token_count = height * width;
     unsigned int out_seq = token_count + 1u;
     unsigned int total = batch * out_seq * dim;
@@ -3754,15 +3754,15 @@ extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_
     unsigned int row_dim = dim / 2u;
     unsigned int col_dim = dim - row_dim;
 
-    float temporal = (has_temporal != 0u && temporal_embed != nullptr) ? termite_load_tail_weight_f32(temporal_embed, temporal_dtype, feature) : 0.0f;
+    float temporal = (has_temporal != 0u && temporal_embed != nullptr) ? antfly_load_tail_weight_f32(temporal_embed, temporal_dtype, feature) : 0.0f;
     if (out_token == 0u) {
         float acc = 0.0f;
         for (unsigned int token = 0u; token < token_count; ++token) {
             unsigned int y = token / width;
             unsigned int x = token - y * width;
             float pos = feature < col_dim
-                ? termite_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
-                : termite_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
+                ? antfly_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
+                : antfly_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
             acc += tokens[(b * token_count + token) * dim + feature] + pos + temporal;
         }
         dst[idx] = acc / (float)token_count;
@@ -3773,17 +3773,17 @@ extern "C" __global__ void termite_florence_vision_tail_sources_f32(ANTFLY_CUDA_
     unsigned int y = token / width;
     unsigned int x = token - y * width;
     float pos = feature < col_dim
-        ? termite_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
-        : termite_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
+        ? antfly_load_tail_weight_f32(col_embed, col_dtype, x * col_dim + feature)
+        : antfly_load_tail_weight_f32(row_embed, row_dtype, y * row_dim + (feature - col_dim));
     dst[idx] = tokens[(b * token_count + token) * dim + feature] + pos + temporal;
 }
 // tile-codegen:end elementwise.direct.13 family
 
-__device__ float termite_rope_frequency(unsigned int pair_index, unsigned int rope_dim, float theta) {
+__device__ float antfly_rope_frequency(unsigned int pair_index, unsigned int rope_dim, float theta) {
     return 1.0f / powf(theta, (2.0f * (float)pair_index) / (float)rope_dim);
 }
 
-__device__ unsigned int termite_rope_pair_info(
+__device__ unsigned int antfly_rope_pair_info(
     unsigned int d,
     unsigned int head_dim,
     unsigned int rope_dim,
@@ -3824,7 +3824,7 @@ __device__ unsigned int termite_rope_pair_info(
     return 0u;
 }
 
-__device__ float termite_rope_value(
+__device__ float antfly_rope_value(
     const float* input,
     unsigned int base,
     unsigned int d,
@@ -3839,8 +3839,8 @@ __device__ float termite_rope_value(
     unsigned int idx1;
     unsigned int pair_index;
     unsigned int second;
-    if (!termite_rope_pair_info(d, head_dim, rope_dim, consecutive_pairs, &idx0, &idx1, &pair_index, &second)) return input[base + d];
-    float angle = ((float)position) * freq_scale * termite_rope_frequency(pair_index, rope_dim, theta);
+    if (!antfly_rope_pair_info(d, head_dim, rope_dim, consecutive_pairs, &idx0, &idx1, &pair_index, &second)) return input[base + d];
+    float angle = ((float)position) * freq_scale * antfly_rope_frequency(pair_index, rope_dim, theta);
     float s = sinf(angle);
     float c = cosf(angle);
     float x0 = input[base + idx0];
@@ -3850,7 +3850,7 @@ __device__ float termite_rope_value(
 
 // Scalar reads stay before bounds checks, matching decode replay semantics.
 template<bool Scaled, bool Decode>
-__device__ __forceinline__ void termite_rope_impl(
+__device__ __forceinline__ void antfly_rope_impl(
     float* dst,
     const float* input,
     unsigned int total_chunks,
@@ -3874,20 +3874,20 @@ __device__ __forceinline__ void termite_rope_impl(
     unsigned int token_pos = (chunk / chunks_per_position) % seq_len;
     unsigned int position = position_offset + token_pos;
     unsigned int base = chunk * head_dim;
-    float value = termite_rope_value(input, base, d, head_dim, rope_dim, position, theta, freq_scale, consecutive_pairs);
+    float value = antfly_rope_value(input, base, d, head_dim, rope_dim, position, theta, freq_scale, consecutive_pairs);
     dst[idx] = Scaled ? value * scale : value;
 }
 
 // tile-codegen:begin reduce.rope.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rope_f32(ANTFLY_CUDA_ROPE_PARAMS) {
-    termite_rope_impl<false, false>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, 1.0f, nullptr);
+extern "C" __global__ void antfly_rope_f32(ANTFLY_CUDA_ROPE_PARAMS) {
+    antfly_rope_impl<false, false>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, 1.0f, nullptr);
 }
 // tile-codegen:end reduce.rope.0 family
 
 // Qwen3-VL text M-RoPE. Positions are axis-major [3, token_count], while
 // input/output are token-major chunks of head_dim floats. The section values
 // count rotary pairs and are validated by the host before launch.
-static __device__ __forceinline__ float termite_qwen3vl_rotate(
+static __device__ __forceinline__ float antfly_qwen3vl_rotate(
     const float* input, unsigned int base, unsigned int pair,
     unsigned int rotary_pairs, unsigned int d, float angle
 ) {
@@ -3899,7 +3899,7 @@ static __device__ __forceinline__ float termite_qwen3vl_rotate(
 }
 
 // tile-codegen:begin reduce.rope.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F32_PARAMS) {
+extern "C" __global__ void antfly_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = total_chunks * head_dim;
     if (idx >= total) return;
@@ -3919,14 +3919,14 @@ extern "C" __global__ void termite_qwen3vl_mrope_f32(ANTFLY_CUDA_QWEN3VL_MROPE_F
     float exponent = (2.0f * (float)pair) / (float)head_dim;
     float frequency = 1.0f / powf(theta, exponent);
     float angle = (float)position * freq_scale * frequency;
-    dst[idx] = termite_qwen3vl_rotate(input, chunk * head_dim, pair, rotary_pairs, d, angle);
+    dst[idx] = antfly_qwen3vl_rotate(input, chunk * head_dim, pair, rotary_pairs, d, angle);
 }
 // tile-codegen:end reduce.rope.1 family
 
 // Qwen3-VL vision RoPE. Positions are axis-major [height,width] and each
 // axis restarts the frequency index at zero, matching the HF concatenation.
 // tile-codegen:begin reduce.rope.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_qwen3vl_vision_rope_f32(ANTFLY_CUDA_QWEN3VL_VISION_ROPE_PARAMS) {
+extern "C" __global__ void antfly_qwen3vl_vision_rope_f32(ANTFLY_CUDA_QWEN3VL_VISION_ROPE_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = total_chunks * head_dim;
     if (idx >= total) return;
@@ -3943,16 +3943,16 @@ extern "C" __global__ void termite_qwen3vl_vision_rope_f32(ANTFLY_CUDA_QWEN3VL_V
     float exponent = (2.0f * (float)local_pair) / (float)(head_dim / 2u);
     float frequency = 1.0f / powf(theta, exponent);
     float angle = (float)position * frequency;
-    dst[idx] = termite_qwen3vl_rotate(input, chunk * head_dim, pair, rotary_pairs, d, angle);
+    dst[idx] = antfly_qwen3vl_rotate(input, chunk * head_dim, pair, rotary_pairs, d, angle);
 }
 
-extern "C" __global__ void termite_rope_decode_scalars_f32(ANTFLY_CUDA_ROPE_DECODE_SCALARS_PARAMS) {
-    termite_rope_impl<false, true>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, 1.0f, decode_scalars);
+extern "C" __global__ void antfly_rope_decode_scalars_f32(ANTFLY_CUDA_ROPE_DECODE_SCALARS_PARAMS) {
+    antfly_rope_impl<false, true>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, 1.0f, decode_scalars);
 }
 // tile-codegen:end reduce.rope.2 family
 
 // tile-codegen:begin kv.storage.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_decode_scalars_advance(
+extern "C" __global__ void antfly_decode_scalars_advance(
     unsigned int* decode_scalars,
     unsigned int position_delta,
     unsigned int query_position_delta,
@@ -3970,15 +3970,15 @@ extern "C" __global__ void termite_decode_scalars_advance(
 // tile-codegen:end kv.storage.direct.0 family
 
 // tile-codegen:begin reduce.rope.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rope_scaled_f32(ANTFLY_CUDA_ROPE_SCALED_PARAMS) {
-    termite_rope_impl<true, false>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale, nullptr);
+extern "C" __global__ void antfly_rope_scaled_f32(ANTFLY_CUDA_ROPE_SCALED_PARAMS) {
+    antfly_rope_impl<true, false>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale, nullptr);
 }
 
-extern "C" __global__ void termite_rope_scaled_decode_scalars_f32(ANTFLY_CUDA_ROPE_SCALED_DECODE_SCALARS_PARAMS) {
-    termite_rope_impl<true, true>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale, decode_scalars);
+extern "C" __global__ void antfly_rope_scaled_decode_scalars_f32(ANTFLY_CUDA_ROPE_SCALED_DECODE_SCALARS_PARAMS) {
+    antfly_rope_impl<true, true>(dst, input, total_chunks, head_dim, rope_dim, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, scale, decode_scalars);
 }
 
-extern "C" __global__ void termite_rope_per_item_f32(ANTFLY_CUDA_ROPE_PER_ITEM_PARAMS) {
+extern "C" __global__ void antfly_rope_per_item_f32(ANTFLY_CUDA_ROPE_PER_ITEM_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total_chunks = batch * max_seq_len * num_heads;
     unsigned int total = total_chunks * head_dim;
@@ -3993,13 +3993,13 @@ extern "C" __global__ void termite_rope_per_item_f32(ANTFLY_CUDA_ROPE_PER_ITEM_P
         position = position_offsets[item] + pos;
     }
     unsigned int base = chunk * head_dim;
-    dst[idx] = termite_rope_value(input, base, d, head_dim, rope_dim, position, theta, freq_scale, consecutive_pairs);
+    dst[idx] = antfly_rope_value(input, base, d, head_dim, rope_dim, position, theta, freq_scale, consecutive_pairs);
 }
 // tile-codegen:end reduce.rope.3 family
 
 // Fused normalization keeps its guarded scalar load and original reduction.
 template<bool Decode>
-__device__ __forceinline__ void termite_rms_norm_heads_rope_impl(
+__device__ __forceinline__ void antfly_rms_norm_heads_rope_impl(
     float* dst,
     const float* input,
     const float* weight,
@@ -4042,10 +4042,10 @@ __device__ __forceinline__ void termite_rms_norm_heads_rope_impl(
         unsigned int idx1;
         unsigned int pair_index;
         unsigned int second;
-        if (termite_rope_pair_info(d, head_dim, rope_dim, consecutive_pairs, &idx0, &idx1, &pair_index, &second)) {
+        if (antfly_rope_pair_info(d, head_dim, rope_dim, consecutive_pairs, &idx0, &idx1, &pair_index, &second)) {
             unsigned int token_pos = (chunk / chunks_per_position) % seq_len;
             unsigned int position = position_offset + token_pos;
-            float angle = ((float)position) * freq_scale * termite_rope_frequency(pair_index, rope_dim, theta);
+            float angle = ((float)position) * freq_scale * antfly_rope_frequency(pair_index, rope_dim, theta);
             float s = sinf(angle);
             float c = cosf(angle);
             float x0 = input[base + idx0] * norm_scale * weight[idx0];
@@ -4057,17 +4057,17 @@ __device__ __forceinline__ void termite_rms_norm_heads_rope_impl(
 }
 
 // tile-codegen:begin reduce.rope.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rms_norm_heads_rope_f32(ANTFLY_CUDA_RMS_NORM_HEADS_ROPE_PARAMS) {
-    termite_rms_norm_heads_rope_impl<false>(dst, input, weight, total_chunks, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, output_scale, nullptr);
+extern "C" __global__ void antfly_rms_norm_heads_rope_f32(ANTFLY_CUDA_RMS_NORM_HEADS_ROPE_PARAMS) {
+    antfly_rms_norm_heads_rope_impl<false>(dst, input, weight, total_chunks, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, output_scale, nullptr);
 }
 
-extern "C" __global__ void termite_rms_norm_heads_rope_decode_scalars_f32(ANTFLY_CUDA_RMS_NORM_HEADS_ROPE_DECODE_SCALARS_PARAMS) {
-    termite_rms_norm_heads_rope_impl<true>(dst, input, weight, total_chunks, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, output_scale, decode_scalars);
+extern "C" __global__ void antfly_rms_norm_heads_rope_decode_scalars_f32(ANTFLY_CUDA_RMS_NORM_HEADS_ROPE_DECODE_SCALARS_PARAMS) {
+    antfly_rms_norm_heads_rope_impl<true>(dst, input, weight, total_chunks, head_dim, rope_dim, eps, theta, freq_scale, position_offset, seq_len, chunks_per_position, consecutive_pairs, output_scale, decode_scalars);
 }
 // tile-codegen:end reduce.rope.4 family
 
 // tile-codegen:begin attention.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_f32(
+extern "C" __global__ void antfly_gqa_attention_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -4147,7 +4147,7 @@ extern "C" __global__ void termite_gqa_attention_f32(
 // tile-codegen:end attention.direct.8 family
 
 // tile-codegen:begin attention.gqa_fast family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_scalars_fast_f32(
+extern "C" __global__ void antfly_gqa_attention_decode_scalars_fast_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -4198,7 +4198,7 @@ extern "C" __global__ void termite_gqa_attention_decode_scalars_fast_f32(
 #include "../kernels/dense_fast_attention_online.cuh"
 }
 
-extern "C" __global__ void termite_gqa_attention_prefill_fast_f32(
+extern "C" __global__ void antfly_gqa_attention_prefill_fast_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -4252,7 +4252,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_fast_f32(
 // tile-codegen:end attention.gqa_fast family
 
 template<bool DeviceScalars>
-__device__ __forceinline__ void termite_gqa_scalar_decode_impl(
+__device__ __forceinline__ void antfly_gqa_scalar_decode_impl(
     float* dst,
     const float* q,
     const float* k,
@@ -4374,7 +4374,7 @@ __device__ __forceinline__ void termite_gqa_scalar_decode_impl(
 }
 
 // tile-codegen:begin attention.gqa_decode family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_f32(
+extern "C" __global__ void antfly_gqa_attention_decode_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -4394,10 +4394,10 @@ extern "C" __global__ void termite_gqa_attention_decode_f32(
     unsigned int mask_len,
     unsigned int bias_mode
 ) {
-    termite_gqa_scalar_decode_impl<false>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, nullptr);
+    antfly_gqa_scalar_decode_impl<false>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, nullptr);
 }
 
-extern "C" __global__ void termite_gqa_attention_decode_scalars_f32(
+extern "C" __global__ void antfly_gqa_attention_decode_scalars_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -4418,7 +4418,7 @@ extern "C" __global__ void termite_gqa_attention_decode_scalars_f32(
     unsigned int bias_mode,
     const unsigned int* decode_scalars
 ) {
-    termite_gqa_scalar_decode_impl<true>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, decode_scalars);
+    antfly_gqa_scalar_decode_impl<true>(dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, decode_scalars);
 }
 // tile-codegen:end attention.gqa_decode family
 
@@ -4708,7 +4708,7 @@ __device__ __forceinline__ void antfly_gqa_serial(ANTFLY_GQA_SERIAL_PARAMS) {
             const unsigned int k_base = ki * kv_hidden + kv_head * head_dim;
             partial = q[q_base + lane] * k[k_base + lane];
         }
-        const float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u) {
             const float score = dot * scale;
             const float next_max = fmaxf(shared_max_score, score);
@@ -4833,18 +4833,18 @@ __device__ __forceinline__ void antfly_gqa_score_prework(ANTFLY_GQA_SCORE_PARAMS
     float scale;
     asm volatile ("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"(scale_input));
     for (unsigned int ki = chunk_begin; ki < chunk_end; ++ki) {
-        const unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        const unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         const bool valid = physical_token != 0xffffffffu;
         const unsigned char* k_row = valid ? k + (size_t)physical_token * key_row_bytes : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             const unsigned int value_index = kv_head * head_dim + lane;
             const float key_value = format == 0u
-                ? termite_tq_decode_polar4_at(k_row, value_index)
-                : termite_tq_f16_value(k_row, value_index);
+                ? antfly_tq_decode_polar4_at(k_row, value_index)
+                : antfly_tq_f16_value(k_row, value_index);
             partial = q[q_base + lane] * key_value;
         }
-        const float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+        const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u && valid) scores[(size_t)head * score_capacity + (ki - key_start)] = dot * scale;
     }
     (void)total_sequence_len;
@@ -4941,7 +4941,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
     const bool parallel = !Tiled && count <= 2560u && scratch_bytes >= (count + groups) * sizeof(unsigned int);
     if (parallel) {
         for (unsigned int i = tile_lane; i < count; i += Threads)
-            score_scratch[i] = termite_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
+            score_scratch[i] = antfly_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
         __syncthreads();
         antfly_gqa_online_coefficients(scores + (size_t)head * score_capacity, score_scratch, count,
             reinterpret_cast<float*>(score_scratch + count), shared_alpha, shared_beta);
@@ -4955,7 +4955,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
         shared_max_score = -3.402823466e+38f;
         shared_denom = 0.0f;
         for (unsigned int ki = key_start; ki < key_end; ++ki) {
-            const unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const bool valid = physical_token != 0xffffffffu;
             const unsigned int recurrence_index = ki - key_start;
             if (valid) {
@@ -4991,7 +4991,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
                     beta[j] = shared_beta[index];
                     if (present[j]) {
                         const unsigned char* row = v + (size_t)physical * value_row_bytes;
-                        values[j] = termite_tq_f16_value(row, column);
+                        values[j] = antfly_tq_f16_value(row, column);
                     }
                 }
 #pragma unroll
@@ -5002,7 +5002,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
             }
         }
         for (; ki < key_end; ++ki) {
-            const unsigned int physical_token = parallel ? score_scratch[ki - key_start] : termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical_token = parallel ? score_scratch[ki - key_start] : antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const bool valid = physical_token != 0xffffffffu;
             const unsigned int recurrence_index = ki - key_start;
             acc *= shared_alpha[recurrence_index];
@@ -5011,7 +5011,7 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
                 const unsigned int value_index = kv_head * head_dim + lane;
                 const float value = value_format == 0u
                     ? reinterpret_cast<const float*>(v_row)[value_index]
-                    : termite_tq_f16_value(v_row, value_index);
+                    : antfly_tq_f16_value(v_row, value_index);
                 acc += shared_beta[recurrence_index] * value;
             }
         }
@@ -5144,7 +5144,7 @@ __device__ __forceinline__ void antfly_paged_score_f16_warp_per_key(ANTFLY_GQA_S
     ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
         kv_position_offset, sliding_window, begin, end)
     if (offset >= end - begin || end - begin > score_capacity) return;
-    const unsigned row = termite_tq_physical_token(begin + offset, block_table,
+    const unsigned row = antfly_tq_physical_token(begin + offset, block_table,
         block_count, page_size_tokens, physical_token_capacity);
     if (row == 0xffffffffu) return;
 
@@ -5157,10 +5157,10 @@ __device__ __forceinline__ void antfly_paged_score_f16_warp_per_key(ANTFLY_GQA_S
     for (unsigned group = 0; group < Width / 32; ++group) {
         const unsigned i = group * 32 + lane;
         const float product = __fmul_rn(q[head * Width + i], __half2float(key[i]));
-        const float sum = __shfl_sync(0xffffffffu, termite_warp_reduce_sum_f32(product), 0);
+        const float sum = __shfl_sync(0xffffffffu, antfly_device_warp_reduce_sum_f32(product), 0);
         if (lane == group) partial = sum;
     }
-    const float dot = termite_warp_reduce_sum_f32(partial);
+    const float dot = antfly_device_warp_reduce_sum_f32(partial);
     // The baseline uses a device reciprocal square root of the runtime dimension.
     float scale;
     asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"((float)head_dim));
@@ -5199,7 +5199,7 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
     float maximum = floor, denominator = 0, sum = 0;
     for (unsigned base = begin; base < end; base += 32) {
         const unsigned key = base + lane;
-        const unsigned physical = key < end ? termite_tq_physical_token(key,
+        const unsigned physical = key < end ? antfly_tq_physical_token(key,
             block_table, block_count, page_size_tokens, physical_token_capacity) : 0xffffffffu;
         const bool valid = physical != 0xffffffffu;
         const float score = valid ? scores[(size_t)head * score_capacity + key - begin] : floor;
@@ -5235,10 +5235,10 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
 // The long-prefix SM121 schedule shares the paged score and serial value
 // programs above. Keep shorter contexts on their original shared-memory size.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-extern "C" __global__ void termite_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
+extern "C" __global__ void antfly_paged_score_hd512_cap5120(ANTFLY_GQA_SCORE_PARAMS) {
     antfly_gqa_score_prework<512u, 512u, 16u, 32u, 128u, 5120u>(ANTFLY_GQA_SCORE_ARGS);
 }
-extern "C" __global__ void termite_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+extern "C" __global__ void antfly_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif
@@ -7716,7 +7716,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // quant-kernel-codegen:end generated CUDA attention kernels
 
 // Read the device count during execution, including each graph replay.
-__device__ __forceinline__ bool termite_kv_suffix_start(const unsigned int* decode_scalars,
+__device__ __forceinline__ bool antfly_kv_suffix_start(const unsigned int* decode_scalars,
     unsigned int suffix_token_count, unsigned int fallback_total_token_count,
     unsigned int& token_start) {
     unsigned int total_token_count = fallback_total_token_count;
@@ -7727,45 +7727,45 @@ __device__ __forceinline__ bool termite_kv_suffix_start(const unsigned int* deco
 }
 
 // tile-codegen:begin kv.storage.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_kv_write_suffix_decode_scalars_f32(ANTFLY_CUDA_KV_SUFFIX_DENSE_PARAMS) {
+extern "C" __global__ void antfly_kv_write_suffix_decode_scalars_f32(ANTFLY_CUDA_KV_SUFFIX_DENSE_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = suffix_token_count * row_width;
     if (idx >= total || suffix_token_count == 0u || row_width == 0u) return;
     unsigned int token_start;
-    if (!termite_kv_suffix_start(decode_scalars, suffix_token_count, fallback_total_token_count, token_start)) return;
+    if (!antfly_kv_suffix_start(decode_scalars, suffix_token_count, fallback_total_token_count, token_start)) return;
     unsigned int dst_idx = token_start * row_width + idx;
     k_dst[dst_idx] = k_src[idx];
     v_dst[dst_idx] = v_src[idx];
 }
 // tile-codegen:end kv.storage.direct.1 family
 
-__device__ __forceinline__ unsigned char termite_tq_encode_polar4_scalar(float value) {
+__device__ __forceinline__ unsigned char antfly_tq_encode_polar4_scalar(float value) {
     float clipped = fminf(fmaxf(value, -1.0f), 1.0f);
     float scaled = roundf((clipped + 1.0f) * 7.5f);
     return (unsigned char)fminf(fmaxf(scaled, 0.0f), 15.0f);
 }
 
-__device__ __forceinline__ float termite_tq_decode_polar4_scalar(unsigned char code) {
+__device__ __forceinline__ float antfly_tq_decode_polar4_scalar(unsigned char code) {
     return ((float)(code & 0x0fu) / 7.5f) - 1.0f;
 }
 
-__device__ __forceinline__ float termite_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index) {
+__device__ __forceinline__ float antfly_tq_decode_polar4_at(const unsigned char* encoded, unsigned int value_index) {
     unsigned char packed = encoded[value_index >> 1];
     unsigned char code = (value_index & 1u) == 0u ? (packed & 0x0fu) : ((packed >> 4) & 0x0fu);
-    return termite_tq_decode_polar4_scalar(code);
+    return antfly_tq_decode_polar4_scalar(code);
 }
 
-__device__ __forceinline__ unsigned char termite_tq_encode_turbo3_scalar(float value) {
+__device__ __forceinline__ unsigned char antfly_tq_encode_turbo3_scalar(float value) {
     float clipped = fminf(fmaxf(value, -1.0f), 1.0f);
     float scaled = roundf((clipped + 1.0f) * 3.5f);
     return (unsigned char)fminf(fmaxf(scaled, 0.0f), 7.0f);
 }
 
-__device__ __forceinline__ float termite_tq_decode_turbo3_scalar(unsigned char code) {
+__device__ __forceinline__ float antfly_tq_decode_turbo3_scalar(unsigned char code) {
     return ((float)(code & 0x07u) / 3.5f) - 1.0f;
 }
 
-__device__ __forceinline__ unsigned char termite_tq_get_packed3(const unsigned char* encoded, unsigned int value_index) {
+__device__ __forceinline__ unsigned char antfly_tq_get_packed3(const unsigned char* encoded, unsigned int value_index) {
     unsigned int bit_offset = value_index * 3u;
     unsigned int byte_index = bit_offset >> 3;
     unsigned int shift = bit_offset & 7u;
@@ -7774,25 +7774,25 @@ __device__ __forceinline__ unsigned char termite_tq_get_packed3(const unsigned c
     return (unsigned char)(bits & 0x07u);
 }
 
-__device__ __forceinline__ float termite_tq_decode_turbo3_at(const unsigned char* encoded, unsigned int value_index) {
-    return termite_tq_decode_turbo3_scalar(termite_tq_get_packed3(encoded, value_index));
+__device__ __forceinline__ float antfly_tq_decode_turbo3_at(const unsigned char* encoded, unsigned int value_index) {
+    return antfly_tq_decode_turbo3_scalar(antfly_tq_get_packed3(encoded, value_index));
 }
 
-__device__ __forceinline__ unsigned char termite_tq_packed3_byte(const float* src, unsigned int value_count, unsigned int byte_index) {
+__device__ __forceinline__ unsigned char antfly_tq_packed3_byte(const float* src, unsigned int value_count, unsigned int byte_index) {
     unsigned char out = 0u;
     unsigned int first_bit = byte_index * 8u;
     for (unsigned int bit = 0u; bit < 8u; ++bit) {
         unsigned int global_bit = first_bit + bit;
         unsigned int value_index = global_bit / 3u;
         if (value_index >= value_count) continue;
-        unsigned char code = termite_tq_encode_turbo3_scalar(src[value_index]);
+        unsigned char code = antfly_tq_encode_turbo3_scalar(src[value_index]);
         unsigned int code_bit = global_bit - value_index * 3u;
         if (((code >> code_bit) & 1u) != 0u) out |= (unsigned char)(1u << bit);
     }
     return out;
 }
 
-__device__ __forceinline__ float termite_tq_random_sign(unsigned int head, unsigned int projection, unsigned int dim) {
+__device__ __forceinline__ float antfly_tq_random_sign(unsigned int head, unsigned int projection, unsigned int dim) {
     unsigned long long x = ((unsigned long long)(head + 1u)) * 0x9e3779b97f4a7c15ull;
     x ^= ((unsigned long long)(projection + 1u)) * 0xbf58476d1ce4e5b9ull;
     x ^= ((unsigned long long)(dim + 1u)) * 0x94d049bb133111ebull;
@@ -7804,7 +7804,7 @@ __device__ __forceinline__ float termite_tq_random_sign(unsigned int head, unsig
     return (x & 1ull) == 0ull ? 1.0f : -1.0f;
 }
 
-__device__ unsigned char termite_tq_turbo3_residual_byte(
+__device__ unsigned char antfly_tq_turbo3_residual_byte(
     const float* src,
     unsigned int num_kv_heads,
     unsigned int head_dim,
@@ -7821,9 +7821,9 @@ __device__ unsigned char termite_tq_turbo3_residual_byte(
         unsigned int value_start = kv_head * head_dim;
         float projected_residual = 0.0f;
         for (unsigned int d = 0u; d < head_dim; ++d) {
-            float decoded = termite_tq_decode_turbo3_scalar(termite_tq_encode_turbo3_scalar(src[value_start + d]));
+            float decoded = antfly_tq_decode_turbo3_scalar(antfly_tq_encode_turbo3_scalar(src[value_start + d]));
             float residual = src[value_start + d] - decoded;
-            projected_residual += termite_tq_random_sign(kv_head, projection, d) * residual;
+            projected_residual += antfly_tq_random_sign(kv_head, projection, d) * residual;
         }
         if (projected_residual >= 0.0f) out |= (unsigned char)(1u << bit);
     }
@@ -7836,7 +7836,7 @@ __device__ __forceinline__ float tq_query_projection(const float* query, unsigne
                                                      unsigned int projection, unsigned int dim) {
     float sum = 0.0f;
     for (unsigned int d = 0; d < dim; ++d)
-        sum += termite_tq_random_sign(head, projection, d) * query[d];
+        sum += antfly_tq_random_sign(head, projection, d) * query[d];
     return sum;
 }
 
@@ -7850,7 +7850,7 @@ __device__ __forceinline__ float tq_warp_residual(float projection, unsigned int
     return sum * (0.125f / 32.0f);
 }
 
-__device__ float termite_tq_turbo3_projected_residual_score(
+__device__ float antfly_tq_turbo3_projected_residual_score(
     const float* projected_query,
     const unsigned char* residual_sketch,
     unsigned int kv_head
@@ -7870,7 +7870,7 @@ __device__ constexpr size_t tq_row_offset(unsigned int physical_token, unsigned 
 }
 static_assert(tq_row_offset(1u << 20, 4096u) == (1ull << 32), "KV row addresses span the full allocation");
 
-__device__ __forceinline__ unsigned int termite_tq_physical_token(
+__device__ __forceinline__ unsigned int antfly_tq_physical_token(
     unsigned int logical_token,
     const unsigned int* block_table,
     unsigned int block_count,
@@ -7898,9 +7898,9 @@ __device__ __forceinline__ unsigned int termite_tq_physical_token(
 // Device KV allocations contain complete pages, so both modes retain that
 // invariant. Identity translation additionally needs every logical token to
 // fit directly in the physical allocation; explicit translation is bounded
-// by the number of logical blocks and termite_tq_physical_token validates each
+// by the number of logical blocks and antfly_tq_physical_token validates each
 // mapped physical token.
-__device__ __forceinline__ bool termite_tq_f16_prefill_page_layout_valid(
+__device__ __forceinline__ bool antfly_tq_f16_prefill_page_layout_valid(
     unsigned int kv_seq_len,
     const unsigned int* block_table,
     unsigned int block_count,
@@ -7920,12 +7920,12 @@ __device__ __forceinline__ bool termite_tq_f16_prefill_page_layout_valid(
     return block_count >= required_blocks;
 }
 
-__device__ __forceinline__ void termite_tq_store_f32_byte(unsigned char* dst, float value, unsigned int byte) {
+__device__ __forceinline__ void antfly_tq_store_f32_byte(unsigned char* dst, float value, unsigned int byte) {
     const unsigned char* src = reinterpret_cast<const unsigned char*>(&value);
     dst[byte] = src[byte];
 }
 
-__device__ __forceinline__ float termite_tq_load_f32_bytes(const unsigned char* src) {
+__device__ __forceinline__ float antfly_tq_load_f32_bytes(const unsigned char* src) {
     unsigned int bits =
         ((unsigned int)src[0]) |
         ((unsigned int)src[1] << 8) |
@@ -7934,18 +7934,18 @@ __device__ __forceinline__ float termite_tq_load_f32_bytes(const unsigned char* 
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ void termite_tq_store_f16_byte(unsigned char* dst, float value, unsigned int byte) {
+__device__ __forceinline__ void antfly_tq_store_f16_byte(unsigned char* dst, float value, unsigned int byte) {
     unsigned short raw = __half_as_ushort(__float2half_rn(value));
     dst[byte] = byte == 0u ? (unsigned char)(raw & 0xffu) : (unsigned char)(raw >> 8);
 }
 
-__device__ __forceinline__ float termite_tq_f16_value(const unsigned char* row, unsigned int value_index) {
+__device__ __forceinline__ float antfly_tq_f16_value(const unsigned char* row, unsigned int value_index) {
     const unsigned char* src = row + value_index * 2u;
     unsigned short raw = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
     return __half2float(__ushort_as_half(raw));
 }
 
-__device__ float termite_tq_int8_head_scale(const float* src_head, unsigned int head_dim) {
+__device__ float antfly_tq_int8_head_scale(const float* src_head, unsigned int head_dim) {
     float max_abs = 0.0f;
     for (unsigned int d = 0u; d < head_dim; ++d) {
         max_abs = fmaxf(max_abs, fabsf(src_head[d]));
@@ -7953,7 +7953,7 @@ __device__ float termite_tq_int8_head_scale(const float* src_head, unsigned int 
     return max_abs == 0.0f ? 1.0f : max_abs / 127.0f;
 }
 
-__device__ __forceinline__ float termite_tq_value_int8_per_head(
+__device__ __forceinline__ float antfly_tq_value_int8_per_head(
     const unsigned char* row,
     unsigned int kv_head,
     unsigned int lane,
@@ -7961,12 +7961,12 @@ __device__ __forceinline__ float termite_tq_value_int8_per_head(
 ) {
     unsigned int head_stride = head_dim + 4u;
     const unsigned char* head = row + kv_head * head_stride;
-    float scale = termite_tq_load_f32_bytes(head);
+    float scale = antfly_tq_load_f32_bytes(head);
     signed char q = (signed char)head[4u + lane];
     return (float)q * scale;
 }
 
-__device__ float termite_tq_int4_group_scale(const float* src, unsigned int count) {
+__device__ float antfly_tq_int4_group_scale(const float* src, unsigned int count) {
     float max_abs = 0.0f;
     for (unsigned int d = 0u; d < count; ++d) {
         max_abs = fmaxf(max_abs, fabsf(src[d]));
@@ -7974,12 +7974,12 @@ __device__ float termite_tq_int4_group_scale(const float* src, unsigned int coun
     return max_abs == 0.0f ? 1.0f : max_abs / 7.0f;
 }
 
-__device__ __forceinline__ signed char termite_tq_sign_extend_i4(unsigned char value) {
+__device__ __forceinline__ signed char antfly_tq_sign_extend_i4(unsigned char value) {
     unsigned char nibble = value & 0x0fu;
     return (signed char)((nibble & 0x08u) != 0u ? (nibble | 0xf0u) : nibble);
 }
 
-__device__ __forceinline__ float termite_tq_value_int4_group(
+__device__ __forceinline__ float antfly_tq_value_int4_group(
     const unsigned char* row,
     unsigned int value_index
 ) {
@@ -7988,13 +7988,13 @@ __device__ __forceinline__ float termite_tq_value_int4_group(
     unsigned int group = value_index / group_size;
     unsigned int lane = value_index - group * group_size;
     const unsigned char* group_row = row + group * group_bytes;
-    float scale = termite_tq_f16_value(group_row, 0u);
+    float scale = antfly_tq_f16_value(group_row, 0u);
     unsigned char packed = group_row[2u + (lane >> 1)];
     unsigned char nibble = (lane & 1u) == 0u ? (packed & 0x0fu) : ((packed >> 4) & 0x0fu);
-    return (float)termite_tq_sign_extend_i4(nibble) * scale;
+    return (float)antfly_tq_sign_extend_i4(nibble) * scale;
 }
 
-__device__ __forceinline__ float termite_tq_value_at(
+__device__ __forceinline__ float antfly_tq_value_at(
     const unsigned char* row,
     unsigned int kv_head,
     unsigned int lane,
@@ -8003,41 +8003,41 @@ __device__ __forceinline__ float termite_tq_value_at(
 ) {
     unsigned int value_index = kv_head * head_dim + lane;
     if (value_format == 0u) return reinterpret_cast<const float*>(row)[value_index];
-    if (value_format == 1u) return termite_tq_value_int8_per_head(row, kv_head, lane, head_dim);
-    if (value_format == 2u) return termite_tq_f16_value(row, value_index);
-    if (value_format == 3u) return termite_tq_value_int4_group(row, value_index);
+    if (value_format == 1u) return antfly_tq_value_int8_per_head(row, kv_head, lane, head_dim);
+    if (value_format == 2u) return antfly_tq_f16_value(row, value_index);
+    if (value_format == 3u) return antfly_tq_value_int4_group(row, value_index);
     return 0.0f;
 }
 
 // tile-codegen:begin kv.storage.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV_SUFFIX_TQ_PARAMS) {
+extern "C" __global__ void antfly_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV_SUFFIX_TQ_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (suffix_token_count == 0u || row_width == 0u || key_row_bytes == 0u || base_key_row_bytes == 0u || value_row_bytes == 0u) return;
     unsigned int token_start;
-    if (!termite_kv_suffix_start(decode_scalars, suffix_token_count, fallback_total_token_count, token_start)) return;
+    if (!antfly_kv_suffix_start(decode_scalars, suffix_token_count, fallback_total_token_count, token_start)) return;
 
     unsigned int key_total = suffix_token_count * key_row_bytes;
     if (idx < key_total) {
         unsigned int token = idx / key_row_bytes;
         unsigned int byte = idx - token * key_row_bytes;
         const float* src_row = k_src + token * row_width;
-        unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
+        unsigned int physical_token = antfly_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
         unsigned char* dst_row = k_dst + tq_row_offset(physical_token, key_row_bytes);
         if (format == 0u) {
             unsigned int value_index = byte * 2u;
-            unsigned char lo = value_index < row_width ? termite_tq_encode_polar4_scalar(src_row[value_index]) : 0u;
-            unsigned char hi = (value_index + 1u) < row_width ? termite_tq_encode_polar4_scalar(src_row[value_index + 1u]) : 0u;
+            unsigned char lo = value_index < row_width ? antfly_tq_encode_polar4_scalar(src_row[value_index]) : 0u;
+            unsigned char hi = (value_index + 1u) < row_width ? antfly_tq_encode_polar4_scalar(src_row[value_index + 1u]) : 0u;
             dst_row[byte] = lo | (unsigned char)(hi << 4);
         } else if (format == 1u) {
             if (byte < base_key_row_bytes) {
-                dst_row[byte] = termite_tq_packed3_byte(src_row, row_width, byte);
+                dst_row[byte] = antfly_tq_packed3_byte(src_row, row_width, byte);
             } else {
-                dst_row[byte] = termite_tq_turbo3_residual_byte(src_row, num_kv_heads, head_dim, byte - base_key_row_bytes);
+                dst_row[byte] = antfly_tq_turbo3_residual_byte(src_row, num_kv_heads, head_dim, byte - base_key_row_bytes);
             }
         } else if (format == 2u) {
             unsigned int value_index = byte >> 1;
-            if (value_index < row_width) termite_tq_store_f16_byte(dst_row + value_index * 2u, src_row[value_index], byte & 1u);
+            if (value_index < row_width) antfly_tq_store_f16_byte(dst_row + value_index * 2u, src_row[value_index], byte & 1u);
         }
     }
 
@@ -8052,7 +8052,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
             token = idx / value_row_bytes;
             lane_or_byte = idx - token * value_row_bytes;
         }
-        unsigned int physical_token = termite_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
+        unsigned int physical_token = antfly_tq_physical_token(token_start + token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) return;
         const float* src_row = v_src + token * row_width;
         unsigned char* dst_row = v_dst + tq_row_offset(physical_token, value_row_bytes);
@@ -8064,9 +8064,9 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
             unsigned int head_byte = lane_or_byte - kv_head * head_stride;
             if (kv_head >= num_kv_heads) return;
             const float* src_head = src_row + kv_head * head_dim;
-            float scale = termite_tq_int8_head_scale(src_head, head_dim);
+            float scale = antfly_tq_int8_head_scale(src_head, head_dim);
             if (head_byte < 4u) {
-                termite_tq_store_f32_byte(dst_row + kv_head * head_stride, scale, head_byte);
+                antfly_tq_store_f32_byte(dst_row + kv_head * head_stride, scale, head_byte);
             } else {
                 unsigned int lane = head_byte - 4u;
                 if (lane >= head_dim) return;
@@ -8077,7 +8077,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
             }
         } else if (value_format == 2u) {
             unsigned int value_index = lane_or_byte >> 1;
-            if (value_index < row_width) termite_tq_store_f16_byte(dst_row + value_index * 2u, src_row[value_index], lane_or_byte & 1u);
+            if (value_index < row_width) antfly_tq_store_f16_byte(dst_row + value_index * 2u, src_row[value_index], lane_or_byte & 1u);
         } else if (value_format == 3u) {
             const unsigned int group_size = 32u;
             const unsigned int group_bytes = 18u;
@@ -8088,9 +8088,9 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
             unsigned int remaining = row_width - value_start;
             if (remaining > group_size) remaining = group_size;
             const float* src_group = src_row + value_start;
-            float scale_f32 = termite_tq_int4_group_scale(src_group, remaining);
+            float scale_f32 = antfly_tq_int4_group_scale(src_group, remaining);
             if (group_byte < 2u) {
-                termite_tq_store_f16_byte(dst_row + group * group_bytes, scale_f32, group_byte);
+                antfly_tq_store_f16_byte(dst_row + group * group_bytes, scale_f32, group_byte);
             } else {
                 unsigned int pair = (group_byte - 2u) * 2u;
                 if (pair >= group_size) return;
@@ -8109,7 +8109,7 @@ extern "C" __global__ void termite_kv_write_suffix_turboquant_f32(ANTFLY_CUDA_KV
 }
 // tile-codegen:end kv.storage.direct.2 family
 
-__device__ __forceinline__ void termite_tq_fast_online_impl(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS,
+__device__ __forceinline__ void antfly_tq_fast_online_impl(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS,
     unsigned int lane, unsigned int q_base, unsigned int kv_head,
     unsigned int key_start, unsigned int key_end) {
     const float neg_inf = -3.402823466e+38f;
@@ -8127,7 +8127,7 @@ __device__ __forceinline__ void termite_tq_fast_online_impl(ANTFLY_CUDA_PAGED_AT
 }
 
 // tile-codegen:begin attention.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     if (decode_scalars != 0) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
     }
@@ -8159,12 +8159,12 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_fast_f32(ANTF
     unsigned int heads_per_group = num_heads / num_kv_heads;
     unsigned int kv_head = head / heads_per_group;
     unsigned int q_base = head * head_dim;
-    termite_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
+    antfly_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
 }
 // tile-codegen:end attention.direct.9 family
 
 // tile-codegen:begin attention.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_fast_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
     (void)total_sequence_len;
@@ -8204,7 +8204,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_fast_f32(ANT
     unsigned int kv_head = head / heads_per_group;
     unsigned int q_hidden = num_heads * head_dim;
     unsigned int q_base = (b * q_seq_len + qi) * q_hidden + head * head_dim;
-    termite_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
+    antfly_tq_fast_online_impl(dst, q, k, v, block_table, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, lane, q_base, kv_head, key_start, key_end);
 }
 // tile-codegen:end attention.direct.10 family
 
@@ -8215,7 +8215,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_fast_f32(ANT
 // topology while avoiding both BF16 staging and K/V tile regrouping.
 // Grid: (num_heads, ceil(q_seq_len / 16)); blockDim.x = head_dim (256 or 512).
 // tile-codegen:begin attention.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_exact_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_exact_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
     (void)total_sequence_len;
@@ -8247,7 +8247,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_exact_f32(ANT
         key_row_bytes != expected_row_bytes ||
         base_key_row_bytes != expected_row_bytes ||
         value_row_bytes != expected_row_bytes ||
-        !termite_tq_f16_prefill_page_layout_valid(
+        !antfly_tq_f16_prefill_page_layout_valid(
             kv_seq_len,
             block_table,
             block_count,
@@ -8295,7 +8295,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_exact_f32(ANT
     for (unsigned int row = 0u; row < tile_m; ++row) output_acc[row] = 0.0f;
 
     for (unsigned int ki = block_key_start; ki < block_key_end; ++ki) {
-        const unsigned int physical_token = termite_tq_physical_token(
+        const unsigned int physical_token = antfly_tq_physical_token(
             ki,
             block_table,
             block_count,
@@ -8319,7 +8319,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_exact_f32(ANT
             const unsigned int qi = tile_row_start + row;
             const unsigned int q_base = qi * q_hidden + head * head_dim;
             const float partial = visible ? q[q_base + tid] * key_value : 0.0f;
-            const float dot = termite_block_reduce_sum_f32(partial, warp_sums);
+            const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
             if (tid == 0u) {
                 if (visible) {
                     const float score = dot * scale;
@@ -8367,7 +8367,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_exact_f32(ANT
 // online-softmax/PV semantics never depend on a BF16 staging tile.
 // Grid: (num_heads, ceil(q_seq_len / 16)); blockDim.x = 256.
 // tile-codegen:begin attention.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_warp_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_prefill_tiled_f16_warp_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
     (void)total_sequence_len;
@@ -8388,7 +8388,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_warp_f32(ANTF
         key_row_bytes != expected_row_bytes ||
         base_key_row_bytes != expected_row_bytes ||
         value_row_bytes != expected_row_bytes ||
-        !termite_tq_f16_prefill_page_layout_valid(
+        !antfly_tq_f16_prefill_page_layout_valid(
             kv_seq_len,
             block_table,
             block_count,
@@ -8443,7 +8443,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_warp_f32(ANTF
         const unsigned int ki = n0 + lane;
         const bool in_tile = ki < block_key_end;
         const unsigned int physical_token = in_tile
-            ? termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity)
+            ? antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity)
             : 0xffffffffu;
         const bool physical_valid = physical_token != 0xffffffffu;
         const half* k_row = physical_valid
@@ -8525,14 +8525,14 @@ extern "C" __global__ void termite_gqa_attention_prefill_tiled_f16_warp_f32(ANTF
 // Grid: (num_heads, ceil(q_seq_len / TILE_M)); blockDim.x = 256.
 // Dynamic shared memory: tile_n * (head_dim + 2) * 2 bytes, where
 // tile_n = 32 for head_dim <= 256 and 16 for head_dim <= 512.
-#define TERMITE_TQ_PREFILL_TILE_M 16u
+#define ANTFLY_TQ_PREFILL_TILE_M 16u
 
-__device__ __forceinline__ float termite_bf16_bits_to_f32(unsigned short bits) {
+__device__ __forceinline__ float antfly_bf16_bits_to_f32(unsigned short bits) {
     return __uint_as_float(((unsigned int)bits) << 16);
 }
 
 // tile-codegen:begin attention.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_tiled_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     (void)attn_or_mask;
     (void)bias;
     (void)total_sequence_len;
@@ -8540,7 +8540,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
 
     const float neg_inf = -3.402823466e+38f;
     extern __shared__ unsigned short kv_tile[];
-    __shared__ float p_tile[TERMITE_TQ_PREFILL_TILE_M][32];
+    __shared__ float p_tile[ANTFLY_TQ_PREFILL_TILE_M][32];
     __shared__ unsigned int tile_phys[32];
 
     if (batch != 1u ||
@@ -8561,7 +8561,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
     unsigned int row_pitch = head_dim + 2u;
 
     unsigned int head = blockIdx.x;
-    unsigned int tile_row_start = blockIdx.y * TERMITE_TQ_PREFILL_TILE_M;
+    unsigned int tile_row_start = blockIdx.y * ANTFLY_TQ_PREFILL_TILE_M;
     if (head >= num_heads || tile_row_start >= q_seq_len) return;
 
     unsigned int tid = threadIdx.x;
@@ -8594,7 +8594,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
 
     // Block-wide key range: causal end grows with qi and the sliding-window
     // start grows with qi, so the union is [start(first row), end(last row)].
-    unsigned int qi_last = tile_row_start + TERMITE_TQ_PREFILL_TILE_M - 1u;
+    unsigned int qi_last = tile_row_start + ANTFLY_TQ_PREFILL_TILE_M - 1u;
     if (qi_last >= q_seq_len) qi_last = q_seq_len - 1u;
     unsigned int block_key_start = 0u;
     unsigned int block_key_end = 0u;
@@ -8629,7 +8629,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
 
         if (tid < tile_n) {
             tile_phys[tid] = tid < n_count
-                ? termite_tq_physical_token(n0 + tid, block_table, block_count, page_size_tokens, physical_token_capacity)
+                ? antfly_tq_physical_token(n0 + tid, block_table, block_count, page_size_tokens, physical_token_capacity)
                 : 0xffffffffu;
         }
         __syncthreads();
@@ -8643,10 +8643,10 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
                 const unsigned char* k_row = k + (size_t)phys * key_row_bytes;
                 unsigned int value_index = kv_head * head_dim + col;
                 key_value = format == 0u
-                    ? termite_tq_decode_polar4_at(k_row, value_index)
-                    : termite_tq_f16_value(k_row, value_index);
+                    ? antfly_tq_decode_polar4_at(k_row, value_index)
+                    : antfly_tq_f16_value(k_row, value_index);
             }
-            kv_tile[row * row_pitch + col] = termite_f32_to_bf16(key_value);
+            kv_tile[row * row_pitch + col] = antfly_f32_to_bf16(key_value);
         }
         __syncthreads();
 
@@ -8668,7 +8668,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
         const float* q_ptr1 = q_row1 + d_begin;
         #pragma unroll 4
         for (unsigned int d = 0u; d < d_count; ++d) {
-            float kd = termite_bf16_bits_to_f32(k_vec[d]);
+            float kd = antfly_bf16_bits_to_f32(k_vec[d]);
             dot0 += q_ptr0[d] * kd;
             dot1 += q_ptr1[d] * kd;
         }
@@ -8726,9 +8726,9 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
             float value = 0.0f;
             if (phys != 0xffffffffu) {
                 const unsigned char* v_row = v + (size_t)phys * value_row_bytes;
-                value = termite_tq_value_at(v_row, kv_head, col, head_dim, value_format);
+                value = antfly_tq_value_at(v_row, kv_head, col, head_dim, value_format);
             }
-            kv_tile[row * row_pitch + col] = termite_f32_to_bf16(value);
+            kv_tile[row * row_pitch + col] = antfly_f32_to_bf16(value);
         }
         __syncthreads();
 
@@ -8739,7 +8739,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
             if (pj0 != 0.0f || pj1 != 0.0f) {
                 const unsigned short* v_vec = &kv_tile[j * row_pitch];
                 for (unsigned int e = 0u; e < hd_chunks; ++e) {
-                    float ve = termite_bf16_bits_to_f32(v_vec[lane + (e << 5)]);
+                    float ve = antfly_bf16_bits_to_f32(v_vec[lane + (e << 5)]);
                     acc0[e] += pj0 * ve;
                     acc1[e] += pj1 * ve;
                 }
@@ -8777,8 +8777,8 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_tiled_f32(AN
 // bf16. Requires the >48KB dynamic-smem opt-in on the function (65280 bytes
 // at head_dim 256); host code sets CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE.
 // tile-codegen:begin attention.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
-#define TERMITE_TQ_MMA_PREFILL_ROWS 16u
+extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define ANTFLY_TQ_MMA_PREFILL_ROWS 16u
 #include "../kernels/tq_mma_prefill.cuh"
 }
 // tile-codegen:end attention.direct.14 family
@@ -8791,24 +8791,24 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_f32(ANTF
 // rows for the online softmax, then 2*(head_dim/16) output tiles round-robin
 // for O += P*V.
 // tile-codegen:begin attention.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
-#define TERMITE_TQ_MMA_PREFILL_ROWS 32u
+extern "C" __global__ void antfly_gqa_attention_prefill_turboquant_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define ANTFLY_TQ_MMA_PREFILL_ROWS 32u
 #include "../kernels/tq_mma_prefill.cuh"
 }
 // tile-codegen:end attention.direct.15 family
 
 // tile-codegen:begin attention.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
-#define TERMITE_TQ_MMA_RESIDUAL 1
-#define TERMITE_TQ_MMA_PREFILL_ROWS 16u
+extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define ANTFLY_TQ_MMA_RESIDUAL 1
+#define ANTFLY_TQ_MMA_PREFILL_ROWS 16u
 #include "../kernels/tq_mma_prefill.cuh"
 }
 // tile-codegen:end attention.direct.32 family
 
 // tile-codegen:begin attention.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
-#define TERMITE_TQ_MMA_RESIDUAL 1
-#define TERMITE_TQ_MMA_PREFILL_ROWS 32u
+extern "C" __global__ void antfly_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define ANTFLY_TQ_MMA_RESIDUAL 1
+#define ANTFLY_TQ_MMA_PREFILL_ROWS 32u
 #include "../kernels/tq_mma_prefill.cuh"
 }
 // tile-codegen:end attention.direct.33 family
@@ -8816,7 +8816,7 @@ extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTF
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
 // partitioning must be paired with the host's fixed visible-window capacity.
-template <unsigned HeadDim> __device__ __forceinline__ void termite_gqa_attention_decode_f16_warp_stage1_body(
+template <unsigned HeadDim> __device__ __forceinline__ void antfly_gqa_attention_decode_f16_warp_stage1_body(
     float* partial_acc,
     float* partial_meta,
     const float* q,
@@ -8878,7 +8878,7 @@ template <unsigned HeadDim> __device__ __forceinline__ void termite_gqa_attentio
     }
     float maximum = neg_inf, denom = 0;
     for (unsigned token = begin + warp; token < end; token += warps) {
-        const unsigned physical = termite_tq_physical_token(token, block_table, block_count, page_size_tokens, physical_token_capacity);
+        const unsigned physical = antfly_tq_physical_token(token, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical == 0xffffffffu) continue;
         const half* kr = reinterpret_cast<const half*>(k + size_t(physical) * key_row_bytes) + kv_head * head_dim;
         const half* vr = reinterpret_cast<const half*>(v + size_t(physical) * value_row_bytes) + kv_head * head_dim;
@@ -8887,7 +8887,7 @@ template <unsigned HeadDim> __device__ __forceinline__ void termite_gqa_attentio
         for (unsigned i = 0; i < HeadDim / 32; ++i) {
             if (i * 32 + lane < head_dim) dot += qv[i] * __half2float(kr[i * 32 + lane]);
         }
-        dot = termite_warp_reduce_sum_f32(dot);
+        dot = antfly_device_warp_reduce_sum_f32(dot);
         dot = __shfl_sync(0xffffffffu, dot, 0) * score_scale;
         const float next = fmaxf(maximum, dot);
         const float alpha = denom > 0 ? expf(maximum - next) : 0;
@@ -8930,7 +8930,7 @@ template <unsigned HeadDim> __device__ __forceinline__ void termite_gqa_attentio
 }
 
 // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_f16_warp_stage1_f32(
+extern "C" __global__ void antfly_gqa_attention_decode_f16_warp_stage1_f32(
     float* partial_acc,
     float* partial_meta,
     const float* q,
@@ -8955,8 +8955,8 @@ extern "C" __global__ void termite_gqa_attention_decode_f16_warp_stage1_f32(
     unsigned int chunk_size,
     unsigned int chunk_count
 ) {
-    if (head_dim == 256) termite_gqa_attention_decode_f16_warp_stage1_body<256>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
-    else if (head_dim == 512) termite_gqa_attention_decode_f16_warp_stage1_body<512>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+    if (head_dim == 256) antfly_gqa_attention_decode_f16_warp_stage1_body<256>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+    else if (head_dim == 512) antfly_gqa_attention_decode_f16_warp_stage1_body<512>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 
 // tile-codegen:end attention.direct.29 family
@@ -8965,7 +8965,7 @@ extern "C" __global__ void termite_gqa_attention_decode_f16_warp_stage1_f32(
 // The online update and split publication are one schedule; the identity
 // specialization keeps its direct mapping and fixed codecs at compile time.
 template<bool Identity, bool Residual = false>
-__device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+__device__ __forceinline__ void antfly_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     if (decode_scalars != 0) {
         kv_position_offset = decode_scalars[4];
         query_position_offset = decode_scalars[1];
@@ -9030,7 +9030,7 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
     unsigned int heads_per_group = num_heads / num_kv_heads;
     unsigned int kv_head = head / heads_per_group;
     unsigned int q_base = head * head_dim;
-#define TERMITE_TQ_SCALAR_SPLIT
+#define ANTFLY_TQ_SCALAR_SPLIT
 #include "../kernels/tq_scalar_online.cuh"
 
     if (lane < head_dim) acc_out[lane] = acc;
@@ -9041,25 +9041,25 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
 }
 
 // tile-codegen:begin attention.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
-    termite_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+extern "C" __global__ void antfly_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    antfly_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.34 family
 
 // tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
-    termite_tq_split_stage1_impl<false >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    antfly_tq_split_stage1_impl<false >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.16 family
 
 // tile-codegen:begin attention.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
-    termite_tq_split_stage1_impl<true >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    antfly_tq_split_stage1_impl<true >(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 // tile-codegen:end attention.direct.17 family
 
 // tile-codegen:begin attention.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage2_f32(
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_split_stage2_f32(
     float* dst,
     const float* partial_acc,
     const float* partial_meta,
@@ -9121,7 +9121,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_split_stage2_
 // tile-codegen:end attention.direct.18 family
 
 // tile-codegen:begin attention.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
     if (decode_scalars != 0) {
         ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
     }
@@ -9163,7 +9163,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     }
         const unsigned int warp_lane = lane & 31u;
         for (unsigned int ki = key_start + (lane >> 5u); ki < key_end; ki += blockDim.x >> 5u) {
-            const unsigned int physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             float score = neg_inf;
             if (physical != 0xffffffffu) {
                 const half* key = reinterpret_cast<const half*>(k + tq_row_offset(physical, key_row_bytes)) + kv_head * head_dim;
@@ -9202,7 +9202,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         __syncthreads();
         float acc = 0.0f, denom = 0.0f;
         for (unsigned int ki = key_start; ki < key_end; ++ki) {
-            const unsigned int physical = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+            const unsigned int physical = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const float weight = parallel_scores[ki];
             if (lane == 0u) denom += weight;
             if (physical != 0xffffffffu) {
@@ -9218,7 +9218,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     if (format == 1u && lane < 32u) {
         float projected_query = 0.0f;
         for (unsigned int d = 0u; d < head_dim; ++d) {
-            projected_query += termite_tq_random_sign(kv_head, lane, d) * q[q_base + d];
+            projected_query += antfly_tq_random_sign(kv_head, lane, d) * q[q_base + d];
         }
         shared_turbo3_projected_query[lane] = projected_query;
     }
@@ -9227,17 +9227,17 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
 
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
-        unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         float partial = 0.0f;
         if (valid && lane < head_dim) {
             unsigned int value_index = kv_head * head_dim + lane;
             float key_value = format == 0u
-                ? termite_tq_decode_polar4_at(k_row, value_index)
+                ? antfly_tq_decode_polar4_at(k_row, value_index)
                 : (format == 1u
-                    ? termite_tq_decode_turbo3_at(k_row, value_index)
-                    : termite_tq_f16_value(k_row, value_index));
+                    ? antfly_tq_decode_turbo3_at(k_row, value_index)
+                    : antfly_tq_f16_value(k_row, value_index));
             partial = q[q_base + lane] * key_value;
         }
         reduce[lane] = partial;
@@ -9251,7 +9251,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
             if (valid) {
                 score = reduce[0];
                 if (format == 1u) {
-                    score += 0.125f * termite_tq_turbo3_projected_residual_score(shared_turbo3_projected_query, k_row + base_key_row_bytes, kv_head);
+                    score += 0.125f * antfly_tq_turbo3_projected_residual_score(shared_turbo3_projected_query, k_row + base_key_row_bytes, kv_head);
                 }
                 score *= scale;
                 if (bias_mode == 1u) score += bias[(head * q_seq_len + qi) * kv_seq_len + ki];
@@ -9270,7 +9270,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     float acc = 0.0f;
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
-        unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
+        unsigned int physical_token = antfly_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
         if (cache_scores) {
@@ -9281,10 +9281,10 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
             if (valid && lane < head_dim) {
                 unsigned int value_index = kv_head * head_dim + lane;
                 float key_value = format == 0u
-                    ? termite_tq_decode_polar4_at(k_row, value_index)
+                    ? antfly_tq_decode_polar4_at(k_row, value_index)
                     : (format == 1u
-                        ? termite_tq_decode_turbo3_at(k_row, value_index)
-                        : termite_tq_f16_value(k_row, value_index));
+                        ? antfly_tq_decode_turbo3_at(k_row, value_index)
+                        : antfly_tq_f16_value(k_row, value_index));
                 partial = q[q_base + lane] * key_value;
             }
             reduce[lane] = partial;
@@ -9297,7 +9297,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
                 if (valid) {
                     float score = reduce[0];
                     if (format == 1u) {
-                        score += 0.125f * termite_tq_turbo3_projected_residual_score(shared_turbo3_projected_query, k_row + base_key_row_bytes, kv_head);
+                        score += 0.125f * antfly_tq_turbo3_projected_residual_score(shared_turbo3_projected_query, k_row + base_key_row_bytes, kv_head);
                     }
                     score *= scale;
                     if (bias_mode == 1u) score += bias[(head * q_seq_len + qi) * kv_seq_len + ki];
@@ -9313,7 +9313,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
         if (lane == 0u) denom += e;
         if (valid && lane < head_dim) {
             const unsigned char* v_row = v + tq_row_offset(physical_token, value_row_bytes);
-            float value = termite_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
+            float value = antfly_tq_value_at(v_row, kv_head, lane, head_dim, value_format);
             acc += e * value;
         }
         __syncthreads();
@@ -9328,11 +9328,11 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
 }
 // tile-codegen:end attention.direct.19 family
 
-__device__ float termite_q8_0_value_broadcast_scale(const unsigned char* bp, unsigned int lane) {
+__device__ float antfly_q8_0_value_broadcast_scale(const unsigned char* bp, unsigned int lane) {
     float d = 0.0f;
     if (lane == 0u) {
         unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-        d = termite_half_to_float(h);
+        d = antfly_half_to_float(h);
     }
     d = __shfl_sync(0xffffffffu, d, 0);
     signed char q = (signed char)bp[2u + lane];
@@ -9340,7 +9340,7 @@ __device__ float termite_q8_0_value_broadcast_scale(const unsigned char* bp, uns
 }
 
 template <unsigned int ROWS_PER_BLOCK, unsigned int COLS, unsigned int MODE>
-__device__ void termite_q8_0_tile_rows_cols(
+__device__ void antfly_q8_0_tile_rows_cols(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -9374,7 +9374,7 @@ __device__ void termite_q8_0_tile_rows_cols(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                    float q = termite_q8_0_value(bp, lane);
+                    float q = antfly_q8_0_value(bp, lane);
                     #pragma unroll
                     for (unsigned int r = 0; r < ROWS_PER_BLOCK; ++r) {
                         acc[r][c] += x[r] * q;
@@ -9406,10 +9406,10 @@ __device__ void termite_q8_0_tile_rows_cols(
     }
 }
 
-__device__ float termite_q4k_value_broadcast_scale(const unsigned char* bp, unsigned int value_index, unsigned int lane);
+__device__ float antfly_q4k_value_broadcast_scale(const unsigned char* bp, unsigned int value_index, unsigned int lane);
 
 template <bool Q4K, unsigned int ROWS_PER_BLOCK, unsigned int COLS, unsigned int MODE>
-__device__ void termite_quant_tile_rows_cols_fast(
+__device__ void antfly_quant_tile_rows_cols_fast(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -9444,7 +9444,7 @@ __device__ void termite_quant_tile_rows_cols_fast(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * (Q4K ? 144u : 34u);
-                    float q = Q4K ? termite_q4k_value_broadcast_scale(bp, tid, lane) : termite_q8_0_value_broadcast_scale(bp, lane);
+                    float q = Q4K ? antfly_q4k_value_broadcast_scale(bp, tid, lane) : antfly_q8_0_value_broadcast_scale(bp, lane);
                     #pragma unroll
                     for (unsigned int r = 0; r < ROWS_PER_BLOCK; ++r) {
                         acc[r][c] += x[r] * q;
@@ -9456,7 +9456,7 @@ __device__ void termite_quant_tile_rows_cols_fast(
         for (unsigned int r = 0; r < ROWS_PER_BLOCK; ++r) {
             #pragma unroll
             for (unsigned int c = 0; c < COLS; ++c) {
-                float sum = termite_warp_reduce_sum(acc[r][c]);
+                float sum = antfly_device_warp_reduce_sum(acc[r][c]);
                 if (lane == 0u) warp_partial[r][c][warp] = sum;
             }
         }
@@ -9482,52 +9482,52 @@ __device__ void termite_quant_tile_rows_cols_fast(
 }
 
 // tile-codegen:begin quant_cuda.q8_0_tile.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q8_0_tile_rows_cols<2u, 4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q8_0_tile_rows_cols<2u, 4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_q8_0_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_q8_0_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_gelu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q8_0_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_gelu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q8_0_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_q8_0_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_q8_0_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 2u, 8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 2u, 8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 4u, 4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 4u, 4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_quant_tile_rows_cols_fast<false, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<false, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q8_0_tile.0 family
 
@@ -9536,28 +9536,28 @@ extern "C" __global__ void termite_linear_q8_0_bias_add_f32_fast_r4c4(ANTFLY_CUD
 // thread issuing 32 strided stores. The grid-stride loop preserves the ABI
 // and handles partial groups; used by both resident and bounded BF16 staging.
 // tile-codegen:begin elementwise.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_dequant_q4_0_bf16(unsigned short* dst, const unsigned char* src, unsigned int block_count) {
+extern "C" __global__ void antfly_dequant_q4_0_bf16(unsigned short* dst, const unsigned char* src, unsigned int block_count) {
     const size_t pairs = size_t(block_count) * 16u;
     const size_t stride = size_t(gridDim.x) * blockDim.x;
     for (size_t pair = size_t(blockIdx.x) * blockDim.x + threadIdx.x; pair < pairs; pair += stride) {
         const unsigned char* bp = src + (pair / 16u) * 18u;
         const unsigned short h = unsigned(bp[0]) | (unsigned(bp[1]) << 8u);
-        const float d = termite_half_to_float(h);
+        const float d = antfly_half_to_float(h);
         const unsigned char packed = bp[2u + pair % 16u];
         unsigned short* out = dst + (pair / 16u) * 32u + pair % 16u;
-        out[0] = termite_f32_to_bf16(float(int(packed & 15u) - 8) * d);
-        out[16] = termite_f32_to_bf16(float(int(packed >> 4u) - 8) * d);
+        out[0] = antfly_f32_to_bf16(float(int(packed & 15u) - 8) * d);
+        out[16] = antfly_f32_to_bf16(float(int(packed >> 4u) - 8) * d);
     }
 }
 // tile-codegen:end elementwise.direct.14 family
 
 // Repack GGUF Q8_0 blocks (f16 scale followed by 32 signed bytes) into the
-// tensor-core layout consumed by termite_q8_0_tc_value_at: all scales first,
+// tensor-core layout consumed by antfly_q8_0_tc_value_at: all scales first,
 // followed by all quant bytes. The encoded size is unchanged. Doing this on
 // the device avoids millions of tiny host memcpy calls and a second H2D copy
 // when a Q8 projector is prepared lazily.
 // tile-codegen:begin tensor.layout.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_pack_q8_0_tensor_core(
+extern "C" __global__ void antfly_pack_q8_0_tensor_core(
     unsigned char* dst,
     const unsigned char* src,
     unsigned int block_count
@@ -9582,20 +9582,20 @@ extern "C" __global__ void termite_pack_q8_0_tensor_core(
 }
 // tile-codegen:end tensor.layout.direct.16 family
 
-__device__ __forceinline__ void termite_store_half_bytes(unsigned char* dst, float value) {
+__device__ __forceinline__ void antfly_store_half_bytes(unsigned char* dst, float value) {
     unsigned short raw = __half_as_ushort(__float2half_rn(value));
     dst[0] = (unsigned char)(raw & 0xffu);
     dst[1] = (unsigned char)(raw >> 8);
 }
 
-__device__ __forceinline__ float termite_warp_reduce_max_f32(float v) {
+__device__ __forceinline__ float antfly_device_warp_reduce_max_f32(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, offset));
     }
     return __shfl_sync(0xffffffffu, v, 0);
 }
 
-__device__ __forceinline__ int termite_pack_i8x4(const signed char* values) {
+__device__ __forceinline__ int antfly_pack_i8x4(const signed char* values) {
     unsigned int packed = (unsigned int)(unsigned char)values[0];
     packed |= ((unsigned int)(unsigned char)values[1]) << 8;
     packed |= ((unsigned int)(unsigned char)values[2]) << 16;
@@ -9603,7 +9603,7 @@ __device__ __forceinline__ int termite_pack_i8x4(const signed char* values) {
     return (int)packed;
 }
 
-__device__ __forceinline__ int termite_load_i8x4_aligned(const signed char* values) {
+__device__ __forceinline__ int antfly_load_i8x4_aligned(const signed char* values) {
     return *((const int*)values);
 }
 
@@ -9611,12 +9611,12 @@ __device__ __forceinline__ int termite_load_i8x4_aligned(const signed char* valu
 
 
 
-struct termite_q4_0_centered_i8x4_pair {
+struct antfly_q4_0_centered_i8x4_pair {
     int low;
     int high;
 };
 
-__device__ __forceinline__ termite_q4_0_centered_i8x4_pair termite_pack_q4_0_low_high_centered_i8x4(const unsigned char* bp, unsigned int base_lane) {
+__device__ __forceinline__ antfly_q4_0_centered_i8x4_pair antfly_pack_q4_0_low_high_centered_i8x4(const unsigned char* bp, unsigned int base_lane) {
     const unsigned char* values = bp + 2u + base_lane;
     unsigned int bytes =
         ((unsigned int)values[0]) |
@@ -9625,14 +9625,14 @@ __device__ __forceinline__ termite_q4_0_centered_i8x4_pair termite_pack_q4_0_low
         ((unsigned int)values[3] << 24);
     unsigned int low = __vadd4(bytes & 0x0f0f0f0fu, 0xf8f8f8f8u);
     unsigned int high = __vadd4((bytes >> 4) & 0x0f0f0f0fu, 0xf8f8f8f8u);
-    termite_q4_0_centered_i8x4_pair packed;
+    antfly_q4_0_centered_i8x4_pair packed;
     packed.low = (int)low;
     packed.high = (int)high;
     return packed;
 }
 
 // quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)
-__device__ __forceinline__ float termite_q4_0_q8_1_partial_mmvq2(
+__device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     const unsigned char* bp,
     float q8_d,
     unsigned int iqs,
@@ -9642,11 +9642,11 @@ __device__ __forceinline__ float termite_q4_0_q8_1_partial_mmvq2(
     int q8_high1
 ) {
     unsigned short q4_d_h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-    float q4_d = termite_half_to_float(q4_d_h);
+    float q4_d = antfly_half_to_float(q4_d_h);
     unsigned int base0 = iqs * 4u;
     unsigned int base1 = base0 + 4u;
-    termite_q4_0_centered_i8x4_pair packed0 = termite_pack_q4_0_low_high_centered_i8x4(bp, base0);
-    termite_q4_0_centered_i8x4_pair packed1 = termite_pack_q4_0_low_high_centered_i8x4(bp, base1);
+    antfly_q4_0_centered_i8x4_pair packed0 = antfly_pack_q4_0_low_high_centered_i8x4(bp, base0);
+    antfly_q4_0_centered_i8x4_pair packed1 = antfly_pack_q4_0_low_high_centered_i8x4(bp, base1);
     int sumi = __dp4a(packed0.low, q8_low0, 0);
     sumi = __dp4a(packed0.high, q8_high0, sumi);
     sumi = __dp4a(packed1.low, q8_low1, sumi);
@@ -9656,7 +9656,7 @@ __device__ __forceinline__ float termite_q4_0_q8_1_partial_mmvq2(
 // quant-kernel-codegen:end Q4 Q8 packed-pair dot
 
 template<bool Gated>
-__device__ __forceinline__ void termite_quantize_q8_1_rows_impl(
+__device__ __forceinline__ void antfly_quantize_q8_1_rows_impl(
     unsigned char* dst,
     const float* gate,
     const float* up,
@@ -9676,23 +9676,23 @@ __device__ __forceinline__ void termite_quantize_q8_1_rows_impl(
     unsigned int row = q8_block / row_blocks;
     unsigned int block = q8_block - row * row_blocks;
     unsigned int index = row * in_dim + block * 32u + lane;
-    float x = Gated ? termite_decoder_activation_f32(gate[index], activation) * up[index] : gate[index];
-#define TERMITE_Q8_OUTPUT_DST dst
-#define TERMITE_Q8_OUTPUT_BLOCK q8_block
+    float x = Gated ? antfly_decoder_activation_precise_f32(gate[index], activation) * up[index] : gate[index];
+#define ANTFLY_Q8_OUTPUT_DST dst
+#define ANTFLY_Q8_OUTPUT_BLOCK q8_block
 #include "../kernels/q8_1_zero_sum_store.cuh"
 }
 
 // tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_quantize_f32_q8_1_rows(
+extern "C" __global__ void antfly_quantize_f32_q8_1_rows(
     unsigned char* dst,
     const float* input,
     unsigned int rows,
     unsigned int in_dim
 ) {
-    termite_quantize_q8_1_rows_impl<false>(dst, input, nullptr, rows, in_dim, 0u);
+    antfly_quantize_q8_1_rows_impl<false>(dst, input, nullptr, rows, in_dim, 0u);
 }
 
-extern "C" __global__ void termite_quantize_gated_f32_q8_1_rows(
+extern "C" __global__ void antfly_quantize_gated_f32_q8_1_rows(
     unsigned char* dst,
     const float* gate,
     const float* up,
@@ -9700,14 +9700,14 @@ extern "C" __global__ void termite_quantize_gated_f32_q8_1_rows(
     unsigned int in_dim,
     unsigned int activation
 ) {
-    termite_quantize_q8_1_rows_impl<true>(dst, gate, up, rows, in_dim, activation);
+    antfly_quantize_q8_1_rows_impl<true>(dst, gate, up, rows, in_dim, activation);
 }
 // tile-codegen:end quant_cuda.quantize_q8_1 family
 
 
 
 template <unsigned int COLS, unsigned int WARPS, bool Checked = true, bool FullTile = false>
-__device__ __forceinline__ void termite_store_q4_0_cols_warp_sum_warps(
+__device__ __forceinline__ void antfly_store_q4_0_cols_warp_sum_warps(
     float* dst,
     unsigned int row,
     unsigned int out_dim,
@@ -9720,7 +9720,7 @@ __device__ __forceinline__ void termite_store_q4_0_cols_warp_sum_warps(
 ) {
     #pragma unroll
     for (unsigned int c = 0; c < COLS; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && (!Checked || warp < WARPS)) warp_partial[c * WARPS + warp] = sum;
     }
     __syncthreads();
@@ -9739,7 +9739,7 @@ __device__ __forceinline__ void termite_store_q4_0_cols_warp_sum_warps(
 }
 
 // tile-codegen:begin projection.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -9750,7 +9750,7 @@ extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
         unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-        float d = termite_half_to_float(h);
+        float d = antfly_half_to_float(h);
         for (unsigned int i = 0; i < 32u; ++i) {
             signed char q = (signed char)bp[2u + i];
             acc += input[row * in_dim + block * 32u + i] * ((float)q * d);
@@ -9761,7 +9761,7 @@ extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
 // tile-codegen:end projection.direct.2 family
 
 template <unsigned int COLS>
-__device__ void termite_q8_0_tile_cols(
+__device__ void antfly_q8_0_tile_cols(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -9788,7 +9788,7 @@ __device__ void termite_q8_0_tile_cols(
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                acc[c] += x * termite_q8_0_value(bp, lane);
+                acc[c] += x * antfly_q8_0_value(bp, lane);
             }
         }
     }
@@ -9812,13 +9812,13 @@ __device__ void termite_q8_0_tile_cols(
 }
 
 // tile-codegen:begin quant_cuda.q8_0_tile.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q8_0_tile_cols<4u>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q8_0_tile_cols<4u>(dst, input, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q8_0_tile.1 family
 
 // tile-codegen:begin projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+extern "C" __global__ void antfly_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -9831,7 +9831,7 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
 
     for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
         unsigned int input_idx = row * in_dim + i;
-        float x = termite_decoder_activation_f32(gate[input_idx], activation) * up[input_idx];
+        float x = antfly_decoder_activation_precise_f32(gate[input_idx], activation) * up[input_idx];
         unsigned int block = i / 32u;
         unsigned int lane = i - block * 32u;
         #pragma unroll
@@ -9839,7 +9839,7 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                acc[c] += x * termite_q8_0_value(bp, lane);
+                acc[c] += x * antfly_q8_0_value(bp, lane);
             }
         }
     }
@@ -9850,7 +9850,7 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
 // tile-codegen:end projection.direct.3 family
 
 // tile-codegen:begin projection.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -9861,7 +9861,7 @@ extern "C" __global__ void termite_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
         for (unsigned int i = 0; i < 32u; ++i) {
-            acc += input[row * in_dim + block * 32u + i] * termite_q4_0_value(bp, i);
+            acc += input[row * in_dim + block * 32u + i] * antfly_q4_0_value(bp, i);
         }
     }
     dst[idx] = acc;
@@ -9869,7 +9869,7 @@ extern "C" __global__ void termite_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
 // tile-codegen:end projection.direct.4 family
 
 template <unsigned int COLS, unsigned int WARPS = 8u, bool Gated = false>
-__device__ __forceinline__ void termite_q4_0_tile_cols_at(
+__device__ __forceinline__ void antfly_q4_0_tile_cols_at(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -9892,7 +9892,7 @@ __device__ __forceinline__ void termite_q4_0_tile_cols_at(
     for (unsigned int c = 0; c < COLS; ++c) acc[c] = 0.0f;
 
     for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
-        float x = Gated ? termite_decoder_activation_f32(input[row * in_dim + i], activation) * up[row * in_dim + i] : input[row * in_dim + i];
+        float x = Gated ? antfly_decoder_activation_precise_f32(input[row * in_dim + i], activation) * up[row * in_dim + i] : input[row * in_dim + i];
         unsigned int block = i / 32u;
         unsigned int lane = i - block * 32u;
         unsigned int q_offset = 2u + (lane & 15u);
@@ -9902,15 +9902,15 @@ __device__ __forceinline__ void termite_q4_0_tile_cols_at(
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += x * termite_q4_0_value_nibble(bp, q_offset, high_nibble);
+                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<COLS, WARPS, (WARPS != 8u)>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<COLS, WARPS, (WARPS != 8u)>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
 template <unsigned int COLS, unsigned int WARPS = 8u, bool Gated = false>
-__device__ __forceinline__ void termite_q4_0_tile_cols(
+__device__ __forceinline__ void antfly_q4_0_tile_cols(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -9920,22 +9920,22 @@ __device__ __forceinline__ void termite_q4_0_tile_cols(
     const float* up = nullptr,
     unsigned int activation = 0u
 ) {
-    termite_q4_0_tile_cols_at<COLS, WARPS, Gated>(dst, input, weight, rows, in_dim, out_dim, blockIdx.y, blockIdx.x * COLS, up, activation);
+    antfly_q4_0_tile_cols_at<COLS, WARPS, Gated>(dst, input, weight, rows, in_dim, out_dim, blockIdx.y, blockIdx.x * COLS, up, activation);
 }
 
 // tile-codegen:begin quant_cuda.q4_0_tile.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q4_0_tile_cols<4u>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q4_0_tile_cols<4u>(dst, input, weight, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_0_f32_tile4_w4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q4_0_tile_cols<4u, 4u>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_f32_tile4_w4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q4_0_tile_cols<4u, 4u>(dst, input, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q4_0_tile.0 family
 
 // Packed-input MMV traversal; callers retain their exact shared arrays and epilogues.
 template<unsigned int Cols>
-__device__ __forceinline__ void termite_q4_0_q8_1_cols_partial(
+__device__ __forceinline__ void antfly_q4_0_q8_1_cols_partial(
     float (&acc)[Cols], const unsigned char* q8_input, const unsigned char* weight,
     unsigned int row, unsigned int row_blocks, unsigned int out_dim,
     unsigned int col_tile, bool full_tile, unsigned int tid
@@ -9953,7 +9953,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_cols_partial(
             for (unsigned int c = 0u; c < Cols; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         } else {
             #pragma unroll
@@ -9961,7 +9961,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_cols_partial(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                    acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                    acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
                 }
             }
         }
@@ -9969,7 +9969,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_cols_partial(
 }
 
 // tile-codegen:begin quant_cuda.q4_0_tile.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -9980,11 +9980,11 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INP
     __shared__ float warp_partial[4][4];
     float acc[4];
     bool full_tile = col_tile + 3u < out_dim;
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048(
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -9997,11 +9997,11 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][4];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096(
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -10014,11 +10014,11 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][4];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -10029,8 +10029,8 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_
     __shared__ float warp_partial[4][8];
     float acc[4];
     bool full_tile = col_tile + 3u < out_dim;
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 8u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 8u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -10063,7 +10063,7 @@ __device__ __forceinline__ void antfly_q4_q8_two_columns(
     __shared__ float partial[2][Warps];
     #pragma unroll
     for (unsigned c = 0; c < 2; ++c) {
-        const float sum = termite_warp_reduce_sum(sums[c]);
+        const float sum = antfly_device_warp_reduce_sum(sums[c]);
         if ((tid & 31u) == 0) partial[c][tid / 32] = sum;
     }
     __syncthreads();
@@ -10094,7 +10094,7 @@ extern "C" __global__ void antfly_linear_q4_0_qkv_q8_1_f32_tile2_w4(ANTFLY_CUDA_
 
 // tile-codegen:begin projection.q4q8.rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Rows>
-__device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
+__device__ __forceinline__ void antfly_q4_0_q8_1_rows_impl(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight,
@@ -10136,12 +10136,12 @@ __device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
             if (row < rows) {
                 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
                 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-                q8_d[r] = termite_half_to_float(q8_d_h);
+                q8_d[r] = antfly_half_to_float(q8_d_h);
                 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-                q8_low0[r] = termite_load_i8x4_aligned(q8_values + q8_base0);
-                q8_high0[r] = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-                q8_low1[r] = termite_load_i8x4_aligned(q8_values + q8_base1);
-                q8_high1[r] = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+                q8_low0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0);
+                q8_high0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+                q8_low1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1);
+                q8_high1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
             } else {
                 q8_d[r] = 0.0f;
                 q8_low0[r] = 0;
@@ -10159,7 +10159,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
                 #pragma unroll
                 for (unsigned int r = 0u; r < rows_per_block; ++r) {
                     if (row_base + r < rows) {
-                        acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+                        acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
                     }
                 }
             }
@@ -10172,7 +10172,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
                     #pragma unroll
                     for (unsigned int r = 0u; r < rows_per_block; ++r) {
                         if (row_base + r < rows) {
-                            acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+                            acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
                         }
                     }
                 }
@@ -10184,7 +10184,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
     for (unsigned int r = 0u; r < rows_per_block; ++r) {
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
-            float sum = termite_warp_reduce_sum(acc[r][c]);
+            float sum = antfly_device_warp_reduce_sum(acc[r][c]);
             if (lane == 0u && warp < 8u) warp_partial[r][c][warp] = sum;
         }
     }
@@ -10213,7 +10213,7 @@ __device__ __forceinline__ void termite_q4_0_q8_1_rows_impl(
 // tile-codegen:end projection.q4q8.rows family
 // Named two-row operand staging retains SM100 register usage (32 versus 40).
 // tile-codegen:begin projection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     const unsigned int cols = 4u;
     const unsigned int rows_per_block = 2u;
     unsigned int col_tile = blockIdx.x * cols;
@@ -10239,14 +10239,14 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp0 = q8_input + (row0 * row_blocks + block) * 36u;
         unsigned short q8_d0_h = (unsigned short)q8_bp0[0] | ((unsigned short)q8_bp0[1] << 8);
-        float q8_d0 = termite_half_to_float(q8_d0_h);
+        float q8_d0 = antfly_half_to_float(q8_d0_h);
         const signed char* q8_values0 = (const signed char*)(q8_bp0 + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0);
-        int q8_high0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
-        int q8_low1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1);
-        int q8_high1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
+        int q8_low0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0);
+        int q8_high0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
+        int q8_low1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1);
+        int q8_high1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
 
         float q8_d1 = 0.0f;
         int q8_low0_1 = 0;
@@ -10256,12 +10256,12 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
         if (has_row1) {
             const unsigned char* q8_bp1 = q8_input + (row1 * row_blocks + block) * 36u;
             unsigned short q8_d1_h = (unsigned short)q8_bp1[0] | ((unsigned short)q8_bp1[1] << 8);
-            q8_d1 = termite_half_to_float(q8_d1_h);
+            q8_d1 = antfly_half_to_float(q8_d1_h);
             const signed char* q8_values1 = (const signed char*)(q8_bp1 + 4u);
-            q8_low0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0);
-            q8_high0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
-            q8_low1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1);
-            q8_high1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
+            q8_low0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0);
+            q8_high0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
+            q8_low1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1);
+            q8_high1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
         }
 
         if (full_tile) {
@@ -10269,8 +10269,8 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
             for (unsigned int c = 0u; c < cols; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc0[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-                if (has_row1) acc1[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+                acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+                if (has_row1) acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
             }
         } else {
             #pragma unroll
@@ -10278,8 +10278,8 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                    acc0[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-                    if (has_row1) acc1[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+                    acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+                    if (has_row1) acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
                 }
             }
         }
@@ -10287,8 +10287,8 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum0 = termite_warp_reduce_sum(acc0[c]);
-        float sum1 = termite_warp_reduce_sum(acc1[c]);
+        float sum0 = antfly_device_warp_reduce_sum(acc0[c]);
+        float sum1 = antfly_device_warp_reduce_sum(acc1[c]);
         if (lane == 0u && warp < 8u) {
             warp_partial[0][c][warp] = sum0;
             warp_partial[1][c][warp] = sum1;
@@ -10316,15 +10316,15 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CU
 // tile-codegen:end projection.direct.5 family
 
 // tile-codegen:begin quant_cuda.q4_0_tile.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
-    termite_q4_0_q8_1_rows_impl<4u>(dst, q8_input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+    antfly_q4_0_q8_1_rows_impl<4u>(dst, q8_input, weight, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
-    termite_q4_0_q8_1_rows_impl<8u>(dst, q8_input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+    antfly_q4_0_q8_1_rows_impl<8u>(dst, q8_input, weight, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down(
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -10337,13 +10337,13 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][8];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end quant_cuda.q4_0_tile.2 family
 
 // tile-codegen:begin projection.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -10358,13 +10358,13 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][8];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end projection.direct.6 family
 
 // tile-codegen:begin quant_cuda.q4_0_tile.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w10_e4b_down(
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -10377,13 +10377,13 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w10_e4b_down(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][10];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 10u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 10u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end quant_cuda.q4_0_tile.3 family
 
 // tile-codegen:begin projection.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int col_tile = blockIdx.x * cols;
     unsigned int row = blockIdx.y;
@@ -10395,14 +10395,14 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INP
     __shared__ float warp_partial[8][4];
     float acc[8];
     bool full_tile = col_tile + 7u < out_dim;
-    termite_q4_0_q8_1_cols_partial<8u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<8u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end projection.direct.7 family
 
 // tile-codegen:begin quant_cuda.q4_0_tile.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q4_0_tile_cols<8u>(dst, input, weight, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q4_0_tile_cols<8u>(dst, input, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q4_0_tile.4 family
 
@@ -10411,7 +10411,7 @@ extern "C" __global__ void termite_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEA
 // Only the matching dot traversal is shared. Activation stays in the exported
 // epilogue to preserve libdevice inlining and architecture register budgets.
 template <unsigned int WARPS>
-__device__ __forceinline__ void termite_q4_0_activation_slice_partials(
+__device__ __forceinline__ void antfly_q4_0_activation_slice_partials(
     const float* input, const unsigned char* weight,
     unsigned int in_dim, unsigned int out_dim, unsigned int row,
     unsigned int col_tile, unsigned int tid, unsigned int lane, unsigned int warp,
@@ -10433,20 +10433,20 @@ __device__ __forceinline__ void termite_q4_0_activation_slice_partials(
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += x * termite_q4_0_value_nibble(bp, q_offset, high_nibble);
+                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < 4u; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && (WARPS == 8u || warp < WARPS)) warp_partial[c][warp] = sum;
     }
 }
 
 // tile-codegen:begin quant_cuda.q4_0_tile.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_tile4(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_f32_tile4(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -10454,7 +10454,7 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_til
     unsigned int lane = tid & 31u;
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][8];
-    termite_q4_0_activation_slice_partials<8u>(input, weight, in_dim, out_dim, row, col_tile, tid, lane, warp, warp_partial);
+    antfly_q4_0_activation_slice_partials<8u>(input, weight, in_dim, out_dim, row, col_tile, tid, lane, warp, warp_partial);
     __syncthreads();
     if (tid == 0u) {
         #pragma unroll
@@ -10465,14 +10465,14 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_til
                 #pragma unroll
                 for (unsigned int w = 0; w < 8u; ++w) y += warp_partial[c][w];
                 dst[row * out_dim + col] =
-                    termite_decoder_activation_f32(y, activation) *
+                    antfly_decoder_activation_precise_f32(y, activation) *
                     source[row * source_cols + source_start + col];
             }
         }
     }
 }
 
-extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_tile4_w4(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_f32_tile4_w4(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -10480,7 +10480,7 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_til
     unsigned int lane = tid & 31u;
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][4];
-    termite_q4_0_activation_slice_partials<4u>(input, weight, in_dim, out_dim, row, col_tile, tid, lane, warp, warp_partial);
+    antfly_q4_0_activation_slice_partials<4u>(input, weight, in_dim, out_dim, row, col_tile, tid, lane, warp, warp_partial);
     __syncthreads();
     if (tid == 0u) {
         #pragma unroll
@@ -10491,7 +10491,7 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_til
                 #pragma unroll
                 for (unsigned int w = 0; w < 4u; ++w) y += warp_partial[c][w];
                 dst[row * out_dim + col] =
-                    termite_decoder_activation_f32(y, activation) *
+                    antfly_decoder_activation_precise_f32(y, activation) *
                     source[row * source_cols + source_start + col];
             }
         }
@@ -10500,7 +10500,7 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_f32_til
 // tile-codegen:end quant_cuda.q4_0_tile.5 family
 
 // tile-codegen:begin projection.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
+extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight,
@@ -10522,10 +10522,10 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f3
     __shared__ float warp_partial[4][8];
     float acc[4];
     bool full_tile = col_tile + 3u < out_dim;
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
     #pragma unroll
     for (unsigned int c = 0; c < 4u; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -10538,7 +10538,7 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f3
                 #pragma unroll
                 for (unsigned int w = 0; w < (blockDim.x >> 5); ++w) y += warp_partial[c][w];
                 dst[row * out_dim + col] =
-                    termite_decoder_activation_f32(y, activation) *
+                    antfly_decoder_activation_precise_f32(y, activation) *
                     source[row * source_cols + source_start + col];
             }
         }
@@ -10547,20 +10547,20 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f3
 // tile-codegen:end projection.direct.8 family
 
 // tile-codegen:begin quant_cuda.q4_0_tile.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    termite_q4_0_tile_cols<4u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
+extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    antfly_q4_0_tile_cols<4u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
 
-extern "C" __global__ void termite_linear_q4_0_gated_down_f32_tile4_w4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    termite_q4_0_tile_cols<4u, 4u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
+extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile4_w4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    antfly_q4_0_tile_cols<4u, 4u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
 
-extern "C" __global__ void termite_linear_q4_0_gated_down_f32_tile8(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    termite_q4_0_tile_cols<8u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
+extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile8(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    antfly_q4_0_tile_cols<8u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
 
-extern "C" __global__ void termite_linear_q4_0_gated_down_f32_tile16(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-    termite_q4_0_tile_cols<16u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
+extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile16(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+    antfly_q4_0_tile_cols<16u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
 // tile-codegen:end quant_cuda.q4_0_tile.6 family
 
@@ -10568,22 +10568,22 @@ extern "C" __global__ void termite_linear_q4_0_gated_down_f32_tile16(ANTFLY_CUDA
 // Q6_K blocks have an even 210-byte stride. Two aligned 16-bit loads
 // handle either 32-bit alignment without misaligned word reads. Unpack all
 // four bytes together, then sign-extend each six-bit value independently.
-__device__ __forceinline__ unsigned termite_load_q6_u32_2aligned(const unsigned char* p) {
+__device__ __forceinline__ unsigned antfly_load_q6_u32_2aligned(const unsigned char* p) {
     const unsigned short* h = (const unsigned short*)p;
     return unsigned(h[0]) | (unsigned(h[1]) << 16);
 }
 
-__device__ __forceinline__ int termite_pack_q6k_i8x4_sub(const unsigned char* bp, unsigned sub, unsigned offset) {
+__device__ __forceinline__ int antfly_pack_q6k_i8x4_sub(const unsigned char* bp, unsigned sub, unsigned offset) {
     unsigned half = sub >> 3, group = (sub & 7) >> 1, lbase = (sub & 1) * 16 + offset;
-    unsigned lo = termite_load_q6_u32_2aligned(bp + half * 64 + (group & 1) * 32 + lbase);
-    unsigned hi = termite_load_q6_u32_2aligned(bp + 128 + half * 32 + lbase);
+    unsigned lo = antfly_load_q6_u32_2aligned(bp + half * 64 + (group & 1) * 32 + lbase);
+    unsigned hi = antfly_load_q6_u32_2aligned(bp + 128 + half * 32 + lbase);
     unsigned q = ((lo >> ((group >> 1) * 4)) & 0x0f0f0f0fu) | (((hi >> (group * 2)) & 0x03030303u) << 4);
     unsigned sign = (~q) & 0x20202020u;
     return int((q ^ 0x20202020u) | (sign << 1) | (sign << 2));
 }
 
 
-__device__ float termite_q4k_value_broadcast_scale(const unsigned char* bp, unsigned int value_index, unsigned int lane) {
+__device__ float antfly_q4k_value_broadcast_scale(const unsigned char* bp, unsigned int value_index, unsigned int lane) {
     unsigned int sub = value_index / 32u;
     unsigned int chunk = value_index / 64u;
     float d = 0.0f;
@@ -10593,11 +10593,11 @@ __device__ float termite_q4k_value_broadcast_scale(const unsigned char* bp, unsi
     if (lane == 0u) {
         unsigned short dh = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
         unsigned short dminh = (unsigned short)bp[2] | ((unsigned short)bp[3] << 8);
-        d = termite_half_to_float(dh);
-        dmin = termite_half_to_float(dminh);
+        d = antfly_half_to_float(dh);
+        dmin = antfly_half_to_float(dminh);
         const unsigned char* scales = bp + 4u;
-        scale_i = termite_q4k_scale(scales, sub);
-        min_i = termite_q4k_min(scales, sub);
+        scale_i = antfly_q4k_scale(scales, sub);
+        min_i = antfly_q4k_min(scales, sub);
     }
     d = __shfl_sync(0xffffffffu, d, 0);
     dmin = __shfl_sync(0xffffffffu, dmin, 0);
@@ -10609,17 +10609,17 @@ __device__ float termite_q4k_value_broadcast_scale(const unsigned char* bp, unsi
     return (d * (float)scale_i) * (float)q - (dmin * (float)min_i);
 }
 
-static constexpr unsigned int TERMITE_QTC_M = 64u;
-static constexpr unsigned int TERMITE_QTC_N = 32u;
-static constexpr unsigned int TERMITE_QTC_K = 16u;
-static constexpr unsigned int TERMITE_QTC_THREADS = 256u;
+static constexpr unsigned int ANTFLY_QTC_M = 64u;
+static constexpr unsigned int ANTFLY_QTC_N = 32u;
+static constexpr unsigned int ANTFLY_QTC_K = 16u;
+static constexpr unsigned int ANTFLY_QTC_THREADS = 256u;
 
-__device__ __forceinline__ half termite_half_from_le(const unsigned char* src) {
+__device__ __forceinline__ half antfly_half_from_le(const unsigned char* src) {
     unsigned short bits = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
     return __ushort_as_half(bits);
 }
 
-__device__ __forceinline__ half termite_q8_0_tc_value_at(
+__device__ __forceinline__ half antfly_q8_0_tc_value_at(
     const unsigned char* packed,
     unsigned int out_dim,
     unsigned int col,
@@ -10630,12 +10630,12 @@ __device__ __forceinline__ half termite_q8_0_tc_value_at(
     unsigned int lane = k_abs & 31u;
     unsigned int block_index = col * row_blocks + block;
     unsigned int block_count = out_dim * row_blocks;
-    half d = termite_half_from_le(packed + block_index * 2u);
+    half d = antfly_half_from_le(packed + block_index * 2u);
     signed char q = (signed char)packed[block_count * 2u + block_index * 32u + lane];
     return __float2half_rn((float)q * __half2float(d));
 }
 
-__device__ __forceinline__ half termite_q4_k_tc_value_at(
+__device__ __forceinline__ half antfly_q4_k_tc_value_at(
     const unsigned char* packed,
     unsigned int out_dim,
     unsigned int col,
@@ -10651,8 +10651,8 @@ __device__ __forceinline__ half termite_q4_k_tc_value_at(
     unsigned int block_count = out_dim * row_blocks;
     const unsigned char* meta = packed + block_index * 20u;
     const unsigned char* qs = packed + block_count * 20u + block_index * 128u;
-    half dh = termite_half_from_le(meta);
-    half dminh = termite_half_from_le(meta + 2u);
+    half dh = antfly_half_from_le(meta);
+    half dminh = antfly_half_from_le(meta + 2u);
     float d = __half2float(dh);
     float dmin = __half2float(dminh);
     unsigned char packed_q = qs[chunk * 32u + lane];
@@ -10686,7 +10686,7 @@ __device__ __forceinline__ half termite_q4_k_tc_value_at(
 //   copy raw[block*18 .. block*18+2)  -> out[block*2 .. block*2+2)
 //   copy raw[block*18+2 .. block*18+18) -> out[block_count*2 + block*16 ..)
 // Total packed size = block_count * 18 bytes.
-__device__ __forceinline__ half termite_q4_0_tc_value_at(
+__device__ __forceinline__ half antfly_q4_0_tc_value_at(
     const unsigned char* packed,
     unsigned int out_dim,
     unsigned int col,
@@ -10697,20 +10697,20 @@ __device__ __forceinline__ half termite_q4_0_tc_value_at(
     unsigned int lane = k_abs & 31u;
     unsigned int block_index = col * row_blocks + block;
     unsigned int block_count = out_dim * row_blocks;
-    half d = termite_half_from_le(packed + block_index * 2u);
+    half d = antfly_half_from_le(packed + block_index * 2u);
     unsigned char packed_q = packed[block_count * 2u + block_index * 16u + (lane & 15u)];
     int q = lane < 16u ? (int)(packed_q & 0x0fu) : (int)(packed_q >> 4u);
     return __float2half_rn((float)(q - 8) * __half2float(d));
 }
 
-static constexpr unsigned int TERMITE_QTC_FMT_Q8_0 = 0u;
-static constexpr unsigned int TERMITE_QTC_FMT_Q4_K = 1u;
-static constexpr unsigned int TERMITE_QTC_FMT_Q4_0 = 2u;
+static constexpr unsigned int ANTFLY_QTC_FMT_Q8_0 = 0u;
+static constexpr unsigned int ANTFLY_QTC_FMT_Q4_K = 1u;
+static constexpr unsigned int ANTFLY_QTC_FMT_Q4_0 = 2u;
 
 // Float-returning Q4_0 dequant for the bf16 tensor-core mirror. Identical math
-// to termite_q4_0_tc_value_at but the result stays in float so the caller
+// to antfly_q4_0_tc_value_at but the result stays in float so the caller
 // rounds once to the WMMA element type (maximizes precision).
-__device__ __forceinline__ float termite_q4_0_tc_value_at_f32(
+__device__ __forceinline__ float antfly_q4_0_tc_value_at_f32(
     const unsigned char* packed,
     unsigned int out_dim,
     unsigned int col,
@@ -10721,13 +10721,13 @@ __device__ __forceinline__ float termite_q4_0_tc_value_at_f32(
     unsigned int lane = k_abs & 31u;
     unsigned int block_index = col * row_blocks + block;
     unsigned int block_count = out_dim * row_blocks;
-    half d = termite_half_from_le(packed + block_index * 2u);
+    half d = antfly_half_from_le(packed + block_index * 2u);
     unsigned char packed_q = packed[block_count * 2u + block_index * 16u + (lane & 15u)];
     int q = lane < 16u ? (int)(packed_q & 0x0fu) : (int)(packed_q >> 4u);
     return (float)(q - 8) * __half2float(d);
 }
 
-// WMMA element policy for termite_qtc_hmma_tile. The half specialization
+// WMMA element policy for antfly_qtc_hmma_tile. The half specialization
 // reproduces the original tile code exactly (from_float == __float2half_rn,
 // load_b == the FMT dequant ternary), so the emitted code for the existing f16
 // Q8_0/Q4_K/Q4_0 tc_hmma kernels is byte-for-byte unchanged. The bf16
@@ -10735,10 +10735,10 @@ __device__ __forceinline__ float termite_q4_0_tc_value_at_f32(
 // __nv_bfloat16 shares f32's exponent range, so bf16*bf16 -> f32 WMMA stays
 // bit-close to the exact f32 mirror. bf16 is wired for Q4_0 only.
 template <typename WmmaElem>
-struct termite_qtc_tile_ops;
+struct antfly_qtc_tile_ops;
 
 template <>
-struct termite_qtc_tile_ops<half> {
+struct antfly_qtc_tile_ops<half> {
     static __device__ __forceinline__ half from_float(float x) {
         return __float2half_rn(x);
     }
@@ -10750,16 +10750,16 @@ struct termite_qtc_tile_ops<half> {
         unsigned int row_blocks,
         unsigned int k_abs
     ) {
-        return FMT == TERMITE_QTC_FMT_Q4_K
-            ? termite_q4_k_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs)
-            : (FMT == TERMITE_QTC_FMT_Q4_0
-                ? termite_q4_0_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs)
-                : termite_q8_0_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs));
+        return FMT == ANTFLY_QTC_FMT_Q4_K
+            ? antfly_q4_k_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs)
+            : (FMT == ANTFLY_QTC_FMT_Q4_0
+                ? antfly_q4_0_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs)
+                : antfly_q8_0_tc_value_at(packed_weight, out_dim, col, row_blocks, k_abs));
     }
 };
 
 template <>
-struct termite_qtc_tile_ops<__nv_bfloat16> {
+struct antfly_qtc_tile_ops<__nv_bfloat16> {
     static __device__ __forceinline__ __nv_bfloat16 from_float(float x) {
         return __float2bfloat16_rn(x);
     }
@@ -10773,12 +10773,12 @@ struct termite_qtc_tile_ops<__nv_bfloat16> {
         unsigned int k_abs
     ) {
         return __float2bfloat16_rn(
-            termite_q4_0_tc_value_at_f32(packed_weight, out_dim, col, row_blocks, k_abs));
+            antfly_q4_0_tc_value_at_f32(packed_weight, out_dim, col, row_blocks, k_abs));
     }
 };
 
 template <unsigned int MODE, unsigned int FMT, typename WmmaElem = half>
-__device__ void termite_qtc_hmma_tile(
+__device__ void antfly_qtc_hmma_tile(
     float* dst,
     const float* input,
     const unsigned char* packed_weight,
@@ -10793,34 +10793,34 @@ __device__ void termite_qtc_hmma_tile(
     if (warp >= 8u) return;
     unsigned int warp_m = warp & 3u;
     unsigned int warp_n = warp >> 2;
-    unsigned int row_base = blockIdx.y * TERMITE_QTC_M;
-    unsigned int col_base = blockIdx.x * TERMITE_QTC_N;
-    unsigned int row_blocks = FMT == TERMITE_QTC_FMT_Q4_K ? (in_dim / 256u) : (in_dim / 32u);
+    unsigned int row_base = blockIdx.y * ANTFLY_QTC_M;
+    unsigned int col_base = blockIdx.x * ANTFLY_QTC_N;
+    unsigned int row_blocks = FMT == ANTFLY_QTC_FMT_Q4_K ? (in_dim / 256u) : (in_dim / 32u);
 
-    __shared__ WmmaElem a_tile[TERMITE_QTC_M * TERMITE_QTC_K];
-    __shared__ WmmaElem b_tile[TERMITE_QTC_K * TERMITE_QTC_N];
-    __shared__ float c_tile[TERMITE_QTC_M * TERMITE_QTC_N];
+    __shared__ WmmaElem a_tile[ANTFLY_QTC_M * ANTFLY_QTC_K];
+    __shared__ WmmaElem b_tile[ANTFLY_QTC_K * ANTFLY_QTC_N];
+    __shared__ float c_tile[ANTFLY_QTC_M * ANTFLY_QTC_N];
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
     wmma::fill_fragment(acc, 0.0f);
 
-    for (unsigned int k_base = 0; k_base < in_dim; k_base += TERMITE_QTC_K) {
-        for (unsigned int i = tid; i < TERMITE_QTC_M * TERMITE_QTC_K; i += TERMITE_QTC_THREADS) {
-            unsigned int local_row = i / TERMITE_QTC_K;
-            unsigned int local_k = i - local_row * TERMITE_QTC_K;
+    for (unsigned int k_base = 0; k_base < in_dim; k_base += ANTFLY_QTC_K) {
+        for (unsigned int i = tid; i < ANTFLY_QTC_M * ANTFLY_QTC_K; i += ANTFLY_QTC_THREADS) {
+            unsigned int local_row = i / ANTFLY_QTC_K;
+            unsigned int local_k = i - local_row * ANTFLY_QTC_K;
             unsigned int row = row_base + local_row;
             unsigned int k_abs = k_base + local_k;
             float x = (row < rows && k_abs < in_dim) ? input[row * in_dim + k_abs] : 0.0f;
-            a_tile[i] = termite_qtc_tile_ops<WmmaElem>::from_float(x);
+            a_tile[i] = antfly_qtc_tile_ops<WmmaElem>::from_float(x);
         }
-        for (unsigned int i = tid; i < TERMITE_QTC_K * TERMITE_QTC_N; i += TERMITE_QTC_THREADS) {
-            unsigned int local_k = i / TERMITE_QTC_N;
-            unsigned int local_col = i - local_k * TERMITE_QTC_N;
+        for (unsigned int i = tid; i < ANTFLY_QTC_K * ANTFLY_QTC_N; i += ANTFLY_QTC_THREADS) {
+            unsigned int local_k = i / ANTFLY_QTC_N;
+            unsigned int local_col = i - local_k * ANTFLY_QTC_N;
             unsigned int col = col_base + local_col;
             unsigned int k_abs = k_base + local_k;
-            WmmaElem w = termite_qtc_tile_ops<WmmaElem>::from_float(0.0f);
+            WmmaElem w = antfly_qtc_tile_ops<WmmaElem>::from_float(0.0f);
             if (col < out_dim && k_abs < in_dim) {
-                w = termite_qtc_tile_ops<WmmaElem>::template load_b<FMT>(packed_weight, out_dim, col, row_blocks, k_abs);
+                w = antfly_qtc_tile_ops<WmmaElem>::template load_b<FMT>(packed_weight, out_dim, col, row_blocks, k_abs);
             }
             b_tile[i] = w;
         }
@@ -10828,18 +10828,18 @@ __device__ void termite_qtc_hmma_tile(
 
         wmma::fragment<wmma::matrix_a, 16, 16, 16, WmmaElem, wmma::row_major> a_frag;
         wmma::fragment<wmma::matrix_b, 16, 16, 16, WmmaElem, wmma::row_major> b_frag;
-        wmma::load_matrix_sync(a_frag, a_tile + warp_m * 16u * TERMITE_QTC_K, TERMITE_QTC_K);
-        wmma::load_matrix_sync(b_frag, b_tile + warp_n * 16u, TERMITE_QTC_N);
+        wmma::load_matrix_sync(a_frag, a_tile + warp_m * 16u * ANTFLY_QTC_K, ANTFLY_QTC_K);
+        wmma::load_matrix_sync(b_frag, b_tile + warp_n * 16u, ANTFLY_QTC_N);
         wmma::mma_sync(acc, a_frag, b_frag, acc);
         __syncthreads();
     }
 
-    wmma::store_matrix_sync(c_tile + warp_m * 16u * TERMITE_QTC_N + warp_n * 16u, acc, TERMITE_QTC_N, wmma::mem_row_major);
+    wmma::store_matrix_sync(c_tile + warp_m * 16u * ANTFLY_QTC_N + warp_n * 16u, acc, ANTFLY_QTC_N, wmma::mem_row_major);
     __syncthreads();
 
-    for (unsigned int i = tid; i < TERMITE_QTC_M * TERMITE_QTC_N; i += TERMITE_QTC_THREADS) {
-        unsigned int local_row = i / TERMITE_QTC_N;
-        unsigned int local_col = i - local_row * TERMITE_QTC_N;
+    for (unsigned int i = tid; i < ANTFLY_QTC_M * ANTFLY_QTC_N; i += ANTFLY_QTC_THREADS) {
+        unsigned int local_row = i / ANTFLY_QTC_N;
+        unsigned int local_col = i - local_row * ANTFLY_QTC_N;
         unsigned int row = row_base + local_row;
         unsigned int col = col_base + local_col;
         if (row >= rows || col >= out_dim) continue;
@@ -10855,7 +10855,7 @@ __device__ void termite_qtc_hmma_tile(
 }
 
 // tile-codegen:begin quant_cuda.tc_hmma.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_f32_tc_hmma(
+extern "C" __global__ void antfly_linear_q8_0_f32_tc_hmma(
     float* dst,
     const float* input,
     const unsigned char* packed_weight,
@@ -10863,50 +10863,18 @@ extern "C" __global__ void termite_linear_q8_0_f32_tc_hmma(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_qtc_hmma_tile<0u, TERMITE_QTC_FMT_Q8_0>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<0u, ANTFLY_QTC_FMT_Q8_0>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<1u, TERMITE_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<1u, ANTFLY_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<2u, TERMITE_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q8_0_bias_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<2u, ANTFLY_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q8_0_bias_add_f32_tc_hmma(
-    float* dst,
-    const float* input,
-    const unsigned char* packed_weight,
-    const float* bias,
-    const float* residual,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim
-) {
-    termite_qtc_hmma_tile<3u, TERMITE_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, residual, rows, in_dim, out_dim);
-}
-
-extern "C" __global__ void termite_linear_q4_k_f32_tc_hmma(
-    float* dst,
-    const float* input,
-    const unsigned char* packed_weight,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim
-) {
-    termite_qtc_hmma_tile<0u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
-}
-
-extern "C" __global__ void termite_linear_q4_k_bias_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<1u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
-}
-
-extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<2u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
-}
-
-extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tc_hmma(
+extern "C" __global__ void antfly_linear_q8_0_bias_add_f32_tc_hmma(
     float* dst,
     const float* input,
     const unsigned char* packed_weight,
@@ -10916,26 +10884,58 @@ extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tc_hmma(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_qtc_hmma_tile<3u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, residual, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<3u, ANTFLY_QTC_FMT_Q8_0>(dst, input, packed_weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<4u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_f32_tc_hmma(
+    float* dst,
+    const float* input,
+    const unsigned char* packed_weight,
+    unsigned int rows,
+    unsigned int in_dim,
+    unsigned int out_dim
+) {
+    antfly_qtc_hmma_tile<0u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_relu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
-    termite_qtc_hmma_tile<5u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<1u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_triple_bias_f32_tc_hmma(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_TC_HMMA_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<2u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+}
+
+extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_tc_hmma(
+    float* dst,
+    const float* input,
+    const unsigned char* packed_weight,
+    const float* bias,
+    const float* residual,
+    unsigned int rows,
+    unsigned int in_dim,
+    unsigned int out_dim
+) {
+    antfly_qtc_hmma_tile<3u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, residual, rows, in_dim, out_dim);
+}
+
+extern "C" __global__ void antfly_linear_q4_k_bias_quick_gelu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<4u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+}
+
+extern "C" __global__ void antfly_linear_q4_k_bias_relu_f32_tc_hmma(ANTFLY_CUDA_PACKED_LINEAR_BIAS_PARAMS) {
+    antfly_qtc_hmma_tile<5u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+}
+
+extern "C" __global__ void antfly_linear_q4_k_triple_bias_f32_tc_hmma(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_TC_HMMA_PARAMS) {
     unsigned int projection = blockIdx.z;
     float* dst = projection == 0u ? dst_a : (projection == 1u ? dst_b : dst_c);
     const unsigned char* packed_weight = projection == 0u ? packed_weight_a : (projection == 1u ? packed_weight_b : packed_weight_c);
     const float* bias = projection == 0u ? bias_a : (projection == 1u ? bias_b : bias_c);
-    termite_qtc_hmma_tile<1u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<1u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_pair_bias_f32_tc_hmma(
+extern "C" __global__ void antfly_linear_q4_k_pair_bias_f32_tc_hmma(
     float* dst_a,
     float* dst_b,
     const float* input,
@@ -10951,10 +10951,10 @@ extern "C" __global__ void termite_linear_q4_k_pair_bias_f32_tc_hmma(
     float* dst = projection == 0u ? dst_a : dst_b;
     const unsigned char* packed_weight = projection == 0u ? packed_weight_a : packed_weight_b;
     const float* bias = projection == 0u ? bias_a : bias_b;
-    termite_qtc_hmma_tile<1u, TERMITE_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<1u, ANTFLY_QTC_FMT_Q4_K>(dst, input, packed_weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma(
+extern "C" __global__ void antfly_linear_q4_0_f32_tc_hmma(
     float* dst,
     const float* input,
     const unsigned char* packed_weight,
@@ -10962,7 +10962,7 @@ extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_qtc_hmma_tile<0u, TERMITE_QTC_FMT_Q4_0>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<0u, ANTFLY_QTC_FMT_Q4_0>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
 
@@ -10976,7 +10976,7 @@ extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma(
 // exponent range, so these stay numerically close to the exact f32 mirror even
 // when Gemma activations exceed f16's 65504 limit.
 // tile-codegen:begin quant_cuda.tc_hmma.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma_bf16(
+extern "C" __global__ void antfly_linear_q4_0_f32_tc_hmma_bf16(
     float* dst,
     const float* input,
     const unsigned char* packed_weight,
@@ -10985,7 +10985,7 @@ extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma_bf16(
     unsigned int out_dim
 ) {
 #if __CUDA_ARCH__ >= 800
-    termite_qtc_hmma_tile<0u, TERMITE_QTC_FMT_Q4_0, __nv_bfloat16>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
+    antfly_qtc_hmma_tile<0u, ANTFLY_QTC_FMT_Q4_0, __nv_bfloat16>(dst, input, packed_weight, nullptr, nullptr, rows, in_dim, out_dim);
 #endif
 }
 // tile-codegen:end quant_cuda.tc_hmma.1 family
@@ -10997,7 +10997,7 @@ extern "C" __global__ void termite_linear_q4_0_f32_tc_hmma_bf16(
 
 
 template <unsigned int COLS, unsigned int MODE>
-__device__ void termite_q4k_tile_cols(
+__device__ void antfly_q4k_tile_cols(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -11024,7 +11024,7 @@ __device__ void termite_q4k_tile_cols(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-                    acc[c] += x * termite_q4k_value(bp, tid);
+                    acc[c] += x * antfly_q4k_value(bp, tid);
                 }
             }
         }
@@ -11059,7 +11059,7 @@ __device__ void termite_q4k_tile_cols(
 }
 
 template <unsigned int ROWS_PER_BLOCK, unsigned int COLS, unsigned int MODE>
-__device__ void termite_q4k_tile_rows_cols(
+__device__ void antfly_q4k_tile_rows_cols(
     float* dst,
     const float* input,
     const unsigned char* weight,
@@ -11089,7 +11089,7 @@ __device__ void termite_q4k_tile_rows_cols(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-                    float q = termite_q4k_value(bp, tid);
+                    float q = antfly_q4k_value(bp, tid);
                     #pragma unroll
                     for (unsigned int r = 0; r < ROWS_PER_BLOCK; ++r) {
                         acc[r][c] += x[r] * q;
@@ -11126,7 +11126,7 @@ __device__ void termite_q4k_tile_rows_cols(
 
 
 template <unsigned int ROWS_PER_BLOCK, unsigned int COLS, bool RELU, bool SEPARATE_INPUTS>
-__device__ void termite_q4k_pair_tile_rows_cols(
+__device__ void antfly_q4k_pair_tile_rows_cols(
     float* dst_a,
     float* dst_b,
     const float* input,
@@ -11171,8 +11171,8 @@ __device__ void termite_q4k_pair_tile_rows_cols(
                 if (col < out_dim) {
                     const unsigned char* bp_a = weight_a + (col * row_blocks + block) * 144u;
                     const unsigned char* bp_b = weight_b + (col * row_blocks + block) * 144u;
-                    float qa = termite_q4k_value(bp_a, tid);
-                    float qb = termite_q4k_value(bp_b, tid);
+                    float qa = antfly_q4k_value(bp_a, tid);
+                    float qb = antfly_q4k_value(bp_b, tid);
                     #pragma unroll
                     for (unsigned int r = 0; r < ROWS_PER_BLOCK; ++r) {
                         acc_a[r][c] += x_a[r] * qa;
@@ -11228,96 +11228,96 @@ __device__ void termite_q4k_pair_tile_rows_cols(
 }
 
 // tile-codegen:begin quant_cuda.k_quant family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q4k_tile_cols<4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q4k_tile_cols<4u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q6_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-#define TERMITE_K_TILE_INPUT(index) input[index]
-#define TERMITE_K_TILE_BYTES 210u
-#define TERMITE_K_TILE_VALUE termite_q6k_value
+extern "C" __global__ void antfly_linear_q6_k_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+#define ANTFLY_K_TILE_INPUT(index) input[index]
+#define ANTFLY_K_TILE_BYTES 210u
+#define ANTFLY_K_TILE_VALUE antfly_q6k_value
 #include "../kernels/quant_k_tile4_partials.cuh"
 }
 
-extern "C" __global__ void termite_linear_q4_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-#define TERMITE_K_TILE_INPUT(index) termite_decoder_activation_f32(gate[index], activation) * up[index]
-#define TERMITE_K_TILE_BYTES 144u
-#define TERMITE_K_TILE_VALUE termite_q4k_value
+extern "C" __global__ void antfly_linear_q4_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+#define ANTFLY_K_TILE_INPUT(index) antfly_decoder_activation_precise_f32(gate[index], activation) * up[index]
+#define ANTFLY_K_TILE_BYTES 144u
+#define ANTFLY_K_TILE_VALUE antfly_q4k_value
 #include "../kernels/quant_k_tile4_partials.cuh"
 }
 
-extern "C" __global__ void termite_linear_q6_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
-#define TERMITE_K_TILE_INPUT(index) termite_decoder_activation_f32(gate[index], activation) * up[index]
-#define TERMITE_K_TILE_BYTES 210u
-#define TERMITE_K_TILE_VALUE termite_q6k_value
+extern "C" __global__ void antfly_linear_q6_k_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+#define ANTFLY_K_TILE_INPUT(index) antfly_decoder_activation_precise_f32(gate[index], activation) * up[index]
+#define ANTFLY_K_TILE_BYTES 210u
+#define ANTFLY_K_TILE_VALUE antfly_q6k_value
 #include "../kernels/quant_k_tile4_partials.cuh"
 }
 
-extern "C" __global__ void termite_linear_q4_k_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
-    termite_q4k_tile_cols<8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+    antfly_q4k_tile_cols<8u, 0u>(dst, input, weight, nullptr, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_cols<4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_cols<4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_fast_r2c8(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 2u, 8u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_gelu_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_quant_tile_rows_cols_fast<true, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_fast_r4c4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_quant_tile_rows_cols_fast<true, 4u, 4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_bias_f32_tile8_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_span_bias_f32_tile8_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 8u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_bias_relu_f32_tile8_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 8u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_span_bias_relu_f32_tile8_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 8u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_bias_f32_tile4_r8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<8u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_span_bias_f32_tile4_r8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<8u, 4u, 1u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_bias_relu_f32_tile4_r8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<8u, 4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_span_bias_relu_f32_tile4_r8(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<8u, 4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_pair_bias_f32_tile8_r2(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
-    termite_q4k_pair_tile_rows_cols<2u, 8u, false, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_span_pair_bias_f32_tile8_r2(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
+    antfly_q4k_pair_tile_rows_cols<2u, 8u, false, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_pair_bias_relu_f32_tile8_r2(
+extern "C" __global__ void antfly_linear_q4_k_span_pair_bias_relu_f32_tile8_r2(
     float* dst_a,
     float* dst_b,
     const float* input,
@@ -11329,10 +11329,10 @@ extern "C" __global__ void termite_linear_q4_k_span_pair_bias_relu_f32_tile8_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_q4k_pair_tile_rows_cols<2u, 8u, true, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    antfly_q4k_pair_tile_rows_cols<2u, 8u, true, false>(dst_a, dst_b, input, nullptr, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_span_pair2_bias_f32_tile8_r2(
+extern "C" __global__ void antfly_linear_q4_k_span_pair2_bias_f32_tile8_r2(
     float* dst_a,
     float* dst_b,
     const float* input_a,
@@ -11345,26 +11345,26 @@ extern "C" __global__ void termite_linear_q4_k_span_pair2_bias_f32_tile8_r2(
     unsigned int in_dim,
     unsigned int out_dim
 ) {
-    termite_q4k_pair_tile_rows_cols<2u, 8u, false, true>(dst_a, dst_b, input_a, input_b, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
+    antfly_q4k_pair_tile_rows_cols<2u, 8u, false, true>(dst_a, dst_b, input_a, input_b, weight_a, bias_a, weight_b, bias_b, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_cols<4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_quick_gelu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_cols<4u, 2u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_relu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_cols<4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_relu_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_cols<4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_relu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
-    termite_q4k_tile_rows_cols<2u, 4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_relu_f32_tile4_r2(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+    antfly_q4k_tile_rows_cols<2u, 4u, 4u>(dst, input, weight, bias, nullptr, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_add_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
-    termite_q4k_tile_cols<4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_k_bias_add_f32_tile4(ANTFLY_CUDA_QUANT_LINEAR_RESIDUAL_PARAMS) {
+    antfly_q4k_tile_cols<4u, 3u>(dst, input, weight, bias, residual, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_k_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -11375,13 +11375,13 @@ extern "C" __global__ void termite_linear_q4_k_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
         for (unsigned int i = 0; i < 256u; ++i) {
-            acc += input[row * in_dim + block * 256u + i] * termite_q4k_value(bp, i);
+            acc += input[row * in_dim + block * 256u + i] * antfly_q4k_value(bp, i);
         }
     }
     dst[idx] = acc;
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_bias_f32(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -11392,13 +11392,13 @@ extern "C" __global__ void termite_linear_q4_k_bias_f32(ANTFLY_CUDA_QUANT_LINEAR
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
         for (unsigned int i = 0; i < 256u; ++i) {
-            acc += input[row * in_dim + block * 256u + i] * termite_q4k_value(bp, i);
+            acc += input[row * in_dim + block * 256u + i] * antfly_q4k_value(bp, i);
         }
     }
     dst[idx] = acc;
 }
 
-extern "C" __global__ void termite_linear_q4_k_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int out_idx = blockIdx.x;
     unsigned int total = rows * out_dim;
     if (out_idx >= total) return;
@@ -11408,7 +11408,7 @@ extern "C" __global__ void termite_linear_q4_k_f32_tiled(ANTFLY_CUDA_QUANT_LINEA
     if (tid == 0u) dst[out_idx] = partial[0];
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_bias_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
     unsigned int out_idx = blockIdx.x;
     unsigned int total = rows * out_dim;
     if (out_idx >= total) return;
@@ -11418,7 +11418,7 @@ extern "C" __global__ void termite_linear_q4_k_bias_f32_tiled(ANTFLY_CUDA_QUANT_
     if (tid == 0u) dst[out_idx] = partial[0] + bias[col];
 }
 
-extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_bias_quick_gelu_f32_tiled(ANTFLY_CUDA_QUANT_LINEAR_BIAS_PARAMS) {
     unsigned int out_idx = blockIdx.x;
     unsigned int total = rows * out_dim;
     if (out_idx >= total) return;
@@ -11431,7 +11431,7 @@ extern "C" __global__ void termite_linear_q4_k_bias_quick_gelu_f32_tiled(ANTFLY_
     }
 }
 
-extern "C" __global__ void termite_linear_q4_k_triple_bias_f32(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_triple_bias_f32(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int plane = rows * out_dim;
     unsigned int total = plane * 3u;
@@ -11448,13 +11448,13 @@ extern "C" __global__ void termite_linear_q4_k_triple_bias_f32(ANTFLY_CUDA_LINEA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
         for (unsigned int i = 0; i < 256u; ++i) {
-            acc += input[row * in_dim + block * 256u + i] * termite_q4k_value(bp, i);
+            acc += input[row * in_dim + block * 256u + i] * antfly_q4k_value(bp, i);
         }
     }
     dst[local] = acc;
 }
 
-extern "C" __global__ void termite_linear_q4_k_triple_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_triple_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_TRIPLE_BIAS_F32_PARAMS) {
     unsigned int plane = rows * out_dim;
     unsigned int global = blockIdx.x;
     if (global >= plane * 3u) return;
@@ -11469,7 +11469,7 @@ extern "C" __global__ void termite_linear_q4_k_triple_bias_f32_tiled(ANTFLY_CUDA
     if (tid == 0u) dst[local] = partial[0] + bias[col];
 }
 
-extern "C" __global__ void termite_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_LINEAR_Q4_K_PAIR_BIAS_F32_TILED_PARAMS) {
     unsigned int plane = rows * out_dim;
     unsigned int global = blockIdx.x;
     if (global >= plane * 2u) return;
@@ -11486,7 +11486,7 @@ extern "C" __global__ void termite_linear_q4_k_pair_bias_f32_tiled(ANTFLY_CUDA_L
 // tile-codegen:end quant_cuda.k_quant family
 
 // tile-codegen:begin quant_cuda.cols4_tree.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -11503,7 +11503,7 @@ extern "C" __global__ void termite_linear_q8_0_pair_nobias_f32_tile4(ANTFLY_CUDA
 // tile-codegen:end quant_cuda.cols4_tree.0 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -11515,12 +11515,12 @@ extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile4(ANTFLY_CUDA
     unsigned int col_tile = (tile_local - projection * tiles) * cols;
     const unsigned char* weight = projection == 0u ? weight_a : weight_b;
     float* dst = projection == 0u ? dst_a : dst_b;
-    termite_q4_0_tile_cols_at<4u, 8u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
+    antfly_q4_0_tile_cols_at<4u, 8u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.0 family
 
 // tile-codegen:begin projection.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -11532,12 +11532,12 @@ extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_C
     unsigned int col_tile = (tile_local - projection * tiles) * cols;
     const unsigned char* weight = projection == 0u ? weight_a : weight_b;
     float* dst = projection == 0u ? dst_a : dst_b;
-    termite_q4_0_tile_cols_at<4u, 4u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
+    antfly_q4_0_tile_cols_at<4u, 4u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
 }
 // tile-codegen:end projection.direct.9 family
 
 template<unsigned int Warps>
-__device__ __forceinline__ void termite_q4_0_pair_q8_1_tile4_impl(
+__device__ __forceinline__ void antfly_q4_0_pair_q8_1_tile4_impl(
     float* dst_a,
     float* dst_b,
     const unsigned char* q8_input,
@@ -11578,7 +11578,7 @@ __device__ __forceinline__ void termite_q4_0_pair_q8_1_tile4_impl(
             for (unsigned int c = 0u; c < 4u; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         } else {
             #pragma unroll
@@ -11586,26 +11586,26 @@ __device__ __forceinline__ void termite_q4_0_pair_q8_1_tile4_impl(
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                    acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                    acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
                 }
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<4u, Warps>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, Warps>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
 // tile-codegen:begin quant_cuda.q4_0_projections.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
-    termite_q4_0_pair_q8_1_tile4_impl<4u>(dst_a, dst_b, q8_input, weight_a, weight_b, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
+    antfly_q4_0_pair_q8_1_tile4_impl<4u>(dst_a, dst_b, q8_input, weight_a, weight_b, rows, in_dim, out_dim);
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
-    termite_q4_0_pair_q8_1_tile4_impl<8u>(dst_a, dst_b, q8_input, weight_a, weight_b, rows, in_dim, out_dim);
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
+    antfly_q4_0_pair_q8_1_tile4_impl<8u>(dst_a, dst_b, q8_input, weight_a, weight_b, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.1 family
 
 // tile-codegen:begin projection.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -11636,16 +11636,16 @@ extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end projection.direct.10 family
 
 // tile-codegen:begin projection.direct.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_f32_tile4_w4(
     float* dst,
     const float* input,
     const unsigned char* weight_gate,
@@ -11687,16 +11687,16 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
             if (col < out_dim) {
                 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += x * termite_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
-                up_acc[c] += x * termite_q4_0_value_nibble(up_bp, q_offset, high_nibble);
+                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
+                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < 4u; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 4u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -11715,7 +11715,7 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[row * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
             }
         }
     }
@@ -11724,7 +11724,7 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
 
 // tile-codegen:begin quant_cuda.pair_activation_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Warps>
-__device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
+__device__ __forceinline__ void antfly_q4_0_pair_activation_q8_1_tile4_impl(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -11766,8 +11766,8 @@ __device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
                 unsigned int col = col_tile + c;
                 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         } else {
             #pragma unroll
@@ -11776,8 +11776,8 @@ __device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
                 if (col < out_dim) {
                     const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                     const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                    gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                    up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                    gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                    up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
                 }
             }
         }
@@ -11785,8 +11785,8 @@ __device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
 
     #pragma unroll
     for (unsigned int c = 0; c < 4u; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < Warps) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -11805,18 +11805,18 @@ __device__ __forceinline__ void termite_q4_0_pair_activation_q8_1_tile4_impl(
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[row * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
             }
         }
     }
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
-    termite_q4_0_pair_activation_q8_1_tile4_impl<4u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+    antfly_q4_0_pair_activation_q8_1_tile4_impl<4u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
-    termite_q4_0_pair_activation_q8_1_tile4_impl<8u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+    antfly_q4_0_pair_activation_q8_1_tile4_impl<8u>(dst, q8_input, weight_gate, weight_up, rows, in_dim, out_dim, activation);
 }
 // tile-codegen:end quant_cuda.pair_activation_q8_1 family
 
@@ -11824,7 +11824,7 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8
 // projections remain device-side for decode and prefill. Packed projection
 // bases may alias (fused gate/up); independent strides also support split GGUF
 // sources without copying either representation into a second arena.
-__device__ __forceinline__ bool termite_a4b_route_better(
+__device__ __forceinline__ bool antfly_a4b_route_better(
     float lhs_value,
     unsigned int lhs_id,
     float rhs_value,
@@ -11833,7 +11833,7 @@ __device__ __forceinline__ bool termite_a4b_route_better(
     return lhs_value > rhs_value || (lhs_value == rhs_value && lhs_id < rhs_id);
 }
 
-__device__ __forceinline__ float termite_a4b_exp_approx_f32(float x_in) {
+__device__ __forceinline__ float antfly_a4b_exp_approx_f32(float x_in) {
     if (isnan(x_in)) return x_in;
     if (x_in > 88.7228f) return __int_as_float(0x7f800000);
     if (x_in < -87.34f) return 0.0f;
@@ -11853,7 +11853,7 @@ __device__ __forceinline__ float termite_a4b_exp_approx_f32(float x_in) {
 }
 
 // tile-codegen:begin selection.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
+extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
     unsigned int* route_ids,
     float* route_weights,
     const float* logits,
@@ -11885,7 +11885,7 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         ids[tid] = valid && !already_selected ? tid : 0xffffffffu;
         __syncthreads();
         for (unsigned int stride = 64u; stride != 0u; stride >>= 1u) {
-            if (tid < stride && termite_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
+            if (tid < stride && antfly_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {
                 values[tid] = values[tid + stride];
                 ids[tid] = ids[tid + stride];
             }
@@ -11903,7 +11903,7 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
         float selected_exp[8];
         const float max_selected = selected_logits[0];
         for (unsigned int slot = 0u; slot < top_k; ++slot) {
-            selected_exp[slot] = termite_a4b_exp_approx_f32(__fsub_rn(selected_logits[slot], max_selected));
+            selected_exp[slot] = antfly_a4b_exp_approx_f32(__fsub_rn(selected_logits[slot], max_selected));
             selected_sum = __fadd_rn(selected_sum, selected_exp[slot]);
         }
         for (unsigned int slot = 0u; slot < top_k; ++slot) {
@@ -11935,20 +11935,20 @@ extern "C" __global__ void antfly_top8_f32_warp_128(
     for (unsigned slot = 0; slot < 8; ++slot) {
         float first = local[0], second = local[1];
         unsigned i = local_id[0], j = local_id[1];
-        if (termite_a4b_route_better(local[2], local_id[2], first, i)) {
+        if (antfly_a4b_route_better(local[2], local_id[2], first, i)) {
             first = local[2]; i = local_id[2];
         }
-        if (termite_a4b_route_better(local[3], local_id[3], second, j)) {
+        if (antfly_a4b_route_better(local[3], local_id[3], second, j)) {
             second = local[3]; j = local_id[3];
         }
-        if (termite_a4b_route_better(second, j, first, i)) {
+        if (antfly_a4b_route_better(second, j, first, i)) {
             first = second; i = j;
         }
         #pragma unroll
         for (unsigned stride = 16; stride; stride >>= 1) {
             const float rhs = __shfl_down_sync(0xffffffffu, first, stride);
             const unsigned rhs_id = __shfl_down_sync(0xffffffffu, i, stride);
-            if (lane < stride && termite_a4b_route_better(rhs, rhs_id, first, i)) {
+            if (lane < stride && antfly_a4b_route_better(rhs, rhs_id, first, i)) {
                 first = rhs; i = rhs_id;
             }
         }
@@ -11961,7 +11961,7 @@ extern "C" __global__ void antfly_top8_f32_warp_128(
         }
     }
     float maximum = __shfl_sync(0xffffffffu, score, 0);
-    float weight = termite_a4b_exp_approx_f32(__fsub_rn(score, maximum));
+    float weight = antfly_a4b_exp_approx_f32(__fsub_rn(score, maximum));
     float sum = 0;
     #pragma unroll
     for (unsigned k = 0; k < 8; ++k) sum = __fadd_rn(sum, __shfl_sync(0xffffffffu, weight, k));
@@ -11975,7 +11975,7 @@ extern "C" __global__ void antfly_top8_f32_warp_128(
 // tile-codegen:end selection.direct.9 family
 
 // tile-codegen:begin selection.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_probability_top8_f32_128(
+extern "C" __global__ void antfly_probability_top8_f32_128(
     const float *probabilities, uint2 *routes) {
     __shared__ float scores[128];
     __shared__ unsigned ranked[8], gathered[8];
@@ -12090,7 +12090,7 @@ antfly_routed_down_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q
 }
 // tile-codegen:end expert.projection.direct.6 family
 // tile-codegen:begin expert.projection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
         const size_t expert = route_ids[blockIdx.x];
         antfly_routed_q4_q8_warp_columns<88, 4, true>(dst,
@@ -12129,15 +12129,15 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
             if (col < out_dim) {
                 const unsigned char* gate_bp = weight_gate + ((size_t)col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + ((size_t)col * row_blocks + block) * 18u;
-                gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
     #pragma unroll
     for (unsigned int c = 0u; c < cols; ++c) {
-        const float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        const float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        const float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        const float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 8u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -12156,7 +12156,7 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[(size_t)route * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[(size_t)route * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
             }
         }
     }
@@ -12164,7 +12164,7 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
 // tile-codegen:end expert.projection.direct.0 family
 
 // tile-codegen:begin expert.projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
         const size_t expert = route_ids[blockIdx.x];
         antfly_routed_q4_q8_warp_columns<22, 16, false>(expert_output,
@@ -12195,11 +12195,11 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUD
             const unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + ((size_t)col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(expert_output, route, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(expert_output, route, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end expert.projection.direct.1 family
 
@@ -12207,7 +12207,7 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUD
 // only 44 threads contribute. Two warps retain the original thread/block
 // mapping and arithmetic while avoiding two idle warps per CTA.
 // tile-codegen:begin expert.projection.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+extern "C" __global__ void antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
     if (rows != 1u || top_k != 8u || in_dim != 704u || out_dim != 2816u || blockDim.x != 64u) return;
     const unsigned int cols = 8u;
     const unsigned int col_tile = blockIdx.x * cols;
@@ -12228,10 +12228,10 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(AN
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             const unsigned char* bp = weight + ((size_t)(col_tile + c) * 22u + block) * 18u;
-            acc[c] = termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] = antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 2u>(
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 2u>(
         expert_output,
         route,
         2816u,
@@ -12279,11 +12279,11 @@ extern "C" __global__ void antfly_routed_down_q4_0_q8_1_f32_tile2_w2(ANTFLY_CUDA
                 dot = __dp4a((int)((a >> 4) & mask), q8_high0, dot);
                 dot = __dp4a((int)(b & mask), q8_low1, dot);
                 dot = __dp4a((int)((b >> 4) & mask), q8_high1, dot);
-                partial[c] = termite_half_to_float(*(const unsigned short*)bp) * q8_d * (float)dot;
+                partial[c] = antfly_half_to_float(*(const unsigned short*)bp) * q8_d * (float)dot;
             }
         }
 #pragma unroll
-        for (unsigned int c = 0; c < 2u; ++c) sums[c] += termite_warp_reduce_sum(partial[c]);
+        for (unsigned int c = 0; c < 2u; ++c) sums[c] += antfly_device_warp_reduce_sum(partial[c]);
     }
     if (lane == 0u) {
         expert_output[(size_t)route * out_dim + column] = sums[0];
@@ -12328,7 +12328,7 @@ extern "C" __global__ void antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32(ANT
 // tile-codegen:end expert.projection.direct.10 family
 
 // tile-codegen:begin expert.projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(
+extern "C" __global__ void antfly_gemma4_a4b_combine_rows_f32(
     float* dst,
     const float* expert_output,
     const float* route_weights,
@@ -12353,7 +12353,7 @@ extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(
 
 // tile-codegen:begin quant_cuda.q4_0_projections.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 template<unsigned int Warps>
-__device__ __forceinline__ void termite_e4b_ffn_pair_impl(float* dst,
+__device__ __forceinline__ void antfly_e4b_ffn_pair_impl(float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
     const unsigned char* weight_up,
@@ -12385,15 +12385,15 @@ __device__ __forceinline__ void termite_e4b_ffn_pair_impl(float* dst,
             unsigned int col = col_tile + c;
             const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
             const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-            gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-            up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < Warps) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -12410,34 +12410,34 @@ __device__ __forceinline__ void termite_e4b_ffn_pair_impl(float* dst,
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[col_tile + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[col_tile + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
         }
     }
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w8_e4b_ffn(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w8_e4b_ffn(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
     const unsigned char* weight_up,
     unsigned int activation
 ) {
-    termite_e4b_ffn_pair_impl<8u>(dst, q8_input, weight_gate, weight_up, activation);
+    antfly_e4b_ffn_pair_impl<8u>(dst, q8_input, weight_gate, weight_up, activation);
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
     const unsigned char* weight_up,
     unsigned int activation
 ) {
-    termite_e4b_ffn_pair_impl<5u>(dst, q8_input, weight_gate, weight_up, activation);
+    antfly_e4b_ffn_pair_impl<5u>(dst, q8_input, weight_gate, weight_up, activation);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.2 family
 
 // tile-codegen:begin projection.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
+extern "C" __global__ void antfly_gemma4_small_ffn_pair_q8_1_f32(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -12464,29 +12464,29 @@ extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp = q8_input + block * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-        int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-        int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-        int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+        int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+        int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+        int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+        int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             unsigned int col = col_tile + c;
             const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
             const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-            gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-            up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 5u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -12503,7 +12503,7 @@ extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
                 gate_y += gate_partial[c][w];
                 up_y += up_partial[c][w];
             }
-            dst[col_tile + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+            dst[col_tile + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
         }
     }
 }
@@ -12511,7 +12511,7 @@ extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
 // tile-codegen:end projection.direct.23 family
 
 // tile-codegen:begin projection.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
+extern "C" __global__ void antfly_gemma4_small_ffn_down_q8_1_f32(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -12531,26 +12531,26 @@ extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp = q8_input + block * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-        int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-        int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-        int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+        int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+        int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+        int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+        int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             unsigned int col = col_tile + c;
             const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-            acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -12565,20 +12565,20 @@ extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
     }
 }
 
-__device__ __forceinline__ float termite_gemma4_small_ple_partial(const unsigned char* q8, const unsigned char* w, unsigned block, unsigned half_lane) {
+__device__ __forceinline__ float antfly_gemma4_small_ple_partial(const unsigned char* q8, const unsigned char* w, unsigned block, unsigned half_lane) {
  unsigned iqs=(half_lane&1u)*2u; const unsigned char* b=q8+block*36u;
- float d=termite_half_to_float((unsigned short)b[0]|((unsigned short)b[1]<<8));
+ float d=antfly_half_to_float((unsigned short)b[0]|((unsigned short)b[1]<<8));
  const signed char* v=(const signed char*)(b+4); unsigned base=iqs*4u;
- return termite_q4_0_q8_1_partial_mmvq2(w+block*18u,d,iqs,termite_load_i8x4_aligned(v+base),termite_load_i8x4_aligned(v+base+16),termite_load_i8x4_aligned(v+base+4),termite_load_i8x4_aligned(v+base+20));
+ return antfly_q4_0_q8_1_partial_mmvq2(w+block*18u,d,iqs,antfly_load_i8x4_aligned(v+base),antfly_load_i8x4_aligned(v+base+16),antfly_load_i8x4_aligned(v+base+4),antfly_load_i8x4_aligned(v+base+20));
 }
 
 // tile-codegen:end projection.direct.24 family
 
 // tile-codegen:begin projection.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_small_ple_gate_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
+extern "C" __global__ void antfly_gemma4_small_ple_gate_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
  unsigned tid=threadIdx.x,lane=tid&31u,warp=tid>>5,col=blockIdx.x;
- float a=0.f; if(tid<160u)a+=termite_gemma4_small_ple_partial(x,w+col*80u*18u,tid>>1,tid);
- a=termite_warp_reduce_sum(a);__shared__ float partial[8];if(lane==0)partial[warp]=a;__syncthreads();
+ float a=0.f; if(tid<160u)a+=antfly_gemma4_small_ple_partial(x,w+col*80u*18u,tid>>1,tid);
+ a=antfly_device_warp_reduce_sum(a);__shared__ float partial[8];if(lane==0)partial[warp]=a;__syncthreads();
  if(tid==0){float y=0.f;
  #pragma unroll
  for(unsigned i=0;i<8;i++)y+=partial[i];dst[col]=y;}
@@ -12587,9 +12587,9 @@ extern "C" __global__ void termite_gemma4_small_ple_gate_q8_1_f32(float* dst,con
 // tile-codegen:end projection.direct.25 family
 
 // tile-codegen:begin projection.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gemma4_small_ple_projection_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
+extern "C" __global__ void antfly_gemma4_small_ple_projection_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
  unsigned tid=threadIdx.x,half_lane=tid&15u,col=blockIdx.x*8u+(tid>>4);
- float a=__fadd_rn(0.f,termite_gemma4_small_ple_partial(x,w+col*8u*18u,half_lane>>1,half_lane));
+ float a=__fadd_rn(0.f,antfly_gemma4_small_ple_partial(x,w+col*8u*18u,half_lane>>1,half_lane));
  a=__fadd_rn(a,0.f);
  a+=__shfl_down_sync(0xffffffffu,a,8,16);a+=__shfl_down_sync(0xffffffffu,a,4,16);a+=__shfl_down_sync(0xffffffffu,a,2,16);a+=__shfl_down_sync(0xffffffffu,a,1,16);
  if(half_lane==0){a=__fadd_rn(0.f,a);a=__fadd_rn(a,0.f);a=__fadd_rn(a,0.f);a=__fadd_rn(a,0.f);dst[col]=a;}
@@ -12597,7 +12597,7 @@ extern "C" __global__ void termite_gemma4_small_ple_projection_q8_1_f32(float* d
 // tile-codegen:end projection.direct.26 family
 
 // tile-codegen:begin projection.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+extern "C" __global__ void antfly_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     // For few-row projections, distribute the reduction over eight warps.
     // Each warp reads contiguous RHS columns in the row-major weight.
     __shared__ float partial[8][32];
@@ -12619,14 +12619,14 @@ extern "C" __global__ void termite_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MA
     __syncthreads();
     if (warp == 0u && col < n) {
         for (unsigned int other = 1; other < 8u; ++other) sum += partial[other][lane];
-        output[(size_t)row_batch * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum, epilogue) : sum;
+        output[(size_t)row_batch * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum, epilogue) : sum;
     }
 }
 
 // tile-codegen:end projection.direct.27 family
 
 // tile-codegen:begin projection.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+extern "C" __global__ void antfly_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     __shared__ float lhs_tile[8][32];
     __shared__ float rhs_tile[32][32];
     const unsigned int lane = threadIdx.x % 32u;
@@ -12647,13 +12647,13 @@ extern "C" __global__ void termite_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MA
             sum += lhs_tile[warp][inner] * rhs_tile[inner][lane];
         __syncthreads();
     }
-    if (row < m && col < n) output[(size_t)row * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum, epilogue) : sum;
+    if (row < m && col < n) output[(size_t)row * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum, epilogue) : sum;
 }
 
 // tile-codegen:end projection.direct.28 family
 
 // tile-codegen:begin projection.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+extern "C" __global__ void antfly_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     __shared__ float lhs_tile[32][32];
     __shared__ float rhs_tile[32][64];
     const unsigned int lid = threadIdx.x;
@@ -12691,14 +12691,14 @@ extern "C" __global__ void termite_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_R
     for (unsigned int rr = 0; rr < 4u; ++rr) {
         const unsigned int row = first_row + rr;
         if (row < m && col < n)
-            output[(size_t)row * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum[rr][0], epilogue) : sum[rr][0];
+            output[(size_t)row * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum[rr][0], epilogue) : sum[rr][0];
         if (row < m && col + 32u < n)
-            output[(size_t)row * n + col + 32u] = epilogue != 0u ? termite_decoder_activation_f32(sum[rr][1], epilogue) : sum[rr][1];
+            output[(size_t)row * n + col + 32u] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum[rr][1], epilogue) : sum[rr][1];
     }
 }
 // tile-codegen:end projection.direct.29 family
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn(
     unsigned char* dst_q8,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -12740,27 +12740,27 @@ unsigned int iqs = (local_tid & 1u) * 2u;
 for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = termite_half_to_float(q8_d_h);
+float q8_d = antfly_half_to_float(q8_d_h);
 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
 unsigned int q8_base0 = iqs * 4u;
 unsigned int q8_base1 = q8_base0 + 4u;
-int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
 unsigned int col = col_tile + c;
 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
 }
 }
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-float up_sum = termite_warp_reduce_sum(up_acc[c]);
+float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
 if (lane == 0u) {
 gate_partial[group][c][group_warp] = gate_sum;
 up_partial[group][c][group_warp] = up_sum;
@@ -12778,19 +12778,19 @@ for (unsigned int w = 0u; w < 5u; ++w) {
 gate_y += gate_partial[out_group][c][w];
 up_y += up_partial[out_group][c][w];
 }
-activated[wave * 16u + out_group * group_cols + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+activated[wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
 }
 __syncthreads();
 }
 if (warp == 0u) {
 float x = activated[lane];
-#define TERMITE_Q8_OUTPUT_BLOCK global_q8_out_block
+#define ANTFLY_Q8_OUTPUT_BLOCK global_q8_out_block
 #include "../kernels/q8_1_zero_sum_store.cuh"
 }
 // quant-kernel-codegen:end cuda e4b ffn single
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2(
     unsigned char* dst_q8,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -12842,14 +12842,14 @@ unsigned int iqs = (local_tid & 1u) * 2u;
 for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
 const unsigned char* q8_bp0 = q8_input + (row0 * row_blocks + block) * 36u;
 unsigned short q8_d0_h = (unsigned short)q8_bp0[0] | ((unsigned short)q8_bp0[1] << 8);
-float q8_d0 = termite_half_to_float(q8_d0_h);
+float q8_d0 = antfly_half_to_float(q8_d0_h);
 const signed char* q8_values0 = (const signed char*)(q8_bp0 + 4u);
 unsigned int q8_base0 = iqs * 4u;
 unsigned int q8_base1 = q8_base0 + 4u;
-int q8_low0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0);
-int q8_high0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
-int q8_low1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1);
-int q8_high1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
+int q8_low0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0);
+int q8_high0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
+int q8_low1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1);
+int q8_high1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
 float q8_d1 = 0.0f;
 int q8_low0_1 = 0;
 int q8_high0_1 = 0;
@@ -12858,32 +12858,32 @@ int q8_high1_1 = 0;
 if (has_row1) {
 const unsigned char* q8_bp1 = q8_input + (row1 * row_blocks + block) * 36u;
 unsigned short q8_d1_h = (unsigned short)q8_bp1[0] | ((unsigned short)q8_bp1[1] << 8);
-q8_d1 = termite_half_to_float(q8_d1_h);
+q8_d1 = antfly_half_to_float(q8_d1_h);
 const signed char* q8_values1 = (const signed char*)(q8_bp1 + 4u);
-q8_low0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0);
-q8_high0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
-q8_low1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1);
-q8_high1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
+q8_low0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0);
+q8_high0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
+q8_low1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1);
+q8_high1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
 }
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
 unsigned int col = col_tile + c;
 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc0[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-up_acc0[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+gate_acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+up_acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
 if (has_row1) {
-gate_acc1[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
-up_acc1[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+gate_acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+up_acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
 }
 }
 }
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum0 = termite_warp_reduce_sum(gate_acc0[c]);
-float up_sum0 = termite_warp_reduce_sum(up_acc0[c]);
-float gate_sum1 = termite_warp_reduce_sum(gate_acc1[c]);
-float up_sum1 = termite_warp_reduce_sum(up_acc1[c]);
+float gate_sum0 = antfly_device_warp_reduce_sum(gate_acc0[c]);
+float up_sum0 = antfly_device_warp_reduce_sum(up_acc0[c]);
+float gate_sum1 = antfly_device_warp_reduce_sum(gate_acc1[c]);
+float up_sum1 = antfly_device_warp_reduce_sum(up_acc1[c]);
 if (lane == 0u) {
 gate_partial[0][group][c][group_warp] = gate_sum0;
 up_partial[0][group][c][group_warp] = up_sum0;
@@ -12906,7 +12906,7 @@ for (unsigned int w = 0u; w < 5u; ++w) {
 gate_y += gate_partial[out_row][out_group][c][w];
 up_y += up_partial[out_row][out_group][c][w];
 }
-activated[out_row][wave * 16u + out_group * group_cols + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+activated[out_row][wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
 }
 }
 __syncthreads();
@@ -12914,7 +12914,7 @@ __syncthreads();
 if (warp < rows_per_block && (warp == 0u || has_row1)) {
 unsigned int row = row0 + warp;
 float x = activated[warp][lane];
-#define TERMITE_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
+#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
 #include "../kernels/q8_1_zero_sum_store.cuh"
 }
 // quant-kernel-codegen:end cuda e4b ffn pair
@@ -12922,14 +12922,14 @@ float x = activated[warp][lane];
 
 // This producer uses a zero auxiliary header, distinct from raw-sum GGML Q8_1.
 
-__device__ __forceinline__ void termite_store_q8_1_zero_sum_warp(unsigned char* dst_q8,
+__device__ __forceinline__ void antfly_store_q8_1_zero_sum_warp(unsigned char* dst_q8,
     unsigned int row, unsigned int out_row_blocks, unsigned int q8_out_block,
     unsigned int lane, float x) {
-#define TERMITE_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
+#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
 #include "../kernels/q8_1_zero_sum_store.cuh"
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
     unsigned char* dst_q8,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -12989,12 +12989,12 @@ unsigned int row = row_base + r;
 if (row < rows) {
 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-q8_d[r] = termite_half_to_float(q8_d_h);
+q8_d[r] = antfly_half_to_float(q8_d_h);
 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-q8_low0[r] = termite_load_i8x4_aligned(q8_values + q8_base0);
-q8_high0[r] = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-q8_low1[r] = termite_load_i8x4_aligned(q8_values + q8_base1);
-q8_high1[r] = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+q8_low0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0);
+q8_high0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+q8_low1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1);
+q8_high1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 } else {
 q8_d[r] = 0.0f;
 q8_low0[r] = 0;
@@ -13011,8 +13011,8 @@ const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
 #pragma unroll
 for (unsigned int r = 0u; r < rows_per_block; ++r) {
 if (row_base + r < rows) {
-gate_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
-up_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+gate_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+up_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
 }
 }
 }
@@ -13021,8 +13021,8 @@ up_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d[r], iqs, q8_low0[r],
 for (unsigned int r = 0u; r < rows_per_block; ++r) {
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = termite_warp_reduce_sum(gate_acc[r][c]);
-float up_sum = termite_warp_reduce_sum(up_acc[r][c]);
+float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r][c]);
+float up_sum = antfly_device_warp_reduce_sum(up_acc[r][c]);
 if (lane == 0u) {
 gate_partial[r][group][c][group_warp] = gate_sum;
 up_partial[r][group][c][group_warp] = up_sum;
@@ -13044,7 +13044,7 @@ for (unsigned int w = 0u; w < 5u; ++w) {
 gate_y += gate_partial[out_row][out_group][c][w];
 up_y += up_partial[out_row][out_group][c][w];
 }
-activated[out_row][wave * 16u + out_group * group_cols + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+activated[out_row][wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
 }
 }
 __syncthreads();
@@ -13052,12 +13052,12 @@ __syncthreads();
 if (warp < rows_per_block && row_base + warp < rows) {
 unsigned int row = row_base + warp;
 float x = activated[warp][lane];
-termite_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
+antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
 // quant-kernel-codegen:end cuda e4b ffn columns_first
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2(
     unsigned char* dst_q8,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -13112,19 +13112,19 @@ unsigned int row = row_base + r;
 if (row < rows) {
 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = termite_half_to_float(q8_d_h);
+float q8_d = antfly_half_to_float(q8_d_h);
 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
 unsigned int col = col_tile + c;
 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-up_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+gate_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+up_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
 }
 }
 }
@@ -13133,8 +13133,8 @@ up_acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_hi
 for (unsigned int r = 0u; r < rows_per_block; ++r) {
 #pragma unroll
 for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = termite_warp_reduce_sum(gate_acc[r][c]);
-float up_sum = termite_warp_reduce_sum(up_acc[r][c]);
+float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r][c]);
+float up_sum = antfly_device_warp_reduce_sum(up_acc[r][c]);
 if (lane == 0u) {
 gate_partial[r][group][c][group_warp] = gate_sum;
 up_partial[r][group][c][group_warp] = up_sum;
@@ -13156,7 +13156,7 @@ for (unsigned int w = 0u; w < 5u; ++w) {
 gate_y += gate_partial[out_row][out_group][c][w];
 up_y += up_partial[out_row][out_group][c][w];
 }
-activated[out_row][wave * 8u + out_group * group_cols + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+activated[out_row][wave * 8u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
 }
 }
 __syncthreads();
@@ -13164,12 +13164,12 @@ __syncthreads();
 if (warp < rows_per_block && row_base + warp < rows) {
 unsigned int row = row_base + warp;
 float x = activated[warp][lane];
-termite_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
+antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
 // quant-kernel-codegen:end cuda e4b ffn rows_first
 }
 
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1(
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1(
     unsigned char* dst_q8,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -13219,24 +13219,24 @@ const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
 unsigned short gate_d_h = (unsigned short)gate_bp[0] | ((unsigned short)gate_bp[1] << 8);
 unsigned short up_d_h = (unsigned short)up_bp[0] | ((unsigned short)up_bp[1] << 8);
-float gate_d = termite_half_to_float(gate_d_h);
-float up_d = termite_half_to_float(up_d_h);
-termite_q4_0_centered_i8x4_pair gate_packed0 = termite_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base0);
-termite_q4_0_centered_i8x4_pair gate_packed1 = termite_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base1);
-termite_q4_0_centered_i8x4_pair up_packed0 = termite_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base0);
-termite_q4_0_centered_i8x4_pair up_packed1 = termite_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base1);
+float gate_d = antfly_half_to_float(gate_d_h);
+float up_d = antfly_half_to_float(up_d_h);
+antfly_q4_0_centered_i8x4_pair gate_packed0 = antfly_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base0);
+antfly_q4_0_centered_i8x4_pair gate_packed1 = antfly_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base1);
+antfly_q4_0_centered_i8x4_pair up_packed0 = antfly_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base0);
+antfly_q4_0_centered_i8x4_pair up_packed1 = antfly_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base1);
 #pragma unroll
 for (unsigned int r = 0u; r < rows_per_block; ++r) {
 unsigned int row = row_base + r;
 if (row < rows) {
 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = termite_half_to_float(q8_d_h);
+float q8_d = antfly_half_to_float(q8_d_h);
 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 int gate_sumi = __dp4a(gate_packed0.low, q8_low0, 0);
 gate_sumi = __dp4a(gate_packed0.high, q8_high0, gate_sumi);
 gate_sumi = __dp4a(gate_packed1.low, q8_low1, gate_sumi);
@@ -13252,8 +13252,8 @@ up_acc[r] += up_d * q8_d * (float)up_sumi;
 }
 #pragma unroll
 for (unsigned int r = 0u; r < rows_per_block; ++r) {
-float gate_sum = termite_warp_reduce_sum(gate_acc[r]);
-float up_sum = termite_warp_reduce_sum(up_acc[r]);
+float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r]);
+float up_sum = antfly_device_warp_reduce_sum(up_acc[r]);
 if (lane == 0u) {
 gate_partial[r][group][group_warp] = gate_sum;
 up_partial[r][group][group_warp] = up_sum;
@@ -13272,7 +13272,7 @@ for (unsigned int w = 0u; w < warps_per_group; ++w) {
 gate_y += gate_partial[out_row][out_group][w];
 up_y += up_partial[out_row][out_group][w];
 }
-activated[out_row][wave * 4u + out_group] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+activated[out_row][wave * 4u + out_group] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
 }
 }
 __syncthreads();
@@ -13280,14 +13280,14 @@ __syncthreads();
 if (warp < rows_per_block && row_base + warp < rows) {
 unsigned int row = row_base + warp;
 float x = activated[warp][lane];
-#define TERMITE_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
+#define ANTFLY_Q8_OUTPUT_BLOCK (row * out_row_blocks + q8_out_block)
 #include "../kernels/q8_1_zero_sum_store.cuh"
 }
 // quant-kernel-codegen:end cuda e4b ffn packed_weights_first
 }
 
 // tile-codegen:begin projection.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int global = blockIdx.x;
@@ -13319,16 +13319,16 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(AN
             if (col < out_dim) {
                 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < 8u; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 4u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -13347,7 +13347,7 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(AN
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[row * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
             }
         }
     }
@@ -13355,7 +13355,7 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(AN
 // tile-codegen:end projection.direct.12 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile8(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_f32_tile8(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -13367,12 +13367,12 @@ extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile8(ANTFLY_CUDA
     unsigned int col_tile = (tile_local - projection * tiles) * cols;
     const unsigned char* weight = projection == 0u ? weight_a : weight_b;
     float* dst = projection == 0u ? dst_a : dst_b;
-    termite_q4_0_tile_cols_at<8u, 8u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
+    antfly_q4_0_tile_cols_at<8u, 8u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.3 family
 
 // tile-codegen:begin quant_cuda.cols4_tree.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -13399,7 +13399,7 @@ extern "C" __global__ void termite_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-                    acc[c] += x * termite_q4k_value(bp, tid);
+                    acc[c] += x * antfly_q4k_value(bp, tid);
                 }
             }
         }
@@ -13409,7 +13409,7 @@ extern "C" __global__ void termite_linear_q4_k_pair_nobias_f32_tile4(ANTFLY_CUDA
 #include "../kernels/quant_tile4_publish.cuh"
 }
 
-extern "C" __global__ void termite_linear_q8_0_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+extern "C" __global__ void antfly_linear_q8_0_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tile = blockIdx.x;
     unsigned int col_tile = tile * cols;
@@ -13430,14 +13430,14 @@ extern "C" __global__ void termite_linear_q8_0_argmax_stage1_tile4(ANTFLY_CUDA_Q
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                acc[c] += x * termite_q8_0_value(bp, lane);
+                acc[c] += x * antfly_q8_0_value(bp, lane);
             }
         }
     }
 #include "../kernels/quant_argmax_publish.cuh"
 }
 
-extern "C" __global__ void termite_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tile = blockIdx.x;
     unsigned int col_tile = tile * cols;
@@ -13456,7 +13456,7 @@ extern "C" __global__ void termite_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_Q
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-                acc[c] += x * termite_q4k_value(bp, tid);
+                acc[c] += x * antfly_q4k_value(bp, tid);
             }
         }
     }
@@ -13465,7 +13465,7 @@ extern "C" __global__ void termite_linear_q4_k_argmax_stage1_tile4(ANTFLY_CUDA_Q
 // tile-codegen:end quant_cuda.cols4_tree.1 family
 
 template<bool Q8, unsigned int Columns>
-__device__ __forceinline__ void termite_scalar_projection_argmax_impl(    float* partial_values,      unsigned int* partial_indices,      const float* input,      const unsigned char* weight,      const int* suppress_token_ids,      unsigned int rows,      unsigned int in_dim,      unsigned int out_dim,      unsigned int suppress_count){
+__device__ __forceinline__ void antfly_scalar_projection_argmax_impl(    float* partial_values,      unsigned int* partial_indices,      const float* input,      const unsigned char* weight,      const int* suppress_token_ids,      unsigned int rows,      unsigned int in_dim,      unsigned int out_dim,      unsigned int suppress_count){
     const unsigned int cols = Columns;
     unsigned int col_tiles = (out_dim + cols - 1u) / cols;
     unsigned int global_tile = blockIdx.x;
@@ -13489,35 +13489,35 @@ __device__ __forceinline__ void termite_scalar_projection_argmax_impl(    float*
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * (Q8 ? 34u : 18u);
-                    acc[c] += x * (Q8 ? termite_q8_0_value(bp, lane) : termite_q4_0_value_nibble(bp, 2u + (lane & 15u), lane >> 4u));
+                    acc[c] += x * (Q8 ? antfly_q8_0_value(bp, lane) : antfly_q4_0_value_nibble(bp, 2u + (lane & 15u), lane >> 4u));
                 }
             }
         }
     }
-#define TERMITE_QUANT_ARGMAX_COLUMNS Columns
-#define TERMITE_QUANT_ARGMAX_INVALID_COLUMN row >= rows || col >= out_dim
-#define TERMITE_QUANT_ARGMAX_SLOT global_tile
+#define ANTFLY_QUANT_ARGMAX_COLUMNS Columns
+#define ANTFLY_QUANT_ARGMAX_INVALID_COLUMN row >= rows || col >= out_dim
+#define ANTFLY_QUANT_ARGMAX_SLOT global_tile
 #include "../kernels/quant_argmax_publish.cuh"
 }
 
 // tile-codegen:begin quant_cuda.cols4_tree.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_scalar_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q8_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_scalar_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 // tile-codegen:end quant_cuda.cols4_tree.2 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_scalar_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q4_0_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_scalar_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 
-extern "C" __global__ void termite_linear_q4_0_argmax_rows_stage1_tile16(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_scalar_projection_argmax_impl<false, 16u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q4_0_argmax_rows_stage1_tile16(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_scalar_projection_argmax_impl<false, 16u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.4 family
 
 template<bool Q6, unsigned int Columns>
-__device__ __forceinline__ void termite_k_projection_argmax_impl(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+__device__ __forceinline__ void antfly_k_projection_argmax_impl(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
     const unsigned int cols = Columns;
     unsigned int col_tiles = (out_dim + cols - 1u) / cols;
     unsigned int global_tile = blockIdx.x;
@@ -13539,30 +13539,30 @@ __device__ __forceinline__ void termite_k_projection_argmax_impl(ANTFLY_CUDA_QUA
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * (Q6 ? 210u : 144u);
-                    acc[c] += x * (Q6 ? termite_q6k_value(bp, tid) : termite_q4k_value(bp, tid));
+                    acc[c] += x * (Q6 ? antfly_q6k_value(bp, tid) : antfly_q4k_value(bp, tid));
                 }
             }
         }
     }
-#define TERMITE_QUANT_ARGMAX_COLUMNS Columns
-#define TERMITE_QUANT_ARGMAX_INVALID_COLUMN row >= rows || col >= out_dim
-#define TERMITE_QUANT_ARGMAX_SLOT global_tile
+#define ANTFLY_QUANT_ARGMAX_COLUMNS Columns
+#define ANTFLY_QUANT_ARGMAX_INVALID_COLUMN row >= rows || col >= out_dim
+#define ANTFLY_QUANT_ARGMAX_SLOT global_tile
 #include "../kernels/quant_argmax_publish.cuh"
 }
 
 // tile-codegen:begin quant_cuda.cols4_tree.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_k_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q4_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_k_projection_argmax_impl<false, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 // tile-codegen:end quant_cuda.cols4_tree.3 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q6_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_k_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q6_k_argmax_rows_stage1_tile4(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_k_projection_argmax_impl<true, 4u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 
-extern "C" __global__ void termite_linear_q6_k_argmax_rows_stage1_tile8(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
-    termite_k_projection_argmax_impl<true, 8u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+extern "C" __global__ void antfly_linear_q6_k_argmax_rows_stage1_tile8(ANTFLY_CUDA_QUANT_ARGMAX_PARAMS) {
+    antfly_k_projection_argmax_impl<true, 8u>(partial_values, partial_indices, input, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
 }
 
 // Keep the existing FP32 accumulation tree while moving its eight input
@@ -13584,7 +13584,7 @@ __device__ __forceinline__ float antfly_q6_f32_value(const unsigned char* bp, un
     return scale * float(q);
 }
 
-extern "C" __global__ void termite_linear_q6_k_argmax_rows_stage1_tile16(
+extern "C" __global__ void antfly_linear_q6_k_argmax_rows_stage1_tile16(
     float* partial_values,
     unsigned* partial_indices,
     const float* input,
@@ -13670,7 +13670,7 @@ extern "C" __global__ void termite_linear_q6_k_argmax_rows_stage1_tile16(
 // tile-codegen:end quant_cuda.q4_0_projections.5 family
 
 // tile-codegen:begin projection.direct.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int col_tiles = (out_dim + cols - 1u) / cols;
     unsigned int global_tile = blockIdx.x;
@@ -13696,23 +13696,23 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
         unsigned int q8_lane_base = (sub & 1u) * 16u;
         const unsigned char* q8_bp = input_q8_1 + (row * q8_row_blocks + block * 8u + q8_sub_block) * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        int q8_pack0 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
-        int q8_pack1 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
-        int q8_pack2 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
-        int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+        int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+        int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+        int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+        int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
         if (full_tile) {
             #pragma unroll
             for (unsigned int c = 0; c < 8u; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 210u;
                 int sumi = 0;
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
-                acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
+                acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
             }
         } else {
             #pragma unroll
@@ -13721,18 +13721,18 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 210u;
                     int sumi = 0;
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
-                    acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
+                    acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
                 }
             }
         }
     }
     #pragma unroll
     for (unsigned int c = 0; c < 8u; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -13802,7 +13802,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
 }
 // tile-codegen:end projection.direct.13 family
 
-__device__ __forceinline__ int termite_q6k_pack_i8x4_exact_2816(
+__device__ __forceinline__ int antfly_q6k_pack_i8x4_exact_2816(
     const unsigned char* block,
     unsigned int sub,
     unsigned int offset
@@ -13832,7 +13832,7 @@ __device__ __forceinline__ int termite_q6k_pack_i8x4_exact_2816(
     );
 }
 
-__device__ __forceinline__ int termite_q6k_q8_1_dot16_exact_2816(
+__device__ __forceinline__ int antfly_q6k_q8_1_dot16_exact_2816(
     const unsigned char* block,
     unsigned int sub,
     int q8_pack0,
@@ -13841,10 +13841,10 @@ __device__ __forceinline__ int termite_q6k_q8_1_dot16_exact_2816(
     int q8_pack3
 ) {
     int sumi = 0;
-    sumi = __dp4a(termite_q6k_pack_i8x4_exact_2816(block, sub, 0u), q8_pack0, sumi);
-    sumi = __dp4a(termite_q6k_pack_i8x4_exact_2816(block, sub, 4u), q8_pack1, sumi);
-    sumi = __dp4a(termite_q6k_pack_i8x4_exact_2816(block, sub, 8u), q8_pack2, sumi);
-    sumi = __dp4a(termite_q6k_pack_i8x4_exact_2816(block, sub, 12u), q8_pack3, sumi);
+    sumi = __dp4a(antfly_q6k_pack_i8x4_exact_2816(block, sub, 0u), q8_pack0, sumi);
+    sumi = __dp4a(antfly_q6k_pack_i8x4_exact_2816(block, sub, 4u), q8_pack1, sumi);
+    sumi = __dp4a(antfly_q6k_pack_i8x4_exact_2816(block, sub, 8u), q8_pack2, sumi);
+    sumi = __dp4a(antfly_q6k_pack_i8x4_exact_2816(block, sub, 12u), q8_pack3, sumi);
     return sumi;
 }
 
@@ -13853,7 +13853,7 @@ __device__ __forceinline__ int termite_q6k_q8_1_dot16_exact_2816(
 // dynamic shape/suppression branches. Six warps cover the 176 useful
 // block/sub-block tasks without an inactive tail warp.
 // tile-codegen:begin projection.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     (void)suppress_token_ids;
     if (rows != 1u || in_dim != 2816u || out_dim == 0u || (out_dim & 7u) != 0u ||
         suppress_count != 0u || blockDim.x != 192u) return;
@@ -13893,16 +13893,16 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
         const unsigned int q8_sub_block = sub >> 1u;
         const unsigned int q8_lane_base = (sub & 1u) * 16u;
         const unsigned char* q8_bp = input_q8_1 + (block * 8u + q8_sub_block) * 36u;
-        const float q8_d = termite_half_to_float(((const unsigned short*)q8_bp)[0]);
+        const float q8_d = antfly_half_to_float(((const unsigned short*)q8_bp)[0]);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        const int q8_pack0 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
-        const int q8_pack1 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
-        const int q8_pack2 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
-        const int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+        const int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+        const int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+        const int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+        const int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             const unsigned char* bp = tile_weights + ((size_t)c * row_blocks + block) * 210u;
-            const int sumi = termite_q6k_q8_1_dot16_exact_2816(
+            const int sumi = antfly_q6k_q8_1_dot16_exact_2816(
                 bp,
                 sub,
                 q8_pack0,
@@ -13910,12 +13910,12 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
                 q8_pack2,
                 q8_pack3
             );
-            acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+            acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
         }
     }
 #pragma unroll
     for (unsigned int c = 0u; c < cols; ++c) {
-        const float sum = termite_warp_reduce_sum(acc[c]);
+        const float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -13940,7 +13940,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
 // tile-codegen:end projection.direct.14 family
 
 // tile-codegen:begin projection.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     (void)suppress_token_ids;
     (void)rows;
     (void)in_dim;
@@ -13976,7 +13976,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b
 // tile-codegen:end projection.direct.15 family
 
 // tile-codegen:begin projection.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q6_k_q8_1_f32_tile8_e4b(
+extern "C" __global__ void antfly_linear_q6_k_q8_1_f32_tile8_e4b(
     float* dst,
     const unsigned char* input_q8_1,
     const unsigned char* weight,
@@ -14004,7 +14004,7 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_f32_tile8_e4b(
 // tile-codegen:end projection.direct.16 family
 
 template<unsigned int MaxWarps>
-__device__ __forceinline__ void termite_argmax_reduce_pairs_impl(
+__device__ __forceinline__ void antfly_argmax_reduce_pairs_impl(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_indices,
@@ -14065,27 +14065,27 @@ __device__ __forceinline__ void termite_argmax_reduce_pairs_impl(
 }
 
 // tile-codegen:begin argmax.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_argmax_reduce_rows_pairs_f32(
+extern "C" __global__ void antfly_argmax_reduce_rows_pairs_f32(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_indices,
     unsigned int rows,
     unsigned int col_tiles
 ) {
-    termite_argmax_reduce_pairs_impl<8u>(dst, partial_values, partial_indices, rows, col_tiles);
+    antfly_argmax_reduce_pairs_impl<8u>(dst, partial_values, partial_indices, rows, col_tiles);
 }
 
-extern "C" __global__ void termite_argmax_reduce_rows_pairs_f32_w16(
+extern "C" __global__ void antfly_argmax_reduce_rows_pairs_f32_w16(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_indices,
     unsigned int rows,
     unsigned int col_tiles
 ) {
-    termite_argmax_reduce_pairs_impl<16u>(dst, partial_values, partial_indices, rows, col_tiles);
+    antfly_argmax_reduce_pairs_impl<16u>(dst, partial_values, partial_indices, rows, col_tiles);
 }
 
-extern "C" __global__ void termite_argmax_reduce_pairs_f32(
+extern "C" __global__ void antfly_argmax_reduce_pairs_f32(
     unsigned int* dst,
     const float* partial_values,
     const unsigned int* partial_indices,
@@ -14141,23 +14141,23 @@ extern "C" __global__ void termite_argmax_reduce_pairs_f32(
 }
 // tile-codegen:end argmax.1 family
 
-static __device__ __forceinline__ float termite_qkv_weight_value(float value) { return value; }
-static __device__ __forceinline__ float termite_qkv_weight_value(unsigned short value) { return termite_bf16_to_f32(value); }
+static __device__ __forceinline__ float antfly_qkv_weight_value(float value) { return value; }
+static __device__ __forceinline__ float antfly_qkv_weight_value(unsigned short value) { return antfly_bf16_to_f32(value); }
 
 // tile-codegen:begin attention.qkv_tiled family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_F32_QKV_NOBIAS_TILED_PARAMS) {
+extern "C" __global__ void antfly_linear_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_F32_QKV_NOBIAS_TILED_PARAMS) {
     typedef float Weight;
 #include "../kernels/dense_qkv_tiled.cuh"
 }
 
-extern "C" __global__ void termite_linear_bf16_weight_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_QKV_NOBIAS_TILED_PARAMS) {
+extern "C" __global__ void antfly_linear_bf16_weight_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_BF16_WEIGHT_F32_QKV_NOBIAS_TILED_PARAMS) {
     typedef unsigned short Weight;
 #include "../kernels/dense_qkv_tiled.cuh"
 }
 // tile-codegen:end attention.qkv_tiled family
 
 // tile-codegen:begin projection.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+extern "C" __global__ void antfly_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
     unsigned int kv_tiles = (kv_out_dim + cols - 1u) / cols;
@@ -14195,7 +14195,7 @@ extern "C" __global__ void termite_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_
 // F32 QKV variants select the projection here, then use the existing ordinary
 // Q4_0 dot schedule with their exact column and warp extents.
 template <unsigned int COLS, unsigned int WARPS>
-__device__ __forceinline__ void termite_q4_0_qkv_projection_impl(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+__device__ __forceinline__ void antfly_q4_0_qkv_projection_impl(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
     const unsigned int cols = COLS;
     unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
     unsigned int kv_tiles = (kv_out_dim + cols - 1u) / cols;
@@ -14226,23 +14226,23 @@ __device__ __forceinline__ void termite_q4_0_qkv_projection_impl(ANTFLY_CUDA_QUA
         col_tile = (tile - q_tiles - kv_tiles) * cols;
     }
 
-    termite_q4_0_tile_cols_at<COLS, WARPS>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
+    antfly_q4_0_tile_cols_at<COLS, WARPS>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
 }
 
 // tile-codegen:begin quant_cuda.q4_0_projections.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
-    termite_q4_0_qkv_projection_impl<4u, 8u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+    antfly_q4_0_qkv_projection_impl<4u, 8u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.6 family
 
 // tile-codegen:begin projection.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
-    termite_q4_0_qkv_projection_impl<4u, 4u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+    antfly_q4_0_qkv_projection_impl<4u, 4u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
 // tile-codegen:end projection.direct.18 family
 
 template<unsigned int Columns>
-__device__ __forceinline__ void termite_packed_qkv_projection_impl(    float* dst_q,      float* dst_k,      float* dst_v,      const unsigned char* q8_input,      const unsigned char* weight_q,      const unsigned char* weight_k,      const unsigned char* weight_v,      unsigned int rows,      unsigned int in_dim,      unsigned int q_out_dim,      unsigned int kv_out_dim
+__device__ __forceinline__ void antfly_packed_qkv_projection_impl(    float* dst_q,      float* dst_k,      float* dst_v,      const unsigned char* q8_input,      const unsigned char* weight_q,      const unsigned char* weight_k,      const unsigned char* weight_v,      unsigned int rows,      unsigned int in_dim,      unsigned int q_out_dim,      unsigned int kv_out_dim
 ){
     const unsigned int cols = Columns;
     unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
@@ -14294,7 +14294,7 @@ __device__ __forceinline__ void termite_packed_qkv_projection_impl(    float* ds
             for (unsigned int c = 0u; c < cols; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         } else {
             #pragma unroll
@@ -14302,28 +14302,28 @@ __device__ __forceinline__ void termite_packed_qkv_projection_impl(    float* ds
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                    acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                    acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
                 }
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<Columns, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<Columns, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
 // tile-codegen:begin quant_cuda.qkv_q8_1.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
-    termite_packed_qkv_projection_impl<4u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    antfly_packed_qkv_projection_impl<4u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
 // tile-codegen:end quant_cuda.qkv_q8_1.0 family
 
 // tile-codegen:begin projection.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
-    termite_packed_qkv_projection_impl<8u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    antfly_packed_qkv_projection_impl<8u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
 // tile-codegen:end projection.direct.19 family
 
 // tile-codegen:begin projection.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
     const unsigned int cols = 8u;
     const unsigned int rows_per_block = 4u;
     unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
@@ -14384,12 +14384,12 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(A
             if (row < rows) {
                 const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
                 unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-                q8_d[r] = termite_half_to_float(q8_d_h);
+                q8_d[r] = antfly_half_to_float(q8_d_h);
                 const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-                q8_low0[r] = termite_load_i8x4_aligned(q8_values + q8_base0);
-                q8_high0[r] = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-                q8_low1[r] = termite_load_i8x4_aligned(q8_values + q8_base1);
-                q8_high1[r] = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+                q8_low0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0);
+                q8_high0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+                q8_low1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1);
+                q8_high1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
             } else {
                 q8_d[r] = 0.0f;
                 q8_low0[r] = 0;
@@ -14407,7 +14407,7 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(A
                 #pragma unroll
                 for (unsigned int r = 0u; r < rows_per_block; ++r) {
                     if (row_base + r < rows) {
-                        acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+                        acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
                     }
                 }
             }
@@ -14420,7 +14420,7 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(A
                     #pragma unroll
                     for (unsigned int r = 0u; r < rows_per_block; ++r) {
                         if (row_base + r < rows) {
-                            acc[r][c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
+                            acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
                         }
                     }
                 }
@@ -14432,7 +14432,7 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(A
     for (unsigned int r = 0u; r < rows_per_block; ++r) {
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
-            float sum = termite_warp_reduce_sum(acc[r][c]);
+            float sum = antfly_device_warp_reduce_sum(acc[r][c]);
             if (lane == 0u && warp < 4u) warp_partial[r][c][warp] = sum;
         }
     }
@@ -14459,7 +14459,7 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4(A
 // tile-codegen:end projection.direct.20 family
 
 // tile-codegen:begin quant_cuda.qkv_q8_1.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int q_tiles = (q_out_dim + cols - 1u) / cols;
     unsigned int kv_tiles = (kv_out_dim + cols - 1u) / cols;
@@ -14509,22 +14509,22 @@ extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_w8(ANTF
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+                acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
             }
         }
     }
-    termite_store_q4_0_cols_warp_sum_warps<8u, 8u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 8u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 // tile-codegen:end quant_cuda.qkv_q8_1.1 family
 
 // tile-codegen:begin quant_cuda.q4_0_projections.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_f32_tile8(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
-    termite_q4_0_qkv_projection_impl<8u, 8u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_f32_tile8(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+    antfly_q4_0_qkv_projection_impl<8u, 8u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
 // tile-codegen:end quant_cuda.q4_0_projections.7 family
 
 // tile-codegen:begin projection.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
     unsigned int q_plane = rows * q_out_dim;
     unsigned int kv_plane = rows * kv_out_dim;
     unsigned int total = q_plane + kv_plane * 2u;
@@ -14561,7 +14561,7 @@ extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_
     if (tid < 256u) {
         for (unsigned int block = 0; block < row_blocks; ++block) {
             const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-            acc += input[row * in_dim + block * 256u + tid] * termite_q4k_value(bp, tid);
+            acc += input[row * in_dim + block * 256u + tid] * antfly_q4k_value(bp, tid);
         }
         partial[tid] = acc;
     }
@@ -14578,7 +14578,7 @@ extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_
 // tile-codegen:end projection.direct.21 family
 
 // tile-codegen:begin projection.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_Q4_K_Q4_K_F32_QKV_NOBIAS_TILED_PARAMS) {
+extern "C" __global__ void antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_Q4_K_Q4_K_F32_QKV_NOBIAS_TILED_PARAMS) {
     unsigned int q_plane = rows * q_out_dim;
     unsigned int kv_plane = rows * kv_out_dim;
     unsigned int total = q_plane + kv_plane * 2u;
@@ -14623,7 +14623,7 @@ extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_
         const unsigned char* weight = projection == 0u ? qweight : kweight;
         for (unsigned int block = 0; block < row_blocks; ++block) {
             const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-            acc += input[row * in_dim + block * 256u + tid] * termite_q4k_value(bp, tid);
+            acc += input[row * in_dim + block * 256u + tid] * antfly_q4k_value(bp, tid);
         }
     }
     partial[tid] = acc;
@@ -14641,7 +14641,7 @@ extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_
 // tile-codegen:end projection.direct.22 family
 
 template<unsigned int Format, typename Index>
-__device__ __forceinline__ void termite_embedding_quant_impl(
+__device__ __forceinline__ void antfly_embedding_quant_impl(
     float* dst, const unsigned char* weight, const Index* ids,
     unsigned int total, unsigned int dim, float scale)
 {
@@ -14658,39 +14658,39 @@ __device__ __forceinline__ void termite_embedding_quant_impl(
     unsigned int lane = col - block * values;
     const unsigned char* bp = weight + (src_row * row_blocks + block) * bytes;
     float value;
-    if (Format == 0u) value = termite_q4k_value(bp, lane);
-    else if (Format == 1u) value = termite_q6k_value(bp, lane);
-    else if (Format == 2u) value = termite_q8_0_value(bp, lane);
-    else value = termite_q4_0_value_nibble(bp, 2u + (lane & 15u), lane >> 4u);
+    if (Format == 0u) value = antfly_q4k_value(bp, lane);
+    else if (Format == 1u) value = antfly_q6k_value(bp, lane);
+    else if (Format == 2u) value = antfly_q8_0_value(bp, lane);
+    else value = antfly_q4_0_value_nibble(bp, 2u + (lane & 15u), lane >> 4u);
     dst[idx] = value * scale;
 }
 
 // tile-codegen:begin quant_cuda.embedding.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_embedding_lookup_q4_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<0u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_q4_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<0u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_q6_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<1u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_q6_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<1u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_q8_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<2u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_q8_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<2u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_q4_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<3u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_q4_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<3u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_q4_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<0u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_i32_q4_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<0u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_q6_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<1u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_i32_q6_k_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<1u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_add_weighted_i32_q6_k_f32(
+extern "C" __global__ void antfly_embedding_add_weighted_i32_q6_k_f32(
     float* dst,
     const unsigned char* weight,
     const int* ids,
@@ -14710,12 +14710,12 @@ extern "C" __global__ void termite_embedding_add_weighted_i32_q6_k_f32(
     unsigned int block = col / 256u;
     unsigned int value_index = col - block * 256u;
     const unsigned char* bp = weight + (src_row * row_blocks + block) * 210ull;
-    dst[idx] = termite_q6k_value(bp, value_index) * lhs_scale + rhs[idx] * rhs_scale;
+    dst[idx] = antfly_q6k_value(bp, value_index) * lhs_scale + rhs[idx] * rhs_scale;
 }
 // tile-codegen:end quant_cuda.embedding.0 family
 
 // tile-codegen:begin normalization.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rms_norm_add_weighted_embedding_i32_q6_k_f32(ANTFLY_CUDA_RMS_NORM_ADD_WEIGHTED_EMBEDDING_I32_Q6_K_F32_PARAMS) {
+extern "C" __global__ void antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32(ANTFLY_CUDA_RMS_NORM_ADD_WEIGHTED_EMBEDDING_I32_Q6_K_F32_PARAMS) {
     unsigned int group_row = blockIdx.x;
     unsigned int rows = total * num_groups;
     if (group_row >= rows) return;
@@ -14734,7 +14734,7 @@ extern "C" __global__ void termite_rms_norm_add_weighted_embedding_i32_q6_k_f32(
         unsigned int value_index = col - block * 256u;
         const unsigned char* bp = embedding_weight + (src_row * row_blocks + block) * 210ull;
         unsigned int idx = base + i;
-        float token_value = termite_q6k_value(bp, value_index);
+        float token_value = antfly_q6k_value(bp, value_index);
         float normed_value = input[idx] * norm_scale * norm_weight[i];
         dst[idx] = token_value * lhs_scale + normed_value * rhs_scale;
     }
@@ -14742,12 +14742,12 @@ extern "C" __global__ void termite_rms_norm_add_weighted_embedding_i32_q6_k_f32(
 // tile-codegen:end normalization.direct.0 family
 
 // tile-codegen:begin quant_cuda.embedding.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_embedding_lookup_i32_q8_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<2u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_i32_q8_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<2u>(dst, weight, ids, total, dim, scale);
 }
 
-extern "C" __global__ void termite_embedding_lookup_i32_q4_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
-    termite_embedding_quant_impl<3u>(dst, weight, ids, total, dim, scale);
+extern "C" __global__ void antfly_embedding_lookup_i32_q4_0_f32(ANTFLY_CUDA_EMBEDDING_LOOKUP_I32_Q4_K_F32_PARAMS) {
+    antfly_embedding_quant_impl<3u>(dst, weight, ids, total, dim, scale);
 }
 // tile-codegen:end quant_cuda.embedding.1 family
 
@@ -14803,7 +14803,7 @@ score += qd * kd + qd * k_r[rel_base + d] + q_r[rel_base + d] * kd;
 // key and shared by every output channel; the legacy kernel recomputed all
 // three DeBERTa dot products twice for every channel.
 // tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_F32_PARAMS) {
+extern "C" __global__ void antfly_deberta_attention_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_F32_PARAMS) {
     unsigned int row = blockIdx.x;
     unsigned int qi = row % seq_len;
     unsigned int tmp = row / seq_len;
@@ -14877,7 +14877,7 @@ extern "C" __global__ void termite_deberta_attention_f32(ANTFLY_CUDA_DEBERTA_ATT
 // stream, so graph outputs, accumulated gradients, clipping and AdamW updates
 // remain ordered without host synchronization between operations.
 // tile-codegen:begin training.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_training_accumulate_f32(
+extern "C" __global__ void antfly_training_accumulate_f32(
     float* accum,
     const float* grad,
     unsigned int count,
@@ -14892,7 +14892,7 @@ extern "C" __global__ void termite_training_accumulate_f32(
 // tile-codegen:end training.direct.0 family
 
 // tile-codegen:begin training.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PARAMS) {
+extern "C" __global__ void antfly_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PARAMS) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float g = grad[i] * grad_scale;
@@ -14908,7 +14908,7 @@ extern "C" __global__ void termite_training_adamw_f32(ANTFLY_CUDA_TRAIN_ADAMW_PA
 // tile-codegen:end training.direct.1 family
 
 // tile-codegen:begin training.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_training_sum_squares_f32(
+extern "C" __global__ void antfly_training_sum_squares_f32(
     float* output,
     const float* input,
     unsigned int count
@@ -14939,7 +14939,7 @@ extern "C" __global__ void termite_training_sum_squares_f32(
 // tile-codegen:end training.direct.2 family
 
 // tile-codegen:begin training.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_masked_bce_accumulate_f32(
+extern "C" __global__ void antfly_masked_bce_accumulate_f32(
     float* accum,
     const float* logits,
     const float* labels,
@@ -14962,7 +14962,7 @@ extern "C" __global__ void termite_masked_bce_accumulate_f32(
 // tile-codegen:end training.direct.3 family
 
 // tile-codegen:begin training.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_masked_bce_finalize_f32(
+extern "C" __global__ void antfly_masked_bce_finalize_f32(
     float* accum,
     float eps,
     unsigned int mean_reduction
@@ -14974,7 +14974,7 @@ extern "C" __global__ void termite_masked_bce_finalize_f32(
 // tile-codegen:end training.direct.4 family
 
 // tile-codegen:begin training.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BCE_BACKWARD_F32_PARAMS) {
+extern "C" __global__ void antfly_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BCE_BACKWARD_F32_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     float m = mask[idx];
@@ -14992,7 +14992,7 @@ extern "C" __global__ void termite_masked_bce_backward_f32(ANTFLY_CUDA_MASKED_BC
 // tile-codegen:end training.direct.5 family
 
 // tile-codegen:begin tensor.layout.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_reduce_f32(
+extern "C" __global__ void antfly_primitive_reduce_f32(
     float* output,
     const float* input,
     unsigned int input_count,
@@ -15068,7 +15068,7 @@ extern "C" __global__ void termite_primitive_reduce_f32(
 // tile-codegen:end tensor.layout.direct.17 family
 
 // tile-codegen:begin tensor.layout.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_broadcast_f32(
+extern "C" __global__ void antfly_primitive_broadcast_f32(
     float* output,
     const float* input,
     unsigned int output_count,
@@ -15101,7 +15101,7 @@ extern "C" __global__ void termite_primitive_broadcast_f32(
 // tile-codegen:end tensor.layout.direct.18 family
 
 // tile-codegen:begin training.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NORM_BACKWARD_PARAMS) {
+extern "C" __global__ void antfly_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NORM_BACKWARD_PARAMS) {
     unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int input_count = rows * dim;
     if (row >= rows) return;
@@ -15134,7 +15134,7 @@ extern "C" __global__ void termite_layer_norm_backward_f32(ANTFLY_CUDA_LAYER_NOR
 // tile-codegen:end training.direct.6 family
 
 // tile-codegen:begin elementwise.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_SOFTMAX_PARAMS) {
+extern "C" __global__ void antfly_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_SOFTMAX_PARAMS) {
     unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int rows = count / last_dim;
     if (row >= rows) return;
@@ -15154,7 +15154,7 @@ extern "C" __global__ void termite_primitive_softmax_f32(ANTFLY_CUDA_PRIMITIVE_S
 // vocabulary avoid both the full log-softmax output and the one-thread-per-row
 // serial scan used by the generic primitive.
 // tile-codegen:begin elementwise.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_selected_token_logprobs_f32(
+extern "C" __global__ void antfly_selected_token_logprobs_f32(
     float* output,
     const float* logits,
     const unsigned int* row_indices,
@@ -15206,7 +15206,7 @@ extern "C" __global__ void termite_selected_token_logprobs_f32(
 // tile-codegen:end elementwise.direct.16 family
 
 template<unsigned int Format, typename Storage>
-__device__ __forceinline__ void termite_primitive_gather_impl(
+__device__ __forceinline__ void antfly_primitive_gather_impl(
     float* output,
     const Storage* input,
     const float* indices,
@@ -15219,75 +15219,75 @@ __device__ __forceinline__ void termite_primitive_gather_impl(
 }
 
 template<unsigned int Format, typename Storage, typename Index>
-__device__ __forceinline__ void termite_primitive_gather_integer_impl(float* output, const Storage* input, const Index* indices, unsigned int output_count, unsigned int index_count, unsigned int axis_extent, unsigned int suffix_size) {
-#define TERMITE_PRIMITIVE_INTEGER_INDICES
+__device__ __forceinline__ void antfly_primitive_gather_integer_impl(float* output, const Storage* input, const Index* indices, unsigned int output_count, unsigned int index_count, unsigned int axis_extent, unsigned int suffix_size) {
+#define ANTFLY_PRIMITIVE_INTEGER_INDICES
 #include "../kernels/primitive_gather.cuh"
-#undef TERMITE_PRIMITIVE_INTEGER_INDICES
+#undef ANTFLY_PRIMITIVE_INTEGER_INDICES
 }
 
 // tile-codegen:begin tensor.layout.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_f32(ANTFLY_CUDA_PRIMITIVE_GATHER_PARAMS) {
-    termite_primitive_gather_impl<0u>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_f32(ANTFLY_CUDA_PRIMITIVE_GATHER_PARAMS) {
+    antfly_primitive_gather_impl<0u>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.19 family
 
 // tile-codegen:begin tensor.layout.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_bf16_f32(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_PARAMS) {
-    termite_primitive_gather_impl<1u>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_bf16_f32(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_PARAMS) {
+    antfly_primitive_gather_impl<1u>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.20 family
 
 // tile-codegen:begin tensor.layout.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_f32_i32(ANTFLY_CUDA_PRIMITIVE_GATHER_I32_PARAMS) {
-    termite_primitive_gather_integer_impl<0u, float, int>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_f32_i32(ANTFLY_CUDA_PRIMITIVE_GATHER_I32_PARAMS) {
+    antfly_primitive_gather_integer_impl<0u, float, int>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.21 family
 
 // tile-codegen:begin tensor.layout.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_f32_i64(ANTFLY_CUDA_PRIMITIVE_GATHER_I64_PARAMS) {
-    termite_primitive_gather_integer_impl<0u, float, long long>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_f32_i64(ANTFLY_CUDA_PRIMITIVE_GATHER_I64_PARAMS) {
+    antfly_primitive_gather_integer_impl<0u, float, long long>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.22 family
 
 // tile-codegen:begin tensor.layout.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_bf16_f32_i32(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_I32_PARAMS) {
-    termite_primitive_gather_integer_impl<1u, unsigned short, int>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_bf16_f32_i32(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_I32_PARAMS) {
+    antfly_primitive_gather_integer_impl<1u, unsigned short, int>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.23 family
 
 // tile-codegen:begin tensor.layout.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_gather_bf16_f32_i64(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_I64_PARAMS) {
-    termite_primitive_gather_integer_impl<1u, unsigned short, long long>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
+extern "C" __global__ void antfly_primitive_gather_bf16_f32_i64(ANTFLY_CUDA_PRIMITIVE_GATHER_BF16_I64_PARAMS) {
+    antfly_primitive_gather_integer_impl<1u, unsigned short, long long>(output, input, indices, output_count, index_count, axis_extent, suffix_size);
 }
 // tile-codegen:end tensor.layout.direct.24 family
 
 template<typename Index>
-__device__ __forceinline__ void termite_primitive_scatter_add_axis0_integer_impl(float* output, const float* input, const Index* indices, unsigned int rows, unsigned int cols, unsigned int output_rows) {
-#define TERMITE_PRIMITIVE_INTEGER_INDICES
+__device__ __forceinline__ void antfly_primitive_scatter_add_axis0_integer_impl(float* output, const float* input, const Index* indices, unsigned int rows, unsigned int cols, unsigned int output_rows) {
+#define ANTFLY_PRIMITIVE_INTEGER_INDICES
 #include "../kernels/primitive_scatter.cuh"
-#undef TERMITE_PRIMITIVE_INTEGER_INDICES
+#undef ANTFLY_PRIMITIVE_INTEGER_INDICES
 }
 
 // tile-codegen:begin tensor.layout.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_scatter_add_axis0_f32(ANTFLY_CUDA_PRIMITIVE_SCATTER_PARAMS) {
+extern "C" __global__ void antfly_primitive_scatter_add_axis0_f32(ANTFLY_CUDA_PRIMITIVE_SCATTER_PARAMS) {
 #include "../kernels/primitive_scatter.cuh"
 }
 // tile-codegen:end tensor.layout.direct.25 family
 
 // tile-codegen:begin tensor.layout.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_scatter_add_axis0_f32_i32(ANTFLY_CUDA_PRIMITIVE_SCATTER_I32_PARAMS) {
-    termite_primitive_scatter_add_axis0_integer_impl<int>(output, input, indices, rows, cols, output_rows);
+extern "C" __global__ void antfly_primitive_scatter_add_axis0_f32_i32(ANTFLY_CUDA_PRIMITIVE_SCATTER_I32_PARAMS) {
+    antfly_primitive_scatter_add_axis0_integer_impl<int>(output, input, indices, rows, cols, output_rows);
 }
 // tile-codegen:end tensor.layout.direct.26 family
 
 // tile-codegen:begin tensor.layout.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_scatter_add_axis0_f32_i64(ANTFLY_CUDA_PRIMITIVE_SCATTER_I64_PARAMS) {
-    termite_primitive_scatter_add_axis0_integer_impl<long long>(output, input, indices, rows, cols, output_rows);
+extern "C" __global__ void antfly_primitive_scatter_add_axis0_f32_i64(ANTFLY_CUDA_PRIMITIVE_SCATTER_I64_PARAMS) {
+    antfly_primitive_scatter_add_axis0_integer_impl<long long>(output, input, indices, rows, cols, output_rows);
 }
 // tile-codegen:end tensor.layout.direct.27 family
 
 // tile-codegen:begin tensor.layout.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_transpose_f32(
+extern "C" __global__ void antfly_primitive_transpose_f32(
     float* output,
     const float* input,
     unsigned int count,
@@ -15322,7 +15322,7 @@ extern "C" __global__ void termite_primitive_transpose_f32(
 // Coalesced rank-2 transpose. A 256-thread block covers one 32x32 tile in
 // four 32x8 strips; the padded shared-memory stride avoids bank conflicts.
 // tile-codegen:begin tensor.layout.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_transpose_2d_f32(
+extern "C" __global__ void antfly_primitive_transpose_2d_f32(
     float* output,
     const float* input,
     unsigned int rows,
@@ -15352,7 +15352,7 @@ extern "C" __global__ void termite_primitive_transpose_2d_f32(
 // tile-codegen:end tensor.layout.direct.29 family
 
 // tile-codegen:begin tensor.layout.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_concat_f32(
+extern "C" __global__ void antfly_primitive_concat_f32(
     float* output,
     const float* a,
     const float* b,
@@ -15378,7 +15378,7 @@ extern "C" __global__ void termite_primitive_concat_f32(
 // tile-codegen:end tensor.layout.direct.30 family
 
 // tile-codegen:begin tensor.layout.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_primitive_slice_f32(
+extern "C" __global__ void antfly_primitive_slice_f32(
     float* output,
     const float* input,
     unsigned int output_count,
@@ -15447,7 +15447,7 @@ __device__ __forceinline__ float antfly_attention_probability_vjp_dot_f32(
 // block owns a complete (batch, head, query) row, so reductions stay local and
 // deterministic while every packed-gradient output can reuse the result.
 // tile-codegen:begin training.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_backward_scores_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_SCORES_F32_PARAMS) {
+extern "C" __global__ void antfly_deberta_attention_backward_scores_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_SCORES_F32_PARAMS) {
     unsigned int row = blockIdx.x;
     unsigned int qi = row % seq_len;
     unsigned int tmp = row / seq_len;
@@ -15532,7 +15532,7 @@ extern "C" __global__ void termite_deberta_attention_backward_scores_f32(ANTFLY_
 // Deterministic packed VJP. Each output element has a unique writer; the
 // expensive score/softmax work above is shared by every gradient segment.
 // tile-codegen:begin training.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_backward_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_F32_PARAMS) {
+extern "C" __global__ void antfly_deberta_attention_backward_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_BACKWARD_F32_PARAMS) {
     unsigned int hidden = num_heads * head_dim;
     unsigned int token_elems = batch * seq_len * hidden;
     unsigned int rel_rows = seq_len * 2u - 1u;
@@ -15616,7 +15616,7 @@ extern "C" __global__ void termite_deberta_attention_backward_f32(ANTFLY_CUDA_DE
 // applies V.  GLiNER2's 64-wide heads and <=512-token encoder inputs fit the
 // fixed shared-memory tile; other shapes retain the general implementation.
 // tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_fused_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_deberta_attention_fused_f32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int kThreads = 256u;
     constexpr unsigned int kWarps = kThreads / 32u;
     constexpr unsigned int kMaxSeq = 512u;
@@ -15718,7 +15718,7 @@ partial += q_r[rel_base + j] * k_value;
 // conversion or shared score tile is needed. The exact Decide CUDA profile
 // selects this route; other profiles retain their existing attention dispatch.
 // tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_stream_f32(
+extern "C" __global__ void antfly_deberta_attention_stream_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -15799,7 +15799,7 @@ score += qr1 * k1;
 // tile-codegen:end attention.direct.30 family
 
 // tile-codegen:begin attention.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJOR_ATTENTION_PARAMS) {
+extern "C" __global__ void antfly_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJOR_ATTENTION_PARAMS) {
     extern __shared__ float probabilities[];
     __shared__ float denominator;
     const unsigned int row = blockIdx.x;
@@ -15865,7 +15865,7 @@ extern "C" __global__ void termite_head_major_attention_f32(ANTFLY_CUDA_HEAD_MAJ
 // accumulation.  Tensor-core score/PV candidates belong in a separate
 // materialized-score schedule; this streaming route is the latency baseline.
 // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_attention_stream_f16(ANTFLY_CUDA_DEBERTA_ATTENTION_STREAM_F16_PARAMS) {
+extern "C" __global__ void antfly_deberta_attention_stream_f16(ANTFLY_CUDA_DEBERTA_ATTENTION_STREAM_F16_PARAMS) {
     constexpr unsigned int kWarpsPerBlock = 8u;
     constexpr unsigned int kHeadDim = 64u;
     if (seq_len == 0u || seq_len > 256u || head_dim != kHeadDim || blockDim.x != 256u) return;
@@ -15940,7 +15940,7 @@ extern "C" __global__ void termite_deberta_attention_stream_f16(ANTFLY_CUDA_DEBE
 
 
 // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_deberta_attention_tc_f16_m16n32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
+extern "C" __global__ __launch_bounds__(256) void antfly_deberta_attention_tc_f16_m16n32(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int QueryTile = 16u, KeyTile = 32u;
 #include "../kernels/relative_attention_tensor_tiles.cuh"
 }
@@ -15953,7 +15953,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_deberta_attention_tc_f
 // shared footprint remains below the portable 48 KiB limit, so it needs no
 // occupancy or shared-memory carveout API special case on SM80+.
 // tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_deberta_attention_tc_f16_m32n16(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
+extern "C" __global__ __launch_bounds__(256) void antfly_deberta_attention_tc_f16_m32n16(ANTFLY_CUDA_DEBERTA_ATTENTION_PARAMS) {
     constexpr unsigned int QueryTile = 32u, KeyTile = 16u;
 #include "../kernels/relative_attention_tensor_tiles.cuh"
 }
@@ -15964,7 +15964,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_deberta_attention_tc_f
 // replicated over B: this gives cuBLASLt regular, contiguous strided batches
 // without pointer-array setup or a broadcast-specific algorithm assumption.
 // tile-codegen:begin tensor.layout.direct.32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_pack_heads_f16(ANTFLY_CUDA_DEBERTA_PACK_HEADS_F16_PARAMS) {
+extern "C" __global__ void antfly_deberta_pack_heads_f16(ANTFLY_CUDA_DEBERTA_PACK_HEADS_F16_PARAMS) {
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int hidden = num_heads * head_dim;
     const unsigned int token_count = batch * seq_len * hidden;
@@ -16002,7 +16002,7 @@ extern "C" __global__ void termite_deberta_pack_heads_f16(ANTFLY_CUDA_DEBERTA_PA
 // GEMMs and normalizes each row in-place. Input/output `content_scores` is
 // [B*H, S, S]; c2p/p2c are [B*H, S, 2S-1].
 // tile-codegen:begin elementwise.direct.17 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_scores_softmax_f32(
+extern "C" __global__ void antfly_deberta_scores_softmax_f32(
     float* content_scores,
     const float* c2p_scores,
     const float* p2c_scores,
@@ -16072,7 +16072,7 @@ extern "C" __global__ void termite_deberta_scores_softmax_f32(
 // tile-codegen:end elementwise.direct.17 family
 
 // tile-codegen:begin elementwise.direct.18 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_mul_scalar_separate_f32(
+extern "C" __global__ void antfly_add_mul_scalar_separate_f32(
     float* dst,
     const float* a,
     const float* b,
@@ -16086,7 +16086,7 @@ extern "C" __global__ void termite_add_mul_scalar_separate_f32(
 
 
 // tile-codegen:begin tensor.layout.direct.33 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_deberta_unpack_heads_f32(
+extern "C" __global__ void antfly_deberta_unpack_heads_f32(
     float* dst,
     const float* packed,
     unsigned int batch,
@@ -16109,7 +16109,7 @@ extern "C" __global__ void termite_deberta_unpack_heads_f32(
 // tile-codegen:end tensor.layout.direct.33 family
 
 // tile-codegen:begin tensor.layout.direct.34 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_split_last_dim3_f32(
+extern "C" __global__ void antfly_split_last_dim3_f32(
     float* first,
     float* second,
     float* third,
@@ -16129,7 +16129,7 @@ extern "C" __global__ void termite_split_last_dim3_f32(
 }
 // tile-codegen:end tensor.layout.direct.34 family
 // tile-codegen:begin tensor.layout.direct.35 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_round_bf16_f32(
+extern "C" __global__ void antfly_round_bf16_f32(
     float* dst, const float* input, unsigned int count
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -16141,7 +16141,7 @@ extern "C" __global__ void termite_round_bf16_f32(
 // tile-codegen:end tensor.layout.direct.35 family
 // tile-codegen:begin tensor.layout.direct.36 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_pack_bf16(
+extern "C" __global__ void antfly_source_pack_bf16_kernel(
     __nv_bfloat16* output,const void* input,unsigned rows,unsigned columns,
     unsigned input_bf16,unsigned flags,float low,float high) {
     antfly_source_pack_bf16(output,input,rows,columns,input_bf16,flags,low,high);
@@ -16149,25 +16149,25 @@ extern "C" __global__ void termite_source_pack_bf16(
 // tile-codegen:end tensor.layout.direct.36 family
 // tile-codegen:begin tensor.layout.direct.37 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_widen_bf16(
+extern "C" __global__ void antfly_source_widen_bf16(
     float* output, const __nv_bfloat16* input, unsigned count, unsigned flags, float low, float high) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     float value = __bfloat162float(input[i]);
     if (flags & 3u) value = antfly_source_bf16_value(antfly_source_clamp_value(value, flags, low, high));
-    if (flags & 4u) value = antfly_source_bf16_value(termite_decoder_activation_f32(value, 2u));
+    if (flags & 4u) value = antfly_source_bf16_value(antfly_decoder_activation_precise_f32(value, 2u));
     output[i] = value;
 }
 // tile-codegen:end tensor.layout.direct.37 family
 // tile-codegen:begin tensor.layout.direct.38 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_softplus_bf16_values_f32(float* output,const float* input,unsigned count) {
+extern "C" __global__ void antfly_source_softplus_bf16_values_f32_kernel(float* output,const float* input,unsigned count) {
     antfly_source_softplus_bf16_values_f32(output,input,count);
 }
 // tile-codegen:end tensor.layout.direct.38 family
 // tile-codegen:begin tensor.layout.direct.39 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_layer_norm_source_bf16_values_f32(
+extern "C" __global__ void antfly_layer_norm_source_bf16_values_f32_kernel(
  float *output,const float *input,const float *gamma,
  unsigned rows,unsigned width,float epsilon,unsigned column_major,unsigned relu) {
     antfly_layer_norm_source_bf16_values_f32(output,input,gamma,rows,width,epsilon,column_major,relu);
@@ -16175,7 +16175,7 @@ extern "C" __global__ void termite_layer_norm_source_bf16_values_f32(
 // tile-codegen:end tensor.layout.direct.39 family
 // tile-codegen:begin tensor.layout.direct.40 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_rms_channel_source_bf16_values_f32(
+extern "C" __global__ void antfly_rms_channel_source_bf16_values_f32_kernel(
     float* output,const float* input,const float* gamma,float* partial,unsigned rows,
     unsigned width,float epsilon,unsigned output_vector,unsigned ctas) {
     antfly_rms_channel_source_bf16_values_f32(output,input,gamma,partial,rows,width,epsilon,output_vector,ctas);
@@ -16183,7 +16183,7 @@ extern "C" __global__ void termite_rms_channel_source_bf16_values_f32(
 // tile-codegen:end tensor.layout.direct.40 family
 // tile-codegen:begin tensor.layout.direct.41 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_rms_channel_source_finish_bf16_values_f32(
+extern "C" __global__ void antfly_rms_channel_source_finish_bf16_values_f32_kernel(
     float* output,const float* input,const float* gamma,const float* partial,unsigned rows,
     unsigned width,float epsilon,unsigned output_vector,unsigned ctas) {
     antfly_rms_channel_source_finish_bf16_values_f32(output,input,gamma,partial,rows,width,epsilon,output_vector,ctas);
@@ -16192,7 +16192,7 @@ extern "C" __global__ void termite_rms_channel_source_finish_bf16_values_f32(
 // tile-codegen:end tensor.layout.direct.41 family
 // tile-codegen:begin tensor.layout.direct.42 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_sinusoidal_bf16_values_f32(
+extern "C" __global__ void antfly_source_sinusoidal_bf16_values_f32_kernel(
     float* output,const float* frequencies,unsigned positions,unsigned components,unsigned reverse,unsigned bf16_angle) {
     antfly_source_sinusoidal_bf16_values_f32(output,frequencies,positions,components,reverse,bf16_angle);
 }
@@ -16200,14 +16200,14 @@ extern "C" __global__ void termite_source_sinusoidal_bf16_values_f32(
 // tile-codegen:end tensor.layout.direct.42 family
 // tile-codegen:begin tensor.layout.direct.43 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"
-extern "C" __global__ void termite_source_clamp_bf16_values_f32(
+extern "C" __global__ void antfly_source_clamp_bf16_values_f32_kernel(
     float* output,const float* input,unsigned count,unsigned flags,float low,float high) {
     antfly_source_clamp_bf16_values_f32(output,input,count,flags,low,high);
 }
 
 // tile-codegen:end tensor.layout.direct.43 family
 // tile-codegen:begin tensor.layout.direct.44 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_bf16_to_f16_in_place(unsigned short* data, unsigned int count) {
+extern "C" __global__ void antfly_bf16_to_f16_in_place(unsigned short* data, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) data[i] = __half_as_ushort(__float2half_rn(__uint_as_float((unsigned int)data[i] << 16)));
 }
@@ -16756,16 +16756,16 @@ __device__ __forceinline__ void antfly_q4_0_pair_activation_f32_e2b_exact_v1_imp
             if (col < out_dim) {
                 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += x * termite_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
-                up_acc[c] += x * termite_q4_0_value_nibble(up_bp, q_offset, high_nibble);
+                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
+                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0u; c < 4u; ++c) {
-        const float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        const float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        const float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        const float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 4u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -16784,7 +16784,7 @@ __device__ __forceinline__ void antfly_q4_0_pair_activation_f32_e2b_exact_v1_imp
                     gate_y += gate_partial[c][w];
                     up_y += up_partial[c][w];
                 }
-                dst[row * out_dim + col] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
             }
         }
     }
@@ -16850,14 +16850,14 @@ __device__ __forceinline__ void antfly_q4_0_down_f32_e2b_exact_v1_impl(
             const unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += x * termite_q4_0_value_nibble(bp, q_offset, high_nibble);
+                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
             }
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0u; c < 4u; ++c) {
-        const float sum = termite_warp_reduce_sum(acc[c]);
+        const float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -17234,7 +17234,7 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
 
 // Laya inference kernels. Keep outside compiler-owned generated regions.
 // tile-codegen:begin attention.block.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_laya_local_attention_f32(
+extern "C" __global__ void antfly_laya_local_attention_f32(
     float* dst,
     const float* q,
     const float* k,
@@ -17256,7 +17256,7 @@ extern "C" __global__ void termite_laya_local_attention_f32(
 // Laya action features use uncalibrated, padded-option-masked logits.
 // One block owns each question; only thread zero reduces the at-most-20 options.
 // tile-codegen:begin sequence.transforms.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_laya_action_features_f32(
+extern "C" __global__ void antfly_laya_action_features_f32(
     float* dst, const float* hidden, const float* logits, const long long* markers,
     unsigned int batch, unsigned int seq, unsigned int count, unsigned int dim
 ) {
@@ -17293,7 +17293,7 @@ extern "C" __global__ void termite_laya_action_features_f32(
 // Four warps score independent keys. No block barrier inside the key loop.
 // All reductions and activations remain FP32; no tensor-core narrowing.
 template<unsigned int MaxSequence, bool CompactScores>
-__device__ __forceinline__ void termite_small_warp_attention_impl(float* dst, const float* q, const float* k, const float* v,
+__device__ __forceinline__ void antfly_small_warp_attention_impl(float* dst, const float* q, const float* k, const float* v,
     const long long* mask, unsigned int batch, unsigned int seq,
     unsigned int heads, unsigned int dim, unsigned int radius, float* scores){
     const unsigned int row = blockIdx.x;
@@ -17354,18 +17354,18 @@ __device__ __forceinline__ void termite_small_warp_attention_impl(float* dst, co
 }
 
 // tile-codegen:begin attention.warp.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_laya_attention_warp_f32(
+extern "C" __global__ void antfly_laya_attention_warp_f32(
     float* dst, const float* q, const float* k, const float* v,
     const long long* mask, unsigned int batch, unsigned int seq,
     unsigned int heads, unsigned int dim, unsigned int radius
 ) {
     __shared__ float scores[512];
-    termite_small_warp_attention_impl<512u, false>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
+    antfly_small_warp_attention_impl<512u, false>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
 }
 // tile-codegen:end attention.warp.0 family
 
 // tile-codegen:begin sequence.transforms.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_laya_packed_geglu_f32(
+extern "C" __global__ void antfly_laya_packed_geglu_f32(
     float* dst, const float* src, unsigned int rows, unsigned int width
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -17381,7 +17381,7 @@ extern "C" __global__ void termite_laya_packed_geglu_f32(
 // rotates a pair in both Q and K and copies V from the packed projection,
 // avoiding three slices and repeated trigonometry in separate RoPE launches.
 // tile-codegen:begin normalization.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_qkv_rope_f32(
+extern "C" __global__ void antfly_gliner_qkv_rope_f32(
     float* q, float* k, float* v, const float* packed,
     unsigned int batch, unsigned int sequence, unsigned int heads,
     unsigned int dimension, float theta
@@ -17412,13 +17412,13 @@ extern "C" __global__ void termite_gliner_qkv_rope_f32(
 // GLiNER ModernBERT: dynamic shared scores cover only the attended key
 // window. Global layers support 8192 keys; local layers retain bounded scratch.
 // tile-codegen:begin attention.warp.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_encoder_attention_f32(
+extern "C" __global__ void antfly_gliner_encoder_attention_f32(
     float* dst, const float* q, const float* k, const float* v,
     const long long* mask, unsigned int batch, unsigned int seq,
     unsigned int heads, unsigned int dim, unsigned int radius
 ) {
     extern __shared__ float scores[];
-    termite_small_warp_attention_impl<8192u, true>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
+    antfly_small_warp_attention_impl<8192u, true>(dst, q, k, v, mask, batch, seq, heads, dim, radius, scores);
 }
 // tile-codegen:end attention.warp.1 family
 
@@ -17427,7 +17427,7 @@ extern "C" __global__ void termite_gliner_encoder_attention_f32(
 // M32/N64 amortizes synchronization across four key fragments. Unlike the
 // vision primitive this consumes per-document key masks, including empty rows.
 // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_gliner_encoder_attention_tc_f16(
+extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attention_tc_f16(
     float* dst, const float* q, const float* k, const float* v,
     const long long* mask, unsigned int batch, unsigned int seq,
     unsigned int heads, unsigned int dim, unsigned int radius
@@ -17512,7 +17512,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_gliner_encoder_attenti
 // per-key serial softmax recurrence of the generic boundary kernel. Query and
 // key masks retain the boundary contract: padded query outputs are zero.
 // tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gliner_boundary_attention_f32(
+extern "C" __global__ void antfly_gliner_boundary_attention_f32(
     const float* q, const float* k, const float* v, const float* qr,
     const float* kr, const float* buckets_f32, const float* mask_f32,
     const float* unused7, const float* unused8, const float* unused9,
@@ -17600,7 +17600,7 @@ extern "C" __global__ void termite_gliner_boundary_attention_f32(
 // Diagnostic boundary FP16 attention: compact relative tiles use the exact
 // processor bucket map. Model storage, heads, softmax, and outputs remain F32.
 // tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_gliner_boundary_attention_tc_f16(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
+extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attention_tc_f16(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
     const unsigned int batch = p.dims[0], seq_len = p.dims[1], num_heads = p.dims[2], head_dim = p.dims[3];
     const int* mask = reinterpret_cast<const int*>(mask_values);
     const int* buckets = reinterpret_cast<const int*>(bucket_values);
@@ -17795,7 +17795,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_gliner_boundary_attent
 // output lives in WMMA fragments; score storage becomes probabilities and a
 // 32-row rescaling scratch after every lane has consumed its scores.
 // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_gliner_encoder_attention_tc_f16_m64(
+extern "C" __global__ __launch_bounds__(256) void antfly_gliner_encoder_attention_tc_f16_m64(
     float* dst, const float* q, const float* k, const float* v,
     const long long* mask, unsigned int batch, unsigned int seq,
     unsigned int heads, unsigned int dim, unsigned int radius
@@ -17880,7 +17880,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_gliner_encoder_attenti
 
 
 // tile-codegen:begin attention.ragged_tc.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_gliner_boundary_attention_tc_f16_m64(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
+extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attention_tc_f16_m64(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
     constexpr bool Compact = false;
 #include "../kernels/relative_attention_tensor_rows64.cuh"
 }
@@ -17891,7 +17891,7 @@ extern "C" __global__ __launch_bounds__(256) void termite_gliner_boundary_attent
 // non-monotonic maps remain correct. Products, score addition and expf retain
 // the wider tile's arithmetic. No global cache or additional workspace.
 // tile-codegen:begin attention.ragged_tc.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_gliner_boundary_attention_tc_f16_compact(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
+extern "C" __global__ __launch_bounds__(256) void antfly_gliner_boundary_attention_tc_f16_compact(ANTFLY_CUDA_GLINER_BOUNDARY_PARAMS) {
     constexpr bool Compact = true;
 #include "../kernels/relative_attention_tensor_rows64.cuh"
 }
@@ -17970,7 +17970,7 @@ __device__ void antfly_cross_split_hd64_impl(float* partial, const float* q,
     __syncthreads();
     if (t == 0) { out[0] = maximum; out[1] = scores[0] + scores[1] + scores[2] + scores[3]; }
 }
-extern "C" __global__ void termite_cross_split_hd64_f32(float* partial,
+extern "C" __global__ void antfly_cross_split_hd64_f32(float* partial,
     const float* q, const float* k, const float* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
     __shared__ float scores[128], weights[128];
@@ -17980,7 +17980,7 @@ extern "C" __global__ void termite_cross_split_hd64_f32(float* partial,
 // tile-codegen:end attention.cross_split_hd64.0 family
 
 // tile-codegen:begin attention.cross_split_hd64.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_cross_split_hd64_f16(float* partial,
+extern "C" __global__ void antfly_cross_split_hd64_f16(float* partial,
     const float* q, const __half* k, const __half* v, const long long* mask,
     unsigned queries, unsigned keys, unsigned heads, unsigned splits) {
     __shared__ float scores[128], weights[128];
@@ -17990,7 +17990,7 @@ extern "C" __global__ void termite_cross_split_hd64_f16(float* partial,
 // tile-codegen:end attention.cross_split_hd64.1 family
 
 // tile-codegen:begin attention.cross_split_hd64.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_cross_split_hd64_merge_f32(float* out,
+extern "C" __global__ void antfly_cross_split_hd64_merge_f32(float* out,
     const float* partial, unsigned splits) {
     const unsigned c = threadIdx.x;
     const float* base = partial + size_t(blockIdx.x) * splits * 66;
@@ -18008,7 +18008,7 @@ extern "C" __global__ void termite_cross_split_hd64_merge_f32(float* out,
 // tile-codegen:end attention.cross_split_hd64.2 family
 
 // tile-codegen:begin layer_norm.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_layer_norm_sum_f32(
+extern "C" __global__ void antfly_add_layer_norm_sum_f32(
     float* dst, float* sum_out, const float* a, const float* b,
     const float* gamma, const float* beta, unsigned rows, unsigned dim, float eps) {
     const unsigned row = blockIdx.x;
@@ -18063,29 +18063,29 @@ __device__ void antfly_f16_rowpair_impl(float* out, const float* input,
     if (lane == 0) {
         if (row < outputs) {
             const float x = a + (bias ? bias[row] : 0);
-            out[row] = Gelu ? termite_decoder_activation_f32(x, 0u) : x;
+            out[row] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
         }
         if (row + 1 < outputs) {
             const float x = b + (bias ? bias[row + 1] : 0);
-            out[row + 1] = Gelu ? termite_decoder_activation_f32(x, 0u) : x;
+            out[row + 1] = Gelu ? antfly_decoder_activation_precise_f32(x, 0u) : x;
         }
     }
 }
-extern "C" __global__ void termite_linear_f16_rowpair_f32(float* dst,
+extern "C" __global__ void antfly_linear_f16_rowpair_f32(float* dst,
     const float* input, const __half* weight, const float* bias, unsigned inputs, unsigned outputs) {
     antfly_f16_rowpair_impl<false>(dst, input, weight, bias, inputs, outputs);
 }
 // tile-codegen:end projection.f16_rowpair.0 family
 
 // tile-codegen:begin projection.f16_rowpair.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_f16_rowpair_gelu_f32(float* dst,
+extern "C" __global__ void antfly_linear_f16_rowpair_gelu_f32(float* dst,
     const float* input, const __half* weight, const float* bias, unsigned inputs, unsigned outputs) {
     antfly_f16_rowpair_impl<true>(dst, input, weight, bias, inputs, outputs);
 }
 // tile-codegen:end projection.f16_rowpair.1 family
 
 // tile-codegen:begin projection.f16_rowpair.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_linear_f16_rowpair_qkv_f32(float* q, float* k, float* v,
+extern "C" __global__ void antfly_linear_f16_rowpair_qkv_f32(float* q, float* k, float* v,
     const float* input, const __half* qw, const __half* kw, const __half* vw,
     const float* qb, const float* kb, const float* vb, unsigned inputs, unsigned q_outputs, unsigned kv_outputs) {
     float* out = blockIdx.y == 0 ? q : (blockIdx.y == 1 ? k : v);
@@ -18097,16 +18097,16 @@ extern "C" __global__ void termite_linear_f16_rowpair_qkv_f32(float* q, float* k
 // tile-codegen:end projection.f16_rowpair.2 family
 
 // tile-codegen:begin projection.f16_rowpair.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_add_bias_gelu_rows_f32(float* dst,
+extern "C" __global__ void antfly_add_bias_gelu_rows_f32(float* dst,
     const float* bias, unsigned rows, unsigned outputs) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * outputs) dst[i] = termite_decoder_activation_f32(dst[i] + bias[i % outputs], 0u);
+    if (i < rows * outputs) dst[i] = antfly_decoder_activation_precise_f32(dst[i] + bias[i % outputs], 0u);
 }
 // tile-codegen:end projection.f16_rowpair.3 family
 
 // tile-codegen:begin layout.im2col family (do not edit; run: zig build tile-kernel-codegen -- --write)
 struct antfly_tile_im2col_params { unsigned int channels; unsigned int t_in; unsigned int t_out; };
-extern "C" __global__ void __launch_bounds__(256) termite_im2col_nct_k3_s1_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_im2col_nct_k3_s1_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
     const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int width = p.channels * 3u;
     if (gid >= p.t_out * width) return;
@@ -18115,7 +18115,7 @@ extern "C" __global__ void __launch_bounds__(256) termite_im2col_nct_k3_s1_p1_f3
     const int src = (int)(t * 1u + j) - 1;
     out[gid] = (src < 0 || src >= (int)p.t_in) ? 0.0f : x[ch * p.t_in + (unsigned int)src];
 }
-extern "C" __global__ void __launch_bounds__(256) termite_im2col_ntc_k3_s1_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_im2col_ntc_k3_s1_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
     const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int width = p.channels * 3u;
     if (gid >= p.t_out * width) return;
@@ -18124,7 +18124,7 @@ extern "C" __global__ void __launch_bounds__(256) termite_im2col_ntc_k3_s1_p1_f3
     const int src = (int)(t * 1u + j) - 1;
     out[gid] = (src < 0 || src >= (int)p.t_in) ? 0.0f : x[(unsigned int)src * p.channels + ch];
 }
-extern "C" __global__ void __launch_bounds__(256) termite_im2col_nct_k3_s2_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_im2col_nct_k3_s2_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
     const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int width = p.channels * 3u;
     if (gid >= p.t_out * width) return;
@@ -18133,7 +18133,7 @@ extern "C" __global__ void __launch_bounds__(256) termite_im2col_nct_k3_s2_p1_f3
     const int src = (int)(t * 2u + j) - 1;
     out[gid] = (src < 0 || src >= (int)p.t_in) ? 0.0f : x[ch * p.t_in + (unsigned int)src];
 }
-extern "C" __global__ void __launch_bounds__(256) termite_im2col_ntc_k3_s2_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_im2col_ntc_k3_s2_p1_f32(const float *__restrict__ x, float *out, const antfly_tile_im2col_params p) {
     const unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int width = p.channels * 3u;
     if (gid >= p.t_out * width) return;
@@ -18146,14 +18146,14 @@ extern "C" __global__ void __launch_bounds__(256) termite_im2col_ntc_k3_s2_p1_f3
 
 // tile-codegen:begin reduce.rotary.axis.bf16_values_f32 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/rotary_program.cuh"
-extern "C" __global__ void termite_rotary_axis_bf16_values_f32(ANTFLY_CUDA_ROTARY_AXIS_BF16_VALUES_F32_PARAMS) {
+extern "C" __global__ void antfly_rotary_axis_bf16_values_f32(ANTFLY_CUDA_ROTARY_AXIS_BF16_VALUES_F32_PARAMS) {
     antfly_rotary_indexed<antfly_rotary_products::bf16_source>(dst,input,positions,total_chunks,token_count,chunks_per_token,head_dim,theta,freq_scale,section_height,section_width);
 }
 // tile-codegen:end reduce.rotary.axis.bf16_values_f32 family
 
 // tile-codegen:begin attention.prefix.bf16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/score_softmax_bf16_program.cuh"
-extern "C" __global__ void termite_softmax_scores_bf16_prefix(
+extern "C" __global__ void antfly_softmax_scores_bf16_prefix(
     ANTFLY_CUDA_SOFTMAX_SCORES_BF16_PREFIX_PARAMS) {
     antfly_score_softmax_bf16<AntflyScoreMask::prefix_keys, AntflyProbabilityPublication::normalized_bf16>(
         probs, scores, nullptr, sequence, 0u, rows, 0u, tile_capacity, valid_keys);
@@ -18162,11 +18162,11 @@ extern "C" __global__ void termite_softmax_scores_bf16_prefix(
 // tile-codegen:end attention.prefix.bf16.1 family
 
 // tile-codegen:begin attention.prefix.bf16.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ __launch_bounds__(256) void termite_attention_bf16_bshd_native_masked_m32n16(
+extern "C" __global__ __launch_bounds__(256) void antfly_attention_bf16_bshd_native_masked_m32n16(
     ANTFLY_CUDA_ATTENTION_BF16_BSHD_NATIVE_MASKED_M32N16_PARAMS) {
     if (valid_sequence == 0u || valid_sequence > seq_len) return;
-#define TERMITE_VISION_BF16_NATIVE_IO
-#define TERMITE_VISION_BF16_KEY_LIMIT valid_sequence
+#define ANTFLY_VISION_BF16_NATIVE_IO
+#define ANTFLY_VISION_BF16_KEY_LIMIT valid_sequence
 #include "../kernels/vision_bf16_attention_m32n16.cuh"
 }
 
@@ -18183,7 +18183,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void antfly_attention_bf16_bshd_
 
 // tile-codegen:begin reduce.rotary.pair_i32.bf16_source.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/rotary_program.cuh"
-extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
+extern "C" __global__ void antfly_rotary_pair_i32_bf16_source(
     ANTFLY_CUDA_ROTARY_PAIR_I32_BF16_SOURCE_PARAMS) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -18202,7 +18202,7 @@ extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
 // tile-codegen:end reduce.rotary.pair_i32.bf16_source.0 family
 
 // tile-codegen:begin reduce.rotary.pair_i32.bf16_source.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_rotary_table_products_bf16_f32(
+extern "C" __global__ void antfly_rotary_table_products_bf16_f32(
     float* output, const float* input, const float* cosine, const float* signed_sine,
     unsigned count, unsigned heads, unsigned dim) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -18257,7 +18257,7 @@ extern "C" __global__ void antfly_spatial_pool_gemm_f32_bf16_phases(
 struct AntflyBatchMatrixRows {
     unsigned offsets[8];
 };
-extern "C" __global__ void termite_pack_batched_bf16_matrices(
+extern "C" __global__ void antfly_pack_batched_bf16_matrices(
     __nv_bfloat16* input_packed, const void* input, unsigned rows, unsigned width,
     unsigned input_bf16, unsigned long long* addresses, const __nv_bfloat16* weight,
     __nv_bfloat16* output, unsigned columns, unsigned count, AntflyBatchMatrixRows matrices,
@@ -18274,7 +18274,7 @@ extern "C" __global__ void termite_pack_batched_bf16_matrices(
 // tile-codegen:end tensor.layout.direct.45 family
 
 // tile-codegen:begin tensor.layout.direct.46 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void termite_gather_weighted_pairs8_bf16_f32(
+extern "C" __global__ void antfly_gather_weighted_pairs8_bf16_f32(
     float* output, const float* grouped, const uint2* routes,
     unsigned count, unsigned width) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

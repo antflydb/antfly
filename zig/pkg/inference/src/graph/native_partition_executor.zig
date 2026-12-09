@@ -847,11 +847,11 @@ fn clapRelativeBias(table: []const f32, window_size: usize, num_heads: usize, he
 }
 
 fn nativeGraphRequireNoInterpreterFallbacks() bool {
-    return platform.env.getenvBoolDefault("TERMITE_NATIVE_GRAPH_REQUIRE_NO_INTERPRETER_FALLBACK", false);
+    return platform.env.getenvBoolDefault("ANTFLY_NATIVE_GRAPH_REQUIRE_NO_INTERPRETER_FALLBACK", false);
 }
 
 fn nativeGraphFallbackTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_NATIVE_GRAPH_FALLBACK_TRACE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_NATIVE_GRAPH_FALLBACK_TRACE", false);
 }
 
 fn nativeGraphNodeRequiresPlannedExecution(graph: *const Graph, values: []?CT, node_id: NodeId) bool {

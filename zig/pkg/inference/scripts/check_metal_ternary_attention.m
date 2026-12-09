@@ -27,7 +27,7 @@ typedef struct {
     float *input, *residual, *q, *v, *pre, *post, *output;
 } AttentionCase;
 
-static int attention_call(AttentionCase *c, termite_metal_decode_runtime *runtime, bool before, bool unfixed, unsigned norms, float eps) {
+static int attention_call(AttentionCase *c, antfly_metal_decode_runtime *runtime, bool before, bool unfixed, unsigned norms, float eps) {
     size_t pre=norms&1?0:SIZE_MAX,post=norms&2?1:SIZE_MAX;
 #ifdef ANTFLY_TERNARY_ATTENTION_BASELINE
 #define TL1 c->raw,c->bytes,c->scale,c->bm,c->by,c->bmm
@@ -42,8 +42,8 @@ static int attention_call(AttentionCase *c, termite_metal_decode_runtime *runtim
 #undef TL2
 #undef SPAN
 #endif
-    if(c->span) return termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(runtime,0,c->q,c->keys,c->v,3,c->heads,2,256,256,512,256,2,0,0,pre,0,post,c->residual,c->in,c->out,eps,c->output);
-    return termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime,c->input,pre,0,post,c->residual,c->in,c->out,eps,c->output);
+    if(c->span) return antfly_metal_decode_runtime_apply_attention_span_residual_ternary_slot(runtime,0,c->q,c->keys,c->v,3,c->heads,2,256,256,512,256,2,0,0,pre,0,post,c->residual,c->in,c->out,eps,c->output);
+    return antfly_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime,c->input,pre,0,post,c->residual,c->in,c->out,eps,c->output);
 }
 
 static double attention_reference(AttentionCase *c, unsigned norms, float eps, float *reference) {
@@ -60,7 +60,7 @@ static double attention_reference(AttentionCase *c, unsigned norms, float eps, f
     free(x);return dot;
 }
 
-static HostFfnTrace *attention_trace(AttentionCase *c, termite_metal_decode_runtime *runtime, bool before, bool unfixed, unsigned norms, float eps, bool copied, size_t failure, size_t encoder, bool command, bool completion, int *rc) {
+static HostFfnTrace *attention_trace(AttentionCase *c, antfly_metal_decode_runtime *runtime, bool before, bool unfixed, unsigned norms, float eps, bool copied, size_t failure, size_t encoder, bool command, bool completion, int *rc) {
     HostFfnTrace *trace=[HostFfnTrace new];trace.output=c->output;trace.forceCopiedOutput=copied;trace.recordInitializedBytes=YES;
     trace.failAllocation=failure;trace.failEncoder=encoder;trace.failCommand=command;trace.failCompletion=completion;
     id<MTLDevice> device=runtime->device;id<MTLCommandQueue> queue=runtime->queue;
@@ -78,7 +78,7 @@ static NSArray *attention_commands(HostFfnTrace *trace) {
 static uint64_t attention_now(void) {
     struct timespec t;clock_gettime(CLOCK_MONOTONIC_RAW,&t);return (uint64_t)t.tv_sec*1000000000ull+t.tv_nsec;
 }
-static uint64_t attention_duration(AttentionCase *c, termite_metal_decode_runtime *runtime, bool before, unsigned norms, bool gpu, bool copied) {
+static uint64_t attention_duration(AttentionCase *c, antfly_metal_decode_runtime *runtime, bool before, unsigned norms, bool gpu, bool copied) {
     const uint64_t start=attention_now();uint64_t total=0;
     for(size_t rep=0;rep<4;++rep) {
         int rc;
@@ -92,7 +92,7 @@ static uint64_t attention_duration(AttentionCase *c, termite_metal_decode_runtim
     return gpu?total:attention_now()-start;
 }
 
-static int prepare_attention(AttentionCase *c, termite_metal_decode_runtime *runtime) {
+static int prepare_attention(AttentionCase *c, antfly_metal_decode_runtime *runtime) {
     c->out=1536;c->heads=c->in/256;c->bm=c->in==1536?128:256;c->by=c->tl2?(c->in==1536?192:96):(c->in==1536?64:128);c->bmm=c->tl2?32:(c->in==1536?64:32);
     c->three=(uint32_t)(c->in-c->in%c->by);c->two=(uint32_t)(c->in%c->by);c->values=(uint32_t)(c->out*c->three/6);c->signs=(uint32_t)(c->out*c->three/24);
     c->scale=c->tl2?c->values+c->signs+(uint32_t)(c->out*c->two/4):(uint32_t)(c->in*c->out/4);c->bytes=c->scale+32;
@@ -110,12 +110,12 @@ static int prepare_attention(AttentionCase *c, termite_metal_decode_runtime *run
     for(size_t token=0;token<3;++token)for(size_t i=0;i<512;++i)c->v[token*512+i]=(float)(16+((i%256)*7+(i/256)*13)%9)/1024;
     for(size_t i=0;i<c->out;++i){c->residual[i]=(float)(i%17)/32;c->post[i]=.625f+(i%5)*.0625f;}
     const uint64_t prep_start=attention_now();
-    int rc=c->tl2?termite_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(runtime,0,c->raw,c->bytes,c->in,c->out,c->scale,c->values,c->signs,c->bm,c->by,c->bmm,c->three,c->two):termite_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(runtime,0,c->raw,c->bytes,c->in,c->out,c->scale,c->bm,c->by,c->bmm);
+    int rc=c->tl2?antfly_metal_decode_runtime_prepare_bitnet_tl2_linear_slot(runtime,0,c->raw,c->bytes,c->in,c->out,c->scale,c->values,c->signs,c->bm,c->by,c->bmm,c->three,c->two):antfly_metal_decode_runtime_prepare_bitnet_tl1_linear_slot(runtime,0,c->raw,c->bytes,c->in,c->out,c->scale,c->bm,c->by,c->bmm);
     fprintf(stderr,"TERNARY_PREP %u %zu %zu %llu %zu\n",c->tl2,c->in,c->out,(unsigned long long)(attention_now()-prep_start),c->bytes);
-    return rc||termite_metal_decode_runtime_prepare_rms_norm(runtime,0,c->pre,c->in)||termite_metal_decode_runtime_prepare_rms_norm(runtime,1,c->post,c->out);
+    return rc||antfly_metal_decode_runtime_prepare_rms_norm(runtime,0,c->pre,c->in)||antfly_metal_decode_runtime_prepare_rms_norm(runtime,1,c->post,c->out);
 }
 
-static int attention_failures(AttentionCase *c, termite_metal_decode_runtime *runtime, size_t *checked) {
+static int attention_failures(AttentionCase *c, antfly_metal_decode_runtime *runtime, size_t *checked) {
     c->span=false;
     for(unsigned norms=0;norms<4;++norms) {
         const size_t pre=!!(norms&1),post=!!(norms&2),allocations=8+pre+post,encoders=2+pre+post;
@@ -131,7 +131,7 @@ static int attention_failures(AttentionCase *c, termite_metal_decode_runtime *ru
             ++*checked;
         }
     }
-    const uint32_t format=runtime->quant_linear_formats[0];runtime->quant_linear_formats[0]=TERMITE_METAL_QUANT_FORMAT_Q8_0;
+    const uint32_t format=runtime->quant_linear_formats[0];runtime->quant_linear_formats[0]=ANTFLY_METAL_QUANT_FORMAT_Q8_0;
     int rc=attention_call(c,runtime,false,false,0,0);runtime->quant_linear_formats[0]=format;if(rc!=-5)return 10;
     const size_t offset=runtime->quant_linear_weight_offsets[0];runtime->quant_linear_weight_offsets[0]=SIZE_MAX;
     rc=attention_call(c,runtime,false,false,0,0);runtime->quant_linear_weight_offsets[0]=offset;if(rc!=-5)return 10;
@@ -148,7 +148,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
 #ifndef ANTFLY_TERNARY_ATTENTION_BASELINE
     if(benchmark){fprintf(stderr,"Timing requires frozen original functions.\n");return 2;}
 #endif
-    termite_metal_decode_runtime *runtime=termite_metal_decode_runtime_create();if(!runtime)return 1;
+    antfly_metal_decode_runtime *runtime=antfly_metal_decode_runtime_create();if(!runtime)return 1;
     size_t checked=0,failures=0,proven_bugs=0;
     for(unsigned codec=0;codec<2;++codec)for(unsigned shape=0;shape<2;++shape) {
         AttentionCase c={.tl2=codec,.in=shape?4096:1536};if(prepare_attention(&c,runtime))return 2;
@@ -190,7 +190,7 @@ int main(int argc,const char **argv) { @autoreleasepool {
         [blit copyFromBuffer:runtime->quant_linear_weight_buffers[0] sourceOffset:0 toBuffer:readback destinationOffset:0 size:c.bytes];[blit endEncoding];[cb commit];[cb waitUntilCompleted];if(cb.status!=MTLCommandBufferStatusCompleted||memcmp(readback.contents,c.raw,c.bytes))return 11;
         free(owner);free(reference);free(before);free(c.raw);free(c.keys);free(c.q);free(c.v);free(c.input);free(c.residual);free(c.pre);free(c.post);
     }
-    termite_metal_decode_runtime_destroy(runtime);
+    antfly_metal_decode_runtime_destroy(runtime);
     fprintf(stderr,"Ternary attention: %zu oracle/trace/copy/guard/read-only cases; %zu failure cases; %zu original copyback bugs reproduced\n",checked,failures,proven_bugs);
     return 0;
 } }
