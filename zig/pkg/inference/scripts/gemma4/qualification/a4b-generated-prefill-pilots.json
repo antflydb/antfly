@@ -590,5 +590,371 @@
       "winner": "parallel",
       "passed": false
     }
+  },
+  "wolf-native-cpu-prefill-older-control": {
+    "host": "Wolfspider",
+    "package": {
+      "sha256": "dd718949d5802c1a2133531d964442b7fcfad2af5472675e0f96148377b79c91",
+      "revision": "28a9eefd86bb750d1a0167d6e2d56e763d04abc6",
+      "compiler": "0.17.0"
+    },
+    "runs": [
+      {
+        "case": "medium",
+        "arm": "native-cpu",
+        "cap": 16,
+        "code": 1,
+        "fresh_s": 7.466989499982446,
+        "diagnostics": [],
+        "error": "UnpreparedNativePanelCacheOperation"
+      }
+    ],
+    "pinned_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "scope": "Wolfspider CPU-only pilot using the same Q4_0 file and 870-input prompt. Pinned replays the frozen history."
+  },
+  "cuda-generated-prefill-screen": {
+    "package": {
+      "revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+      "artifact_sha256": "a4887b6614c616f60cdf3ad3171d2126d6a8fe37d84f8973455f08f6c40cfc5c",
+      "package_sha256": "4944814d9844cd89fdccefb6e7821ff2d4fd439b5e2b3cf1511349de24a2408d",
+      "compiler": "0.17.0"
+    },
+    "host": "Glowworm",
+    "native_package_sha256": "4944814d9844cd89fdccefb6e7821ff2d4fd439b5e2b3cf1511349de24a2408d",
+    "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+    "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "cache_dtype": "f16",
+    "protocol": "Same-package CUDA defaults and explicitly selected Q16 Flash. Match frozen output history. Run full histories only when the short screen materially improves prefill and approaches pinned.",
+    "runs": [
+      {
+        "case": 870,
+        "input_tokens": 870,
+        "output_cap": 32,
+        "arm": "default",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 4.287183524109423,
+        "prefill_ms": 1081,
+        "decode_ms": 578,
+        "load_ms": 2166,
+        "graph": {},
+        "prefill_calls": 30,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:43:40Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "output_tokens": 32,
+        "history_prefix": 32
+      },
+      {
+        "case": 870,
+        "input_tokens": 870,
+        "output_cap": 32,
+        "arm": "generated",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 4.138108198996633,
+        "prefill_ms": 1036,
+        "decode_ms": 580,
+        "load_ms": 2076,
+        "graph": {},
+        "prefill_calls": 30,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 30,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:43:45Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+          "+2026-12-09T00:43:47Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=870 num_heads=16 num_kv_heads=8 head_dim=256",
+          "+2026-12-09T00:43:47Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=870 kv_seq_len=870 query_position_offset=0 kv_position_offset=0 total_sequence_len=870 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=880",
+          "+2026-12-09T00:43:47Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=870 num_heads=16 num_kv_heads=2 head_dim=512",
+          "+2026-12-09T00:43:47Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=870 kv_seq_len=870 query_position_offset=0 kv_position_offset=0 total_sequence_len=870 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=880"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf",
+        "output_tokens": 32,
+        "history_prefix": 16
+      },
+      {
+        "case": 870,
+        "input_tokens": 870,
+        "output_cap": 32,
+        "arm": "generated-hd256",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 4.046613413840532,
+        "prefill_ms": 1044,
+        "decode_ms": 584,
+        "load_ms": 2015,
+        "graph": {},
+        "prefill_calls": 30,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 25,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:43:50Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+          "+2026-12-09T00:43:52Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=870 num_heads=16 num_kv_heads=8 head_dim=256",
+          "+2026-12-09T00:43:52Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=870 kv_seq_len=870 query_position_offset=0 kv_position_offset=0 total_sequence_len=870 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=880"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf",
+        "output_tokens": 32,
+        "history_prefix": 16
+      },
+      {
+        "case": 870,
+        "input_tokens": 870,
+        "output_cap": 32,
+        "arm": "generated-hd512",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 4.186893756967038,
+        "prefill_ms": 1073,
+        "decode_ms": 578,
+        "load_ms": 2116,
+        "graph": {},
+        "prefill_calls": 30,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 5,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:43:55Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default",
+          "+2026-12-09T00:43:57Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=870 num_heads=16 num_kv_heads=2 head_dim=512",
+          "+2026-12-09T00:43:57Z info  [default] cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=870 kv_seq_len=870 query_position_offset=0 kv_position_offset=0 total_sequence_len=870 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=880"
+        ],
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_sha256": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+        "output_tokens": 32,
+        "history_prefix": 32
+      },
+      {
+        "case": 3750,
+        "input_tokens": 3750,
+        "output_cap": 32,
+        "arm": "default",
+        "run": 0,
+        "code": 1,
+        "fresh_s": 2.5806240048259497,
+        "diagnostics": [
+          "+2026-12-09T00:44:02Z info  [default] cuda_a4b: retaining clean checkpoint pages for shared-cache reloads",
+          "+2026-12-09T00:44:02Z info  [default] inference_model_load backend=cuda phase=total elapsed_ms=1555",
+          "+2026-12-09T00:44:02Z info  [default] cuda_execution_capabilities cooperative=false max_active=1 max_rows=1 measured_weight_bytes=0 lazy=false training=false bert_bf16_mirrors=0 profile=gemma4",
+          "+2026-12-09T00:44:02Z info  [default] selected backend cuda for /home/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf",
+          "budget: host=3072MiB backend=16384MiB combined=19456MiB",
+          "memory budget exceeded: limit=workspace_kv reservation=kv/backend current=0 request=1863843840 next=1863843840 limit=1073741824 totals(host=0 backend=0 kv=0 scratch=0)",
+          "LIGHTONOCR3 cuda_attention_input_fusions=0",
+          "LIGHTONOCR3 cuda_projection_residual_calls=0",
+          "LIGHTONOCR3 cuda_vision_output_residual_calls=0",
+          "+2026-12-09T00:44:02Z err   [default] MemoryBudgetExceeded",
+          ""
+        ]
+      }
+    ]
+  },
+  "cuda-generated-prefill-long-896-screen": {
+    "package": {
+      "revision": "41fba9fd6683f17784a7db045ae1ed868ad31a1b",
+      "artifact_sha256": "a4887b6614c616f60cdf3ad3171d2126d6a8fe37d84f8973455f08f6c40cfc5c",
+      "package_sha256": "4944814d9844cd89fdccefb6e7821ff2d4fd439b5e2b3cf1511349de24a2408d",
+      "compiler": "0.17.0"
+    },
+    "host": "Glowworm",
+    "native_package_sha256": "4944814d9844cd89fdccefb6e7821ff2d4fd439b5e2b3cf1511349de24a2408d",
+    "pinned_binary_sha256": "69953ada97fc3bd48b1e10b3d1da19e6501ddf9666405d9dbc1d152770d352fa",
+    "reference_observer_sha256": "1a967ae443edae4aa947269f7a54d448c5e27072102ec3cac4d104b6c96995bc",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "cache_dtype": "f16",
+    "protocol": "Both long arms requested an 896-token prefill chunk and used a 2 GiB A4B and API KV allowance, 20 GiB A4B model budget, 24 GiB device allowance, and 40 GiB combined allowance.",
+    "runs": [
+      {
+        "case": 3750,
+        "input_tokens": 3750,
+        "output_cap": 32,
+        "arm": "default",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 8.37747492780909,
+        "prefill_ms": 5426,
+        "decode_ms": 649,
+        "load_ms": 1840,
+        "graph": {},
+        "prefill_calls": 450,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:50:29Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "output_tokens": 32,
+        "history_prefix": 32
+      },
+      {
+        "case": 3750,
+        "input_tokens": 3750,
+        "output_cap": 32,
+        "arm": "generated",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 8.326764406170696,
+        "prefill_ms": 5391,
+        "decode_ms": 650,
+        "load_ms": 1818,
+        "graph": {},
+        "prefill_calls": 450,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:50:38Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default"
+        ],
+        "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_sha256": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c",
+        "output_tokens": 32,
+        "history_prefix": 32
+      },
+      {
+        "case": "alternate",
+        "input_tokens": 3750,
+        "output_cap": 32,
+        "arm": "default",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 8.406720960047096,
+        "prefill_ms": 5402,
+        "decode_ms": 654,
+        "load_ms": 1874,
+        "graph": {},
+        "prefill_calls": 450,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:50:47Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "output_tokens": 32,
+        "history_prefix": 32
+      },
+      {
+        "case": "alternate",
+        "input_tokens": 3750,
+        "output_cap": 32,
+        "arm": "generated",
+        "run": 0,
+        "code": 0,
+        "fresh_s": 8.257364308927208,
+        "prefill_ms": 5377,
+        "decode_ms": 650,
+        "load_ms": 1794,
+        "graph": {},
+        "prefill_calls": 450,
+        "attention_dispatch": {
+          "launch_attention_gqa_prefill_flash_f16_sm89": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_ineligible_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_symbol_fallbacks": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd256_q3": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512": 0,
+          "launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3": 0
+        },
+        "route_log": [
+          "+2026-12-09T00:50:56Z info  [default] cuda_gqa_prefill_profile: status=configured profile=automatic source=default"
+        ],
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_sha256": "737ac541e1186becc3f485afb992dde582f3f7bb8d3f3da15ad186c84554c466",
+        "output_tokens": 32,
+        "history_prefix": 32
+      }
+    ]
   }
 }
