@@ -81,6 +81,7 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
 }
 
 test "cold dense ordinal fills survive concurrent growth and cannot resurrect an invalidated key" {
+    if (@import("builtin").single_threaded or @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
     const C = Cache(u32, u64);
     var cache: C = .{};
     defer cache.deinit(std.testing.allocator);

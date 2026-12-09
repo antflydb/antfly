@@ -4201,7 +4201,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const cold_split_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal" },
+        .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance", "cold dense ordinal fills", "dense bulk-ingest populates primary ordinal", "dense mapping commit failure rolls back" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-cold-split-test", "Check dense maintenance reads and replay generation fences")

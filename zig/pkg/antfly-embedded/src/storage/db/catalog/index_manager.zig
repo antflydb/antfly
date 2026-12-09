@@ -31165,20 +31165,6 @@ pub const IndexManager = struct {
         return true;
     }
 
-    fn persistDenseVectorMappings(self: *IndexManager, store: anytype, index_name: []const u8, pending: []const PendingDenseVectorMapping) !void {
-        if (pending.len == 0) return;
-
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
-
-        var batch = try runtime_store.store.beginBatch();
-        errdefer batch.abort();
-        for (pending) |mapping| {
-            try self.writeDenseVectorMappingTxn(&batch, index_name, mapping.doc_key, mapping.parent_doc_key, mapping.vector_id, mapping.vector_fingerprint);
-        }
-        try batch.commit();
-    }
-
     fn commitDenseVectorMappingsTxn(self: *IndexManager, txn: anytype, index_name: []const u8, pending: []const PendingDenseVectorMapping) !void {
         for (pending) |mapping| {
             if (mapping.ordinal) |ordinal| {
@@ -31260,37 +31246,20 @@ pub const IndexManager = struct {
         index_name: []const u8,
         pending: []const PendingDenseVectorMapping,
     ) !void {
+        errdefer self.rollbackPendingDenseVectors(entry, pending);
         const cache_updates = if (!entry.memberBacked() and entry.embedding_names.len == 0)
             try self.collectDenseOrdinalVectorCacheUpdatesTxn(self.alloc, txn, pending)
         else
             &.{};
         defer self.alloc.free(cache_updates);
-        self.commitDenseVectorMappingsTxn(txn, index_name, pending) catch |err| {
-            self.rollbackPendingDenseVectors(entry, pending);
-            return err;
-        };
+        try self.commitDenseVectorMappingsTxn(txn, index_name, pending);
         batch.commit() catch |err| {
             if (active_dense_vector_load_session) |session| {
                 session.detachTxnOverrideAfterCommitFailure();
             }
-            self.rollbackPendingDenseVectors(entry, pending);
             return err;
         };
-        try self.applyDenseOrdinalVectorCacheUpdates(entry, cache_updates);
-    }
-
-    fn persistDenseVectorMappingsWithRollback(
-        self: *IndexManager,
-        store: anytype,
-        entry: *DenseIndex,
-        index_name: []const u8,
-        pending: []const PendingDenseVectorMapping,
-    ) !void {
-        self.persistDenseVectorMappings(store, index_name, pending) catch |err| {
-            self.rollbackPendingDenseVectors(entry, pending);
-            return err;
-        };
-        try self.refreshDenseOrdinalVectorCacheFromStoreAlloc(store, entry, index_name, pending);
+        applyDenseOrdinalVectorCacheUpdates(self.alloc, entry, cache_updates);
     }
 
     fn collectDenseOrdinalVectorCacheUpdatesTxn(
@@ -31316,12 +31285,12 @@ pub const IndexManager = struct {
     }
 
     fn applyDenseOrdinalVectorCacheUpdates(
-        self: *IndexManager,
+        alloc: Allocator,
         entry: *DenseIndex,
         updates: []const DenseOrdinalVectorCacheUpdate,
-    ) !void {
+    ) void {
         if (updates.len == 0) return;
-        {
+        publish: {
             entry.ordinal_vector_ids.gate.lockExclusive();
             defer entry.ordinal_vector_ids.gate.unlockExclusive();
             entry.vector_ordinals.gate.lockExclusive();
@@ -31329,9 +31298,14 @@ pub const IndexManager = struct {
             entry.ordinal_vector_ids.epoch +%= 1;
             entry.vector_ordinals.epoch +%= 1;
             for (updates) |update| {
-                try entry.ordinal_vector_ids.values.put(self.alloc, update.ordinal, update.vector_id);
-                try entry.vector_ordinals.values.put(self.alloc, update.vector_id, update.ordinal);
-            }
+                entry.ordinal_vector_ids.values.put(alloc, update.ordinal, update.vector_id) catch break;
+                entry.vector_ordinals.values.put(alloc, update.vector_id, update.ordinal) catch break;
+            } else break :publish;
+            // The primary transaction already committed. Drop both partial
+            // caches under the same gates so subsequent reads reload it.
+            entry.ordinal_vector_ids.values.clearRetainingCapacity();
+            entry.vector_ordinals.values.clearRetainingCapacity();
+            return;
         }
         if (benchMetricsEnabled()) {
             std.log.info(
@@ -31339,24 +31313,6 @@ pub const IndexManager = struct {
                 .{ entry.config.name, updates.len, entry.ordinal_vector_ids.count(), entry.vector_ordinals.count() },
             );
         }
-    }
-
-    fn refreshDenseOrdinalVectorCacheFromStoreAlloc(
-        self: *IndexManager,
-        store: anytype,
-        entry: *DenseIndex,
-        index_name: []const u8,
-        pending: []const PendingDenseVectorMapping,
-    ) !void {
-        _ = index_name;
-        if (entry.memberBacked() or entry.embedding_names.len > 0 or pending.len == 0) return;
-        var runtime_store = try initRuntimeStore(self.alloc, store);
-        defer runtime_store.deinit();
-        var txn = try runtime_store.store.beginRead();
-        defer txn.abort();
-        const updates = try self.collectDenseOrdinalVectorCacheUpdatesTxn(self.alloc, &txn, pending);
-        defer self.alloc.free(updates);
-        try self.applyDenseOrdinalVectorCacheUpdates(entry, updates);
     }
 
     fn insertDenseItems(self: *IndexManager, entry: *DenseIndex, items: []const hbc_mod.BatchInsertItem) !void {
@@ -35275,7 +35231,8 @@ pub const IndexManager = struct {
         index_name: []const u8,
         ordinals: []const doc_identity.DocOrdinal,
     ) ![]u64 {
-        const prefer_primary_mapping = if (self.denseIndex(index_name)) |entry| !entry.memberBacked() and entry.embedding_names.len == 0 else false;
+        const dense_entry = self.denseIndex(index_name);
+        const prefer_primary_mapping = if (dense_entry) |entry| !entry.memberBacked() and entry.embedding_names.len == 0 else false;
         var sorted_copy: ?[]doc_identity.DocOrdinal = null;
         defer if (sorted_copy) |owned| alloc.free(owned);
         var primary_ordinals = ordinals;
@@ -35290,13 +35247,13 @@ pub const IndexManager = struct {
                 primary_ordinals = copy[0..uniqueSortedDocOrdinals(copy)];
                 break;
             }
-            const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
+            const entry = dense_entry.?;
             if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, primary_ordinals)) |cached| {
                 return cached;
             }
         }
 
-        const observed_epoch = if (self.denseIndex(index_name)) |entry| entry.ordinal_vector_ids.revision() else 0;
+        const observed_epoch = if (prefer_primary_mapping) dense_entry.?.ordinal_vector_ids.revision() else 0;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
 
@@ -35304,7 +35261,7 @@ pub const IndexManager = struct {
         defer txn.abort();
 
         if (prefer_primary_mapping) {
-            const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
+            const entry = dense_entry.?;
             return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals, observed_epoch);
         }
         var cursor = try txn.openCursor();
@@ -35332,37 +35289,34 @@ pub const IndexManager = struct {
     ) ![]?doc_identity.DocOrdinal {
         const out = try alloc.alloc(?doc_identity.DocOrdinal, vector_ids.len);
         errdefer alloc.free(out);
-        @memset(out, null);
         if (vector_ids.len == 0) return out;
 
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
-        const forward_epoch = entry.ordinal_vector_ids.revision();
-        const reverse_epoch = entry.vector_ordinals.revision();
-        var missing = std.ArrayListUnmanaged(struct {
-            source_index: usize,
-            vector_id: u64,
-        }).empty;
-        defer missing.deinit(alloc);
-
-        for (vector_ids, 0..) |vector_id, i| {
-            if (entry.vector_ordinals.get(vector_id)) |ordinal| {
-                out[i] = ordinal;
-            } else {
-                try missing.append(alloc, .{ .source_index = i, .vector_id = vector_id });
+        const reverse_epoch = probe: {
+            entry.vector_ordinals.gate.lockShared();
+            defer entry.vector_ordinals.gate.unlockShared();
+            var complete = true;
+            for (vector_ids, out) |vector_id, *slot| {
+                slot.* = entry.vector_ordinals.values.get(vector_id);
+                if (slot.* == null) complete = false;
             }
-        }
-        if (missing.items.len == 0) return out;
-
+            if (complete) return out;
+            break :probe entry.vector_ordinals.epoch;
+        };
+        const forward_epoch = entry.ordinal_vector_ids.revision();
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var txn = try runtime_store.store.beginRead();
         defer txn.abort();
-        for (missing.items) |item| {
-            const ordinal = (try self.lookupDenseVectorOrdinalTxn(&txn, index_name, item.vector_id)) orelse continue;
-            out[item.source_index] = ordinal;
+        // If a writer intervened, resolve the whole result at this snapshot.
+        if (entry.vector_ordinals.revision() != reverse_epoch) @memset(out, null);
+        for (vector_ids, out) |vector_id, *slot| {
+            if (slot.* != null) continue;
+            const ordinal = (try self.lookupDenseVectorOrdinalTxn(&txn, index_name, vector_id)) orelse continue;
+            slot.* = ordinal;
             if (!entry.memberBacked() and entry.embedding_names.len == 0) {
-                try entry.vector_ordinals.fill(self.alloc, reverse_epoch, item.vector_id, ordinal);
-                try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, item.vector_id);
+                try entry.vector_ordinals.fill(self.alloc, reverse_epoch, vector_id, ordinal);
+                try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, vector_id);
             }
         }
         return out;
@@ -35409,11 +35363,15 @@ pub const IndexManager = struct {
         {
             entry.ordinal_vector_ids.gate.lockShared();
             defer entry.ordinal_vector_ids.gate.unlockShared();
-            for (ordinals) |ordinal| {
-                if (entry.ordinal_vector_ids.values.get(ordinal)) |vector_id| {
-                    try cached_out.append(alloc, vector_id);
-                } else {
-                    try missing.append(alloc, ordinal);
+            if (entry.ordinal_vector_ids.epoch != observed_epoch) {
+                try missing.appendSlice(alloc, ordinals);
+            } else {
+                for (ordinals) |ordinal| {
+                    if (entry.ordinal_vector_ids.values.get(ordinal)) |vector_id| {
+                        try cached_out.append(alloc, vector_id);
+                    } else {
+                        try missing.append(alloc, ordinal);
+                    }
                 }
             }
         }
@@ -45699,10 +45657,35 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
     }
 
+    // A cache hit published after beginRead must not override the snapshot.
+    {
+        const epoch = entry.ordinal_vector_ids.revision();
+        var runtime_store = try initRuntimeStore(alloc, &store);
+        defer runtime_store.deinit();
+        var txn = try runtime_store.store.beginRead();
+        defer txn.abort();
+        try entry.ordinal_vector_ids.put(alloc, 1, 42);
+        const ids = try manager.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, "dv_v1", &.{1}, epoch);
+        defer alloc.free(ids);
+        try std.testing.expectEqualSlices(u64, &.{deterministicDenseVectorId("doc:a")}, ids);
+        try std.testing.expectEqual(@as(?u64, 42), entry.ordinal_vector_ids.get(1));
+    }
+
+    // Force reverse-map growth to fail after a forward insertion succeeds.
+    // The committed rows must still resolve through storage in both directions.
+    entry.vector_ordinals.deinit(alloc);
+    entry.vector_ordinals = .{};
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    IndexManager.applyDenseOrdinalVectorCacheUpdates(failing.allocator(), entry, &.{
+        .{ .ordinal = 1, .vector_id = deterministicDenseVectorId("doc:a") },
+    });
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(u32, 0), entry.ordinal_vector_ids.count());
+    try std.testing.expectEqual(@as(u32, 0), entry.vector_ordinals.count());
+    if (builtin.single_threaded or is_hostless) return;
+
     // Exercise the production bulk lookup from concurrent requests on a cold
     // index, including the reverse lookup used for ranked result visibility.
-    entry.ordinal_vector_ids.clearRetainingCapacity();
-    entry.vector_ordinals.clearRetainingCapacity();
     const Concurrent = struct {
         fn run(m: *IndexManager, db: *docstore_mod.DocStore, gate: *std.Io.Event, ok: *bool) void {
             gate.waitUncancelable(std.testing.io);
@@ -47954,68 +47937,21 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     });
     try std.testing.expectEqual(@as(u64, 1), entry.index.stats().active_count);
 
-    const DummyCursor = struct {
-        pub fn close(_: *@This()) void {}
-        pub fn first(_: *@This()) !?backend_erased.Entry {
-            return null;
-        }
-        pub fn last(_: *@This()) !?backend_erased.Entry {
-            return null;
-        }
-        pub fn next(_: *@This()) !?backend_erased.Entry {
-            return null;
-        }
-        pub fn prev(_: *@This()) !?backend_erased.Entry {
-            return null;
-        }
-        pub fn seekAtOrAfter(_: *@This(), _: []const u8) !?backend_erased.Entry {
-            return null;
-        }
-        pub fn seekAtOrBefore(_: *@This(), _: []const u8) !?backend_erased.Entry {
-            return null;
-        }
-    };
-
     const Shared = struct {
         commits: usize = 0,
         puts: usize = 0,
-        aborted: bool = false,
-    };
-
-    const MockRead = struct {
-        pub fn abort(_: *@This()) void {}
-        pub fn get(_: *@This(), _: []const u8) ![]const u8 {
-            return error.NotFound;
-        }
-        pub fn openCursor(_: *@This()) !DummyCursor {
-            return .{};
-        }
-    };
-
-    const MockWrite = struct {
-        pub fn abort(_: *@This()) void {}
-        pub fn commit(_: *@This()) !void {}
-        pub fn get(_: *@This(), _: []const u8) ![]const u8 {
-            return error.NotFound;
-        }
-        pub fn put(_: *@This(), _: []const u8, _: []const u8) !void {}
-        pub fn delete(_: *@This(), _: []const u8) !void {}
-        pub fn openCursor(_: *@This()) !DummyCursor {
-            return .{};
-        }
+        fail_lookup: bool = false,
     };
 
     const MockBatch = struct {
         shared: *Shared,
 
-        pub fn abort(self: *@This()) void {
-            self.shared.aborted = true;
-        }
         pub fn commit(self: *@This()) !void {
             self.shared.commits += 1;
             return error.CommitFailed;
         }
-        pub fn get(_: *@This(), _: []const u8) ![]const u8 {
+        pub fn get(self: *@This(), _: []const u8) ![]const u8 {
+            if (self.shared.fail_lookup) return error.LookupFailed;
             return error.NotFound;
         }
         pub fn put(self: *@This(), _: []const u8, _: []const u8) !void {
@@ -48024,32 +47960,14 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
         pub fn delete(_: *@This(), _: []const u8) !void {}
     };
 
-    const MockStore = struct {
-        shared: *Shared,
-
-        pub fn capabilities(_: *@This()) backend_erased.types.Capabilities {
-            return .{};
-        }
-
-        pub fn beginRead(_: *@This()) !MockRead {
-            return .{};
-        }
-
-        pub fn beginWrite(_: *@This()) !MockWrite {
-            return .{};
-        }
-
-        pub fn beginBatch(self: *@This()) !MockBatch {
-            return .{ .shared = self.shared };
-        }
-    };
-
     var shared = Shared{};
+    var batch = MockBatch{ .shared = &shared };
 
     try std.testing.expectError(
         error.CommitFailed,
-        manager.persistDenseVectorMappingsWithRollback(
-            MockStore{ .shared = &shared },
+        manager.commitDenseVectorMappingsWithRollback(
+            &batch,
+            &batch,
             entry,
             "dv_v1",
             &.{
@@ -48063,7 +47981,6 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
 
     try std.testing.expectEqual(@as(usize, 1), shared.commits);
     try std.testing.expectEqual(@as(usize, 2), shared.puts);
-    try std.testing.expect(shared.aborted);
     try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
     try std.testing.expect(entry.index.experimentalPostingMutationCaptureActive());
     entry.index.cancelExperimentalPostingMutationCapture();
@@ -48071,6 +47988,24 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     const metadata = try entry.index.getMetadata(1);
     defer if (metadata) |value| alloc.free(value);
     try std.testing.expect(metadata == null);
+
+    // A failure preparing the ordinal cache is also before the commit.
+    try entry.index.batchInsertWithMetadata(&.{.{
+        .vector_id = 3,
+        .vector = &[_]f32{ 1.0, 2.0, 3.0 },
+        .metadata = "doc:ordinal-failure",
+    }});
+    shared = .{ .fail_lookup = true };
+    try std.testing.expectError(error.LookupFailed, manager.commitDenseVectorMappingsWithRollback(
+        &batch,
+        &batch,
+        entry,
+        "dv_v1",
+        &.{.{ .doc_key = "doc:ordinal-failure", .vector_id = 3 }},
+    ));
+    try std.testing.expectEqual(@as(usize, 0), shared.puts);
+    try std.testing.expectEqual(@as(usize, 0), shared.commits);
+    try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
 
     // Native mode is selected before an online candidate has necessarily
     // published its first immutable base. Such a capture still mutates the
@@ -48089,8 +48024,9 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     shared = .{};
     try std.testing.expectError(
         error.CommitFailed,
-        manager.persistDenseVectorMappingsWithRollback(
-            MockStore{ .shared = &shared },
+        manager.commitDenseVectorMappingsWithRollback(
+            &batch,
+            &batch,
             entry,
             "dv_v1",
             &.{.{
@@ -48131,8 +48067,9 @@ test "dense mapping commit failure rolls back inserted HBC vectors" {
     shared = .{};
     try std.testing.expectError(
         error.CommitFailed,
-        manager.persistDenseVectorMappingsWithRollback(
-            MockStore{ .shared = &shared },
+        manager.commitDenseVectorMappingsWithRollback(
+            &batch,
+            &batch,
             entry,
             "dv_v1",
             &.{
