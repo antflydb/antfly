@@ -400,7 +400,11 @@ const Owner = struct {
         // source adoption and root publication still execute native commands
         // and obtain the receiver's verified source/candidate proof.
         _ = try self.apply(.{ .initialize_metadata_incarnation = activation.incarnation });
-        const bytes = try std.json.Stringify.valueAlloc(a, activation, .{});
+        // The decoder floor covers DATABASE/SCHEMA drops, which retire their
+        // scope; relation reconciliation keeps proving its own version.
+        var decoders = activation;
+        decoders.version = @max(activation.version, @import("../../../metadata/topology_protocol.zig").sql_scope_retirement_version);
+        const bytes = try std.json.Stringify.valueAlloc(a, decoders, .{});
         defer a.free(bytes);
         _ = try self.apply(.{ .activate_topology_protocol = bytes });
         try self.settlePublication();
