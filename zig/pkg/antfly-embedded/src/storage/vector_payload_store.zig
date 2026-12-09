@@ -1553,6 +1553,14 @@ pub const Store = struct {
                 // Shards have disjoint hash spaces. Most reopened stores have
                 // a checkpointed WAL, so only one shard's cursors are needed.
                 for (opened.shard_offsets[0 .. opened.shard_offsets.len - 1], opened.shard_offsets[1..]) |lo, hi| {
+                    if (hi == lo + 1) {
+                        const reader = opened.readers[opened.reader_order[lo]];
+                        if (reader.distinct_digest_vector_bytes) |bytes| {
+                            m.totals.count += reader.count;
+                            m.totals.bytes += bytes;
+                            continue;
+                        }
+                    }
                     try m.addBlocks(opened.reader_order[lo..hi]);
                     try m.drain(rows_scanned);
                 }
@@ -3905,7 +3913,7 @@ test "source vector payloads physical inventory uses bounded scratch across segm
     try std.testing.expect(try second.checkpointWalToDeltaWithPolicy(true, true));
 
     const Check = struct {
-        fn run(snapshot: *const native.Opened, expected_count: u64, expected_bytes: u64) !void {
+        fn run(snapshot: *const native.Opened, expected_count: u64, expected_bytes: u64, expected_scans: u64) !void {
             // The previous full digest map needs tens of KiB for this corpus.
             var scratch: [4096]u8 = undefined;
             var fixed = std.heap.FixedBufferAllocator.init(&scratch);
@@ -3913,12 +3921,18 @@ test "source vector payloads physical inventory uses bounded scratch across segm
             const totals = try Store.InventoryMerge.count(fixed.allocator(), snapshot, &scanned);
             try std.testing.expectEqual(expected_count, totals.count);
             try std.testing.expectEqual(expected_bytes, totals.bytes);
-            try std.testing.expectEqual(@as(u64, 1025), scanned);
+            try std.testing.expectEqual(expected_scans, scanned);
         }
     };
     var immutable = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
     defer immutable.deinit();
-    try Check.run(&immutable, 1024, 8192);
+    // Only the shard containing the repeated identity requires a merge.
+    var merged_rows: u64 = 1;
+    const merged_shard = vector_block.keyHash(&keys[0]) & 1;
+    for (keys[0..rows.len]) |*key| {
+        if (vector_block.keyHash(key) & 1 == merged_shard) merged_rows += 1;
+    }
+    try Check.run(&immutable, 1024, 8192, merged_rows);
     try second.store.appendBatch(3, &.{
         .{ .kind = .upsert, .key = &keys[0], .source_sequence = 3, .revision = 1, .vector = &.{ 1, 2 } },
         .{ .kind = .tombstone, .key = &keys[1], .source_sequence = 3, .revision = 1 },
@@ -3926,10 +3940,10 @@ test "source vector payloads physical inventory uses bounded scratch across segm
     }, 3, .{});
     var flat = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
     defer flat.deinit();
-    try Check.run(&flat, 1025, 8204);
+    try Check.run(&flat, 1025, 8204, 1025);
     var tree = try flat.clone(a);
     defer tree.deinit();
-    try Check.run(&tree, 1025, 8204);
+    try Check.run(&tree, 1025, 8204, 1025);
 }
 
 test "source vector payloads physical inventory rejects conflicting dimensions for a digest" {
@@ -6386,6 +6400,26 @@ test "source vector payloads WAL admission cancels unpublished marks and retains
     while (source.stats.retained_payloads != 0) {
         while (!try source.collectStep(&raw, std.math.maxInt(u64))) {}
     }
+}
+
+test "source vector payloads checkpoint inventory reuses validated row totals" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    var source = try Store.open(alloc, memory.storage(), "/validated-inventory", false);
+    defer source.deinit();
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const ref = try payload.Reference.forArtifact("model", artifact);
+    try Store.prepare(&source, &.{.{ .reference = ref, .artifact = artifact }});
+    try source.checkpoint();
+    var read = try Store.open(alloc, memory.storage(), "/validated-inventory", true);
+    defer read.deinit();
+    var scanned: u64 = 0;
+    const totals = try Store.InventoryMerge.count(alloc, &read.opened, &scanned);
+    try std.testing.expectEqual(@as(u64, 1), totals.count);
+    try std.testing.expectEqual(@as(u64, 12), totals.bytes);
+    try std.testing.expectEqual(@as(u64, 0), scanned);
 }
 
 test "source vector payloads inventory allocation failure discards partial cache and rebuilds" {

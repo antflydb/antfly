@@ -6302,6 +6302,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const vector_payload_bench_mod = makeLmdbModule(b, "pkg/antfly/src/vector_payload_bench.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(vector_payload_bench_mod);
+    vector_payload_bench_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
     vector_payload_bench_mod.addImport("bloom", bloom_mod);
     vector_payload_bench_mod.addImport("antfly_vectorindex", vectorindex_mod);
     vector_payload_bench_mod.addImport("antfly-json", json_mod);
@@ -6342,7 +6343,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
     const cold_storage_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
-        .filters = &.{ "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures", "cold mapped vector blocks validate every shard" },
+        .filters = &.{ "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures", "cold mapped vector blocks validate every shard", "source vector payloads checkpoint inventory reuses" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")

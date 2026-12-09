@@ -41,3 +41,16 @@ Record the filesystem-cache state. A fresh process on the same host can still re
 After restart the harness probes the catalog, a known document and a dense query concurrently from process launch. The `restart_probes` section records first-success times and observed errors for each capability. Each probe allows five seconds per request and uses the configured overall timeout. The local harness disables authentication. Use the deployed authentication mode when measuring a release.
 
 Keep the raw receipts for both builds. Report the longest stall alongside throughput and catch-up so moving work out of write acknowledgment is visible. A short smoke run verifies the harness. The matched full workload determines whether the original stall recurs.
+
+Use `--filtered --dense-embeddings vector_store` to exercise dense ordinal lookups and source-backed restart in the same run. The driver alternates even and odd document cohorts and checks the cohort of every returned hit. Compare the document and dense restart probes separately. The peak RSS field reports the largest child-process RSS across server starts.
+
+For a cache-only contention comparison, compile the same benchmark source in both worktrees. From each `zig/` directory run
+
+```sh
+zig build-exe -O ReleaseFast --dep antfly_platform \
+  -Mroot=pkg/antfly-embedded/src/storage/dense_cache_contention_bench.zig \
+  -Mantfly_platform=lib/platform/src/root.zig -lc -femit-bin=zig-out/dense-cache-bench
+./zig-out/dense-cache-bench
+```
+
+Four readers each issue 512 closed-loop batches of 256 warm ordinal lookups while one publisher fills 1,048,576 other entries. The second distribution spaces page starts 4,096 ordinals apart. Alternate control and candidate runs on the same CPU allocation and compare fill duration with reader p99. This isolates map and lock costs. The HTTP workload includes storage, query execution and queueing.

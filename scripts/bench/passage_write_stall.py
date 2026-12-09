@@ -26,7 +26,9 @@ from http.client import HTTPException
 from pathlib import Path
 import random
 import re
+import resource
 import socket
+import sys
 import subprocess
 import threading
 import time
@@ -50,7 +52,7 @@ def summary(values):
     )
 
 
-def prepare(root, name, rows, dims, batch, seed):
+def prepare(root, name, rows, dims, batch, seed, filtered=False):
     directory = root / name
     directory.mkdir()
     rng = random.Random(f"{seed}/{name}")
@@ -62,6 +64,8 @@ def prepare(root, name, rows, dims, batch, seed):
             vector = [v - 128 for v in rng.randbytes(dims)]
             key = f"{name}-{i:09d}"
             inserts[key] = {"label": key, "_embeddings": {name: vector}}
+            if filtered:
+                inserts[key]["cohort"] = "even" if i % 2 == 0 else "odd"
         path = directory / f"{first:09d}.json"
         path.write_bytes(encoded({"inserts": inserts, "sync_level": "write"}))
         paths.append(path)
@@ -225,10 +229,22 @@ class Server:
         self.wait(check, f"{name} searchable at {rows} rows")
 
 
-def serving_query(server, body):
-    result = server.request("/serve_vec/query", body)
-    if not result.get("responses", [result])[0].get("hits", {}).get("hits"):
+def check_serving_response(result, body):
+    hits = result.get("responses", [result])[0].get("hits", {}).get("hits")
+    if not hits:
         raise RuntimeError("serving query returned zero hits")
+    query_filter = json.loads(body).get("filter_query") if body else None
+    if query_filter:
+        cohort = query_filter["term"]
+        if any(
+            int(hit["_id"].rsplit("-", 1)[1]) % 2 != (cohort == "odd") for hit in hits
+        ):
+            raise RuntimeError("filtered query returned a document from another cohort")
+    return True
+
+
+def serving_query(server, body):
+    check_serving_response(server.request("/serve_vec/query", body), body)
 
 
 def probe_restart(server, key, query, receipts):
@@ -250,9 +266,7 @@ def probe_restart(server, key, query, receipts):
             "dense",
             "/serve_vec/query",
             query,
-            lambda result: bool(
-                result.get("responses", [result])[0].get("hits", {}).get("hits")
-            ),
+            lambda result: check_serving_response(result, query),
         ),
     )
     deadline = server.started_at + server.args.timeout
@@ -347,17 +361,29 @@ def run(args):
     root.mkdir(parents=True, exist_ok=False)
     if args.preload % args.batch or args.rows % args.batch:
         raise ValueError("preload and rows must be divisible by batch size")
-    serve = prepare(root, "serve_vec", args.preload, args.dims, args.batch, args.seed)
+    serve = prepare(
+        root, "serve_vec", args.preload, args.dims, args.batch, args.seed, args.filtered
+    )
     build = prepare(
-        root, "build_vec", args.preload + args.rows, args.dims, args.batch, args.seed
+        root,
+        "build_vec",
+        args.preload + args.rows,
+        args.dims,
+        args.batch,
+        args.seed,
+        args.filtered,
     )
     first = json.loads(serve[0].read_bytes())["inserts"]
-    queries = [
-        encoded(
-            {"embeddings": row["_embeddings"], "indexes": ["serve_vec"], "limit": 10}
-        )
-        for row in list(first.values())[:32]
-    ]
+    queries = []
+    for row in list(first.values())[:32]:
+        query = {
+            "embeddings": row["_embeddings"],
+            "indexes": ["serve_vec"],
+            "limit": 10,
+        }
+        if args.filtered:
+            query["filter_query"] = {"term": row["cohort"], "field": "cohort"}
+        queries.append(encoded(query))
     server = Server(args)
     receipt = {
         "seed": args.seed,
@@ -365,6 +391,8 @@ def run(args):
         "batch": args.batch,
         "rows": args.rows,
         "preload_per_table": args.preload,
+        "filtered": args.filtered,
+        "dense_embeddings": args.dense_embeddings,
         "read_rate_hz": 2,
         "binary": str(args.binary),
         "binary_sha256": None,
@@ -377,7 +405,28 @@ def run(args):
     try:
         server.start()
         for name, paths in (("serve_vec", serve), ("build_vec", build[: len(serve)])):
-            server.request("/" + name, encoded({"num_shards": 1}))
+            table = {"num_shards": 1}
+            if args.dense_embeddings:
+                table["storage"] = {"dense_embeddings": args.dense_embeddings}
+            if args.filtered:
+                table["schema"] = {
+                    "default_type": "row",
+                    "document_schemas": {
+                        "row": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": True,
+                                "properties": {
+                                    "cohort": {
+                                        "type": "string",
+                                        "x-antfly-types": ["keyword"],
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            server.request("/" + name, encoded(table))
             server.request(
                 f"/{name}/indexes/{name}",
                 encoded(
@@ -521,6 +570,10 @@ def run(args):
         try:
             server.stop()
         finally:
+            peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            receipt["peak_server_rss_bytes"] = (
+                peak if sys.platform == "darwin" else peak * 1024
+            )
             receipt["acknowledged_batches"] = len(latencies)
             receipt["write_ms"] = summary(latencies)
             (root / "reads.jsonl").write_text(
@@ -546,6 +599,12 @@ if __name__ == "__main__":
     parser.add_argument("--rows", type=int, default=16384)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--dims", type=int, default=768)
+    parser.add_argument(
+        "--filtered",
+        action="store_true",
+        help="Filter dense queries to alternating indexed cohorts",
+    )
+    parser.add_argument("--dense-embeddings", choices=("primary_lsm", "vector_store"))
     parser.add_argument("--seed", type=int, default=721)
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()

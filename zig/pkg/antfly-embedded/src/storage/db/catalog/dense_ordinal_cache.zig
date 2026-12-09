@@ -16,31 +16,101 @@
 const std = @import("std");
 const ApplyRwLock = @import("../apply_rw_lock.zig").ApplyRwLock;
 
+// The catalog service fence records queue timing and admission statistics.
+// These short map sections only need shared/exclusive synchronization.
+const builtin = @import("builtin");
+const Gate = if (builtin.single_threaded or builtin.os.tag == .freestanding or builtin.os.tag == .wasi) ApplyRwLock else struct {
+    lock: std.Io.RwLock = .init,
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    pub fn lockShared(self: *@This()) void {
+        self.lock.lockSharedUncancelable(io());
+    }
+
+    pub fn unlockShared(self: *@This()) void {
+        self.lock.unlockShared(io());
+    }
+
+    pub fn lockExclusive(self: *@This()) void {
+        self.lock.lockUncancelable(io());
+    }
+
+    pub fn unlockExclusive(self: *@This()) void {
+        self.lock.unlock(io());
+    }
+};
+
 /// Writes invalidate in-flight fills. A reader can populate from a primary
 /// transaction only while the cache still represents the same mutation epoch.
 pub fn Cache(comptime Key: type, comptime Value: type) type {
     return struct {
         const Self = @This();
-        values: std.AutoHashMapUnmanaged(Key, Value) = .empty,
-        gate: ApplyRwLock = .{},
-        epoch: u64 = 0,
+        // Adjacent ordinals are commonly queried together. Mix page numbers so
+        // regular strides also spread over the stripes, without a hash per row.
+        const Stripe = struct {
+            values: std.AutoHashMapUnmanaged(Key, Value) = .empty,
+            gate: Gate = .{},
+        };
+        stripes: [16]Stripe = @splat(.{}),
+        epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
-        pub fn count(self: *Self) u32 {
-            self.gate.lockShared();
-            defer self.gate.unlockShared();
-            return self.values.count();
+        pub fn page(key: Key) Key {
+            return key >> 8;
+        }
+
+        fn stripeIndex(key: Key) u4 {
+            return @intCast((@as(u64, page(key)) *% 0x9e3779b97f4a7c15) >> 60);
+        }
+
+        pub fn stripe(self: *Self, key: Key) *Stripe {
+            return &self.stripes[stripeIndex(key)];
+        }
+
+        pub fn stripeBit(key: Key) u16 {
+            return @as(u16, 1) << stripeIndex(key);
+        }
+
+        pub fn lockMask(self: *Self, mask: u16, comptime exclusive: bool) void {
+            var remaining = mask;
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const gate = &self.stripes[@ctz(remaining)].gate;
+                if (exclusive) gate.lockExclusive() else gate.lockShared();
+            }
+        }
+
+        pub fn unlockMask(self: *Self, mask: u16, comptime exclusive: bool) void {
+            var remaining = mask;
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const gate = &self.stripes[@ctz(remaining)].gate;
+                if (exclusive) gate.unlockExclusive() else gate.unlockShared();
+            }
+        }
+
+        // Called under the affected stripe locks before publishing a write.
+        pub fn invalidate(self: *Self) void {
+            _ = self.epoch.fetchAdd(1, .acq_rel);
         }
 
         pub fn revision(self: *Self) u64 {
-            self.gate.lockShared();
-            defer self.gate.unlockShared();
-            return self.epoch;
+            return self.epoch.load(.acquire);
+        }
+
+        pub fn count(self: *Self) u32 {
+            self.lockMask(0xffff, false);
+            defer self.unlockMask(0xffff, false);
+            var total: u32 = 0;
+            for (&self.stripes) |*part| total += part.values.count();
+            return total;
         }
 
         pub fn get(self: *Self, key: Key) ?Value {
-            self.gate.lockShared();
-            defer self.gate.unlockShared();
-            return self.values.get(key);
+            const part = self.stripe(key);
+            part.gate.lockShared();
+            defer part.gate.unlockShared();
+            return part.values.get(key);
         }
 
         pub fn contains(self: *Self, key: Key) bool {
@@ -48,34 +118,37 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
         }
 
         pub fn put(self: *Self, alloc: std.mem.Allocator, key: Key, value: Value) !void {
-            self.gate.lockExclusive();
-            defer self.gate.unlockExclusive();
-            self.epoch +%= 1;
-            try self.values.put(alloc, key, value);
+            const part = self.stripe(key);
+            part.gate.lockExclusive();
+            defer part.gate.unlockExclusive();
+            self.invalidate();
+            try part.values.put(alloc, key, value);
         }
 
         pub fn fill(self: *Self, alloc: std.mem.Allocator, expected: u64, key: Key, value: Value) !void {
-            self.gate.lockExclusive();
-            defer self.gate.unlockExclusive();
-            if (self.epoch == expected) try self.values.put(alloc, key, value);
+            const part = self.stripe(key);
+            part.gate.lockExclusive();
+            defer part.gate.unlockExclusive();
+            if (self.revision() == expected) try part.values.put(alloc, key, value);
         }
 
         pub fn remove(self: *Self, key: Key) bool {
-            self.gate.lockExclusive();
-            defer self.gate.unlockExclusive();
-            self.epoch +%= 1;
-            return self.values.remove(key);
+            const part = self.stripe(key);
+            part.gate.lockExclusive();
+            defer part.gate.unlockExclusive();
+            self.invalidate();
+            return part.values.remove(key);
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
-            self.gate.lockExclusive();
-            defer self.gate.unlockExclusive();
-            self.epoch +%= 1;
-            self.values.clearRetainingCapacity();
+            self.lockMask(0xffff, true);
+            defer self.unlockMask(0xffff, true);
+            self.invalidate();
+            for (&self.stripes) |*part| part.values.clearRetainingCapacity();
         }
 
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
-            self.values.deinit(alloc);
+            for (&self.stripes) |*part| part.values.deinit(alloc);
         }
     };
 }
