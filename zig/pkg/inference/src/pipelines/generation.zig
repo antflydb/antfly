@@ -4931,6 +4931,7 @@ pub const NativeGenerationPipeline = struct {
             .sequence_length = seq_len,
             .plan = plan,
             .attention_mask = prepared.attn_or_mask,
+            .frame_visibility_on_sliding_layers = prepared.frame_visibility_on_sliding_layers,
         });
         errdefer if (logits.last_logits) |values| self.allocator.free(values);
         errdefer if (logits.last_hidden) |hidden| self.cb.free(hidden);
@@ -8022,6 +8023,7 @@ pub const NativeGenerationPipeline = struct {
             if (unifiedVideoVisibilityEnabled(&store.gguf.parsed)) {
                 const image_id = try gemma4_mm.singleTokenId(allocator, self.tokenizer, "<|image|>");
                 prepared.attn_or_mask = try gemma4_mm.frameVisibilityMask(allocator, expanded_encoded.ids[0..expanded_prompt_tokens], image_id);
+                prepared.frame_visibility_on_sliding_layers = true;
             }
         };
         return prepared;

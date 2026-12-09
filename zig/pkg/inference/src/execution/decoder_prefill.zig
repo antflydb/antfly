@@ -1438,6 +1438,7 @@ pub const Runtime = struct {
         ensure_device_resident: bool = true,
         route: EmbeddingRoute = .prepared_last_row,
         attention_mask: ?[]const u8 = null,
+        frame_visibility_on_sliding_layers: bool = false,
         positions: ?[]const u32 = null,
         visual_mask: ?[]const bool = null,
         deepstack_embeddings: ?[]const f32 = null,
@@ -1471,8 +1472,8 @@ pub const Runtime = struct {
             defer cb.free(embeddings);
             return self.runEmbeddingChunks(embeddings, request, rows);
         }
-        const frame_mask = cb.kind() == .cuda and self.forward.context.gpt_config.usesGemma4Channels() and request.attention_mask != null;
-        if (request.route == .prepared_last_row and !request.plan.output_intent.capturesHidden() and (request.attention_mask == null or frame_mask) and
+        if (request.route == .prepared_last_row and !request.plan.output_intent.capturesHidden() and
+            (request.attention_mask == null or (cb.kind() == .cuda and request.frame_visibility_on_sliding_layers)) and
             request.positions == null and request.visual_mask == null and request.deepstack_embeddings == null and
             self.state.isPaged())
         {
@@ -1489,6 +1490,7 @@ pub const Runtime = struct {
         var decode = state.makeDecodeContext(request.sequence_length, request.sequence_length);
         try self.forward.context.bindDecoderCleanup(&decode);
         decode.attn_or_mask = request.attention_mask;
+        decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
         decode.mrope_positions = request.positions;
         decode.qwen3vl_visual_mask = request.visual_mask;
         decode.qwen3vl_deepstack_embeddings = request.deepstack_embeddings;
@@ -1558,6 +1560,7 @@ pub const Runtime = struct {
                     }
                 }
             }
+            decode.frame_visibility_on_sliding_layers = request.frame_visibility_on_sliding_layers;
 
             try self.forward.context.bindDecoderCleanup(&decode);
             if (chunk.final) {

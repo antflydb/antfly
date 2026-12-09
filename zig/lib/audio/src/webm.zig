@@ -362,8 +362,15 @@ fn decodeOpusTrack(allocator: std.mem.Allocator, demuxed: DemuxedAudio) !Decoded
 fn effectiveOpusPreSkip(head_pre_skip: u16, codec_delay_ns: u64) u16 {
     if (head_pre_skip != 0) return head_pre_skip;
     if (codec_delay_ns == 0) return 0;
-    const samples = (codec_delay_ns * 48_000 + 500_000_000) / 1_000_000_000;
+    const samples = (@as(u128, codec_delay_ns) * 48_000 + 500_000_000) / 1_000_000_000;
     return std.math.cast(u16, samples) orelse std.math.maxInt(u16);
+}
+
+test "WebM Opus codec delay conversion preserves rounding and saturation" {
+    try std.testing.expectEqual(@as(u16, 312), effectiveOpusPreSkip(0, 6_500_000));
+    try std.testing.expectEqual(@as(u16, 1), effectiveOpusPreSkip(0, 10_417));
+    try std.testing.expectEqual(std.math.maxInt(u16), effectiveOpusPreSkip(0, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(u16, 312), effectiveOpusPreSkip(312, std.math.maxInt(u64)));
 }
 
 fn decodeVorbisTrack(allocator: std.mem.Allocator, demuxed: DemuxedAudio) !DecodedTrack {
