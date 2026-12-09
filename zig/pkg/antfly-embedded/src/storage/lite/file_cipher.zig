@@ -18,15 +18,26 @@
 //! including rewrites at the same position after a crash or restored copy.
 const std = @import("std");
 const record = @import("../../common/secret_record.zig");
-const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+
+pub const Suite = enum { xchacha20_poly1305, aes256_gcm };
 
 pub const FileCipher = struct {
     file_id: [16]u8,
     key: record.DataKey,
-    pub const overhead = Aead.nonce_length + Aead.tag_length;
+    suite: Suite = .xchacha20_poly1305,
+    const salt_len = XChaCha.nonce_length;
+    const tag_len = XChaCha.tag_length;
+    pub const overhead = salt_len + tag_len;
 
     pub fn create(io: std.Io) !FileCipher {
-        var file: FileCipher = undefined;
+        return createWithSuite(io, .xchacha20_poly1305);
+    }
+
+    pub fn createWithSuite(io: std.Io, suite: Suite) !FileCipher {
+        var file: FileCipher = .{ .file_id = undefined, .key = undefined, .suite = suite };
         errdefer file.deinit();
         try io.randomSecure(&file.file_id);
         try io.randomSecure(&file.key);
@@ -37,28 +48,34 @@ pub const FileCipher = struct {
         std.crypto.secureZero(u8, &self.key);
     }
 
-    fn identity(id: *const [32]u8) record.Identity {
-        return .{ .scope = "antfly/lite-file-key/v1", .key = id, .revision = 1 };
+    fn identity(suite: Suite, id: *const [32]u8) record.Identity {
+        return .{ .scope = switch (suite) {
+            .xchacha20_poly1305 => "antfly/lite-file-key/v1",
+            .aes256_gcm => "antfly/lite-file-key/aes256-gcm/v1",
+        }, .key = id, .revision = 1 };
     }
 
     pub fn wrap(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) ![]u8 {
         const id = std.fmt.bytesToHex(self.file_id, .lower);
-        return record.seal(allocator, io, provider, identity(&id), &self.key);
+        return record.seal(allocator, io, provider, identity(self.suite, &id), &self.key);
     }
 
-    pub fn checkEnvelope(file_id: [16]u8, envelope: []const u8) !void {
+    pub fn envelopeSuite(file_id: [16]u8, envelope: []const u8) !Suite {
         const view = try record.decode(envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
-        if (view.ciphertext.len != Aead.key_length) return error.InvalidLiteFileKey;
-        if (!view.identity.eql(identity(&id))) return error.CorruptInput;
+        if (view.ciphertext.len != XChaCha.key_length) return error.InvalidLiteFileKey;
+        for ([_]Suite{ .xchacha20_poly1305, .aes256_gcm }) |suite| {
+            if (view.identity.eql(identity(suite, &id))) return suite;
+        }
+        return error.CorruptInput;
     }
 
     pub fn unlock(allocator: std.mem.Allocator, provider: record.KeyProvider, file_id: [16]u8, envelope: []const u8) !FileCipher {
-        try checkEnvelope(file_id, envelope);
+        const suite = try envelopeSuite(file_id, envelope);
         const id = std.fmt.bytesToHex(file_id, .lower);
-        var plain = try record.open(allocator, provider, identity(&id), envelope);
+        var plain = try record.open(allocator, provider, identity(suite, &id), envelope);
         defer plain.deinit(allocator);
-        return .{ .file_id = file_id, .key = plain.bytes[0..Aead.key_length].* };
+        return .{ .file_id = file_id, .key = plain.bytes[0..XChaCha.key_length].*, .suite = suite };
     }
 
     fn associated(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype) [domain.len + 16 + 8 + binding.len]u8 {
@@ -73,20 +90,52 @@ pub const FileCipher = struct {
     /// The destination holds ciphertext, nonce and tag in that order.
     pub fn sealAt(self: *const FileCipher, io: std.Io, comptime domain: []const u8, offset: u64, binding: anytype, plaintext: []const u8, stored: []u8) !void {
         std.debug.assert(stored.len >= overhead and stored.len - overhead == plaintext.len);
-        const nonce = stored[plaintext.len..][0..Aead.nonce_length];
+        const nonce = stored[plaintext.len..][0..salt_len];
         try io.randomSecure(nonce);
         self.sealWithNonce(domain, offset, binding, plaintext, stored, nonce.*);
     }
 
-    fn sealWithNonce(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype, plaintext: []const u8, stored: []u8, nonce: [Aead.nonce_length]u8) void {
-        stored[plaintext.len..][0..Aead.nonce_length].* = nonce;
-        Aead.encrypt(stored[0..plaintext.len], stored[plaintext.len + Aead.nonce_length ..][0..Aead.tag_length], plaintext, &self.associated(domain, offset, binding), nonce, self.key);
+    fn sealWithNonce(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype, plaintext: []const u8, stored: []u8, nonce: [salt_len]u8) void {
+        stored[plaintext.len..][0..salt_len].* = nonce;
+        const aad = self.associated(domain, offset, binding);
+        const ciphertext = stored[0..plaintext.len];
+        const tag = stored[plaintext.len + salt_len ..][0..tag_len];
+        switch (self.suite) {
+            .xchacha20_poly1305 => XChaCha.encrypt(ciphertext, tag, plaintext, &aad, nonce, self.key),
+            .aes256_gcm => {
+                var key = self.aesRecordKey(nonce);
+                defer std.crypto.secureZero(u8, &key);
+                Aes.encrypt(ciphertext, tag, plaintext, &aad, nonce[0..Aes.nonce_length].*, key);
+            },
+        }
     }
 
     pub fn openAt(self: *const FileCipher, comptime domain: []const u8, offset: u64, binding: anytype, stored: []const u8, plain: []u8) !void {
         if (stored.len < overhead or stored.len - overhead != plain.len) return error.InvalidLiteCiphertext;
         errdefer std.crypto.secureZero(u8, plain);
-        Aead.decrypt(plain, stored[0..plain.len], stored[plain.len + Aead.nonce_length ..][0..Aead.tag_length].*, &self.associated(domain, offset, binding), stored[plain.len..][0..Aead.nonce_length].*, self.key) catch return error.AuthenticationFailed;
+        const aad = self.associated(domain, offset, binding);
+        const ciphertext = stored[0..plain.len];
+        const tag = stored[plain.len + salt_len ..][0..tag_len].*;
+        const nonce = stored[plain.len..][0..salt_len].*;
+        switch (self.suite) {
+            .xchacha20_poly1305 => try XChaCha.decrypt(plain, ciphertext, tag, &aad, nonce, self.key),
+            .aes256_gcm => {
+                var key = self.aesRecordKey(nonce);
+                defer std.crypto.secureZero(u8, &key);
+                try Aes.decrypt(plain, ciphertext, tag, &aad, nonce[0..Aes.nonce_length].*, key);
+            },
+        }
+    }
+
+    /// Preserve the 192-bit random value on disk and give each AES-GCM write
+    /// its own key. A short GCM nonce can repeat under a different record key,
+    /// including when a file is reopened or copied before more writes.
+    fn aesRecordKey(self: *const FileCipher, salt: [salt_len]u8) [Aes.key_length]u8 {
+        var extracted = Hkdf.extract(&salt, &self.key);
+        defer std.crypto.secureZero(u8, &extracted);
+        var key: [Aes.key_length]u8 = undefined;
+        Hkdf.expand(&key, "antfly/lite/aes256-gcm/record/v1", extracted);
+        return key;
     }
 
     const page_domain = "antfly/lite/data-page/v1";
@@ -111,7 +160,7 @@ pub const FileCipher = struct {
         }
         const buffer = try allocator.alloc(u8, @min(pages.len, max_batch_bytes));
         defer allocator.free(buffer);
-        var nonces: [max_batch_bytes / 4096][Aead.nonce_length]u8 = undefined;
+        var nonces: [max_batch_bytes / 4096][salt_len]u8 = undefined;
         pos = 0;
         while (pos < pages.len) {
             const len = @min(pages.len - pos, buffer.len);
@@ -138,3 +187,22 @@ pub const FileCipher = struct {
         }
     }
 };
+
+test "Lite AES-GCM record derivation includes the full random salt" {
+    const cipher: FileCipher = .{ .file_id = @splat(0x11), .key = @splat(0x22), .suite = .aes256_gcm };
+    const text = "authenticated page";
+    const domain = "test page";
+    var first: [text.len + FileCipher.overhead]u8 = undefined;
+    var second: @TypeOf(first) = undefined;
+    const salt: [FileCipher.salt_len]u8 = @splat(0x44);
+    var another = salt;
+    another[another.len - 1] ^= 1;
+    cipher.sealWithNonce(domain, 4096, &[0]u8{}, text, &first, salt);
+    cipher.sealWithNonce(domain, 4096, &[0]u8{}, text, &second, another);
+    try std.testing.expect(!std.mem.eql(u8, first[0..text.len], second[0..text.len]));
+    var read: [text.len]u8 = undefined;
+    try cipher.openAt(domain, 4096, &[0]u8{}, &second, &read);
+    try std.testing.expectEqualStrings(text, &read);
+    try std.testing.expectError(error.AuthenticationFailed, cipher.openAt(domain, 8192, &[0]u8{}, &second, &read));
+    try std.testing.expectEqualSlices(u8, &@as([text.len]u8, @splat(0)), &read);
+}

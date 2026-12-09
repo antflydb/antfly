@@ -524,11 +524,30 @@ antfly backup rekey --input old.afe --out migrated.afe \
 antfly backup verify --input migrated.afe --keyring recovery.json
 ```
 
-This option covers archive frames. Lite pages, Lite redo and LSM WAL
-records use XChaCha20-Poly1305. Encrypted LSM run blocks select AES-256-GCM
-where supported. A CNSA 2.0 deployment also needs the AES-256 profile
-across the other required storage paths and wrapping implementations,
-and qualification of deployed key establishment and signature policies.
+Lite supports an AES-256-GCM file profile for pages, checkpoint metadata,
+redo records and redo frontiers. Every write uses a fresh 192-bit random
+salt and derives a record key with HKDF-SHA-384. The protected header
+authenticates the cipher selection. The default remains XChaCha20-Poly1305.
+Upgrade Lite readers before creating or migrating a file to
+`aes256-gcm`.
+
+```sh
+antfly lite --file-keyring data-keys.json init data.aflite --cipher aes256-gcm
+antfly lite --file-keyring old-keys.json rekey old.aflite \
+  --out migrated.aflite --new-keyring data-keys.json --cipher aes256-gcm
+antfly lite --file-keyring data-keys.json check migrated.aflite
+```
+
+Embedded Zig callers can set `Connection.Options.file_cipher` to
+`.aes256_gcm` to select it on creation and require that suite when
+opening an existing file. Stable snapshots preserve the file suite.
+Rekey can change the suite by writing a new encrypted generation.
+
+LSM WAL records and the local key wrapping implementation use
+XChaCha20-Poly1305. Encrypted LSM run blocks select AES-256-GCM where
+supported. A CNSA 2.0 deployment also needs AES-256 across its required
+storage and wrapping paths, with qualification of deployed key
+establishment and signature policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 
 ### Use independent Lite database and backup keys
@@ -775,8 +794,9 @@ sending a begin record. The producer keeps that format through chunk
 sends and finalization. A retry of a legacy upload keeps its original
 format, and a restart with the option disabled can still resume a
 journaled upload on a group that has activated the required protocol.
-DAG custody and resolver capture at the negotiated floor still need
-activation.
+Graph custody still needs journal records for its transaction seal
+and resolution before standby replay can reconstruct the held upload.
+Resolver capture at the negotiated floor still needs activation.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

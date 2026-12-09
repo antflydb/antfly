@@ -62,10 +62,16 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
             try runFromIterator(init, "antfly", &args);
         }
     };
-    try Cli.run(&.{ "--file-keyring", db_keys, "init", db });
+    try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "init", db, "--cipher", "aes256-gcm" }));
+    try Cli.run(&.{ "--file-keyring", db_keys, "init", db, "--cipher", "aes256-gcm" });
     try Cli.run(&.{ "--file-keyring", db_keys, "batch", db, "--file", batch_file });
     try Cli.run(&.{ "--file-keyring", db_keys, "snapshot", db, "--out", snapshot_path });
     try Cli.run(&.{ "--file-keyring", db_keys, "check", snapshot_path });
+    {
+        var ring = Keyring{ .alloc = a, .io = io, .path = db_keys };
+        var snapshot = try LiteDb.openWithOptions(a, snapshot_path, .query_readonly, .{ .file_key_provider = ring.provider(), .file_cipher = .aes256_gcm });
+        defer snapshot.close();
+    }
     const inspect = @import("../standalone/restore_staging_bridge.zig").inspectInputWithKeysJsonAlloc;
     const Inspection = struct {
         source: struct { sha256: ?[]const u8, file_protection: ?struct { file_id: []const u8, wrapping_key_id: []const u8 } },

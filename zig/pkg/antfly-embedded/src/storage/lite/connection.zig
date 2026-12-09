@@ -30,6 +30,8 @@ pub const Connection = struct {
 
     pub const Options = struct {
         file_key_provider: ?backend.native.FileKeyProvider = null,
+        /// Select a cipher on creation and require it on open.
+        file_cipher: ?backend.native.FileCipherSuite = null,
         create_default_full_text_index: bool = true,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
@@ -59,6 +61,7 @@ pub const Connection = struct {
     fn openWithOptionsOnce(allocator: Allocator, path: []const u8, open_mode: db_mod.OpenOptions.OpenMode, opts: Options) !Connection {
         var lite_backend = try backend.Handle.open(allocator, path, .{
             .file_key_provider = opts.file_key_provider,
+            .file_cipher = opts.file_cipher,
             .reclamation = opts.reclamation,
             .read_only = openModeRequiresReadOnlyBackends(open_mode),
             .no_sync = !opts.fsync,
@@ -96,6 +99,7 @@ pub const Connection = struct {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
             .file_key_provider = if (generation_key == null) opts.file_key_provider else null,
             .generation_key = generation_key,
+            .file_cipher = opts.file_cipher,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,
             .no_sync = !opts.fsync,

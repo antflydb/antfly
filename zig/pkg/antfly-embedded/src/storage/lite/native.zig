@@ -5282,6 +5282,7 @@ pub const SharedReadHandle = struct {
 };
 
 pub const FileKey = redo_log.FileCipher;
+pub const FileCipherSuite = @import("file_cipher.zig").Suite;
 pub const FileKeyProvider = @import("../../common/secret_record.zig").KeyProvider;
 
 pub const OpenOptions = struct {
@@ -5289,6 +5290,8 @@ pub const OpenOptions = struct {
     /// used only during open.
     file_key_provider: ?FileKeyProvider = null,
     mounted_file_key: ?*const FileKey = null,
+    /// Require this authenticated cipher suite when opening an existing file.
+    file_cipher: ?FileCipherSuite = null,
     /// Recovery can resume here when the inode, physical fold, and
     /// sealed WAL generation agree.
     redo_recovery_base: ?RedoRecoveryCursor = null,
@@ -5533,7 +5536,7 @@ pub const FileKeyRotation = enum { rewrap, rekey };
 pub const SnapshotKeyOptions = struct {
     /// Opens existing files, including an encrypted destination selected for replacement.
     existing_file_provider: ?FileKeyProvider = null,
-    rotation: ?struct { mode: FileKeyRotation, provider: FileKeyProvider } = null,
+    rotation: ?struct { mode: FileKeyRotation, provider: FileKeyProvider, cipher: ?FileCipherSuite = null } = null,
 };
 
 /// Credentials for a private replacement generation of the same logical file.
@@ -5557,6 +5560,7 @@ pub const GenerationKey = struct {
 pub const CreateOptions = struct {
     /// Wrap a fresh data key before writing the checkpoint file.
     file_key_provider: ?FileKeyProvider = null,
+    file_cipher: ?FileCipherSuite = null,
     /// Use the live target's key when creating an exclusive restore generation.
     generation_key: ?*const GenerationKey = null,
     indexed_reclamation: bool = false,
@@ -7940,6 +7944,10 @@ pub const NativeFile = struct {
             break :protected opened.header;
         } else try decodeHeader(&header_bytes);
         errdefer if (cipher) |key| key.deinit();
+        if (opts.file_cipher) |suite| {
+            const actual = cipher orelse return error.LiteFileKeyRequired;
+            if (actual.suite != suite) return error.UnexpectedLiteFileCipher;
+        }
         if (cipher != null and header.redo_log_capacity != 0 and
             ((!opts.read_only and opts.no_sync) or !header.protected_redo or !header.sealed_redo_required)) return error.EncryptedLiteRedoOpenUnsupported;
         const file_stat = try file.stat(io);
@@ -11407,6 +11415,11 @@ pub const NativeFile = struct {
         borrowed_io: ?std.Io,
     ) !NativeFile {
         if (opts.generation_key != null and (!opts.exclusive or opts.file_key_provider != null)) return error.InvalidArgument;
+        if (opts.file_cipher) |suite| {
+            if (opts.generation_key) |generation| {
+                if (generation.cipher.suite != suite) return error.InvalidArgument;
+            } else if (opts.file_key_provider == null) return error.LiteFileKeyRequired;
+        }
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
 
@@ -11451,7 +11464,7 @@ pub const NativeFile = struct {
         var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required };
         const cipher = if (opts.file_key_provider != null or opts.generation_key != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
-        if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.create(io);
+        if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.createWithSuite(io, opts.file_cipher orelse .xchacha20_poly1305);
         errdefer if (cipher) |key| key.deinit();
         if (opts.generation_key) |captured| {
             try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, captured.envelope);
@@ -20409,9 +20422,11 @@ pub const NativeFile = struct {
         defer if (rotated) |*key| key.deinit(self.allocator);
         if (keys.rotation) |rotation| {
             const mounted = self.page_cipher orelse return error.LiteFileKeyRequired;
+            const suite = rotation.cipher orelse mounted.suite;
+            if (rotation.mode == .rewrap and suite != mounted.suite) return error.InvalidArgument;
             var cipher = switch (rotation.mode) {
                 .rewrap => mounted.*,
-                .rekey => try redo_log.FileCipher.create(io),
+                .rekey => try redo_log.FileCipher.createWithSuite(io, suite),
             };
             defer cipher.deinit();
             rotated = .{ .cipher = cipher, .envelope = try cipher.wrap(self.allocator, io, rotation.provider) };
@@ -26590,7 +26605,7 @@ fn verifyEncryptedRedoFrontier(allocator: Allocator, file: std.Io.File, io: std.
 }
 
 pub fn isProtectedFile(prefix: []const u8) bool {
-    return std.mem.startsWith(u8, prefix, ProtectedHeader.signature);
+    return ProtectedHeader.suiteFromPrefix(prefix) != null;
 }
 
 /// Authenticate each caller before it may share an already mounted database.
@@ -26732,6 +26747,7 @@ pub fn encodeHeader(out: *[header_size]u8, header: Header) void {
 /// uses an offset or decides which checkpoint records to scan.
 const ProtectedHeader = struct {
     const signature = "AFLEHDR1";
+    const aes_signature = "AFLEHDR2";
     const domain = "antfly/lite/header/v1";
     const length_at = signature.len + 16;
     const envelope_at = length_at + 2;
@@ -26742,8 +26758,14 @@ const ProtectedHeader = struct {
     const max_envelope = header_size - envelope_at - redo_log.FileCipher.overhead - private_len;
     const Opened = struct { header: Header, cipher: redo_log.FileCipher };
 
+    fn suiteFromPrefix(raw: []const u8) ?FileCipherSuite {
+        if (std.mem.startsWith(u8, raw, signature)) return .xchacha20_poly1305;
+        if (std.mem.startsWith(u8, raw, aes_signature)) return .aes256_gcm;
+        return null;
+    }
+
     fn payloadStart(raw: *const [header_size]u8) !usize {
-        if (!std.mem.eql(u8, raw[0..signature.len], signature)) return error.UnsupportedNativeFormatVersion;
+        if (suiteFromPrefix(raw) == null) return error.UnsupportedNativeFormatVersion;
         const len = std.mem.readInt(u16, raw[length_at..][0..2], .little);
         if (len == 0 or len > max_envelope) return error.InvalidNativeKeyEnvelope;
         return envelope_at + @as(usize, len);
@@ -26757,11 +26779,14 @@ const ProtectedHeader = struct {
 
     fn encode(out: *[header_size]u8, io: std.Io, header: Header, cipher: *const redo_log.FileCipher, envelope: []const u8) !void {
         if (envelope.len == 0 or envelope.len > max_envelope) return error.InvalidNativeKeyEnvelope;
-        try redo_log.FileCipher.checkEnvelope(cipher.file_id, envelope);
+        if (try FileKey.envelopeSuite(cipher.file_id, envelope) != cipher.suite) return error.InvalidNativeKeyEnvelope;
         var clear: [header_size]u8 = undefined;
         encodeHeader(&clear, header);
         if (!std.mem.allEqual(u8, clear[geometry_len..header_checksum_offset], 0)) return error.UnsupportedNativeFormatVersion;
-        @memcpy(out[0..signature.len], signature);
+        @memcpy(out[0..signature.len], switch (cipher.suite) {
+            .xchacha20_poly1305 => signature,
+            .aes256_gcm => aes_signature,
+        });
         out[signature.len..][0..16].* = cipher.file_id;
         std.mem.writeInt(u16, out[length_at..][0..2], @intCast(envelope.len), .little);
         @memcpy(out[envelope_at..][0..envelope.len], envelope);
@@ -26775,7 +26800,8 @@ const ProtectedHeader = struct {
 
     fn decodeWithKey(raw: *const [header_size]u8, cipher: *const redo_log.FileCipher) !Header {
         const start = try payloadStart(raw);
-        if (!std.mem.eql(u8, raw[signature.len..][0..16], &cipher.file_id)) return error.InvalidNativeKeyEnvelope;
+        if (suiteFromPrefix(raw) != cipher.suite or
+            !std.mem.eql(u8, raw[signature.len..][0..16], &cipher.file_id)) return error.InvalidNativeKeyEnvelope;
         var scratch: [header_size]u8 = undefined;
         const plain = scratch[0 .. header_size - start - redo_log.FileCipher.overhead];
         try cipher.openAt(domain, 0, &binding(raw[0..start]), raw[start..], plain);
@@ -26804,9 +26830,11 @@ const ProtectedHeader = struct {
 pub fn decodeHeader(raw: []const u8) !Header {
     if (raw.len < header_size) return error.TruncatedNativeHeader;
     const header_raw = raw[0..header_size];
-    if (std.mem.eql(u8, header_raw[0..ProtectedHeader.signature.len], ProtectedHeader.signature)) {
+    if (ProtectedHeader.suiteFromPrefix(header_raw)) |suite| {
         const start = try ProtectedHeader.payloadStart(header_raw);
-        try redo_log.FileCipher.checkEnvelope(header_raw[ProtectedHeader.signature.len..][0..16].*, header_raw[ProtectedHeader.envelope_at..start]);
+        const file_id = header_raw[ProtectedHeader.signature.len..][0..16].*;
+        if (try FileKey.envelopeSuite(file_id, header_raw[ProtectedHeader.envelope_at..start]) != suite)
+            return error.InvalidNativeKeyEnvelope;
         return error.LiteFileKeyRequired;
     }
     if (!std.mem.eql(u8, header_raw[magic_offset..][0..magic.len], magic)) return error.InvalidNativeMagic;
@@ -45907,7 +45935,11 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
 }
 
 test "lite encrypted native redo commits logical groups and verifies the cold durable cut" {
-    for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed);
+    for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed, .xchacha20_poly1305);
+}
+
+test "lite AES-256-GCM reopens encrypted redo and rejects a damaged durable cut" {
+    for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed, .aes256_gcm);
 }
 
 const CrashFixtureDamage = enum { none, sealed, appended };
@@ -46050,7 +46082,7 @@ test "lite encrypted dead writer recovers authentic appended records and cuts a 
     }
 }
 
-fn testEncryptedNativeRedoRecovery(indexed: bool) !void {
+fn testEncryptedNativeRedoRecovery(indexed: bool, suite: FileCipherSuite) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -46065,7 +46097,7 @@ fn testEncryptedNativeRedoRecovery(indexed: bool) !void {
     var durable: u64 = undefined;
     var last_record: u64 = undefined;
     {
-        var file = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = ring.provider(), .indexed_reclamation = indexed }, 128 * 1024);
+        var file = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = ring.provider(), .file_cipher = suite, .indexed_reclamation = indexed }, 128 * 1024);
         defer file.close();
         if (indexed) {
             try file.beginTransaction();
@@ -46085,7 +46117,10 @@ fn testEncryptedNativeRedoRecovery(indexed: bool) !void {
         last_record = file.header.redoOffset() + redo.writer.last_record_start.?;
     }
     {
-        var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider() });
+        const other: FileCipherSuite = if (suite == .aes256_gcm) .xchacha20_poly1305 else .aes256_gcm;
+        try std.testing.expectError(error.UnexpectedLiteFileCipher, NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .file_cipher = other, .read_only = true }));
+        var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .file_cipher = suite });
+        try std.testing.expectEqual(suite, writer.page_cipher.?.suite);
         defer writer.close();
         var live_reader = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true, .internal_reader = true });
         defer live_reader.close();
@@ -46101,6 +46136,10 @@ fn testEncryptedNativeRedoRecovery(indexed: bool) !void {
     const bytes = try tmp.dir.readFileAlloc(io, "redo.aflite", a, .limited(1 << 22));
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+    try std.testing.expectEqual(@as(?FileCipherSuite, suite), ProtectedHeader.suiteFromPrefix(bytes));
+    var relabeled = bytes[0..header_size].*;
+    relabeled[ProtectedHeader.signature.len - 1] = if (suite == .aes256_gcm) '1' else '2';
+    try std.testing.expectError(error.InvalidNativeKeyEnvelope, ProtectedHeader.unlock(a, ring.provider(), &relabeled));
     const intact = try inspectWithProvider(a, io, path, ring.provider());
     try std.testing.expect(intact.valid);
     try std.testing.expectEqual(durable, intact.durable_sequence.?);
@@ -46167,7 +46206,8 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
     defer a.free(output);
     for ([_]bool{ false, true }) |redo| {
         for ([_]bool{ false, true }) |indexed| {
-            const opts: CreateOptions = .{ .indexed_reclamation = indexed, .file_key_provider = old.provider(), .exclusive = true };
+            const source_suite: FileCipherSuite = if (indexed) .aes256_gcm else .xchacha20_poly1305;
+            const opts: CreateOptions = .{ .indexed_reclamation = indexed, .file_key_provider = old.provider(), .file_cipher = source_suite, .exclusive = true };
             var source = if (redo) try NativeFile.createWithRedoLog(a, io, source_path, opts, 1024 * 1024) else try NativeFile.createWithIo(a, io, source_path, opts);
             defer tmp.dir.deleteFile(io, "source.aflite") catch {};
             defer source.close();
@@ -46185,7 +46225,8 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
             try source.putDocument("after pin", "only in the source");
             try source.commitTransaction();
             for (std.meta.tags(FileKeyRotation)) |mode| {
-                const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = mode, .provider = new.provider() } };
+                const target_suite: ?FileCipherSuite = if (mode == .rekey and redo) .aes256_gcm else null;
+                const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = mode, .provider = new.provider(), .cipher = target_suite } };
                 if (mode == .rekey) {
                     try std.testing.expectError(error.QueryCandidateBudgetExceeded, pinned.copyStableSnapshotWithKeys(output, false, header_size, null, keys));
                     try std.testing.expect(!pathExists(io, output));
@@ -46196,6 +46237,7 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                 try std.testing.expectError(error.Unavailable, NativeFile.openWithIo(a, io, output, .{ .read_only = true, .file_key_provider = old.provider() }));
                 var opened = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = new.provider() });
                 defer opened.close();
+                try std.testing.expectEqual(target_suite orelse source_suite, opened.page_cipher.?.suite);
                 try std.testing.expectEqual(pinned.committedSequence(), opened.committedSequence());
                 try std.testing.expectEqual(@as(?[]u8, null), try opened.getDocumentAlloc(a, "after pin"));
                 const preserved = mode == .rewrap;

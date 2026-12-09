@@ -138,15 +138,27 @@ fn isStatusSubcommand(subcommand: []const u8) bool {
     return std.mem.eql(u8, subcommand, "status") or std.mem.eql(u8, subcommand, "info");
 }
 
+fn parseFileCipher(value: []const u8) !antfly.lite.native.FileCipherSuite {
+    if (std.mem.eql(u8, value, "aes256-gcm")) return .aes256_gcm;
+    if (std.mem.eql(u8, value, "xchacha20-poly1305")) return .xchacha20_poly1305;
+    return error.InvalidArguments;
+}
+
 fn initLite(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
+    var cipher: ?antfly.lite.native.FileCipherSuite = null;
+    if (args.next()) |arg| {
+        if (!std.mem.eql(u8, arg, "--cipher")) return error.UnknownArgument;
+        cipher = try parseFileCipher(try nextRequiredArg(args));
+        if (file_key == null) return error.LiteFileKeyRequired;
+    }
     requireNoMoreArgs(args);
     if (initTargetExists(io, path)) {
         cli.fatal("database already exists: {s}", .{path});
     }
 
-    var lite = try LiteDb.createWithOptions(allocator, path, true, .{ .file_key_provider = file_key });
+    var lite = try LiteDb.createWithOptions(allocator, path, true, .{ .file_key_provider = file_key, .file_cipher = cipher });
     defer lite.close();
 
     cli.writeStdout(io, "{\"format\":\"aflite\",\"path\":");
@@ -560,7 +572,14 @@ fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, a
     const path = try nextRequiredArg(args);
     var out_path: ?[]const u8 = null;
     var keyring_path: ?[]const u8 = null;
+    var cipher: ?antfly.lite.native.FileCipherSuite = null;
     while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--cipher")) {
+            if (mode != .rekey) return error.InvalidArguments;
+            if (cipher != null) return error.DuplicateArgument;
+            cipher = try parseFileCipher(try nextRequiredArg(args));
+            continue;
+        }
         const field = if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o"))
             &out_path
         else if (std.mem.eql(u8, arg, "--new-keyring"))
@@ -573,7 +592,7 @@ fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, a
     var ring = Keyring{ .alloc = allocator, .io = io, .path = keyring_path orelse return error.MissingArgument };
     const report = try copyStableAfliteWithKeys(allocator, io, path, out_path orelse return error.MissingArgument, false, .{
         .existing_file_provider = provider,
-        .rotation = .{ .mode = mode, .provider = ring.provider() },
+        .rotation = .{ .mode = mode, .provider = ring.provider(), .cipher = cipher },
     });
     const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
     defer allocator.free(json);
@@ -1475,7 +1494,7 @@ fn printUsage(argv0: []const u8) void {
         \\usage: {s} [--file-keyring FILE] <subcommand> [options]
         \\
         \\subcommands:
-        \\  init <db.aflite>
+        \\  init <db.aflite> [--cipher aes256-gcm|xchacha20-poly1305]
         \\  status <db.aflite>
         \\  info <db.aflite> (alias for status)
         \\  batch <db.aflite> --file request.json
@@ -1494,7 +1513,8 @@ fn printUsage(argv0: []const u8) void {
         \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
-        \\  rewrap|rekey <db.aflite> --out <new.aflite> --new-keyring FILE (requires --file-keyring FILE)
+        \\  rewrap <db.aflite> --out <new.aflite> --new-keyring FILE
+        \\  rekey <db.aflite> --out <new.aflite> --new-keyring FILE [--cipher aes256-gcm|xchacha20-poly1305]
         \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
         \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--replace]
