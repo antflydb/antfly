@@ -46,6 +46,20 @@ pub const DagPublicationSeal = struct {
     }
 };
 
+pub const DagPublicationActivation = struct {
+    entry: types.OrderedApplyReceipt,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    seal: @import("artifact_publication_transport.zig").DagSeal,
+
+    pub fn validate(self: DagPublicationActivation) !void {
+        if (self.entry.term == 0 or self.seal.upload.created_index == 0 or self.entry.index <= self.seal.upload.created_index)
+            return error.InvalidBatchRequest;
+        try self.owner.validate();
+        if (@import("std").mem.allEqual(u8, &self.seal.source_binding_digest, 0))
+            return error.InvalidBatchRequest;
+    }
+};
+
 pub const JournaledFinalizeOutcome = union(enum) {
     accepted,
     rejected: @import("artifact_publication.zig").Rejection,
@@ -53,6 +67,7 @@ pub const JournaledFinalizeOutcome = union(enum) {
 
 pub const Batch = struct {
     dag_publication_seal: ?DagPublicationSeal = null,
+    dag_publication_activation: ?DagPublicationActivation = null,
     journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,

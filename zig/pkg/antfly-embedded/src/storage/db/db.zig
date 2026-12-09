@@ -10396,6 +10396,18 @@ pub const DB = struct {
                 mutation.accepted_inherited_publication or mutation.index_owner_control != null or mutation.context_dependency_effects != null)
                 return error.InvalidBatchRequest;
         }
+        if (mutation.dag_publication_activation) |frame| {
+            if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
+                mutation.index_owner_control != null or mutation.accepted_inherited_publication or
+                mutation.journaled_finalize_outcome != null or mutation.dag_publication_seal != null)
+                return error.InvalidBatchRequest;
+            try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
+            try frame.validate();
+            return self.applyExternalTransactionActivation(frame.seal.upload.transactionId(), frame.owner, frame.entry, null, .{
+                .frame = frame,
+                .sequence = sequence,
+            });
+        }
         if (mutation.dag_publication_seal) |frame| {
             if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or mutation.index_owner_control != null or
                 mutation.accepted_inherited_publication or mutation.journaled_finalize_outcome != null)
@@ -33683,6 +33695,20 @@ pub const DB = struct {
         if (mirror != null) try self.flushDurableReplicationOutboxes();
     }
 
+    const JournalPublicationOutbox = struct {
+        db: *DB,
+        payload: []const u8,
+
+        fn writer(self: *@This()) transactions_mod.OrderedPublicationOutbox {
+            return .{ .context = self, .call = stage };
+        }
+
+        fn stage(ptr: *anyopaque, txn: *backend_erased_mod.Batch) anyerror!void {
+            const pending: *@This() = @ptrCast(@alignCast(ptr));
+            try pending.db.stageRestoreStagingReplicationOutbox(txn, pending.payload);
+        }
+    };
+
     const DagPublicationSealReplay = struct {
         frame: replicated_mutation.DagPublicationSeal,
         sequence: u64,
@@ -33805,17 +33831,8 @@ pub const DB = struct {
         var intents = try manager.collectIntentBatch(self.alloc, txn_id);
         defer intents.deinit(self.alloc);
         if (intents.writes.len != 0 or intents.deletes.len != 0) return error.GraphConstraintAttemptConflict;
-        const Outbox = struct {
-            db: *DB,
-            payload: []const u8,
-
-            fn stage(ptr: *anyopaque, txn: *backend_erased_mod.Batch) anyerror!void {
-                const pending: *@This() = @ptrCast(@alignCast(ptr));
-                try pending.db.stageRestoreStagingReplicationOutbox(txn, pending.payload);
-            }
-        };
-        var pending: Outbox = undefined;
-        const stage_outbox: @FieldType(transactions_mod.TxnManager.DagPublicationSealCommit, "stage_outbox") = if (mirror) |publisher| journal: {
+        var pending: JournalPublicationOutbox = undefined;
+        const stage_outbox: ?transactions_mod.OrderedPublicationOutbox = if (mirror) |publisher| journal: {
             const prepare = try manager.captureDagPublicationPrepare(scratch.allocator(), txn_id, owner);
             const payload = try replication_effects_mod.encodeDagPublicationSealAlloc(scratch.allocator(), .{
                 .entry = entry,
@@ -33832,7 +33849,7 @@ pub const DB = struct {
                 .namespace = self.core.identity_namespace,
             });
             pending = .{ .db = self, .payload = payload };
-            break :journal .{ .context = &pending, .call = Outbox.stage };
+            break :journal pending.writer();
         } else null;
         try manager.commitDagSourceSeal(guarded.image, intents.revision, owner, upload, guarded.inputs, .{
             .markers = markers,
@@ -35595,19 +35612,98 @@ pub const DB = struct {
                 return error.ReplicationCutoverAuthorityLost;
             break :blk .{ .permit = permit, .physical_root = self.root_incarnation, .position = .{ .raft = .{ .term = position.term, .index = position.index } } };
         } else null;
+        const mirror = if (ordered != null) self.local_execution.replication_async_batch_mirror else null;
+        if (mirror != null) {
+            try self.enforceReplicationWriteGate();
+            try self.ensureDurableReplicationStartupBarrier();
+            try self.flushDurableReplicationOutboxes();
+        }
+        try self.applyExternalTransactionActivation(txn_id, owner, ordered, replication_activation, null);
+        if (mirror != null) try self.flushDurableReplicationOutboxes();
+    }
+
+    const DagPublicationActivationReplay = struct { frame: replicated_mutation.DagPublicationActivation, sequence: u64 };
+
+    fn applyExternalTransactionActivation(
+        self: *DB,
+        txn_id: types.TxnId,
+        owner: transactions_mod.ExternalDecisionOwner,
+        ordered: ?OrderedApplyReceipt,
+        replication_activation: ?transactions_mod.ReplicationOrderedPhase,
+        replay: ?DagPublicationActivationReplay,
+    ) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        const transport = @import("artifact_publication_transport.zig");
+        const mirror = if (replay == null and ordered != null) self.local_execution.replication_async_batch_mirror else null;
+        var replication_mutation = if (mirror != null) self.acquireReplicationMutationShared() else null;
+        defer releaseReplicationMutationShared(&replication_mutation);
+        var admission = self.core.snapshot_admission.acquireMutation();
+        defer admission.release();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        var marker: [ordered_apply_receipt_value_len]u8 = undefined;
-        const writes: []const docstore_mod.KVPair = if (ordered) |receipt| block: {
-            switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), receipt)) {
-                .already_applied => return,
-                .apply => {},
+        if (replay) |frame| if (try self.replicationMutationAlreadyApplied(frame.sequence)) return;
+        if (mirror != null) try self.enforceReplicationWriteGate();
+
+        var markers: [2]docstore_mod.KVPair = undefined;
+        var count: usize = 0;
+        var receipt_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+        var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
+        var already_applied = false;
+        if (ordered) |entry| {
+            const saved = try readOrderedApplyReceipt(self.alloc, self.core.store);
+            if (replay != null) {
+                if (saved) |previous| if (previous.index > entry.index) return error.ConflictingOrderedApplyReceipt;
             }
-            break :block &.{orderedApplyReceiptWrite(receipt, &marker)};
-        } else &.{};
+            already_applied = (try orderedApplyDisposition(saved, entry)) == .already_applied;
+            if (already_applied and replay == null) return;
+            markers[count] = orderedApplyReceiptWrite(entry, &receipt_bytes);
+            count += 1;
+        }
+        if (replay) |frame| {
+            markers[count] = replicationAppliedSequenceWrite(frame.sequence, &lsn_bytes);
+            count += 1;
+        }
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var pending: JournalPublicationOutbox = undefined;
+        const journal: ?transactions_mod.DagPublicationActivation = if (mirror != null or replay != null) block: {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            const upload = (try transport.DagCustody.read(&read, txn_id)) orelse {
+                if (replay != null) return error.GraphConstraintNotReady;
+                break :block null;
+            };
+            if (replication_activation != null or !std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+                return error.GraphConstraintOwnerChanged;
+            _ = try @import("../source_authority.zig").require(&read, .raft, upload.namespace);
+            const manifest = try transport.requireUploadIncarnation(&read, upload.namespace, upload.digest, upload.root, upload.created_index);
+            if (!manifest.standby_journal) return error.GraphConstraintNotReady;
+            const source = (try @import("dag_graph_effects.zig").PreparedSource.load(a, &read, txn_id, upload.namespace)) orelse return error.GraphConstraintNotReady;
+            const seal: transport.DagSeal = .{ .upload = upload, .source_binding_digest = try source.authorityBindingDigest() };
+            if (replay) |frame| {
+                if (!std.meta.eql(seal, frame.frame.seal)) return error.GraphConstraintRevisionChanged;
+                break :block .{ .already_applied = already_applied };
+            }
+            const publisher = mirror.?;
+            try self.preflightReplicationBatchSyncCommit();
+            const payload = try replication_effects_mod.encodeDagPublicationActivationAlloc(a, .{ .entry = ordered.?, .owner = owner, .seal = seal });
+            try publisher.publisher.admitRecord(publisher, .{
+                .kind = .restore_batch,
+                .codec = .json,
+                .payload_bytes = payload.len,
+                .namespace = self.core.identity_namespace,
+            });
+            pending = .{ .db = self, .payload = payload };
+            break :block .{ .outbox = pending.writer() };
+        } else null;
         var manager = try self.core.initTxnManager();
         defer manager.deinit();
-        try manager.activateExternalDecision(txn_id, owner, .{ .writes = writes, .replication_activation = replication_activation });
+        try manager.activateExternalDecision(txn_id, owner, .{
+            .writes = markers[0..count],
+            .replication_activation = replication_activation,
+            .dag_publication_activation = journal,
+        });
     }
 
     /// Private activated ordered recovery of an already durable local legacy
@@ -177787,11 +177883,13 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
     try source.applyOrderedCommittedMutation(.{ .artifact_publication = activation }, .{ .term = 1, .index = 3 }, false);
     const contract = @import("replication_contract.zig");
     const outbox = @import("durable_outbox.zig");
-    const SealMirror = struct {
+    const GraphMirror = struct {
         replica: *DB,
+        next_lsn: u64 = 1,
 
-        fn next(_: *anyopaque) u64 {
-            return 1;
+        fn next(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.next_lsn;
         }
         fn identity(_: *anyopaque) contract.Publisher.Identity {
             return .{ .table_id = 1, .shard_id = 2, .timeline_id = 1, .epoch = 1 };
@@ -177817,9 +177915,13 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             defer decoded.deinit();
             const ingress = @import("replication_ingress.zig");
             var altered = try ingress.normalizeBatch(decoded.value);
-            altered.dag_publication_seal.?.fenced_inputs_digest[0] ^= 1;
+            switch (record.lsn) {
+                1 => altered.dag_publication_seal.?.fenced_inputs_digest[0] ^= 1,
+                2 => altered.dag_publication_activation.?.seal.source_binding_digest[0] ^= 1,
+                else => return error.TestUnexpectedResult,
+            }
             try std.testing.expectError(error.GraphConstraintRevisionChanged, self.replica.applyReplicatedBatch(altered, record.lsn));
-            try std.testing.expectEqual(@as(u64, 0), try self.replica.replicationAppliedSequence());
+            try std.testing.expectEqual(record.previous_lsn, try self.replica.replicationAppliedSequence());
             try ingress.applyRecord(self.replica, record);
             try ingress.applyRecord(self.replica, record);
             return record.lsn;
@@ -177917,7 +178019,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             {
                 var replica = try DB.open(alloc, replica_path, options);
                 defer replica.close();
-                var mirror: SealMirror = .{ .replica = &replica };
+                var mirror: GraphMirror = .{ .replica = &replica };
                 source.local_execution.replication_async_batch_mirror = mirror.bind();
                 defer source.local_execution.replication_async_batch_mirror = null;
                 try source.sealReplicatedDagPublicationSource(transaction, owner, 200, seal_entry, seal);
@@ -177951,8 +178053,32 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
             authority.close();
             authority = try DB.open(alloc, authority_dir.path(), authority_options);
-            for ([_]*DB{ &source, &authority }) |participant|
-                try participant.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 }, .{ .term = 2, .index = index + 5 });
+            const activation_request: types.TransactionIntentRequest = .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 };
+            const activation_entry: OrderedApplyReceipt = .{ .term = 2, .index = index + 5 };
+            {
+                var replica = try DB.open(alloc, replica_path, options);
+                defer replica.close();
+                {
+                    var view = try replica.core.store.beginReadTxn();
+                    defer view.abort();
+                    try transactions_mod.checkExternalReadAdmission(&view);
+                }
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 2 };
+                source.local_execution.replication_async_batch_mirror = mirror.bind();
+                defer source.local_execution.replication_async_batch_mirror = null;
+                try source.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
+            }
+            {
+                var replica = try DB.open(alloc, replica_path, options);
+                defer replica.close();
+                try std.testing.expectEqual(activation_entry, (try replica.orderedApplyReceipt()).?);
+                try std.testing.expectEqual(@as(u64, 2), try replica.replicationAppliedSequence());
+                var view = try replica.core.store.beginReadTxn();
+                defer view.abort();
+                try std.testing.expectError(error.IntentConflict, transactions_mod.checkExternalReadAdmission(&view));
+                try std.testing.expectError(error.NotFound, view.get(edge_key));
+            }
+            try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
             var owner_resolution = resolution;
             owner_resolution.resolved_participant = "authority";
             try authority.resolveExternalTransaction(owner_resolution);

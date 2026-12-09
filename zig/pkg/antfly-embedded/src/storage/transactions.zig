@@ -760,7 +760,18 @@ pub const ReplicationAcknowledgement = struct {
     position: @import("db/receipt_position.zig").Position,
 };
 
+pub const OrderedPublicationOutbox = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, *backend_erased.Batch) anyerror!void,
+};
+
+pub const DagPublicationActivation = struct {
+    already_applied: bool = false,
+    outbox: ?OrderedPublicationOutbox = null,
+};
+
 pub const MutationExtraBatch = struct {
+    dag_publication_activation: ?DagPublicationActivation = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
     ordered_coordinator_ack: bool = false,
@@ -2236,6 +2247,13 @@ pub const TxnManager = struct {
         const held = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
         if (!held.eql(owner)) return error.ExternalTransactionDecisionChanged;
         if (!record.prepared or record.status == .aborted) return error.DecisionConflict;
+        if (extra.dag_publication_activation) |journal| {
+            // A co-located authority vote must first have its own standby
+            // lifecycle. An activation cannot synthesize its acceptance.
+            if (!record.dag_source_required or record.dag_prepared or record.status != .pending or
+                (journal.already_applied and !record.external_commit_started))
+                return error.GraphConstraintNotReady;
+        }
         var barrier_value: [8]u8 = undefined;
         const install_barrier = !record.external_commit_started;
         if (extra.replication_activation != null and install_barrier != (activation != null))
@@ -2262,11 +2280,13 @@ pub const TxnManager = struct {
         if (install_barrier) try writes.append(self.alloc, .{ .key = external_read_barrier_count_key, .value = &barrier_value });
         if (activation) |write| try writes.append(self.alloc, write);
         try writes.appendSlice(self.alloc, extra.writes);
-        if (settle_authority) {
+        const outbox = if (extra.dag_publication_activation) |journal| journal.outbox else null;
+        if (settle_authority or outbox != null) {
             const ticket = try self.applyBatchStaged(writes.items, extra.deletes, null, .{
                 .previous = 0,
                 .next = 0,
-                .dag_batch = .{ .resolve = .{ .id = txn_id, .status = .committed, .retain_vote = true } },
+                .dag_batch = if (settle_authority) .{ .resolve = .{ .id = txn_id, .status = .committed, .retain_vote = true } } else null,
+                .ordered_publication_outbox = outbox,
             }, null);
             try ticket.wait();
         } else try self.applyBatch(writes.items, extra.deletes, null);
@@ -3328,10 +3348,7 @@ pub const TxnManager = struct {
     pub const DagPublicationSealCommit = struct {
         markers: []const docstore.KVPair = &.{},
         prepare_image: ?DagPublicationPrepareImage = null,
-        stage_outbox: ?struct {
-            context: *anyopaque,
-            call: *const fn (*anyopaque, *backend_erased.Batch) anyerror!void,
-        } = null,
+        stage_outbox: ?OrderedPublicationOutbox = null,
     };
 
     pub fn commitDagSourceSeal(
@@ -5612,6 +5629,7 @@ pub const TxnManager = struct {
 
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
+        ordered_publication_outbox: ?OrderedPublicationOutbox = null,
         dag_batch: ?DagBatch = null,
         dag_source_resolution: ?struct {
             id: TxnId,
@@ -5706,6 +5724,10 @@ pub const TxnManager = struct {
             if (resolve.status == .aborted) try generated.upload.complete(batch, resolve.id, generated.ordered_index);
         };
 
+        if (reservation) |change| if (change.ordered_publication_outbox) |outbox| {
+            if (recording) return error.InvalidCommitMetadata;
+            try outbox.call(outbox.context, &raw_batch);
+        };
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);
         var directory = try topology_debt.load(batch);
         const CommitGuard = struct {

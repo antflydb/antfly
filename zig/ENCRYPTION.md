@@ -919,8 +919,13 @@ upload already marked for journaling. Its provisional participant image
 lets standby replay recreate the empty prepare vote even when the seed
 predates the transaction. Replay validates the upload identity, the
 sealed authority input, and the physical fence digest before advancing
-the applied LSN. Automatic graph upload journaling still requires
-terminal resolution replay and a data Raft protocol gate.
+the applied LSN. Format 44 records the source participant's commit
+activation for a sealed upload with remote authority votes. The standby
+installs the durable read barrier and exact Raft receipt together with
+the applied LSN. An activation for a different seal leaves the cursor
+in place. Automatic graph upload journaling still requires the
+co-located authority lifecycle, terminal resolution replay, and a data
+Raft protocol gate.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and
