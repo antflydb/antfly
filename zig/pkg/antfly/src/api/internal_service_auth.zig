@@ -68,6 +68,7 @@ pub fn requestTargetsInternalApi(uri: []const u8) bool {
         std.mem.eql(u8, path, "/metadata/v1/status") or
         std.mem.eql(u8, path, "/metadata/v1/capabilities") or
         std.mem.eql(u8, path, "/metadata/v1/admin/snapshot") or
+        std.mem.eql(u8, path, "/metadata/v1/catalog/routing-snapshot") or
         std.mem.eql(u8, path, "/internal/v1") or
         std.mem.startsWith(u8, path, "/internal/v1/") or
         std.mem.startsWith(u8, path, "/internal/v2/catalog/");

@@ -74,7 +74,13 @@ pub const ServiceAuth = struct {
             if (token != null) return ctx.status(403).text("authenticated service required");
             token = header.value;
         }
-        const bytes = token orelse return ctx.status(403).text("authenticated service required");
+        const bytes = token orelse {
+            // Older data clients did not sign this GET. Preserve their
+            // unsupported-route response so they can use the legacy adapter.
+            if (ctx.request.method == .GET and std.mem.eql(u8, path, @import("http_routes.zig").Routes.routing_snapshot))
+                return ctx.status(404).text("routing snapshot unavailable");
+            return ctx.status(403).text("authenticated service required");
+        };
         const now: i64 = @intCast(@divFloor(time.realtimeNs(), std.time.ns_per_s));
         auth.verifyToken(ctx.allocator, bytes, self.primary, now) catch {
             const secondary = self.verification_secret orelse return ctx.status(403).text("authenticated service required");

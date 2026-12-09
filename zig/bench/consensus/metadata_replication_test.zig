@@ -1059,7 +1059,47 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, credentials.primary);
     defer denied_schema_submit.deinit(a);
     try std.testing.expectEqual(403, denied_schema_submit.status);
+    const lock_discovery: CatalogCall = .{ .sql_lock_read = .{
+        .incarnation = @splat(0),
+        .standalone = false,
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .database = 0,
+        .discovery = "default",
+    } };
+    var denied_lock = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/system-catalog", .{follower_uri}),
+        .body = try std.json.Stringify.valueAlloc(tmp, lock_discovery, .{}),
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer denied_lock.deinit(a);
+    try std.testing.expectEqual(403, denied_lock.status);
     try std.testing.expectEqualDeep(canceled_cut, try survivor.readCut());
+
+    const lock_first = try client.readSystemCatalog(peer_uri, lock_discovery, 5000, null);
+    defer lock_first.deinit(a);
+    const lock_second = try client.readSystemCatalog(follower_uri, lock_discovery, 5000, null);
+    defer lock_second.deinit(a);
+    try std.testing.expectEqualStrings(lock_first.body, lock_second.body);
+    const discovered = try std.json.parseFromSliceLeaky(struct { group: u64, incarnation: [16]u8, standalone: bool, database_id: u64 }, tmp, lock_first.body, .{ .ignore_unknown_fields = true });
+    var lock_incarnation: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&lock_incarnation, &profile.incarnation);
+    try std.testing.expectEqual(group, discovered.group);
+    try std.testing.expectEqual(lock_incarnation, discovered.incarnation);
+    try std.testing.expect(!discovered.standalone and discovered.database_id != 0);
+    var authoritative_routing = try client.fetchLinearizableRoutingSnapshot(follower_uri, null);
+    defer authoritative_routing.deinit();
+    var observed_routing = try client.fetchRoutingSnapshotWithBudget(follower_uri, null);
+    defer observed_routing.deinit();
+    try std.testing.expect(authoritative_routing.value.catalog_revision != 0);
+    try std.testing.expectEqual(authoritative_routing.value.catalog_revision, observed_routing.value.catalog_revision);
+    try std.testing.expectEqual(profile.incarnation, observed_routing.value.metadata_incarnation.?);
+    var legacy_routing = try transport.executor().execute(a, .{
+        .method = .GET,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/metadata/v1/catalog/routing-snapshot", .{follower_uri}),
+    });
+    defer legacy_routing.deinit(a);
+    try std.testing.expectEqual(404, legacy_routing.status);
 
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
@@ -1072,6 +1112,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, credentials.primary);
     defer no_quorum.deinit(a);
     try std.testing.expectEqual(503, no_quorum.status);
+    try std.testing.expectError(error.NotLeader, client.readSystemCatalog(follower_uri, lock_discovery, 5000, null));
     try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog(follower_uri, schema_receipt, 5000, null));
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog(follower_uri, fk_prepare, 5000, null));
     try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog(follower_uri, .{ .table_retirement_queue = 0 }, 5000, null));

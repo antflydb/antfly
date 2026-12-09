@@ -502,6 +502,33 @@ def assert_public_sql_sequence_recovery(cluster, apis):
     assert status != 200 and reply.get("code") == "42P01", (status, reply)
 
 
+def assert_public_sql_session_recovery(cluster, api):
+    status, body = json_request(api + "/connections", "POST", {}, timeout=20)
+    assert status == 200, (status, body)
+    connection = json.loads(body)["connection_id"]
+
+    def execute(statement):
+        return json_request(
+            api,
+            "POST",
+            {"statement": statement, "connection_id": connection},
+            timeout=20,
+        )
+
+    status, body = execute("SELECT 1")
+    assert status == 200 and json.loads(body)["rows"] == [["1"]], (status, body)
+    cluster.stop(1)
+    restart_catalog_majority(cluster)
+    status, body = execute("SELECT 2")
+    assert status == 200 and json.loads(body)["rows"] == [["2"]], (status, body)
+    status, body = json_request(
+        api + "/connections/" + connection, "DELETE", timeout=20
+    )
+    assert status == 200, (status, body)
+    status, body = execute("SELECT 3")
+    assert status != 200 and json.loads(body)["code"] == "08003", (status, body)
+
+
 def assert_public_sql_recovery(
     cluster,
     processes,
@@ -1073,6 +1100,7 @@ def assert_initial_placement(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    sql_session=False,
     sql_validation_cli=None,
     mixed_rows=None,
 ):
@@ -1453,6 +1481,11 @@ def assert_initial_placement(
                     if all(
                         any((cluster.root / f"data-{i}").rglob(marker)) for i in ids
                     ):
+                        if sql_session:
+                            assert_public_sql_session_recovery(
+                                cluster, stores[100]["api_url"] + "/db/v1/sql"
+                            )
+                            return intents
                         if sql_sequence:
                             assert_public_sql_sequence_recovery(
                                 cluster, {i: stores[i]["api_url"] for i in ids}
@@ -1707,6 +1740,7 @@ def exercise(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    sql_session=False,
     sql_validation_cli=None,
     mixed_rows=None,
 ):
@@ -1718,7 +1752,7 @@ def exercise(
         )
 
         qualify_placement = bool(
-            sql_drop or sql_fk or sql_sequence or sql_validation_cli
+            sql_drop or sql_fk or sql_sequence or sql_session or sql_validation_cli
         )
 
         def provision(node):
@@ -1747,6 +1781,7 @@ def exercise(
                 sql_drop=sql_drop,
                 sql_fk=sql_fk,
                 sql_sequence=sql_sequence,
+                sql_session=sql_session,
                 sql_validation_cli=sql_validation_cli,
             )
             return
@@ -2026,6 +2061,11 @@ if __name__ == "__main__":
         help="Verify public SQL sequence lifecycle and allocations across cold metadata recovery",
     )
     qualification.add_argument(
+        "--sql-session",
+        action="store_true",
+        help="Open, recover and retire a public SQL connection on QuePaxa metadata",
+    )
+    qualification.add_argument(
         "--sql-schema-validation",
         type=Path,
         metavar="ANTFLY_CLI",
@@ -2040,7 +2080,11 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     if (
-        args.sql_ddl or args.sql_drop or args.sql_fk or args.sql_sequence
+        args.sql_ddl
+        or args.sql_drop
+        or args.sql_fk
+        or args.sql_sequence
+        or args.sql_session
     ) and not args.quepaxa_data:
         parser.error("The SQL qualification options require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
@@ -2059,6 +2103,7 @@ if __name__ == "__main__":
             sql_drop=args.sql_drop,
             sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
             sql_sequence=args.sql_sequence,
+            sql_session=args.sql_session,
             sql_validation_cli=args.sql_schema_validation.resolve()
             if args.sql_schema_validation
             else None,
@@ -2068,9 +2113,16 @@ if __name__ == "__main__":
             args.sql_drop
             or args.sql_fk
             or args.sql_sequence
+            or args.sql_session
             or args.sql_schema_validation
         ):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_session:
+        print(
+            "A public SQL connection executed commands before and after a cold "
+            "QuePaxa metadata majority restart, then closed and rejected reuse."
+        )
+        raise SystemExit(0)
     if args.sql_schema_validation:
         print(
             "SQL SET NOT NULL published through QuePaxa metadata with Raft data. "

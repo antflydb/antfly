@@ -2171,7 +2171,6 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_await_route, httpx.Handler.bind(self, metadataAwaitRoute));
         try self.registerRuntimeTopology(server);
         try self.registerStatus(server);
-        try server.get(routes.Routes.routing_snapshot, httpx.Handler.bind(self, metadataRoutingSnapshot));
         try server.get(routes.Routes.active_transitions, httpx.Handler.bind(self, metadataActiveTransitions));
         try server.get(
             routes.Routes.table_ranges_prefix ++ ":table_id" ++ routes.Routes.table_ranges_suffix,
@@ -2844,6 +2843,7 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerCatalogCompatibilityReads(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.get(routes.Routes.capabilities, httpx.Handler.bind(self, metadataCapabilities));
+        try server.get(routes.Routes.routing_snapshot, httpx.Handler.bind(self, metadataRoutingSnapshot));
         try server.post(routes.Routes.internal_table_routing_snapshot, httpx.Handler.bind(self, metadataTableRoutingSnapshot));
         try server.post(routes.Routes.internal_privacy_policy_binding, httpx.Handler.bind(self, metadataPrivacyPolicyBinding));
         try server.get(routes.Routes.admin_snapshot, httpx.Handler.bind(self, metadataSnapshot));

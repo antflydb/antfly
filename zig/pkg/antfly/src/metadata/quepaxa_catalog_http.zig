@@ -106,6 +106,11 @@ fn AdapterFor(comptime Group: type) type {
 
         fn snapshot(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
             try read(self, request);
+            return projectedRouting(self, name, request, with_definition);
+        }
+
+        fn projectedRouting(self: *Group, name: ?[]const u8, request: operation.RequestContext, comptime with_definition: bool) !api.CatalogRoutingSnapshot {
+            try request.ensureActive();
             const deadline = (try request.platformDeadline()).deadline_ns;
             const cfg = self.peer.log.config;
             const point = (if (name) |table|
@@ -130,6 +135,10 @@ fn AdapterFor(comptime Group: type) type {
             result.change_token = .fromSnapshot(result);
             try request.ensureActive();
             return result;
+        }
+
+        fn observedRoutingSnapshot(raw: *anyopaque, deadline: ?u64) !api.CatalogRoutingSnapshot {
+            return projectedRouting(@ptrCast(@alignCast(raw)), null, .{ .deadline_ns = deadline }, false);
         }
 
         fn routingSnapshot(raw: *anyopaque, request: operation.RequestContext) !api.CatalogRoutingSnapshot {
@@ -562,6 +571,26 @@ fn AdapterFor(comptime Group: type) type {
             return @import("../system_catalog/operations.zig").submitSchemaValidation(session, a, request, command);
         }
 
+        fn callSqlLockAuthority(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            if (!request.setting_admin) return error.Forbidden;
+            const required = switch (input) {
+                .sql_lock_read => |query| blk: {
+                    try query.validate();
+                    if (query.standalone) return error.InvalidCatalogMutation;
+                    break :blk query.requiredDecoderVersion();
+                },
+                .sql_lock_mutate => |command| blk: {
+                    try command.validate();
+                    if (command.standalone) return error.InvalidCatalogMutation;
+                    break :blk command.requiredDecoderVersion();
+                },
+                .sql_lock_outcome => unreachable,
+                else => unreachable,
+            };
+            try session.ensureSubmissionDecoder(request, required);
+            return @import("../system_catalog/operations.zig").callSqlLockAuthority(session, a, request, input);
+        }
+
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
             if (!request.fk_generation_publication_authority) return error.Forbidden;
             try command.validateShape();
@@ -603,6 +632,10 @@ fn AdapterFor(comptime Group: type) type {
             const input = try unbound.requireCommandFence(request.sql_command_fence);
             var session = CatalogMutation.init(self, request);
             switch (input) {
+                .sql_lock_read, .sql_lock_mutate => return retryUnapplied(&session, request, callSqlLockAuthority, .{ a, request, input }),
+                .sql_lock_outcome => return operations.callSqlLockAuthority(&session, a, request, input),
+                .sql_snapshot_cohort => |scope| return operations.sqlSnapshotCohort(&session, a, request, scope),
+                .setting_snapshot => |scope| return operations.settingSnapshotJson(&session, a, request, scope),
                 .mutate => |mutation| {
                     if (!supportsTableCatalogMutation(mutation.mutation)) return error.UnsupportedOperation;
                     return operations.mutate(&session, a, request, mutation);
@@ -920,6 +953,7 @@ pub fn adminSource(group: anytype) http.AdminSource {
             .free_admin_snapshot = Adapter.freeAdminSnapshot,
             .table_routing_snapshot = Adapter.observedTableSnapshot,
             .privacy_policy_binding = Adapter.privacyPolicyBinding,
+            .routing_snapshot = Adapter.observedRoutingSnapshot,
             .linearizable_routing_snapshot = Adapter.routingSnapshot,
             .linearizable_table_routing_snapshot = Adapter.tableSnapshot,
             .linearizable_table_projection = Adapter.tableProjection,

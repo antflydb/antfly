@@ -87,6 +87,11 @@ primary key and verify its catalog identity after a cold metadata restart. The
 surviving data quorum also recovers an acknowledged insert and commits an
 update and delete.
 
+Use `--sql-session` with `--quepaxa-data` to open a public SQL connection,
+execute a command, and run another command after a cold metadata majority
+restart. The harness then closes the connection and verifies that its ID
+cannot execute another command.
+
 Use `--sql-drop` with `--quepaxa-data` to retire a populated SQL table with
 no foreign-key parents. Both metadata voters must report the relation absent
 and still report it absent after a cold restart.

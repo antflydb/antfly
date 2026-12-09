@@ -421,6 +421,38 @@ pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation
     return outcome;
 }
 
+pub fn callSqlLockAuthority(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    return switch (input) {
+        .sql_lock_mutate => |request| mutateSqlLocks(svc, alloc, context, request),
+        .sql_lock_read => |request| blk: {
+            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.requiredDecoderVersion());
+            try svc.ensureLinearizableReadWithContext(context);
+            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlLockRead(alloc, svc.metadata_group_id, request, context);
+        },
+        .sql_lock_outcome => |request| blk: {
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.sqlLockOutcome(alloc, svc.metadata_group_id, request);
+        },
+        else => unreachable,
+    };
+}
+
+pub fn sqlSnapshotCohort(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("server_call.zig").SqlSnapshotCohortRequest) ![]u8 {
+    if (request.owner != null and !context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try store.sqlSnapshotCohort(alloc, svc.metadata_group_id, request);
+    errdefer alloc.free(bytes);
+    try context.ensureActive();
+    return bytes;
+}
+
 pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("prepared_transactions.zig").Mutation) ![]u8 {
     const types = @import("prepared_transactions.zig");
     if (!context.setting_admin) return error.Forbidden;
@@ -2810,16 +2842,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try context.ensureActive();
             break :blk bytes;
         },
-        .sql_snapshot_cohort => |request| blk: {
-            if (request.owner != null and !context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            const bytes = try store.sqlSnapshotCohort(alloc, svc.metadata_group_id, request);
-            errdefer alloc.free(bytes);
-            try context.ensureActive();
-            break :blk bytes;
-        },
+        .sql_snapshot_cohort => |request| sqlSnapshotCohort(svc, alloc, context, request),
         .resolver_authority_mutate => |write| @import("../metadata/resolver_authority.zig").mutateOnService(svc, alloc, write, context),
         .resolver_catalog_read => |read| blk: {
             try svc.ensureLinearizableReadWithContext(context);
@@ -3128,23 +3151,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             break :blk std.json.Stringify.valueAlloc(alloc, @import("server_call.zig").RelationReplacementResult{ .schema_version = version, .stamp = stamp }, .{}) catch return error.MetadataMutationOutcomeUnknown;
         },
         .sql_view_mutate => |request| mutateSqlView(svc, alloc, context, request),
-        .sql_lock_mutate => |request| mutateSqlLocks(svc, alloc, context, request),
-        .sql_lock_read => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, request.requiredDecoderVersion());
-            try svc.ensureLinearizableReadWithContext(context);
-            try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlLockRead(alloc, svc.metadata_group_id, request, context);
-        },
-        .sql_lock_outcome => |request| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.sqlLockOutcome(alloc, svc.metadata_group_id, request);
-        },
+        .sql_lock_mutate, .sql_lock_read, .sql_lock_outcome => callSqlLockAuthority(svc, alloc, context, input),
         .sql_prepared_mutate => |request| mutateSqlPrepared(svc, alloc, context, request),
         .sql_restore_progress => |command| {
             if (!context.setting_admin) return error.Forbidden;
