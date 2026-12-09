@@ -80,6 +80,7 @@ pub const Reader = struct {
     /// Callers enable this only when the publication owner can retain the
     /// inherited audience and the source owner can attest it.
     artifact_inputs_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
+    artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     /// Storage-engine evaluation of lowered row filters (`{"row":...}` tree
     /// nodes). Required when a declaration has any.
     row_filter: ?ctx.RowFilter = null,
@@ -303,10 +304,18 @@ pub fn queryEnvelopeAlloc(alloc: Allocator, bound: *const ctx.Bound) ![]u8 {
 /// Resolve every bound source and render the producer input. Errors:
 /// `RequiredContextMissing`, `ContextBudgetExceeded` (explicit refusal, never
 /// truncated output) and any host read error.
-pub fn resolveAlloc(alloc: Allocator, reader: Reader, bindings: *const ctx.Bindings, limits: Limits) !Resolution {
+pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Bindings, limits: Limits) !Resolution {
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var reader = host;
+    if (reader.artifact_inputs_ready_fn) |ready| {
+        for (bindings.items) |bound| {
+            if (bound.source.artifact_names.len == 0) continue;
+            if (!try ready(reader.ptr, a)) reader.artifact_inputs_fn = null;
+            break;
+        }
+    }
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
@@ -906,6 +915,12 @@ test "resolution binds inherited source identity changes even for identical gene
     var bindings = try bindJson(alloc, &config, "{\"ref\":\"p1\"}");
     defer bindings.deinit();
     const Capture = struct {
+        fn ready(ptr: *anyopaque, a: Allocator) anyerror!bool {
+            const raw = (try MemoryTables.lookup(ptr, a, "capture", "availability")) orelse return false;
+            defer a.free(raw);
+            if (std.mem.eql(u8, raw, "ready")) return true;
+            return error.ContextArtifactsUnavailable;
+        }
         fn read(ptr: *anyopaque, a: Allocator, _: []const u8, key: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
             const raw = (try MemoryTables.lookup(ptr, a, "capture", key)) orelse return error.TestUnexpectedResult;
             defer a.free(raw);
@@ -913,12 +928,14 @@ test "resolution binds inherited source identity changes even for identical gene
         }
     };
     var reader = tables.reader("srv:50");
+    reader.artifact_inputs_fn = Capture.read;
+    reader.artifact_inputs_ready_fn = Capture.ready;
     var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
     defer legacy.deinit(alloc);
     try testing.expect(!legacy.inherited_audience_complete);
     try testing.expectEqual(@as(usize, 0), legacy.inherited_source_table_ids.len);
 
-    reader.artifact_inputs_fn = Capture.read;
+    try tables.put("capture", "availability", "ready");
     try tables.put("capture", "p1",
         \\{"values_json":"{\"summary\":\"same bytes\"}","inherited_source_table_ids":["srv:31","srv:10","srv:31"],"complete":true}
     );
@@ -948,6 +965,8 @@ test "resolution binds inherited source identity changes even for identical gene
     try testing.expect(!std.mem.eql(u8, &replacement.rendered.fingerprint, &unqualified.rendered.fingerprint));
     try testing.expect(!unqualified.inherited_audience_complete);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:42", store.incomplete_inherited_audience }), unqualified.inherited_source_table_ids);
+    try tables.put("capture", "availability", "unavailable");
+    try testing.expectError(error.ContextArtifactsUnavailable, resolveAlloc(alloc, reader, &bindings, .{}));
 }
 
 test "resolution fails explicitly on overflow and missing required inputs, retains empty queries" {

@@ -851,7 +851,13 @@ format, and a restart with the option disabled can still resume a
 journaled upload on a group that has activated the required protocol.
 Graph custody still needs journal records for its transaction seal
 and resolution before standby replay can reconstruct the held upload.
-Resolver capture at the negotiated floor still needs activation.
+Once data Raft protocol 87 is durable on the publication owner, the
+resolver selects the qualified input reader once per resolution. It
+uses that reader for every generated input in the resolution. An
+unavailable capability check or qualified read fails the attempt. The
+write path can negotiate protocol 87 from protocol 81 when every Data
+Raft member and attached standby supports it. Inherited-audience
+intents still check standby support at proposal time.
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
 

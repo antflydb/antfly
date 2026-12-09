@@ -344,6 +344,7 @@ pub const ReadSource = struct {
         edges: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, graph_index: []const u8, node: []const u8, types: []const []const u8, direction: context_sources.GraphSpec.Direction, options: context_resolution.EdgeOptions) anyerror![]context_resolution.Edge,
         artifacts: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
         artifact_inputs: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
+        artifact_inputs_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
     };
     const NativeBoundary = @import("../named_callback.zig").Boundary(Methods);
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
@@ -355,6 +356,7 @@ pub const ReadSource = struct {
     edges_fn: @FieldType(Methods, "edges"),
     artifacts_fn: @FieldType(Methods, "artifacts"),
     artifact_inputs_fn: ?@FieldType(Methods, "artifact_inputs") = null,
+    artifact_inputs_ready_fn: ?@FieldType(Methods, "artifact_inputs_ready") = null,
 
     fn lookup(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8) !?[]u8 {
         return NativeBoundary.call("lookup", self.callback_dispatch, self.lookup_fn, .{ self.ptr, alloc, table_id, key });
@@ -379,6 +381,11 @@ pub const ReadSource = struct {
         const capture = self.artifact_inputs_fn orelse return error.ContextArtifactsUnavailable;
         return NativeBoundary.call("artifact_inputs", self.callback_dispatch, capture, .{ self.ptr, alloc, table_id, key, names });
     }
+
+    fn artifactInputsReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.artifact_inputs_ready_fn orelse return false;
+        return NativeBoundary.call("artifact_inputs_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
 };
 
 /// Resolution reader over a `ReadSource`. Every table, the own one included,
@@ -397,13 +404,20 @@ pub const RemoteReader = struct {
     cursor_alloc: Allocator = std.heap.page_allocator,
 
     pub fn reader(self: *RemoteReader) context_resolution.Reader {
-        return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .request_fn = requestImpl, .search_fn = searchImpl, .edges_fn = edgesImpl, .artifacts_fn = artifactsImpl, .row_filter = row_filter };
+        const negotiated = self.source.artifact_inputs_ready_fn != null and self.source.artifact_inputs_fn != null;
+        return .{ .ptr = self, .own_table_id = self.own_table_id, .lookup_fn = lookupImpl, .query_fn = queryImpl, .request_fn = requestImpl, .search_fn = searchImpl, .edges_fn = edgesImpl, .artifacts_fn = artifactsImpl, .artifact_inputs_fn = if (negotiated) artifactInputsImpl else null, .artifact_inputs_ready_fn = if (negotiated) artifactInputsReady else null, .row_filter = row_filter };
     }
 
     pub fn readerWithArtifactInputs(self: *RemoteReader) context_resolution.Reader {
         var result = self.reader();
         result.artifact_inputs_fn = artifactInputsImpl;
+        result.artifact_inputs_ready_fn = null;
         return result;
+    }
+
+    fn artifactInputsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.artifactInputsReady(alloc);
     }
 
     pub fn deinit(self: *RemoteReader) void {

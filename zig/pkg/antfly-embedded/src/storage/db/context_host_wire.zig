@@ -46,6 +46,8 @@ pub const Op = enum(u32) {
     scan = 10,
     /// Request: `{"table","key","names"}`. Response: CapturedArtifactInputs.
     artifact_inputs = 11,
+    /// Response: "1" when the publication owner has activated audience capture.
+    artifact_inputs_ready = 12,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key

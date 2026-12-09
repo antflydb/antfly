@@ -9622,6 +9622,14 @@ pub const DataServer = struct {
         return leadership.isLocalLeader(group_id);
     }
 
+    fn contextArtifactInputsReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime !linked_storage) return false;
+        if (self.data_raft == null) return false;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_inherited_context_audience_protocol_version;
+    }
+
     fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
@@ -10511,6 +10519,7 @@ pub const DataServer = struct {
             .ptr = self,
             .propose_fn = contextPropose,
             .is_leader_fn = contextIsLeader,
+            .artifact_inputs_ready_fn = contextArtifactInputsReady,
             .groups_fn = contextGroups,
             .group_for_key_fn = contextGroupForKey,
             .tables_fn = contextTables,
@@ -21158,12 +21167,15 @@ pub const DataServer = struct {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
         if (!journaled_upload and !inherited_intent) return;
+        if (!self.artifactJournalStandbysReady()) return error.TableTopologyProtocolUpgradeRequired;
+    }
+
+    fn artifactJournalStandbysReady(self: *DataServer) bool {
         const format = @import("../storage/hot_standby/replication_api.zig").artifact_journal_format;
         lockAtomic(&self.hot_standby_state_mutex);
         defer self.hot_standby_state_mutex.unlock();
-        const primary = self.hot_standby_cfg.internal_primary orelse return;
-        if (!primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format))
-            return error.TableTopologyProtocolUpgradeRequired;
+        const primary = self.hot_standby_cfg.internal_primary orelse return true;
+        return primary.slots.supportsArtifactJournalFormat(primary.identity.timeline_id, format);
     }
 
     fn proposeRaftBatchGroupAttempt(
@@ -21396,7 +21408,18 @@ pub const DataServer = struct {
                     }
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
-                required_protocol_version = preferredRaftBatchProtocolVersion(req, minimum_protocol_version, activation_entry.protocol_version.load(.acquire), activation_entry.revision_probe_after_ns.load(.acquire), self.dataRaftMonotonicNs());
+                const active = activation_entry.protocol_version.load(.acquire);
+                const probe_after = activation_entry.revision_probe_after_ns.load(.acquire);
+                const now = self.dataRaftMonotonicNs();
+                required_protocol_version = preferredRaftBatchProtocolVersion(req, minimum_protocol_version, active, probe_after, now);
+                if (comptime linked_storage) {
+                    if (required_protocol_version == protocol.batch_context_artifact_audience_protocol_version and
+                        active >= required_protocol_version and active < protocol.batch_inherited_context_audience_protocol_version and
+                        now >= probe_after and antfly.db.types.canBindContextArtifactOutput(req) and self.artifactJournalStandbysReady())
+                    {
+                        required_protocol_version = protocol.batch_inherited_context_audience_protocol_version;
+                    }
+                }
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
