@@ -162,7 +162,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             process.wait(timeout=10)
             self.restart_crashed_node(metadata=False, index=index)
 
-    def checkpoint_data_leader(self, group: int, *, offline: int | None = None) -> int:
+    def checkpoint_data_leader(
+        self, group: int, *, offline: int | None = None, after_term: int = 0
+    ) -> int:
         expected_roster = hashlib.sha256(
             b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
         ).hexdigest()
@@ -184,6 +186,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             if not reports:
                 return None
             term = max(int(report["raft_term"]) for _, report in reports)
+            if term <= after_term:
+                return None
             leaders = [
                 store
                 for store, report in reports
@@ -640,14 +644,159 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         verify_receipt()
         return self.data_api_urls.index(url + "/db/v1"), verify_receipt
 
+    def checkpoint_voter_applied(self, group: int, voter: int) -> int | None:
+        metadata = self.metadata_leader_id_once(request_timeout_s=1)
+        if metadata is None:
+            return None
+        return next(
+            (
+                int(report["raft_applied_index"])
+                for store in self.metadata_snapshot(metadata - 1)["stores"]
+                if int(store["store_id"]) == voter
+                for report in store.get("group_statuses", ())
+                if int(report["group_id"]) == group and report["local_voter"]
+            ),
+            None,
+        )
+
+    def retain_lagging_checkpoint_voter(
+        self, group: int, donor: int
+    ) -> tuple[int, Path]:
+        voter = next(node for node in range(4, 7) if node != donor)
+        replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
+        saved = replica.with_name(f"before-compaction-{replica.name}")
+        proc = self.data_procs[voter - 4]
+        proc.kill()
+        proc.wait(timeout=10)
+        try:
+            shutil.copytree(replica, saved, symlinks=True)
+            state = saved / f"group-{group}/node-{voter}"
+            assert state.is_dir(), state
+            assert not (state / "cohort-selection.afse").exists(), state
+        finally:
+            self.restart_crashed_node(metadata=False, index=voter - 4)
+        return voter, saved
+
+    def restore_lagging_checkpoint_voter(
+        self,
+        group: int,
+        donor: int,
+        artifact: Path,
+        lagging: tuple[int, Path],
+        donor_batch: str,
+        auth: tuple[str, str],
+        row: dict,
+    ) -> tuple[str, str]:
+        voter, saved = lagging
+        assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
+        _, cut_index, cut_term = artifact.stem.split("-")
+        cut = int(cut_index)
+        applied_before = wait_until(
+            lambda: self.checkpoint_voter_applied(group, donor),
+            ready_when=lambda applied: applied is not None and applied >= cut,
+            timeout_s=30,
+            interval_s=0.5,
+        )
+        assert applied_before is not None, self.debug_logs()
+        replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
+        offset = self.cohort_tls_log.stat().st_size
+        # Restoring a prior disk image invalidates the old leader's remembered
+        # match index for this voter. Elect the compacted replica in a fresh
+        # term with only the restored voter available to vote for it.
+        for proc in self.data_procs:
+            proc.kill()
+        for proc in self.data_procs:
+            proc.wait(timeout=10)
+        replica.rename(replica.with_name(f"after-compaction-{replica.name}"))
+        saved.rename(replica)
+        spare = next(node for node in range(4, 7) if node not in (donor, voter))
+        self.restart_crashed_node(metadata=False, index=donor - 4)
+        self.restart_crashed_node(metadata=False, index=voter - 4)
+        try:
+            assert (
+                self.checkpoint_data_leader(
+                    group, offline=spare, after_term=int(cut_term)
+                )
+                == donor
+            ), self.debug_logs()
+        finally:
+            self.restart_crashed_node(metadata=False, index=spare - 4)
+
+        def write_row(key):
+            def write():
+                result = requests.post(
+                    donor_batch, auth=auth, json={"inserts": {key: row}}, timeout=15
+                )
+                return None if result.status_code == 503 else result
+
+            response = wait_until(write, timeout_s=30, interval_s=0.25)
+            assert response is not None, self.debug_logs()
+            assert response.status_code == 201, response.text
+
+        trigger = "checkpoint-after-restore"
+        write_row(trigger)
+        selection = replica / f"group-{group}/node-{voter}/cohort-selection.afse"
+
+        def caught_up():
+            if not selection.is_file():
+                return None
+            with self.cohort_tls_log.open("rb") as stream:
+                stream.seek(offset)
+                traffic = stream.read().decode().splitlines()
+            offer = any(
+                f" peer{voter - 4}~ " in line
+                and '"POST /raft/v2/managed-cohort/checkpoint ' in line
+                and line.split()[5] == "202"
+                for line in traffic
+            )
+            fetch = any(
+                f" peer{donor - 4}~ " in line
+                and '"GET /raft/v2/snapshot/fetch/cohort-v1-' in line
+                and line.split()[5].startswith("2")
+                for line in traffic
+            )
+            if not (offer and fetch):
+                return None
+            applied = self.checkpoint_voter_applied(group, voter)
+            return applied if applied is not None and applied >= cut else None
+
+        recovered = wait_until(caught_up, timeout_s=120, interval_s=0.5)
+        assert recovered is not None, self.debug_logs()
+        selected = selection.read_bytes()
+        # Store reports use the durable watermark. Cross its batching interval
+        # after cutover so an unchanged report cannot hide in-memory progress.
+        suffix_writes = 64
+        for index in range(suffix_writes):
+            suffix = f"checkpoint-after-transfer-{index}"
+            write_row(suffix)
+        assert wait_until(
+            lambda: self.checkpoint_voter_applied(group, voter),
+            ready_when=lambda applied: applied is not None and applied > recovered,
+            timeout_s=30,
+            interval_s=0.5,
+        ), self.debug_logs()
+        assert selection.read_bytes() == selected
+        return trigger, suffix
+
     def compact_document_checkpoint(
-        self, group: int, batch: str, auth: tuple[str, str], row: dict
+        self,
+        group: int,
+        batch: str,
+        auth: tuple[str, str],
+        row: dict,
+        *,
+        exercise_transfer: bool,
     ) -> tuple[Path, int, tuple[str, ...]]:
         # Production retains 4,096 applied entries. Include one full batch
         # of the 64-entry durable applied watermark.
         count = 4096 + 64
         donor = self.checkpoint_data_leader(group)
         replica_index = donor - 4
+        lagging = (
+            self.retain_lagging_checkpoint_voter(group, donor)
+            if exercise_transfer
+            else None
+        )
         donor_batch = batch.replace(
             self.data_api_urls[0], self.data_api_urls[replica_index], 1
         )
@@ -693,6 +842,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         with artifact.open("rb") as stream:
             assert stream.read(12) == b"AFRSPAY\x00" + struct.pack("<I", 3)
         keys = ("checkpoint-compaction-0", f"checkpoint-compaction-{count - 1}")
+        if lagging is not None:
+            keys += self.restore_lagging_checkpoint_voter(
+                group, donor, artifact, lagging, donor_batch, auth, row
+            )
         return artifact, donor, keys
 
     def require_reopened_checkpoint(
@@ -862,6 +1015,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                             batch,
                             (reader, password),
                             private_row,
+                            exercise_transfer=checkpoint_compaction == "transfer",
                         )
                     )
                 else:
@@ -1137,6 +1291,15 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             True,
             "local",
             id="document-strict-pq-compaction",
+        ),
+        pytest.param(
+            "protected_document",
+            False,
+            False,
+            False,
+            True,
+            "transfer",
+            id="document-strict-pq-compacted-catchup",
         ),
         pytest.param(
             "protected_document",

@@ -494,8 +494,14 @@ the 4,096-entry production threshold and received capability acknowledgments
 from both remote voters over hybrid TLS. After a cold restart, the compacted
 voter reached the checkpoint index in a new term and retained the encrypted
 snapshot. Reads recovered both early and late writes, with private values
-visible only after restoring the decryption role. Recovery of a voter that
-missed the trimmed log needs separate qualification.
+visible only after restoring the decryption role. A second six-process drill
+restored one enrolled voter from a disk copy taken before compaction and
+elected the compacted voter in a new term. The restored voter accepted the
+signed checkpoint offer and fetched the paired snapshot over strict
+post-quantum TLS. It durably applied 64 more log entries without changing
+its selected checkpoint, then reopened that selection in a subsequent
+term. The drill uses the existing voter identity and keys. A replacement
+with a new identity follows the enrollment and membership-change path.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 For enrolled cohorts, a local trim must first publish a complete encrypted
