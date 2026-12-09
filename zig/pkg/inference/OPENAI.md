@@ -108,7 +108,7 @@ variable to `snapkv` enables experimental per-head eviction and shorter native
 decode reads. Automatic fitting checks the prompt tail, and SnapKV evicts
 without an attention-error check. For exact generation on that worker, pass
 `"kv_cache":{"mode":"exact_hybrid"}` on a scalar `/ai/v1/generate` request.
-The same environment setting applies to local Qwen4 chat.
+The same environment setting applies to local CUDA chat for either model.
 On the native Qwen4 GB10 worker, pass `"cache_dtype":"fp8"` to `/ai/v1/generate`
 for a retain-all E4M3 cache with the checkpoint's learned sparse indexer and
 a 32,768-position limit. Local chat accepts `--cache-dtype fp8`.

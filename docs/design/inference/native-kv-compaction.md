@@ -22,8 +22,9 @@ default-off; the recorded full-replay comparison enables it.
 
 ## Qwen4 retain-all FP8 CUDA cache
 
-The GB10 resident Qwen4-35B-A3B Q4_K_M generator accepts `"cache_dtype":"fp8"`
-on `/ai/v1/generate` and `--cache-dtype fp8` in local chat. Each request owns
+The GB10 resident Qwen4-35B-A3B generator accepts `"cache_dtype":"fp8"`
+on `/ai/v1/generate` and `--cache-dtype fp8` in local chat with either
+Q4_K_M GGUF or RadixArk ModelOpt NVFP4 weights. Each request owns
 its cache. The default F16 route supports 2,048 positions. FP8 supports 32,768
 processed positions, including prefill and decode. An explicit cache dtype
 bypasses the worker's attention-matching and SnapKV policies. Use one KV policy
@@ -37,8 +38,9 @@ position of each block, then stores its E4M3 vector and F32 scale. It applies
 the same normalization and query-position RoPE to each index query head.
 The ranking uses the sum of rectified head dot products with F32 accumulation.
 Decode reads up to 512 selected blocks and the incomplete causal tail.
-A block omitted by one query remains available to the next. Prefill uses
-256-row chunks and carries the raw tail, recurrent state and convolution
+A block omitted by one query remains available to the next. Q4_K_M prefill uses
+256-row chunks. NVFP4 can group up to 2,048 rows when the request scratch
+budget allows it. Both carry the raw tail, recurrent state and convolution
 history across chunk boundaries. For eight or more prefill rows, a CUDA block
 expands a physical KV head once for all eight query heads. The warp distributes
 the eight score reductions across four lanes per head. The five reduction
@@ -81,10 +83,10 @@ file, build `inference-qualify-resident-decode-build` with CUDA and run
 
 ## Resident CUDA compaction for Qwen4 and Inkling 2 Mini
 
-Set `ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH=auto` on the serving worker for
-either model, or on the local Qwen4 CLI, to compact eligible text requests at
-the end of prefill. With the
-variable unset, both models default to exact KV. On the scalar generate endpoint,
+Set `ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH=auto` on the CUDA worker or
+local CUDA chat for either model to compact eligible text requests at the end
+of prefill. With the variable unset, both models default to exact KV.
+On the scalar generate endpoint,
 `"kv_cache":{"mode":"exact_hybrid"}` selects exact KV even on an opted-in
 worker. The modes `pairs` and `fp8` exercise each guarded candidate separately.
 The experimental `snapkv` mode evicts rows once at prefill and uses the shorter
