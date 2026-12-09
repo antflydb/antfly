@@ -456,7 +456,8 @@ requests and data-to-metadata control calls. It rejects a classical-only
 data listener, commits a write on the successor while the original data
 leader is offline, and reads that value after the original voter rejoins.
 The test keeps metadata consensus on private loopback. The separate
-strict metadata Raft test verifies leader election and failover. When both
+strict metadata Raft test verifies concurrent routing reads, leader
+election and a routing read after failover. When both
 groups used strict TLS in the same six-process deployment, metadata
 linearizable reads timed out during data registration. That combined
 deployment and Raft snapshot transfer still need qualification.

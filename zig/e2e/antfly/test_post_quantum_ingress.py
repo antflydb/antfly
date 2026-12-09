@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -493,10 +494,20 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
         with proxy(group) as accepted:
             leader = wait_for_quorum(node_ids)
             assert leader is not None, accepted.read_text()
+
+            def read_routing_snapshot(i):
+                response = requests.get(
+                    admin_urls[i] + "/metadata/v1/catalog/routing-snapshot", timeout=10
+                )
+                assert response.ok, (i, response.status_code, response.text)
+
+            with ThreadPoolExecutor(max_workers=9) as readers:
+                list(readers.map(read_routing_snapshot, node_ids * 4))
             stop(processes[leader])
             survivors = [i for i in node_ids if i != leader]
             successor = wait_for_quorum(survivors)
             assert successor in survivors, accepted.read_text()
+            read_routing_snapshot(successor)
             assert "POST /raft/" in accepted.read_text()
 
 
