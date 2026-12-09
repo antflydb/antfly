@@ -14439,68 +14439,21 @@ pub const NativeFile = struct {
     fn metadataReuseFrontier(self: *NativeFile) u64 {
         var frontier: u64 = std.math.maxInt(u64);
         const header = self.transaction_header orelse self.header;
-        // perf/lwa-lease-fold: under redo, a crash cannot recover to an
-        // arbitrary earlier checkpoint slot the way legacy's own
-        // per-commit two-slot alternation needs to guard against --
-        // ordinary redo commits (diverting, or a bare already-real one)
-        // never touch either on-disk slot at all (`publishCheckpoint`'s
-        // own redo branch rewrites `self.header.checkpoints[active]`
-        // in-memory only); only a real fold (`checkpointRedoLog`, or
-        // this file's own ledger-only commit) ever performs the v8/v9
-        // slot write that advances `active_checkpoint`, and that write
-        // is confirmed durable (synced) before the call that made it
-        // ever returns -- by the time any later caller reaches this
-        // frontier, there is no in-flight, possibly-torn write for a
-        // crash to fall back past. Recovery's own real boundary under
-        // redo is `redo_folded_through` (format v11): "the slot recovery
-        // would choose" is simply `activeCheckpoint()` (the one real
-        // folds keep advancing; ordinary commits only ever bump its
-        // `commit_sequence` in memory, never its `redo_folded_through`,
-        // which already "carries forward unchanged" until the next real
-        // fold -- same field, same value, whether that commit reads it
-        // mid-transaction or `durable_header` holds an older copy), and
-        // its own `redo_folded_through` is exactly the point below which
-        // everything is already in the real tree; anything still above
-        // it is live-but-unfolded redo overlay content, already kept
-        // alive by the overlay's own retention (`SharedRedoOverlay.pin`/
-        // `maybeClearPages`), not by this frontier. Using the raw
-        // two-slot minimum here instead -- the legacy term below --
-        // treats every ordinary commit as if it were a real fold that
-        // might not have landed yet, which it structurally cannot be
-        // under redo: that term only ever advances on the next real
-        // fold, so a workload that only folds rarely (or whose folds
-        // never clear page-shaped debt at all) never reuses anything,
-        // independent of whether reuse would actually be safe.
-        //
-        // `self.redo.?.checkpointing` is true for exactly the span of a
-        // real-fold-equivalent commit's own transaction
-        // (`checkpointRedoLog`, `reclaimPagesImpl`'s own ledger-only
-        // commit) -- both call this function themselves, through their
-        // own `pageAllocatorFromFreeMapWithProof`'s inline drain and
-        // (`reclaimPagesImpl`) their own explicit `drainRetirement` call,
-        // *before* their own `publishCheckpoint` has run, so
-        // `header.checkpoints[active].redo_folded_through` read at that
-        // moment is still last fold's value, one commit stale -- the
-        // same "my own flip lands after I already read the old value"
-        // gap the two-slot term had, just moved to a different field.
-        // Unlike an ordinary commit, this exact transaction's own
-        // `redo_folded_through` is already fully determined before any
-        // of its own building starts (`self.transaction_header`, snapshot
-        // at `beginTransaction`, never moves again), and is one atomic
-        // unit with everything `drainRetirement` does here: either this
-        // whole transaction commits, making that boundary real, or it
-        // aborts and nothing this call did persists either. Safe to use
-        // early, exactly like `publicationEpoch()` -- same formula --
-        // already does for the retirement items this same fold queues.
-        if (self.redo) |redo| {
-            frontier = @min(frontier, if (redo.checkpointing) self.publicationEpoch() else header.checkpoints[header.active_checkpoint].redo_folded_through);
-        } else {
-            for (header.checkpoints) |slot| if (validCheckpointSlot(slot)) {
-                frontier = @min(frontier, slot.commit_sequence);
-            };
-            if (self.durable_header) |durable| for (durable.checkpoints) |slot| {
-                if (validCheckpointSlot(slot)) frontier = @min(frontier, slot.commit_sequence);
-            };
+        // Allocation overwrites physical pages before the new slot is
+        // durable. Keep every slot recovery can still select readable.
+        for (header.checkpoints) |slot| if (validCheckpointSlot(slot)) {
+            frontier = @min(frontier, slot.commit_sequence);
+        };
+        if (self.durable_header) |durable| for (durable.checkpoints) |slot| {
+            if (validCheckpointSlot(slot)) frontier = @min(frontier, slot.commit_sequence);
+        };
+        // A redo tip can advance without writing a physical slot. In
+        // particular, a fold must use the previous durable boundary until
+        // its own slot is published. Aborting the fold cannot undo page
+        // overwrites that the allocator has already issued.
+        if (self.redo != null) {
+            const durable = self.durable_header orelse header;
+            frontier = @min(frontier, durable.checkpoints[durable.active_checkpoint].redo_folded_through);
         }
         if (self.epoch_window) |epochs| if (epochs.metadata) |sequence| {
             frontier = @min(frontier, sequence);
@@ -45221,6 +45174,57 @@ test "lite redo log a pending log reset is dropped once another writer has advan
     try expectRedoDocument(&reopened, "alpha", "one");
     try expectRedoDocument(&reopened, "beta", "two");
     try expectRedoDocument(&reopened, "gamma", "three");
+}
+
+test "lite encrypted redo fold preserves the durable allocator recovery frontier" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "encrypted-redo-reuse-frontier.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, true);
+    var writer = try NativeFile.createWithRedoLog(a, io, path, .{
+        .indexed_reclamation = true,
+        .file_key_provider = ring.provider(),
+    }, 256 * 1024);
+    defer writer.close();
+
+    try writer.beginTransaction();
+    try writer.putDocument("row", "first");
+    try writer.commitTransaction();
+    try writer.checkpointRedoLog();
+    try writer.beginTransaction();
+    try writer.putDocument("row", "second");
+    try writer.commitTransaction();
+    try writer.checkpointRedoLog();
+    const durable = writer.activeCheckpoint();
+    const previous = writer.header.checkpoints[1 - writer.header.active_checkpoint];
+    try std.testing.expect(validCheckpointSlot(previous));
+    try std.testing.expect(previous.commit_sequence < durable.commit_sequence);
+    const previous_root = try writer.readPagePayloadByKindAllocForCheckpoint(a, previous.free_map_root_page, .free_map, previous);
+    defer a.free(previous_root);
+
+    try writer.beginTransaction();
+    try writer.putDocument("row", "new redo value");
+    try writer.commitTransaction();
+    {
+        writer.redo.?.checkpointing = true;
+        defer writer.redo.?.checkpointing = false;
+        try writer.beginTransaction();
+        defer writer.abortTransaction();
+        try std.testing.expect(writer.publicationEpoch() > durable.commit_sequence);
+        try std.testing.expect(writer.metadataReuseFrontier() <= previous.commit_sequence);
+    }
+    const retained_root = try writer.readPagePayloadByKindAllocForCheckpoint(a, previous.free_map_root_page, .free_map, previous);
+    defer a.free(retained_root);
+    try std.testing.expectEqualSlices(u8, previous_root, retained_root);
+    try writer.checkpointRedoLog();
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = ring.provider() });
+    defer reopened.close();
+    try expectRedoDocument(&reopened, "row", "new redo value");
 }
 
 // Ordinary maintenance reclaims without a durability barrier of its own; its
