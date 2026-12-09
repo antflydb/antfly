@@ -501,12 +501,13 @@ elected the compacted voter in a new term. The restored voter accepted the
 signed checkpoint offer and fetched the paired snapshot over strict
 post-quantum TLS. It durably applied 64 more log entries without changing
 its selected checkpoint, then reopened that selection in a subsequent
-term. A subsequent run transferred and selected the checkpoint, then
-stalled during a cold restart. Two voters stopped at the same applied
-index and the native protected-document owner rejected the next replayed
-mutation. Reopening a copy of those disks reproduced the failure without
-new writes. Cold journal replay after transfer remains an open qualification
-gate.
+term. A later cold restart exposed early reuse of Lite allocator pages
+during a redo fold. Lite now preserves both recovery slots and the durable
+redo boundary until the replacement checkpoint is published. The rebuilt
+package passed the six-process document drill again. The receiving voter
+advanced from index 4,162 to 4,226 and reopened at index 4,226 in a new Raft
+term with the same checkpoint selection. Public and authorized decrypted
+reads recovered the checkpoint and suffix records after restart.
 
 The drill uses the existing voter identity and keys. Admitting a replacement
 with a new identity requires a cohort membership transition. The existing
