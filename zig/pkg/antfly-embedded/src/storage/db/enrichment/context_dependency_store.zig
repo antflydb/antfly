@@ -1332,6 +1332,7 @@ pub const intent_family: u8 = 0x09;
 pub const IntentEvidence = struct {
     inherited_audience: bool = false,
     row_digests: bool = false,
+    inherited_rows: bool = false,
 };
 
 pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !IntentEvidence {
@@ -1339,14 +1340,19 @@ pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !Int
     const Header = struct {
         const Input = struct { row_digest: ?[]const u8 = null };
         inherited_source_table_ids: ?[]const []const u8 = null,
-        inherited_rows: ?std.json.Value = null,
+        inherited_rows: ?[]const BoundSourceRow.Wire = null,
         inputs: []const Input = &.{},
         absent: []const Input = &.{},
     };
     var parsed = try std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    if (parsed.value.inherited_rows != null) return error.InvalidContextIntent;
-    var result: IntentEvidence = .{ .inherited_audience = if (parsed.value.inherited_source_table_ids) |ids| ids.len != 0 else false };
+    const ids = parsed.value.inherited_source_table_ids orelse &.{};
+    var result: IntentEvidence = .{ .inherited_audience = ids.len != 0 };
+    if (parsed.value.inherited_rows) |rows| {
+        const decoded = try decodeInheritedRows(alloc, rows, ids);
+        alloc.free(decoded);
+        result.inherited_rows = true;
+    }
     for (parsed.value.absent) |input| if (input.row_digest != null) return error.InvalidContextIntent;
     for (parsed.value.inputs) |input| if (input.row_digest) |digest| {
         _ = try digestOf(digest);
@@ -3297,9 +3303,10 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
     defer alloc.free(intent_key);
     const intent = (try source.reader().get(alloc, intent_key)).?;
     defer alloc.free(intent);
-    // Until the new protocol is negotiated, the ordered command classifier
-    // refuses to carry this staged format.
-    try testing.expectError(error.InvalidContextIntent, intentEvidence(alloc, intent_key, intent));
+    const intent_evidence = try intentEvidence(alloc, intent_key, intent);
+    try testing.expect(intent_evidence.inherited_audience);
+    try testing.expect(intent_evidence.inherited_rows);
+    try testing.expect(!intent_evidence.row_digests);
     try testing.expectError(error.EnrichmentSourceChanged, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, contextExecutionIdentity(&@as(Digest, @splat(2)))));
     try testing.expectEqual(@as(usize, 0), plan.deletes.items.len);
     try testing.expectEqual(Promotion.inherited, try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, contextExecutionIdentity(&input.input_fingerprint)));

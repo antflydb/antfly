@@ -107,9 +107,12 @@ pub const batch_graph_receipt_release_protocol_version: u16 = 92;
 pub const batch_graph_upload_journal_protocol_version: u16 = 93;
 /// Version 94 commits source-row evidence in a publication intent.
 pub const batch_context_row_evidence_protocol_version: u16 = 94;
-pub const batch_protocol_version: u16 = batch_context_row_evidence_protocol_version;
+/// Version 95 retains exact inherited rows in a publication intent.
+pub const batch_context_inherited_rows_protocol_version: u16 = 95;
+pub const batch_protocol_version: u16 = batch_context_inherited_rows_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
+    if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;
     if (req.context_dependency) |command| if (command.carries_row_digests) return batch_context_row_evidence_protocol_version;
     if (req.artifact_publication_transport) |upload| {
         if (upload.graph_journal) return batch_graph_upload_journal_protocol_version;

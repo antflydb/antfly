@@ -1162,8 +1162,10 @@ is unavailable for incomplete audiences, legacy manifests without row
 commitments, query membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
-Replicated production of format 4 requires a new Raft and standby floor.
-Downstream authorization and cross-namespace restore remain pending.
+Format 4 intents require data Raft protocol 95. Standby formats 54 and 55
+carry committed effects and intent batches, respectively. Connecting capture
+to the replicated producer, downstream authorization, and cross-namespace
+restore remains pending.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its

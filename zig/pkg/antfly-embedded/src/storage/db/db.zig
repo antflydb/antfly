@@ -37945,7 +37945,10 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         if (disposition == .apply) {
-            try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects, frame.row_digests == true);
+            try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects, .{
+                .row_digests = frame.row_digests == true,
+                .inherited_rows = frame.inherited_rows == true,
+            });
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(frame.entry, &marker_buf);
             try txn.put(marker.key, marker.value);
@@ -38018,6 +38021,7 @@ pub const DB = struct {
                     .entry = entry,
                     .effects = effects.items,
                     .row_digests = if (command.carries_row_digests) true else null,
+                    .inherited_rows = if (command.carries_inherited_rows) true else null,
                 });
                 try self.stageRestoreStagingReplicationOutbox(&txn, payload);
             } else {

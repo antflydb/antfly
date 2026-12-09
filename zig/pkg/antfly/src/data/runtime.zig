@@ -22618,6 +22618,7 @@ pub const DataServer = struct {
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
+        const inherited_rows = if (req.context_dependency) |command| command.carries_inherited_rows else false;
         const row_evidence = if (req.context_dependency) |command| command.carries_row_digests else false;
         const api = @import("../storage/hot_standby/replication_api.zig");
         const preseal_abort = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_abort_upload != null else false;
@@ -22625,7 +22626,9 @@ pub const DataServer = struct {
         const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
-        const format = if (row_evidence)
+        const format = if (inherited_rows)
+            api.context_inherited_rows_reader
+        else if (row_evidence)
             api.context_row_evidence_reader
         else if (graph_begin)
             api.graph_upload_begin_journal_reader
