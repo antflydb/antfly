@@ -297,6 +297,16 @@ The six-process recovery drill took 37.23 seconds. The managed Raft row
 and enrollment changes after that revision have separate linked tests.
 Their packaged qualification remains open.
 
+A later macOS arm64 package with SHA-256
+`aaa566b5996dfb1ec7901d496cfb8e818b996a40335b05f7e6b59310b6725a05`
+passed four recovery tests on replacement APFS volumes. Portable and
+native rewrap took 26.90 and 24.91 seconds. Portable and native data-key
+rotation took 36.19 and 32.01 seconds. Each test recovered from the
+rotated archive after removing the source volume, with wrong-key,
+damaged and truncated archives rejected before publication. The
+six-process offline-leader drill passed in 76.07 seconds using the
+same package.
+
 ### Using an AWS KMS wrapping key
 
 The Lite file and portable archive keyring parameters accept a symmetric AWS
