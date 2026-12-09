@@ -146030,6 +146030,95 @@ test "db prepared posting refresh rejects index replacement and releases capture
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
 }
 
+test "document write progresses while vector writer waits for WAL capacity" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("source-admission-order");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const options: OpenOptions = .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const Fixture = struct {
+        var staged: std.atomic.Value(bool) = .init(false);
+        var resume_work: std.atomic.Value(bool) = .init(false);
+        fn pause(_: *vector_payload_store_mod.Store, phase: vector_payload_store_mod.Store.CheckpointPhase) !void {
+            if (phase != .stage) return;
+            staged.store(true, .release);
+            while (!resume_work.load(.acquire)) @import("antfly_platform").time.yieldNow();
+        }
+        fn checkpoint(source: *vector_payload_store_mod.Store, failure: *?anyerror) void {
+            source.checkpoint() catch |err| {
+                failure.* = err;
+            };
+        }
+        fn batch(db: *DB, key: []const u8, value: []const u8, done: *std.atomic.Value(bool), failure: *?anyerror) void {
+            defer done.store(true, .release);
+            db.batch(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .write }) catch |err| {
+                failure.* = err;
+            };
+        }
+        fn awaitChange(value: anytype, initial: @TypeOf(value.raw)) !void {
+            const start = monotonicTimeNs();
+            while (value.load(.acquire) == initial) {
+                if (monotonicTimeNs() -| start > 2 * std.time.ns_per_s) return error.InterleavingTimedOut;
+                @import("antfly_platform").time.yieldNow();
+            }
+        }
+    };
+    {
+        var db = try DB.open(alloc, path, options);
+        defer db.close();
+        try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"external\":true}" });
+        const source = db.local_execution.source_vectors.load(.acquire).?;
+        const vector: [5000]f32 = @splat(1);
+        const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &vector);
+        defer alloc.free(artifact);
+        const iface = source.interface();
+        try iface.vtable.prepare(iface.ptr, &.{.{ .reference = try @import("../artifact_payload.zig").Reference.forArtifact("seed", artifact), .artifact = artifact }});
+        const previous = source.wal_admission_bytes;
+        source.wal_admission_bytes = 1;
+        defer source.wal_admission_bytes = previous;
+        Fixture.staged.store(false, .release);
+        Fixture.resume_work.store(false, .release);
+        source.checkpoint_test_hook = Fixture.pause;
+        defer source.checkpoint_test_hook = null;
+        var checkpoint_error: ?anyerror = null;
+        var vector_error: ?anyerror = null;
+        var document_error: ?anyerror = null;
+        var vector_done = std.atomic.Value(bool).init(false);
+        var document_done = std.atomic.Value(bool).init(false);
+        var writer: ?std.Thread = null;
+        var document: ?std.Thread = null;
+        {
+            const checkpoint = try std.Thread.spawn(.{}, Fixture.checkpoint, .{ source, &checkpoint_error });
+            defer {
+                Fixture.resume_work.store(true, .release);
+                checkpoint.join();
+                if (writer) |thread| thread.join();
+                if (document) |thread| thread.join();
+            }
+            try Fixture.awaitChange(&Fixture.staged, false);
+            writer = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "vector", "{\"_embeddings\":{\"vec\":[0,1]}}", &vector_done, &vector_error });
+            try Fixture.awaitChange(&source.checkpoint_write_waiters, 0);
+            document = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "plain", "{\"title\":\"ack\"}", &document_done, &document_error });
+            Fixture.awaitChange(&document_done, false) catch return error.DocumentWriteBlockedByVectorCapacity;
+            try std.testing.expect(!vector_done.load(.acquire));
+        }
+        if (checkpoint_error) |err| return err;
+        if (vector_error) |err| return err;
+        if (document_error) |err| return err;
+    }
+    var reopened = try DB.open(alloc, path, options);
+    defer reopened.close();
+    for ([_][]const u8{ "plain", "vector" }) |key| {
+        var found = (try reopened.lookup(alloc, key, .{})) orelse return error.MissingAcknowledgedWrite;
+        found.deinit(alloc);
+    }
+}
+
 test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("source-checkpoint-serving");
