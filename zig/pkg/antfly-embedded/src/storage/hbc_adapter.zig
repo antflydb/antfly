@@ -13959,7 +13959,20 @@ pub const HBCIndex = struct {
         if (keys.len != values.len) return error.InvalidArgument;
         const Child = comptime txnLikeChild(@TypeOf(txn));
         if (comptime Child == vectorindex_store.NamespaceReadTxn) {
-            if (txn.read_lease != null) {
+            if (txn.read_lease) |lease| {
+                if (namespace == .vecs and keys.len >= 2 and keys.len <= 256) {
+                    // Native rerank supplies sorted m: keys. Batch against this
+                    // transaction's posting generation, including delta deletes.
+                    var ids: [256]u64 = undefined;
+                    for (keys, 0..) |key, i| {
+                        const decoded = decodeVectorDerivedKey(key) orelse break;
+                        if (decoded.kind != .vector_metadata or (i != 0 and decoded.vector_id < ids[i - 1])) break;
+                        ids[i] = decoded.vector_id;
+                    } else {
+                        const generation: *ExperimentalPostingReadGeneration = @ptrCast(@alignCast(lease.ptr));
+                        return PostingMetadataSnapshot.readGenerationManySorted(generation, ids[0..keys.len], values, &txn.value_lease);
+                    }
+                }
                 for (keys, values) |key, *value| {
                     value.* = self.getNamespaced(txn, namespace, key) catch |err| switch (err) {
                         error.NotFound => null,
@@ -19578,12 +19591,16 @@ pub const HBCIndex = struct {
         }
 
         pub fn getManySorted(self: *@This(), ids: []const u64, values: []?[]const u8) !void {
+            return readGenerationManySorted(self.generation, ids, values, null);
+        }
+
+        fn readGenerationManySorted(first: *ExperimentalPostingReadGeneration, ids: []const u64, values: []?[]const u8, value_lease: ?*?vectorindex_store.NamespaceReadTxn.ReadLease) !void {
             if (ids.len != values.len or ids.len > 256) return error.InvalidArgument;
             for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
             @memset(values, null);
             if (ids.len == 0) return;
             var resolved: [256]bool = @splat(false);
-            var generation: ?*ExperimentalPostingReadGeneration = self.generation;
+            var generation: ?*ExperimentalPostingReadGeneration = first;
             while (generation) |current| : (generation = current.parent) {
                 for (ids, 0..) |id, i| {
                     if (resolved[i]) continue;
@@ -19630,7 +19647,7 @@ pub const HBCIndex = struct {
                     } else {
                         for (ids, 0..) |id, i| {
                             if (resolved[i]) continue;
-                            values[i] = state.value(id, .vector_metadata) catch |err| switch (err) {
+                            values[i] = state.valueWithValues(id, .vector_metadata, value_lease) catch |err| switch (err) {
                                 error.NotFound => null,
                                 else => return err,
                             };
@@ -37840,9 +37857,26 @@ test "detached posting metadata batch survives mutations tombstones and index de
     try idx.finalizeExperimentalPostingGenerationAtAppliedSequence(1, .{ .flatten = false, .make_authoritative = true });
     var old = idx.capturePostingMetadataSnapshot().?;
     defer old.deinit();
-    try idx.beginExperimentalPostingMutationCapture();
-    try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
-    try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+    {
+        var pinned = try idx.beginReadTxn();
+        defer pinned.abort();
+        try std.testing.expect(pinned.read_lease != null);
+        try idx.beginExperimentalPostingMutationCapture();
+        try idx.batchApply(&.{.{ .vector_id = 1, .metadata = "replacement-a", .vector = &.{ 5, 6 } }}, &.{ 1, 2 });
+        try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
+        const ids = [_]u64{ 3, 2, 1, 2 };
+        var values: [ids.len]?[]const u8 = undefined;
+        try idx.getMetadataManySortedInTxnUncached(&pinned, &ids, &values);
+        try std.testing.expect(values[0] == null);
+        try std.testing.expectEqualStrings("original-b", values[1].?);
+        try std.testing.expectEqualStrings("original-a", values[2].?);
+        try std.testing.expectEqualStrings("original-b", values[3].?);
+        var current = try idx.beginReadTxn();
+        defer current.abort();
+        try idx.getMetadataManySortedInTxnUncached(&current, &ids, &values);
+        try std.testing.expectEqualStrings("replacement-a", values[2].?);
+        try std.testing.expect(values[0] == null and values[1] == null and values[3] == null);
+    }
     var next = idx.capturePostingMetadataSnapshot().?;
     defer next.deinit();
     idx.close();

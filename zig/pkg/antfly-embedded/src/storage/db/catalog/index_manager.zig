@@ -35012,23 +35012,39 @@ pub const IndexManager = struct {
             }
             if (profile) |p| p.rerank_artifact_read_ns += platform_time.monotonicNs() - read_start;
         }
+        // A bound location can fail its read without ever consulting metadata.
+        // Resolve only those rows. The cold pass already obtained txn-owned
+        // metadata (including authoritative nulls) for every binding miss.
+        for (distances) |distance| {
+            if (!std.math.isFinite(distance)) break;
+        } else return true;
+        var metadata_resolved = std.StaticBitSet(256).empty;
+        for (missing_positions[0..missing_count]) |pos| metadata_resolved.set(pos);
         missing_count = 0;
         for (distances, 0..) |distance, pos| {
             if (std.math.isFinite(distance)) continue;
+            if (metadata_resolved.isSet(pos)) continue;
             missing_ids[missing_count] = vector_ids[pos];
             missing_positions[missing_count] = pos;
             missing_count += 1;
         }
         if (missing_count != 0) {
-            // Includes invalid bindings/read errors: preserve authoritative
-            // fallback, rather than manufacturing an artifact key from a hint.
             try resolver.resolve(resolver.ctx, missing_ids[0..missing_count], missing_metadata[0..missing_count]);
-            var fallback_distances: [256]f32 = undefined;
-            var fallback_scratch = scratch;
-            fallback_scratch.bounded_projections = &.{}; // float32 has no residual
-            try scoreDenseVectorsForHbcBatch(ctx, missing_ids[0..missing_count], missing_metadata[0..missing_count], query, query_measure, metric, fallback_distances[0..missing_count], batch_scratch, dims, fallback_scratch, profile);
-            for (missing_positions[0..missing_count], fallback_distances[0..missing_count]) |pos, distance| distances[pos] = distance;
+            for (missing_positions[0..missing_count], missing_metadata[0..missing_count]) |pos, doc| metadata[pos] = doc;
         }
+        missing_count = 0;
+        for (distances, 0..) |distance, pos| {
+            if (std.math.isFinite(distance)) continue;
+            missing_ids[missing_count] = vector_ids[pos];
+            missing_positions[missing_count] = pos;
+            missing_metadata[missing_count] = metadata[pos];
+            missing_count += 1;
+        }
+        var fallback_distances: [256]f32 = undefined;
+        var fallback_scratch = scratch;
+        fallback_scratch.bounded_projections = &.{}; // float32 has no residual
+        try scoreDenseVectorsForHbcBatch(ctx, missing_ids[0..missing_count], missing_metadata[0..missing_count], query, query_measure, metric, fallback_distances[0..missing_count], batch_scratch, dims, fallback_scratch, profile);
+        for (missing_positions[0..missing_count], fallback_distances[0..missing_count]) |pos, distance| distances[pos] = distance;
         return true;
     }
 
@@ -56003,7 +56019,7 @@ test "native member bindings preserve updates deletes old readers and restart" {
     IndexManager.active_dense_vector_load_session = &next_session;
     const next_cold = try Helpers.located(context, 2, &profile);
     try std.testing.expectEqual(std.math.inf(f32), next_cold[0]);
-    try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.unified(context, 2, &.{ 17, 19 }, 3)));
+    try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.unified(context, 2, &.{ 17, 19 }, 2)));
     try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.populate(context, 2)));
     try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.located(context, 2, &profile)));
     try std.testing.expectEqual(std.math.inf(f32), (try Helpers.located(context, 1, &profile))[0]);
@@ -56014,7 +56030,7 @@ test "native member bindings preserve updates deletes old readers and restart" {
     defer restarted.deinit();
     IndexManager.active_dense_vector_load_session = &restarted;
     try std.testing.expectEqual(std.math.inf(f32), (try Helpers.located(context, 2, &profile))[0]);
-    try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.unified(context, 2, &.{ 17, 19 }, 3)));
+    try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.unified(context, 2, &.{ 17, 19 }, 2)));
     try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.populate(context, 2)));
     try std.testing.expectEqualSlices(f32, &.{ 113, std.math.inf(f32) }, &(try Helpers.located(context, 2, &profile)));
 }
