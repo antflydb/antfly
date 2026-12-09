@@ -1201,10 +1201,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    /// Use when the public reader is wired to this same registry.
+    pub fn pairedWriteSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
+        var source = self.writeSource();
+        source.shares_group_owner_with_reads = true;
+        return source;
+    }
+
     pub fn writeSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
         return .{
             .ptr = self,
-            .shares_group_owner_with_reads = true,
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
                 .batch_group_local = batchGroupLocal,

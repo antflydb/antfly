@@ -1329,7 +1329,6 @@ pub const Store = struct {
             return;
         }
         self.unlocked_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_UNLOCKED_CHECKPOINT");
-        self.background_checkpoint = experimentEnabled("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT");
         self.positional_batch_reads = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_POSITIONAL_BATCH_READS", true);
         self.coalesce_directory = experimentEnabled("ANTFLY_SOURCE_VECTOR_COALESCE_DIRECTORY");
         self.mark_outside_lock = experimentEnabled("ANTFLY_SOURCE_VECTOR_MARK_OUTSIDE_LOCK");
@@ -1403,6 +1402,7 @@ pub const Store = struct {
     pub const OpenPolicy = struct {
         checkpoint_receipts: bool = false,
         inventory_read_only: bool = true,
+        managed_checkpoint: bool = false,
         pub fn fromEnvironment() OpenPolicy {
             return .{ .checkpoint_receipts = experimentEnabled("ANTFLY_SOURCE_VECTOR_GC_RECEIPTS") };
         }
@@ -1471,6 +1471,7 @@ pub const Store = struct {
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         const has_receipt = try result.loadCheckpointReceipt();
         if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
+        result.background_checkpoint = @import("dense_perf_experiments.zig").enabledDefault("ANTFLY_SOURCE_VECTOR_BACKGROUND_CHECKPOINT", policy.managed_checkpoint);
         const inventory_end = if (profile_open) time.monotonicNs() else 0;
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
@@ -2077,8 +2078,13 @@ pub const Store = struct {
             const prior_sequence = self.opened.store.covered_source_sequence;
             const prior_generation = self.opened.store.manifest.?.latest_generation;
             const prior_epoch = self.checkpoint_epoch.load(.acquire);
+            @import("db/write_stall_trace.zig").sourcePhase("source_reserve");
             scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes);
-            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked(false);
+            if (self.walNeedsAdmissionCheckpoint()) {
+                @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint");
+                try self.checkpointLocked(false);
+                @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint_done");
+            }
             if (self.opened.store.covered_source_sequence != prior_sequence or
                 self.opened.store.manifest.?.latest_generation != prior_generation or
                 self.checkpoint_epoch.load(.acquire) != prior_epoch)
@@ -2278,6 +2284,16 @@ pub const Store = struct {
         const actual = try payload.Reference.forArtifact(key, result);
         if (!std.mem.eql(u8, &actual.digest, &reference.digest)) return error.VectorReferenceIdentityMismatch;
         return result;
+    }
+
+    /// Increase the scheduler cadence only as the WAL approaches its soft
+    /// target. Do not make an idle table run every maintenance lane at 20 Hz.
+    pub fn checkpointApproaching(self: *Store) bool {
+        if (!self.background_checkpoint) return false;
+        if (!self.mutex.tryLock()) return true;
+        defer self.mutex.unlock();
+        return self.opened.store.wal_has_mutations and
+            self.opened.store.wal_committed_bytes >= self.wal_admission_bytes / 2;
     }
 
     /// Called by the existing lifecycle-owned maintenance worker, outside
@@ -7204,15 +7220,17 @@ test "source vector payloads background checkpoint starts below hard admission w
     const a = std.testing.allocator;
     var memory = lsm.MemoryStorage.init(a);
     defer memory.deinit();
-    var store = try Store.open(a, memory.storage(), "/soft-checkpoint", false);
+    var store = try Store.openWithPolicy(a, memory.storage(), "/soft-checkpoint", false, .float32, .{ .managed_checkpoint = true });
     defer store.deinit();
-    store.background_checkpoint = true;
+    try std.testing.expect(store.background_checkpoint);
+    try std.testing.expect(!store.checkpointApproaching());
     const artifact = try codec.encodeDenseEmbeddingAlloc(a, 1, &.{ 1, 2, 3 });
     defer a.free(artifact);
     const ref = try payload.Reference.forArtifact("model", artifact);
     try Store.prepare(&store, &.{.{ .reference = ref, .artifact = artifact }});
     const wal_bytes = store.opened.store.wal_committed_bytes;
     store.wal_admission_bytes = wal_bytes * 2;
+    try std.testing.expect(store.checkpointApproaching());
     try store.checkpointMaintenance();
     try std.testing.expect(store.opened.store.wal_has_mutations);
     store.wal_admission_bytes = wal_bytes;

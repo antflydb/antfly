@@ -6316,7 +6316,7 @@ pub const DataServer = struct {
         }
         _ = self.read_source.withLocalReadSource(owner_source.readSource());
         self.read_source.resident_db = null;
-        _ = self.write_source.withLocalWriteSource(owner_source.writeSource());
+        _ = self.write_source.withLocalWriteSource(owner_source.pairedWriteSource());
         _ = self.write_source.withInitialChildRetirementReader(.{ .ptr = self, .read = readInitialChildRetirementObservation });
         _ = self.write_source.withStorageSnapshotSource(owner_source.snapshotSource());
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());

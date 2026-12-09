@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
+import time
 import unittest
+from types import SimpleNamespace
 from concurrent.futures import Future
 
-from passage_write_stall import await_ack
+from passage_write_stall import await_ack, probe_restart
 
 
 class OutstandingWriteTest(unittest.TestCase):
@@ -36,3 +39,28 @@ class OutstandingWriteTest(unittest.TestCase):
         future.set_exception(TimeoutError("client timeout"))
         with self.assertRaisesRegex(TimeoutError, "client timeout"):
             await_ack(future, self.fail, interval=0)
+
+
+class RestartProbeTest(unittest.TestCase):
+    def test_document_can_serve_while_catalog_and_dense_probe_are_pending(self):
+        point_read = threading.Event()
+
+        def request(path, body, timeout):
+            if "/documents/" in path:
+                point_read.set()
+                return {"label": "known"}
+            self.assertTrue(point_read.wait(timeout))
+            return {"hits": {"hits": [1]}} if body else [{"name": "serve_vec"}]
+
+        server = SimpleNamespace(
+            started_at=time.monotonic(),
+            args=SimpleNamespace(timeout=2),
+            process=SimpleNamespace(poll=lambda: None),
+            request=request,
+        )
+        receipts = {}
+        probe_restart(server, "known", b"{}", receipts)
+        self.assertEqual(set(receipts), {"catalog", "document", "dense"})
+        for record in receipts.values():
+            self.assertIsNotNone(record["first_success_ms"])
+            self.assertEqual(record["errors"], {})
