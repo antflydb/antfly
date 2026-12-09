@@ -166,34 +166,26 @@ pub fn buildEffectiveFilterQueryJsonAlloc(
     }
 
     const id_field = deriveSearchIdField(foreign_source) orelse return error.UnsupportedQueryRequest;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
 
     var prefix_obj = std.json.ObjectMap.empty;
-    errdefer prefix_obj.deinit(alloc);
-    try prefix_obj.put(alloc, try alloc.dupe(u8, "prefix"), .{ .string = try alloc.dupe(u8, filter_prefix.?) });
-    try prefix_obj.put(alloc, try alloc.dupe(u8, "field"), .{ .string = try alloc.dupe(u8, id_field) });
-    var prefix_value = std.json.Value{ .object = prefix_obj };
-    errdefer json_helpers.deinitJsonValue(alloc, &prefix_value);
+    try prefix_obj.put(arena, "prefix", .{ .string = filter_prefix.? });
+    try prefix_obj.put(arena, "field", .{ .string = id_field });
+    const prefix_value = std.json.Value{ .object = prefix_obj };
 
     if (filter_query_json) |query| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, query, .{});
-        defer parsed.deinit();
-
-        var conjuncts = std.json.Array.init(alloc);
-        errdefer {
-            for (conjuncts.items) |*item| json_helpers.deinitJsonValue(alloc, item);
-            conjuncts.deinit();
-        }
-        try conjuncts.append(try json_helpers.cloneJsonValue(alloc, parsed.value));
+        const original = try std.json.parseFromSliceLeaky(std.json.Value, arena, query, .{ .parse_numbers = false });
+        var conjuncts = std.json.Array.init(arena);
+        try conjuncts.append(original);
         try conjuncts.append(prefix_value);
-        prefix_value = undefined;
 
         var root = std.json.ObjectMap.empty;
-        errdefer root.deinit(alloc);
-        try root.put(alloc, try alloc.dupe(u8, "conjuncts"), .{ .array = conjuncts });
+        try root.put(arena, "conjuncts", .{ .array = conjuncts });
         return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = root }, .{});
     }
 
-    defer json_helpers.deinitJsonValue(alloc, &prefix_value);
     return try std.json.Stringify.valueAlloc(alloc, prefix_value, .{});
 }
 

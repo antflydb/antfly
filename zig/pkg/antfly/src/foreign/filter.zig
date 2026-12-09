@@ -111,7 +111,7 @@ const SqlGenerator = struct {
                     for (placeholders.items) |placeholder| self.alloc.free(placeholder);
                     placeholders.deinit(self.alloc);
                 }
-                for (terms.values) |value| try placeholders.append(self.alloc, try self.appendPlaceholderAlloc(value));
+                for (terms.values) |value| try self.appendOwnedSql(&placeholders, try self.appendPlaceholderAlloc(value));
                 const joined = try std.mem.join(self.alloc, ", ", placeholders.items);
                 defer self.alloc.free(joined);
                 break :blk try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
@@ -127,12 +127,12 @@ const SqlGenerator = struct {
                 if (range.lower) |bound| {
                     const placeholder = try self.appendPlaceholderAlloc(bound.value);
                     defer self.alloc.free(placeholder);
-                    try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) ">=" else ">", placeholder }));
+                    try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) ">=" else ">", placeholder }));
                 }
                 if (range.upper) |bound| {
                     const placeholder = try self.appendPlaceholderAlloc(bound.value);
                     defer self.alloc.free(placeholder);
-                    try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) "<=" else "<", placeholder }));
+                    try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "{s} {s} {s}", .{ field_sql, if (bound.inclusive) "<=" else "<", placeholder }));
                 }
                 break :blk try std.mem.join(self.alloc, " AND ", parts.items);
             },
@@ -158,7 +158,7 @@ const SqlGenerator = struct {
                     for (placeholders.items) |placeholder| self.alloc.free(placeholder);
                     placeholders.deinit(self.alloc);
                 }
-                for (ids) |id| try placeholders.append(self.alloc, try self.appendPlaceholderValueAlloc(.{ .string = try self.alloc.dupe(u8, id) }));
+                for (ids) |id| try self.appendOwnedSql(&placeholders, try self.appendPlaceholderValueAlloc(.{ .string = try self.alloc.dupe(u8, id) }));
                 const joined = try std.mem.join(self.alloc, ", ", placeholders.items);
                 defer self.alloc.free(joined);
                 break :blk try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
@@ -180,7 +180,7 @@ const SqlGenerator = struct {
             for (group) |child| {
                 const clause = try self.predicateToSqlAlloc(child);
                 defer self.alloc.free(clause);
-                if (clause.len > 0) try parts.append(self.alloc, try std.fmt.allocPrint(self.alloc, "({s})", .{clause}));
+                if (clause.len > 0) try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "({s})", .{clause}));
             }
         }
         const constrained = boolean.must.len + boolean.filter.len + boolean.must_not.len > 0;
@@ -200,8 +200,7 @@ const SqlGenerator = struct {
                     try std.fmt.allocPrint(self.alloc, "({s})", .{condition})
                 else
                     try std.fmt.allocPrint(self.alloc, "(CASE WHEN {s} THEN 1 ELSE 0 END)", .{condition});
-                errdefer self.alloc.free(alternative);
-                try alternatives.append(self.alloc, alternative);
+                try self.appendOwnedSql(&alternatives, alternative);
             }
             const joined = try std.mem.join(self.alloc, if (minimum == 1) " OR " else " + ", alternatives.items);
             defer self.alloc.free(joined);
@@ -209,15 +208,19 @@ const SqlGenerator = struct {
                 try std.fmt.allocPrint(self.alloc, "({s})", .{joined})
             else
                 try std.fmt.allocPrint(self.alloc, "({s} >= {d})", .{ joined, minimum });
-            errdefer self.alloc.free(required);
-            try parts.append(self.alloc, required);
+            try self.appendOwnedSql(&parts, required);
         }
         for (boolean.must_not) |child| {
             const clause = try self.predicateToSqlAlloc(child);
             defer self.alloc.free(clause);
-            try parts.append(self.alloc, if (clause.len == 0) try self.alloc.dupe(u8, "FALSE") else try std.fmt.allocPrint(self.alloc, "NOT ({s})", .{clause}));
+            try self.appendOwnedSql(&parts, if (clause.len == 0) try self.alloc.dupe(u8, "FALSE") else try std.fmt.allocPrint(self.alloc, "NOT ({s})", .{clause}));
         }
         return try std.mem.join(self.alloc, " AND ", parts.items);
+    }
+
+    fn appendOwnedSql(self: *SqlGenerator, list: *std.ArrayListUnmanaged([]u8), part: []u8) !void {
+        errdefer self.alloc.free(part);
+        try list.append(self.alloc, part);
     }
 
     /// A predicate's column. `_id` names the source's id column; JSON
@@ -818,4 +821,16 @@ test "translate filter honors multiple required alternatives" {
     , &.{});
     defer translated.deinit(alloc);
     try std.testing.expectEqualStrings("((CASE WHEN \"x\" = $1 THEN 1 ELSE 0 END) + (CASE WHEN TRUE THEN 1 ELSE 0 END) + (CASE WHEN \"y\" IS NOT NULL THEN 1 ELSE 0 END) >= 2)", translated.where_sql);
+}
+
+test "translate filter releases SQL and parameters on allocation failure" {
+    const Check = struct {
+        fn run(alloc: Allocator) !void {
+            var translation = try translateAlloc(alloc, sql.postgresDialect(),
+                \\{"bool":{"filter":[{"terms":{"field":"tag","values":["blue","green"]}},{"range":{"price":{"gte":1,"lt":5}}}],"should":[{"match_all":{}},{"prefix":{"field":"tag","value":"bl"}}],"minimum_should_match":2,"must_not":[{"exists":{"field":"archived"}}]}}
+            , &.{});
+            defer translation.deinit(alloc);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
