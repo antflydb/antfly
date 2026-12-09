@@ -6750,6 +6750,13 @@ fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void
         source_open = false;
         Probe.close(projection);
         projection_open = false;
+        // A Metal buffer's charge is refunded when its command's completion
+        // handler drops the last retain, which can follow close. Give that
+        // refund a bounded window before checking the exact source quota.
+        for (0..200) |_| {
+            if (std.meta.eql(probe.tokens[probe.source_token], memory_admission.AdmissionAmounts{})) break;
+            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+        }
         try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, probe.tokens[probe.source_token]);
         try std.testing.expect(probe.callbacks > 0);
         if (mode != 1) try std.testing.expect(probe.source_funded_at_destination);
@@ -6963,6 +6970,13 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
         source_open = false;
         Probe.close(projection);
         projection_open = false;
+        // A Metal buffer's charge is refunded when its command's completion
+        // handler drops the last retain, which can follow close. Give that
+        // refund a bounded window before checking the exact source quota.
+        for (0..200) |_| {
+            if (std.meta.eql(probe.tokens[probe.source_token], memory_admission.AdmissionAmounts{})) break;
+            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+        }
         try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, probe.tokens[probe.source_token]);
         try std.testing.expect(probe.callbacks > 0);
         if (mode != 1) try std.testing.expect(probe.source_funded_at_destination);
