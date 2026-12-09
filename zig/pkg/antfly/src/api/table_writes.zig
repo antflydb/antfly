@@ -7210,7 +7210,7 @@ pub const ProvisionedTableWriteSource = struct {
         operation_active: bool = false,
         operation_name: []const u8 = "",
         operation_start_ms: u64 = 0,
-        operation_traced_waiter: bool = false,
+        operation_id: u64 = 0,
 
         merge_finalize_handoff: ?db_mod.types.MergeSourceTransitionMutation = null,
         // Ordinary startup catch-up observed this exact shard while another
@@ -7268,12 +7268,13 @@ pub const ProvisionedTableWriteSource = struct {
         restore_preparations: usize = 0,
         generation_preparation_active: bool = false,
 
-        fn startOperation(entry: *TableActivity, name: []const u8) void {
+        fn startOperation(entry: *TableActivity, name: []const u8, batch_id: ?u64) void {
             entry.operation_active = true;
             if (db_mod.types.write_stall_trace.enabled()) {
                 entry.operation_name = name;
                 entry.operation_start_ms = startupCatchUpMonotonicMs();
-                entry.operation_traced_waiter = false;
+                entry.operation_id = batch_id orelse db_mod.types.write_stall_trace.nextId();
+                std.log.info("antfly_stall_group_acquired group={d} holder={s} operation={d} at_ms={d}", .{ entry.group_id.?, name, entry.operation_id, entry.operation_start_ms });
             }
         }
 
@@ -10738,6 +10739,8 @@ pub const ProvisionedTableWriteSource = struct {
     fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64, operation_name: []const u8) !void {
         const io = self.tableActivityIo();
         var last_blocker: ?GroupAdmissionBlocker = null;
+        var last_holder: ?u64 = null;
+        if (trace_id) |id| std.log.info("antfly_stall_group_queue batch={d} group={d} operation={s} at_ms={d}", .{ id, group_id, operation_name, startupCatchUpMonotonicMs() });
         while (self.retiring_replica_groups.contains(group_id)) {
             reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
             try self.waitForGroupOperation(io, cancellation);
@@ -10761,10 +10764,10 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.findTableActivityLocked(table_name, group_id)) |index| {
                 const entry = self.active_table_activities.items[index];
                 if (entry.operation_active or entry.transition_waiters > 0 or entry.generation_preparation_active) {
-                    if (entry.operation_active and trace_id != null and !entry.operation_traced_waiter) {
-                        self.active_table_activities.items[index].operation_traced_waiter = true;
-                        std.log.info("antfly_stall_group_holder batch={d} group={d} holder={s} age_ms={d}", .{
-                            trace_id.?, group_id, entry.operation_name, startupCatchUpMonotonicMs() -| entry.operation_start_ms,
+                    if (entry.operation_active and trace_id != null and last_holder != entry.operation_id) {
+                        last_holder = entry.operation_id;
+                        std.log.info("antfly_stall_group_holder batch={d} group={d} holder={s} operation={d} age_ms={d}", .{
+                            trace_id.?, group_id, entry.operation_name, entry.operation_id, startupCatchUpMonotonicMs() -| entry.operation_start_ms,
                         });
                     }
                     reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.operation_active) .group_operation else if (entry.transition_waiters > 0) .transition else .generation);
@@ -10775,7 +10778,7 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
-            entry.startOperation(operation_name);
+            entry.startOperation(operation_name, trace_id);
             entry.operation_allows_reads = admission == .shared_owner;
             return;
         }
@@ -10822,7 +10825,7 @@ pub const ProvisionedTableWriteSource = struct {
             }
             std.debug.assert(entry.operation_waiters == 1);
             entry.operation_waiters = 0;
-            entry.startOperation(operation_name);
+            entry.startOperation(operation_name, null);
             entry.operation_allows_reads = false;
             return true;
         }
@@ -10842,7 +10845,7 @@ pub const ProvisionedTableWriteSource = struct {
                 (respect_waiters and (entry.operation_waiters > 0 or entry.transition_waiters > 0))) return false;
         }
         const entry = self.activityEntryLocked(table_name, group_id);
-        entry.startOperation(operation_name);
+        entry.startOperation(operation_name, null);
         entry.operation_allows_reads = true;
         return true;
     }
@@ -10882,7 +10885,7 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.transition_waiters > 0);
             entry.transition_waiters -= 1;
-            entry.startOperation(@src().fn_name);
+            entry.startOperation(@src().fn_name, null);
             entry.operation_allows_reads = false;
             return;
         }
@@ -10893,11 +10896,11 @@ pub const ProvisionedTableWriteSource = struct {
         const index = self.findTableActivityLocked(table_name, group_id) orelse unreachable;
         std.debug.assert(self.active_table_activities.items[index].operation_active);
         const finished = &self.active_table_activities.items[index];
-        if (finished.operation_traced_waiter) {
-            std.log.info("antfly_stall_group_release group={d} holder={s} held_ms={d}", .{
-                group_id, finished.operation_name, startupCatchUpMonotonicMs() -| finished.operation_start_ms,
+        if (finished.operation_id != 0) {
+            std.log.info("antfly_stall_group_release group={d} holder={s} operation={d} held_ms={d}", .{
+                group_id, finished.operation_name, finished.operation_id, startupCatchUpMonotonicMs() -| finished.operation_start_ms,
             });
-            finished.operation_traced_waiter = false;
+            finished.operation_id = 0;
         }
         self.active_table_activities.items[index].operation_active = false;
         self.active_table_activities.items[index].operation_allows_reads = false;
@@ -21843,7 +21846,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) void {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null, @src().fn_name) catch unreachable;
         self.table_activity_mutex.unlock(io);
         defer self.endGroupOperation(table_name, group_id);
 

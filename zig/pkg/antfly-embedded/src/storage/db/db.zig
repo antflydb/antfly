@@ -4758,6 +4758,7 @@ pub const DB = struct {
             }
             db.core.index_manager.setIo(db.backend_runtime.io());
             db.core.apply_mutex.io = db.backend_runtime.io();
+            if (types.write_stall_trace.enabled()) db.core.apply_mutex.trace_id = types.write_stall_trace.nextId();
             db.core.snapshot_admission.lock.io = db.backend_runtime.io();
             db.core.snapshot_replay_admission.lock.io = db.backend_runtime.io();
             db.core.index_manager.setPrimaryLsmBackend(db.core.primary_store_owner.lsmBackend());
@@ -71559,6 +71560,8 @@ fn replayPendingDerivedBatches(
 ) !void {
     if (!self.core.hasManagedIndexes()) return;
 
+    const previous_activity = types.write_stall_trace.enterActivity("derived_replay");
+    defer _ = types.write_stall_trace.enterActivity(previous_activity);
     const dense_catch_up_watchdog_interval_ns = 5 * std.time.ns_per_s;
 
     const PersistReplayProgressContext = struct {
@@ -75775,6 +75778,8 @@ fn resetPath(path: []const u8) !void {
 pub fn applyDerivedBatchToIndexAsync(ctx_ptr: *anyopaque, batch: derived_types.DerivedBatch, index_ref: index_manager_mod.ManagedIndexRef, token: derived_executor_mod.CatchUpSessionToken) !bool {
     const ctx: *AsyncContext = @ptrCast(@alignCast(ctx_ptr));
     if (comptime storage_engine.enabled) return storage_engine.call("applyDerivedBatchToIndexAsync", .{ ctx, batch, index_ref, token });
+    const previous_activity = types.write_stall_trace.enterActivity("derived_worker");
+    defer _ = types.write_stall_trace.enterActivity(previous_activity);
     var admitted_replay = if (index_ref.kind == .dense_vector)
         try retainAsyncDenseCatchUpAdmission(ctx, index_ref.name, token)
     else

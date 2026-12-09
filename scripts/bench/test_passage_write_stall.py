@@ -35,6 +35,21 @@ from passage_write_stall import (
 
 
 class LatencyBudgetTest(unittest.TestCase):
+    def test_apply_wait_includes_prior_holder_and_exact_capacity_wake(self):
+        lines = [
+            "antfly_stall_apply event=acquired lock=2 batch=70 operation=derived_worker",
+            "antfly_stall_apply event=queued lock=2 batch=12",
+            "antfly_stall_apply event=released lock=2 batch=70",
+            "antfly_stall_apply event=acquired lock=2 batch=12",
+            "antfly_stall_capacity batch=12 event=waiting checkpoint=4 epoch=5",
+            "antfly_stall_capacity_wake checkpoint=4 epoch=6",
+            "antfly_stall_capacity_wake checkpoint=4 epoch=5",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), lines[:5] + lines[6:])
+
     def test_worst_batch_joins_only_its_group_holder_release(self):
         lines = [
             "antfly_stall_group_holder batch=12 group=7 holder=apply",

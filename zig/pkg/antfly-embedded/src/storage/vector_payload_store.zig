@@ -152,6 +152,7 @@ pub const Store = struct {
     published_poisoned: bool = false,
     consolidation_requested: std.atomic.Value(bool) = .init(false),
     checkpoint_running: bool = false,
+    checkpoint_trace_id: u64 = 0,
     unlocked_checkpoint: bool = false,
     background_checkpoint: bool = false,
     checkpoint_wake: ?CheckpointWake = null,
@@ -274,6 +275,8 @@ pub const Store = struct {
     fn waitWriteAdmissionLocked(self: *Store) void {
         var waiting = false;
         defer if (waiting) {
+            if (@import("db/write_stall_trace.zig").currentBatch()) |id|
+                std.log.info("antfly_stall_capacity batch={d} event=admitted epoch={d} at_ns={d}", .{ id, self.checkpoint_epoch.load(.acquire), time.monotonicNs() });
             _ = self.checkpoint_write_waiters.fetchSub(1, .release);
         };
         while (self.checkpointBlocksAppend()) {
@@ -282,6 +285,10 @@ pub const Store = struct {
                 _ = self.checkpoint_write_waiters.fetchAdd(1, .release);
             }
             const observed = self.checkpoint_epoch.load(.acquire);
+            if (@import("db/write_stall_trace.zig").currentBatch()) |id|
+                std.log.info("antfly_stall_capacity batch={d} event=waiting checkpoint={d} reason={s} epoch={d} wal_bytes={d} generation={d} at_ns={d}", .{
+                    id, self.checkpoint_trace_id, if (self.checkpoint_publishing) "publication" else "suffix_limit", observed, self.opened.store.wal_committed_bytes, self.opened.store.manifest.?.latest_generation, time.monotonicNs(),
+                });
             self.mutex.unlock();
             self.waitCheckpointChange(observed);
             self.lock();
@@ -297,7 +304,10 @@ pub const Store = struct {
     }
 
     fn notifyCheckpointChange(self: *Store) void {
-        _ = self.checkpoint_epoch.fetchAdd(1, .release);
+        const previous = self.checkpoint_epoch.fetchAdd(1, .release);
+        if (self.checkpoint_trace_id != 0) std.log.info("antfly_stall_capacity_wake checkpoint={d} epoch={d} running={} wal_bytes={d} at_ns={d}", .{
+            self.checkpoint_trace_id, previous, self.checkpoint_running, self.opened.store.wal_committed_bytes, time.monotonicNs(),
+        });
         if (comptime @import("builtin").os.tag != .freestanding)
             std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.checkpoint_epoch.raw, std.math.maxInt(u32));
     }
@@ -2515,6 +2525,7 @@ pub const Store = struct {
             break :blk total;
         } else input.store.wal_committed_bytes;
         self.checkpoint_running = true;
+        if (@import("db/write_stall_trace.zig").enabled()) self.checkpoint_trace_id = @import("db/write_stall_trace.zig").nextId();
         var locked = true;
         const started = time.monotonicNs();
         defer {
@@ -2524,6 +2535,7 @@ pub const Store = struct {
             self.checkpoint_publishing = false;
             self.checkpoint_running = false;
             self.notifyCheckpointChange();
+            self.checkpoint_trace_id = 0;
             self.stats.checkpoint_ns += time.monotonicNs() -| started;
         }
         self.mutex.unlock();

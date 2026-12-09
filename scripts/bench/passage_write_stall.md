@@ -23,7 +23,7 @@ zig build antfly-cold-storage-test
 zig build antfly-cold-split-test
 ```
 
-The serving suite holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
+The serving suite holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
 
 To reproduce the cold filtered-query cache path, run `antfly-cold-split-test`. Four readers resolve persisted ordinals and their reverse mappings through the same dense index. A second case grows the cache from four threads and attempts to repopulate a deleted key from an old snapshot. The cold storage test opens 64 native shard files and requires a corrupted key to fail validation.
 
@@ -60,3 +60,5 @@ The reverse lookup benchmark reports nanoseconds per warm batch for 1, 10, 64 an
 Use `--read-start-after-batches 16` to time the first 16 writes before the concurrent reader starts, matching the phase boundary in the Wolfspider replay. `worst_write` in `summary.json` retains the batch ID, key, acknowledgement latency and correlated server events. Timestamps prefixed to the raw server log are the driver's monotonic time when it received each line.
 
 For a latency qualification, pass `--write-max-ms`, `--dense-p95-ms`, `--document-ready-ms` and `--dense-ready-ms` with budgets for the test machine and workload. The driver exits unsuccessfully when a supplied budget is exceeded or its measurement is missing. Write latency covers dispatch to acknowledgement. Dense latency includes scheduled dispatch delay. The readiness clocks start at process launch. Runs without budgets retain the diagnostic completion criteria.
+
+With write-stall tracing enabled, the worst-write trace joins database apply-lock holder intervals and source-checkpoint wakeups to the waiter. The raw log also records shard dense-query phases from read admission through kernel return, including error exits.

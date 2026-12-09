@@ -75,23 +75,56 @@ def check_budgets(receipt, budgets):
 def write_trace(path, batch):
     """Join holder releases using exclusive group ownership and log order."""
     pending_holders = {}
+    active_apply = {}
+    waiting_apply = set()
+    waiting_capacity = set()
     trace = []
+    batch = str(batch)
     with path.open() as stream:
         for line in stream:
             if "antfly_stall_" not in line:
                 continue
             fields = dict(re.findall(r"(\w+)=([^\s]+)", line))
-            if fields.get("batch") == str(batch):
-                trace.append(line.rstrip())
-                if "antfly_stall_group_holder " in line:
-                    pending_holders[fields["group"]] = fields["holder"]
+            line = line.rstrip()
+            ours = fields.get("batch") == batch
+            include = ours
+            if "antfly_stall_apply " in line:
+                lock, event = fields["lock"], fields["event"]
+                if ours and event == "queued":
+                    waiting_apply.add(lock)
+                    if lock in active_apply:
+                        trace.append(active_apply[lock])
+                include |= lock in waiting_apply and event in ("acquired", "released")
+                if event == "acquired":
+                    active_apply[lock] = line
+                    if ours:
+                        waiting_apply.discard(lock)
+                elif event == "released":
+                    active_apply.pop(lock, None)
+                elif ours and event == "abandoned":
+                    waiting_apply.discard(lock)
+            elif ours and "antfly_stall_group_holder " in line:
+                pending_holders[fields["group"]] = fields.get(
+                    "operation", fields["holder"]
+                )
             elif "antfly_stall_group_release " in line:
-                group = fields.get("group")
-                if group in pending_holders and pending_holders[group] == fields.get(
-                    "holder"
-                ):
-                    trace.append(line.rstrip())
+                group = fields["group"]
+                holder = fields.get("operation", fields["holder"])
+                if pending_holders.get(group) == holder:
+                    include = True
                     del pending_holders[group]
+                include |= fields.get("operation") == batch
+            elif "antfly_stall_group_acquired " in line:
+                include |= fields.get("operation") == batch
+            elif ours and fields.get("event") == "waiting" and "checkpoint" in fields:
+                waiting_capacity.add((fields["checkpoint"], fields["epoch"]))
+            elif "antfly_stall_capacity_wake " in line:
+                wake = fields["checkpoint"], fields["epoch"]
+                if wake in waiting_capacity:
+                    include = True
+                    waiting_capacity.remove(wake)
+            if include:
+                trace.append(line)
     return trace
 
 
