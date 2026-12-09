@@ -554,7 +554,11 @@ name matching the endpoint. If it has key usage or extended key usage
 restrictions, they must permit digital signatures and TLS server
 authentication. The client accepts issuing CAs from its local trust
 bundle. A server-supplied intermediate requires separate enrollment in
-that bundle. Qualify this policy against each deployed endpoint.
+that bundle. For native CLI requests, set `ANTFLY_TLS_CA_FILE` to the
+absolute path to the PEM bundle for a private issuing CA. The ingress
+test exercises a native CLI SQL request with this profile and rejects
+a classical server identity and a missing issuer. Qualify the policy
+against each deployed endpoint.
 [RFC 9881 certificate identifiers](https://www.rfc-editor.org/rfc/rfc9881.html) · [IETF ML-DSA TLS specification](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/)
 
 The separate store-root migration adds an ML-DSA-87

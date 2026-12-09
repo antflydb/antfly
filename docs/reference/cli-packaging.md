@@ -98,6 +98,10 @@ This command requires SecP384r1MLKEM1024 for a SQL request.
 ANTFLY_TLS_KEY_EXCHANGE=require_mlkem1024 ANTFLY_URL=https://db.example.org antfly sql --statement 'SELECT 1'
 ```
 
+Set `ANTFLY_TLS_CA_FILE` to the absolute path to a PEM bundle to replace
+the client's system trust roots for these commands. Use it for a private
+issuing CA or an isolated recovery environment.
+
 A strict client fails if the endpoint cannot negotiate the required group.
 An empty or unrecognized setting fails client initialization.
 

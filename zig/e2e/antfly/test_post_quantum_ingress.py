@@ -230,6 +230,36 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                     assert "Signature type: mldsa87" in response.stderr
                 assert response.stdout.startswith(("HTTP/1.1 200 ", "HTTP/1.1 401 "))
 
+                if group == "SecP384r1MLKEM1024":
+                    cli_env = {
+                        **os.environ,
+                        "ANTFLY_URL": f"https://localhost:{http}",
+                        "ANTFLY_TLS_KEY_EXCHANGE": "require_mlkem1024_mldsa87",
+                        "ANTFLY_TLS_CA_FILE": str(ca_cert),
+                        "ANTFLY_USERNAME": "admin",
+                        "ANTFLY_PASSWORD": harness.AUTH_BOOTSTRAP_PASSWORD,
+                        "ANTFLY_AGENT_MODE": "1",
+                    }
+                    cli_env.pop("ANTFLY_TOKEN", None)
+                    command = [binary, "sql", "--statement", "SELECT 4242"]
+                    native = subprocess.run(
+                        command, env=cli_env, capture_output=True, text=True, timeout=40
+                    )
+                    if pq_certificate:
+                        assert native.returncode == 0, native.stderr + native.stdout
+                        assert "4242" in native.stdout, native.stdout
+                        wrong_issuer = subprocess.run(
+                            command,
+                            env={**cli_env, "ANTFLY_TLS_CA_FILE": str(cert)},
+                            capture_output=True,
+                            text=True,
+                            timeout=20,
+                        )
+                        assert wrong_issuer.returncode != 0
+                    else:
+                        assert native.returncode != 0
+                        assert "4242" not in native.stdout
+
                 psql_env = os.environ.copy()
                 if group == "SecP384r1MLKEM1024":
                     client_tls_config = tmp_path / "psql-openssl.cnf"

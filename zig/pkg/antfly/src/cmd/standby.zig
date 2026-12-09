@@ -189,6 +189,7 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
         defer if (bearer_token) |token| alloc.free(token);
         var executor = antfly.common.http.StdHttpExecutor.init(alloc, .{
             .tls_key_exchange = try @import("antfly_local_sources").cmd_cli_io.apiTlsKeyExchange(),
+            .tls_ca_file = try @import("antfly_local_sources").cmd_cli_io.apiTlsCaFile(),
         });
         defer executor.deinit();
         if (std.mem.eql(u8, parsed.command_args[0], "switchover")) {

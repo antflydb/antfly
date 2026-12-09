@@ -885,7 +885,10 @@ fn promote(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *
     const global_config = cli.parseGlobalFlags();
     const tls_policy = try cli.apiTlsKeyExchange();
     if (tls_policy != .compatible and !(try httpx.Uri.parse(opts.target)).isTls()) return error.TlsKeyExchangePolicyMismatch;
-    var http = httpx.Client.initWithConfig(allocator, io, .{ .tls_key_exchange = tls_policy });
+    var http = httpx.Client.initWithConfig(allocator, io, .{
+        .tls_key_exchange = tls_policy,
+        .tls_ca_file = try cli.apiTlsCaFile(),
+    });
     defer http.deinit();
     var client = try cli.initClient(allocator, &http, global_config);
     defer client.deinit();

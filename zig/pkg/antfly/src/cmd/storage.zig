@@ -274,6 +274,7 @@ fn runOnline(init: std.process.Init, base: []const u8, table: []const u8, reques
     const headers: [1][2][]const u8 = .{.{ "Authorization", authorization orelse "" }};
     var http = @import("httpx").Client.initWithConfig(alloc, init.io, .{
         .tls_key_exchange = try @import("antfly_local_sources").cmd_cli_io.apiTlsKeyExchange(),
+        .tls_ca_file = try @import("antfly_local_sources").cmd_cli_io.apiTlsCaFile(),
     });
     defer http.deinit();
     while (true) {
