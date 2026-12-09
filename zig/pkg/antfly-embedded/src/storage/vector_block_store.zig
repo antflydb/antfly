@@ -129,11 +129,11 @@ pub const RetainedBlock = struct {
         }
     }
 
-    /// Release clean pages after a sequential maintenance scan. The immutable
-    /// mapping and every generation lease remain valid; a concurrent or later
-    /// query can fault the page back without observing different bytes. Heap
-    /// test/fallback blocks are allocator demand and must not be discarded.
+    /// Compaction clones the serving generation. Discarding pages in a
+    /// shared mapping also drops the serving owner's resident translations.
+    /// Leave shared clean pages to the kernel's normal memory-pressure policy.
     fn discardResidentPages(self: RetainedBlock) void {
+        if (self.shared.refs.load(.acquire) != 1) return;
         if (comptime builtin.os.tag != .freestanding) {
             switch (self.shared.payload) {
                 .mapped => |mapped| std.posix.madvise(mapped.bytes.ptr, mapped.bytes.len, std.posix.MADV.DONTNEED) catch {},
@@ -3740,14 +3740,6 @@ pub const Opened = struct {
             begin = end;
         }
         return total;
-    }
-
-    /// Releases clean immutable pages accumulated by a one-pass projection
-    /// build while retaining every mmap and generation lease. This is not a
-    /// query-cache eviction policy: callers use it only after copying the
-    /// requested projection bytes into a different immutable generation.
-    pub fn discardResidentPagesAfterMaintenanceScan(self: *const Opened) void {
-        for (self.blocks) |block| block.discardResidentPages();
     }
 
     /// Returns a zero-copy generation-leased compact view for latency-critical

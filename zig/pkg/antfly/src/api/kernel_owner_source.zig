@@ -72,7 +72,7 @@ test "cold serving document lookups join recovery without enlisting maintenance"
     try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
 }
 
-test "query joins cold owner recovery while a warm shard serves and releases" {
+test "cold serving query joins cold owner recovery while a warm shard serves and releases" {
     const Source = ProvisionedKernelOwnerSource;
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -128,6 +128,14 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     };
     var inspection = try source.acquireDescriptorWithMode(1, "docs", a_path, warm_descriptor, true, .resident, .{});
     defer inspection.deinit();
+    const c_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/c", .{tmp.sub_path});
+    defer alloc.free(c_path);
+    var transient = try source.acquireDescriptorWithMode(3, "docs", c_path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 3, .shard_id = 3, .range_id = 3 },
+    }, true, .transient, .{});
+    defer transient.deinit();
+    transient.requestTransientRetirement();
     var gate: Fixture = .{};
     source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
     defer source.test_apply_control_hooks = null;
@@ -137,6 +145,9 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
         first.await(io) catch {};
     }
     try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    // Final release drains C's physical owner while B is paused inside open.
+    transient.deinit();
+    try std.testing.expect(!gate.expired.load(.acquire));
     var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path, true });
     defer {
         gate.proceed.set(io);
@@ -1208,11 +1219,17 @@ pub const ProvisionedKernelOwnerSource = struct {
         return source;
     }
 
+    fn concurrentDocumentBatches(ptr: *anyopaque) bool {
+        const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        return self.hot_standby_async_mirror == null and self.replication_write_gate == null;
+    }
+
     pub fn writeSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
         return .{
             .ptr = self,
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
+                .concurrent_document_batches = concurrentDocumentBatches,
                 .batch_group_local = batchGroupLocal,
                 .replicated_batch_group_local = replicatedBatchGroupLocal,
                 .backup_table_group_local = backupTableGroupLocal,
@@ -3010,6 +3027,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize) void {
+        self.closeEntryAtIndexLocked(index, .lifecycle);
+    }
+
+    // Lifecycle callers continue inspecting the registry after close. A final
+    // lease release only removes its own marked entry, then unlocks and returns.
+    fn closeEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize, resume_lock: enum { lifecycle, state }) void {
         const entry = self.entries.items[index];
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
         entry.retired = true;
@@ -3022,7 +3045,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (hooks.before_close) |before_close| before_close(hooks.ptr);
         };
         entry.owner.deinit();
-        lock(&self.mutex);
+        switch (resume_lock) {
+            .lifecycle => lock(&self.mutex),
+            .state => lock(&self.mutex.state),
+        }
         for (self.entries.items, 0..) |candidate, current_index| {
             if (candidate == entry) {
                 _ = self.entries.orderedRemove(current_index);
@@ -3052,15 +3078,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             return;
         }
         lock(&self.mutex.state);
-        // Dropping an ordinary pin only updates the entry under the state lock.
-        // Keep our pin while waiting for lifecycle admission if its release
-        // would instead start physical teardown during another group's open.
-        if (self.mutex.opening_group != null and entry.active_users == 1 and
-            (entry.retired or (entry.transient_retirement_pending and !entry.resident)))
-        {
-            self.mutex.unlock();
-            lock(&self.mutex);
-        }
+        // A closing entry stays registered throughout physical teardown.
+        // Openers of its root observe the tombstone under this same lock.
         defer self.mutex.unlock();
         std.debug.assert(entry.active_users > 0);
         if (exclusive) {
@@ -3074,7 +3093,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!entry.retired or entry.active_users != 0) return;
         for (self.entries.items, 0..) |candidate, index| {
             if (candidate != entry) continue;
-            self.destroyEntryAtIndexLocked(index);
+            self.closeEntryAtIndexLocked(index, .state);
             return;
         }
         unreachable;

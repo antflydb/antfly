@@ -3220,12 +3220,6 @@ pub const IndexManager = struct {
     /// the complete projection pass so every leaf observes one source boundary
     /// without warming the query-serving mappings.
     threadlocal var active_dense_projection_build_session: ?DenseProjectionBuildSession = null;
-    // A full native posting checkpoint copies the vector projection plane one
-    // leaf at a time. Positional pread still populates the unified file cache,
-    // so periodically release the already-copied immutable block pages instead
-    // of retaining another corpus-sized projection plane until publication.
-    // Thread-local cadence keeps independent checkpoint builders isolated.
-    threadlocal var dense_projection_build_batches_until_reclaim: u8 = 32;
 
     pub const SparseIndex = struct {
         apply_mutex: *std.atomic.Mutex,
@@ -32999,7 +32993,6 @@ pub const IndexManager = struct {
             const destination = payload_scratch[read.position * row_bytes ..][0..row_bytes];
             requests[i] = .{ .located = located, .scratch = destination };
         }
-        const used_cold_reader = if (build_session) |session| session.cold_reader != null else false;
         const read_started = platform_time.monotonicNs();
         if (build_session) |session| {
             session.lookup_ns +|= read_started -| lookup_started;
@@ -33021,16 +33014,9 @@ pub const IndexManager = struct {
             session.physical_reads +|= read_stats.physical_reads;
             session.physical_bytes +|= read_stats.physical_bytes;
         }
-        defer {
-            if (!used_cold_reader) {
-                if (dense_projection_build_batches_until_reclaim <= 1) {
-                    generation.opened.discardResidentPagesAfterMaintenanceScan();
-                    dense_projection_build_batches_until_reclaim = 32;
-                } else {
-                    dense_projection_build_batches_until_reclaim -= 1;
-                }
-            }
-        }
+        // The descriptor-limited fallback reads the serving generation. A
+        // projection batch visits a sparse subset of that generation, so it
+        // must not evict unrelated query pages when the batch finishes.
         // WAL extents retain authoritative float32 values. A single such row
         // must not defer the entire leaf until shared-vector compaction. Build
         // its bounded plane from the same pinned generation, with one reusable
