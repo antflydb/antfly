@@ -1174,11 +1174,17 @@ reads and retained dependency reports can then check every inherited row
 against the caller's current row filter. Histories with unqualified
 entries and index-wide queries still require table-wide grants. Restored
 manifests need qualified identities before they can authorize reads.
-The restore planner can remap a bound document manifest through a verified
-common-cut mapping. It checks the output bytes and the destination grants,
-and stages stale lineage with fresh owner state. Cohort portable backups
-can carry the bound manifests as passive records, which require AFB reader 12.
-Restore staging still needs to apply those records to the mapped owner.
+Cohort portable backups can carry output-bound document lineage as
+passive records. This requires AFB reader 12. Managed restore processes
+those records in bounded pages after artifact, audience and primary row
+import. It requires data Raft protocol 96 and standby journal reader 56.
+Each restored manifest needs an injective, verified common-cut mapping,
+matching producer declarations, the exact archived output, and recorded
+destination audiences. The new owner records stale lineage and requires
+fresh execution to establish subscriptions and freshness. Unmapped
+records and independent restores retain the existing audience checks.
+A deployed recovery drill still needs to qualify the signed archive,
+owner activation and standby replay together.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
