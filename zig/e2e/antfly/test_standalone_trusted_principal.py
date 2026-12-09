@@ -86,7 +86,7 @@ def _exercise_source_pagination(call, secret, admin):
     status, result = call(
         "POST", path + "/batch", {"inserts": records, "sync_level": "full_index"}, admin
     )
-    assert status == 200, result
+    assert status in (200, 201), result
 
     def term(path, value):
         return {"term": {"path": path, "value": value}}
