@@ -118,7 +118,8 @@ pub fn sampleUpperBound(track: DemuxedAudio, control: @import("work_control.zig"
 /// Demuxes and decodes a Matroska/WebM file's first audio track to
 /// interleaved PCM in one call.
 pub fn decodeInterleaved(allocator: std.mem.Allocator, audio_bytes: []const u8) !DecodedInterleaved {
-    var demuxed = try demux(allocator, audio_bytes);
+    const control = @import("work_control.zig").current();
+    var demuxed = try container.demuxControlled(allocator, audio_bytes, .{ .context = control.context, .check_fn = control.check_fn });
     defer demuxed.deinit();
 
     const track = switch (demuxed.codec) {

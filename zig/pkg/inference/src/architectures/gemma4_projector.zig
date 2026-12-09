@@ -2302,6 +2302,15 @@ pub fn encodeProjectedAudioInputs(cb: *const ComputeBackend, allocator: std.mem.
     return encodeProjectedAudioInputsWithWeights(cb, allocator, &weights, inputs);
 }
 
+fn promptAudioConfig(cb: *const ComputeBackend, file: *const gguf_format.File) !AudioConfig {
+    var cfg = try parseAudioConfig(file);
+    if (cb.execution_control) |*control| {
+        const work = control.imageWorkControl();
+        cfg.audio_decode_options.control = .{ .context = work.context, .check_fn = work.check_fn };
+    }
+    return cfg;
+}
+
 /// Prompt projection can hand rows directly to the decoder's device backend.
 pub fn encodeProjectedAudioForPrompt(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, inputs: []const AudioInput) !ProjectedAudio {
     const resident_handoff = switch (cb.kind()) {
@@ -2310,7 +2319,7 @@ pub fn encodeProjectedAudioForPrompt(cb: *const ComputeBackend, allocator: std.m
         else => false,
     };
     if (!resident_handoff) return encodeProjectedAudioInputs(cb, allocator, projector, inputs);
-    const cfg = try parseAudioConfig(&projector.gguf.parsed);
+    const cfg = try promptAudioConfig(cb, &projector.gguf.parsed);
     if (inputs.len == 0) return error.EmptyEmbeddingInput;
     var weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
     defer weights.deinit();
@@ -2371,7 +2380,7 @@ fn encodeProjectedAudioWithWeights(
 }
 
 fn encodeProjectedAudioInputsWithWeights(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, inputs: []const AudioInput) !ProjectedAudio {
-    const cfg = try parseAudioConfig(&store.gguf.?.parsed);
+    const cfg = try promptAudioConfig(cb, &store.gguf.?.parsed);
 
     var all_embeddings = std.ArrayListUnmanaged(f32).empty;
     errdefer all_embeddings.deinit(allocator);
@@ -2388,9 +2397,11 @@ fn encodeProjectedAudioInputsWithWeights(cb: *const ComputeBackend, allocator: s
         try tokens_per_audio.append(allocator, encoded.tokens);
     }
 
+    const embeddings = try all_embeddings.toOwnedSlice(allocator);
+    errdefer allocator.free(embeddings);
     return .{
         .allocator = allocator,
-        .embeddings = try all_embeddings.toOwnedSlice(allocator),
+        .embeddings = embeddings,
         .tokens_per_audio = try tokens_per_audio.toOwnedSlice(allocator),
         .hidden_size = cfg.text_hidden,
     };
@@ -2798,7 +2809,7 @@ fn encodeUnifiedDirectAudio(cb: *const ComputeBackend, a: std.mem.Allocator, sto
 
 fn encodeUnifiedDirectAudioResident(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, input: AudioInput) !?ResidentEncodedAudio {
     const frames = switch (input) {
-        .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
+        .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.audio_decode_options, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
         .pcm => |pcm| pcm_frames: {
             for (pcm.samples) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
             break :pcm_frames try prepareGemma4RawAudioFramesPcm(a, pcm, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens);
@@ -2824,10 +2835,11 @@ fn projectUnifiedAudioMatrix(cb: *const ComputeBackend, a: std.mem.Allocator, st
 fn prepareGemma4RawAudioFrames(
     allocator: std.mem.Allocator,
     audio_bytes: []const u8,
+    options: audio.DecodeOptions,
     samples_per_token: usize,
     max_tokens: usize,
 ) ![]f32 {
-    var decoded = try audio.decodeBounded(allocator, audio_bytes, .{}, audio.default_decode_working_bytes);
+    var decoded = try audio.decodeBounded(allocator, audio_bytes, options, audio.default_decode_working_bytes);
     defer decoded.deinit();
     return prepareGemma4RawAudioFramesPcm(allocator, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, samples_per_token, max_tokens);
 }
@@ -2917,7 +2929,7 @@ test "gemma4 direct audio frames preserve raw waveform samples" {
     });
     defer allocator.free(wav_bytes);
 
-    const frames = try prepareGemma4RawAudioFrames(allocator, wav_bytes, 4, 4);
+    const frames = try prepareGemma4RawAudioFrames(allocator, wav_bytes, .{}, 4, 4);
     defer allocator.free(frames);
 
     try std.testing.expectEqual(@as(usize, 8), frames.len);
@@ -3211,6 +3223,22 @@ test "unified soundtrack admission bounds decoded samples without charging the f
     }
 }
 
+test "unified soundtrack preparation honors cancellation" {
+    const Cancel = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    const bytes = @embedFile("../testdata/video/vp8-opus-speech.webm");
+    try std.testing.expectError(error.Canceled, prepareGemma4RawAudioFrames(
+        std.testing.allocator,
+        bytes,
+        .{ .control = .{ .check_fn = Cancel.check } },
+        640,
+        750,
+    ));
+}
+
 pub fn prepareEmbeddingGemma2AudioForBackend(a: std.mem.Allocator, bytes: []const u8, options: audio.DecodeOptions, backend: @import("../backends/backends.zig").BackendType) !PreparedAudio {
     return prepareEmbeddingGemma2AudioForBackendBounded(a, bytes, options, backend, audio.default_decode_working_bytes);
 }
@@ -3353,7 +3381,7 @@ pub fn prepareNamedAudio(a: std.mem.Allocator, file: *const gguf_format.File, in
     const cfg = try parseAudioConfig(file);
     if (cfg.direct_unified) {
         const frames = switch (input) {
-            .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
+            .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.audio_decode_options, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
             .pcm => |pcm| try prepareGemma4RawAudioFramesPcm(a, pcm, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
         };
         errdefer a.free(frames);
@@ -13027,7 +13055,7 @@ test "gemma4 decoded PCM frontend matches encoded audio without codec work" {
     defer encoded.deinit();
     var decoded = try prepareAudioPcmBounded(a, pcm, 128, true, false, 480000, false);
     defer decoded.deinit();
-    const encoded_frames = try prepareGemma4RawAudioFrames(a, bytes, 640, 750);
+    const encoded_frames = try prepareGemma4RawAudioFrames(a, bytes, .{}, 640, 750);
     defer a.free(encoded_frames);
     const pcm_frames = try prepareGemma4RawAudioFramesPcm(a, pcm, 640, 750);
     defer a.free(pcm_frames);

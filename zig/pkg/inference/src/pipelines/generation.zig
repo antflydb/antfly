@@ -223,8 +223,7 @@ pub const NativeGenerationMediaAdmission = struct {
 
     pub fn accountVisibility(self: *NativeGenerationMediaAdmission, prompt_tokens: usize) !void {
         if (!self.unified_video_visibility) return;
-        const bytes = std.math.mul(usize, prompt_tokens, prompt_tokens) catch return error.MemoryBudgetExceeded;
-        if (bytes > std.math.maxInt(u32)) return error.MemoryBudgetExceeded;
+        const bytes = try gemma4_mm.frameVisibilityMaskBytes(prompt_tokens);
         self.host_scratch_bytes = try std.math.add(usize, self.host_scratch_bytes, try std.math.mul(usize, bytes, 2));
         self.backend_scratch_bytes = try std.math.add(usize, self.backend_scratch_bytes, bytes);
     }
@@ -7946,7 +7945,8 @@ pub const NativeGenerationPipeline = struct {
             null;
         defer if (request_projector) |store| store.close();
         const projector = if (self.projector_store != null) self.projector_store else request_projector;
-        const media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+        var media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+        if (self.execution_control) |control| media_backend.execution_control = control;
         var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
         defer if (projected_video) |*video| video.deinit();
         var compiled_images = if (pjrt_session != null and images.len != 0)

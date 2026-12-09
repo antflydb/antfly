@@ -200,11 +200,17 @@ pub fn prepareExpandedPromptEmbeddings(
     );
 }
 
+pub fn frameVisibilityMaskBytes(rows: usize) !usize {
+    const bytes = std.math.mul(usize, rows, rows) catch return error.MemoryBudgetExceeded;
+    // CUDA's paged-attention ABI carries the byte length as a u32.
+    if (bytes > std.math.maxInt(u32)) return error.MemoryBudgetExceeded;
+    return bytes;
+}
+
 /// The unified checkpoint grants future visibility only between soft tokens
 /// belonging to the same frame. Timestamps and media delimiters stay causal.
 pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image_id: i32) ![]u8 {
-    const cells = std.math.mul(usize, ids.len, ids.len) catch return error.MemoryBudgetExceeded;
-    const mask = try allocator.alloc(u8, cells);
+    const mask = try allocator.alloc(u8, try frameVisibilityMaskBytes(ids.len));
     @memset(mask, 0);
     var first: usize = 0;
     while (first < ids.len) {
@@ -221,6 +227,7 @@ pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image
 }
 
 test "unified vision visibility grants peers only within a single soft frame" {
+    try std.testing.expectError(error.MemoryBudgetExceeded, frameVisibilityMaskBytes(65_536));
     const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4 };
     const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
     defer std.testing.allocator.free(mask);
