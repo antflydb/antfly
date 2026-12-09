@@ -1068,7 +1068,13 @@ pub const Table = opaque {
     fn writeReplicaRow(source: *State, row: []const u8, out: *std.Io.Writer) !void {
         try checkRow(row);
         const a = source.alloc;
-        const options: @import("../db/types.zig").LookupOptions = .{ .include_all_fields = true, .prefer_stored_relational_version = source.schema_bytes != null };
+        const options: @import("../db/types.zig").LookupOptions = .{
+            .include_all_fields = true,
+            // Document lookups return their stored version with the primary
+            // observation. The relational path reads the version itself.
+            .include_primary_digest = source.schema_bytes == null,
+            .prefer_stored_relational_version = source.schema_bytes != null,
+        };
         var saved = (try source.connection.db.lookup(a, row, options)) orelse return error.SourceFileChanged;
         defer saved.deinit(a);
         const version = saved.version orelse return error.CorruptInput;
@@ -2900,8 +2906,30 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             replica_cfg.enrolled_file_id = installed_replica.file_id;
             try std.testing.expectError(error.Forbidden, Table.open(a, io, path_replica, replica_cfg, true));
             replica_cfg.replica = replica;
+            const position: CommittedPosition = .{ .term = 1, .index = 2, .committed_at_ns = 123 };
+            {
+                const writer = try Table.open(a, io, path_replica, replica_cfg, false);
+                defer writer.close();
+                try writer.applyCommitted(position, &.{.{ .key = "replica-row", .document = patient }});
+            }
             const reopened_replica = try Table.open(a, io, path_replica, replica_cfg, true);
-            reopened_replica.close();
+            defer reopened_replica.close();
+            const checkpoint_position: db_types.OrderedApplyReceipt = .{ .term = position.term, .index = position.index };
+            const transfer_id: record.Identity = .{ .scope = "antfly/test/replica-transfer", .key = "document-checkpoint", .revision = 1 };
+            var wire = std.Io.Writer.Allocating.init(a);
+            defer wire.deinit();
+            try reopened_replica.exportReplicaRows(signing, checkpoint_position, disk.provider(), transfer_id, &wire.writer);
+            try std.testing.expect(std.mem.indexOf(u8, wire.written(), marker) == null);
+            var encrypted: std.Io.Reader = .fixed(wire.written());
+            const codec = @import("../encrypted_backup.zig");
+            var transfer = try codec.Opener.initScoped(a, disk.provider(), &encrypted, transfer_id, 16 * 1024 * 1024);
+            defer transfer.deinit(a);
+            var decoded = std.Io.Reader.fixed((try transfer.nextFrame()).?);
+            const row_len = try decoded.takeInt(u32, .little);
+            try std.testing.expectEqualStrings("replica-row", try decoded.take(row_len));
+            const version = try decoded.takeInt(u64, .little);
+            try std.testing.expect(version != 0);
+            try std.testing.expect((try transfer.nextFrame()) == null);
             const snapshot = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "pinned.aflite" });
             try table.copyArchiveSnapshot(signing, snapshot);
             pinned.field_keys = null;
