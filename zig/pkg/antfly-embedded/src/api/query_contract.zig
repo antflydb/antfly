@@ -3427,7 +3427,7 @@ fn parseQueryRequestWithDeadlineCore(
     }
     if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
     if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
-    if (req.relation_aggregations_json.len > 0 or req.graph_queries.len > 0) req.captured_relations = try capturedRelationsAlloc(alloc, effective_body, req.relation_aggregations_json, &req.relation_aggregation_sources);
+    if (req.relation_aggregations_json.len > 0 or req.graph_queries.len > 0) req.captured_relations = try capturedRelationsAlloc(alloc, req.graph_queries, req.relation_aggregations_json, &req.relation_aggregation_sources);
     if (req.list_filters.len > 0) {
         const old_list_filters = req.list_filters;
         const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
@@ -11936,7 +11936,7 @@ fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8, so
 /// aggregation `from`s and graph `result_ref`s. The coordinator captures these
 /// where they exist (retriever lists and the fused window during fusion, the
 /// candidate window during post-processing).
-fn capturedRelationsAlloc(alloc: std.mem.Allocator, body: []const u8, relation_aggregations_json: []const u8, sources: *db_mod.types.RelationAggregationSources) ![]const []const u8 {
+fn capturedRelationsAlloc(alloc: std.mem.Allocator, graph_queries: []const db_mod.types.NamedGraphQuery, relation_aggregations_json: []const u8, sources: *db_mod.types.RelationAggregationSources) ![]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -11945,8 +11945,11 @@ fn capturedRelationsAlloc(alloc: std.mem.Allocator, body: []const u8, relation_a
         const relations = try std.json.parseFromSliceLeaky(std.json.Value, a, relation_aggregations_json, .{});
         for (relations.object.values()) |relation| try names.put(a, relation.object.get("from").?.string, {});
     }
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InvalidQueryRequest;
-    if (root == .object) if (root.object.get("graph_queries")) |graph| try collectResultRefs(a, graph, &names, 0);
+    for (graph_queries) |named| {
+        const start = named.query.start_nodes;
+        if (start == .result_ref) try names.put(a, start.result_ref.ref, {});
+        if (named.query.target_nodes) |target| if (target == .result_ref) try names.put(a, target.result_ref.ref, {});
+    }
     var out = std.ArrayListUnmanaged([]const u8).empty;
     errdefer {
         for (out.items) |name| alloc.free(name);
@@ -11959,25 +11962,29 @@ fn capturedRelationsAlloc(alloc: std.mem.Allocator, body: []const u8, relation_a
         } else if (std.mem.eql(u8, name, "$fused_results")) {
             sources.fused = true;
         } else sources.retrievers = true;
-        try out.append(alloc, try alloc.dupe(u8, name));
+        try out.ensureUnusedCapacity(alloc, 1);
+        out.appendAssumeCapacity(try alloc.dupe(u8, name));
     }
     return try out.toOwnedSlice(alloc);
 }
 
-fn collectResultRefs(a: std.mem.Allocator, value: std.json.Value, names: *std.StringArrayHashMapUnmanaged(void), depth: usize) !void {
-    if (depth > 64) return error.InvalidQueryRequest;
-    switch (value) {
-        .object => |object| {
-            var it = object.iterator();
-            while (it.next()) |entry| {
-                if (std.mem.eql(u8, entry.key_ptr.*, "result_ref") and entry.value_ptr.* == .string) {
-                    try names.put(a, entry.value_ptr.string, {});
-                } else try collectResultRefs(a, entry.value_ptr.*, names, depth + 1);
-            }
-        },
-        .array => |array| for (array.items) |item| try collectResultRefs(a, item, names, depth + 1),
-        else => {},
-    }
+test "api query contract graph relation capture releases partial names on allocation failure" {
+    const Scenario = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var sources: db_mod.types.RelationAggregationSources = .{};
+            const graph = db_mod.types.NamedGraphQuery{ .name = "path", .query = .{
+                .query_type = .shortest_path,
+                .index_name = "g",
+                .start_nodes = .{ .result_ref = .{ .ref = "$candidates" } },
+                .target_nodes = .{ .result_ref = .{ .ref = "$fused_results" } },
+            } };
+            const names = try capturedRelationsAlloc(alloc, &.{graph}, "", &sources);
+            defer alloc.free(names);
+            defer for (names) |name| alloc.free(name);
+            try std.testing.expectEqual(@as(usize, 2), names.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
 }
 
 fn freeListFilters(alloc: std.mem.Allocator, items: []const db_mod.types.ListFilter) void {

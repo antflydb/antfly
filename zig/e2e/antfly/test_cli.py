@@ -480,7 +480,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "query",
             "--table",
             table,
-            "--semantic-search",
+            "--semantic",
             "alpha concept",
             "--indexes",
             "title_body",

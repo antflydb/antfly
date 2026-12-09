@@ -310,7 +310,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
         .post_filter = stages.post_filter,
         .full_text_search = if (full_text_value) |*parsed| parsed.value else null,
         .semantic_search = semantic_search,
-        .indexes = indexes,
+        .indexes = if (options.semantic != null) null else indexes,
         .fields = fields,
         .limit = limit,
         .offset = offset,
@@ -725,6 +725,7 @@ const StageFields = struct {
             try retriever.put(a, "text", .{ .object = text_retriever });
             try retrievers.put(a, "text", .{ .object = retriever });
         }
+        if (options.semantic != null and indexes.?.len == 0) cli.argumentError("--semantic requires a nonempty index name", .{});
         if (options.semantic) |text| for (indexes.?) |index| {
             var semantic = std.json.ObjectMap.empty;
             try semantic.put(a, "index", .{ .string = index });

@@ -61669,20 +61669,36 @@ pub const DB = struct {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
-        const next = (try doc_identity.fastStatsFromTxn(&txn)).next_ordinal;
+        const Scan = struct {
+            alloc: Allocator,
+            generation: ?u64,
+            budget: *graph_pattern_mod.WorkBudget,
+            ordinals: std.ArrayListUnmanaged(doc_set.DocOrdinal) = .empty,
+
+            fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+                const anchor_scan: *@This() = @ptrCast(@alignCast(raw.?));
+                const state = try doc_identity.decodeOrdinalState(value);
+                if (!(if (anchor_scan.generation) |at| state.isVisibleAt(at) else state.isLive())) return .@"continue";
+                if (anchor_scan.ordinals.items.len >= anchor_scan.budget.remaining_anchors) return anchor_scan.budget.exhaust(.scanned_anchors, anchor_scan.budget.max_anchors);
+                const ordinal = internal_keys.parseIdentityOrdinalKey(key, internal_keys.identity_ordinal_state_kind) orelse return error.InvalidDocIdentity;
+                try anchor_scan.ordinals.append(anchor_scan.alloc, ordinal);
+                return .@"continue";
+            }
+        };
+        var anchor_scan = Scan{ .alloc = alloc, .generation = generation, .budget = budget };
+        defer anchor_scan.ordinals.deinit(alloc);
+        const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
+        const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
+        try self.core.store.scanReadTxnWithContext(&txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
         var out = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
             for (out.items) |id| alloc.free(id);
             out.deinit(alloc);
         }
-        var ordinal: doc_set.DocOrdinal = 0;
-        while (ordinal < next) : (ordinal += 1) {
-            const state = (try doc_identity.lookupStateTxn(&txn, ordinal)) orelse continue;
-            if (!(if (generation) |at| state.isVisibleAt(at) else state.isLive())) continue;
-            if (out.items.len >= budget.remaining_anchors) return budget.exhaust(.scanned_anchors, budget.max_anchors);
+        try out.ensureTotalCapacity(alloc, anchor_scan.ordinals.items.len);
+        for (anchor_scan.ordinals.items) |ordinal| {
             const id = (try doc_identity.lookupDocIdTxn(alloc, &txn, ordinal)) orelse return error.InvalidDocIdentity;
-            errdefer alloc.free(id);
-            try out.append(alloc, id);
+            out.appendAssumeCapacity(id);
         }
         return try out.toOwnedSlice(alloc);
     }

@@ -23,6 +23,7 @@ pub const Scheduler = struct {
     pub const poll_interval_ns = 5 * std.time.ns_per_s;
     pub const quantum_ns = 2 * std.time.ns_per_ms;
     running: std.atomic.Value(bool) = .init(false),
+    wake_requested: std.atomic.Value(bool) = .init(false),
     pending: std.atomic.Value(bool) = .init(false),
     retry_after_ns: std.atomic.Value(u64) = .init(0),
     cursor: ?obligations.WorkCursor = null,
@@ -35,7 +36,7 @@ pub const Scheduler = struct {
         page: *const fn (*anyopaque) anyerror!bool,
     };
     pub fn advance(self: *Scheduler, port: Port) !bool {
-        if (port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
+        if (!self.wake_requested.load(.acquire) and port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
         return self.advanceAfterCadenceCheck(port);
     }
     fn advanceAfterCadenceCheck(self: *Scheduler, port: Port) !bool {
@@ -43,7 +44,7 @@ pub const Scheduler = struct {
         defer self.running.store(false, .release);
         // A prior flight may have installed backoff after the optimistic check
         // but before this caller acquired admission.
-        if (port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
+        if (!self.wake_requested.swap(false, .acq_rel) and port.now(port.ptr) < self.retry_after_ns.load(.acquire)) return false;
         errdefer {
             self.pending.store(false, .release);
             self.retry_after_ns.store(port.now(port.ptr) +| poll_interval_ns, .release);
@@ -56,11 +57,10 @@ pub const Scheduler = struct {
     /// Readiness backoff exists for sweeps that cannot progress; it must not
     /// hold a document's progressing completion behind unrelated pending work.
     pub fn wake(self: *Scheduler) void {
-        self.pending.store(true, .release);
-        self.retry_after_ns.store(0, .release);
+        self.wake_requested.store(true, .release);
     }
     pub fn active(self: *const Scheduler, now_ns: u64) bool {
-        return self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire);
+        return self.wake_requested.load(.acquire) or (self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire));
     }
     pub fn deinit(self: *Scheduler, alloc: std.mem.Allocator) void {
         std.debug.assert(!self.running.load(.acquire));
@@ -183,6 +183,9 @@ test "producer scheduler wakes an accepted completion through readiness backoff"
     // Acceptance of a document's completion prefix must run its next prefix
     // without waiting out that backoff.
     scheduler.wake();
+    // A page already in flight finishes after the wake. Its stale readiness
+    // result must not suppress the next page.
+    scheduler.completeWorkPage(alloc, true, false, .{ .pending = true, .progressed = false }, 101);
     try std.testing.expect(scheduler.active(101));
 }
 

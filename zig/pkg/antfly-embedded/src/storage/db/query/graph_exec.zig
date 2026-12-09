@@ -396,7 +396,8 @@ pub fn executeGraphQueries(
     var base_resolved_doc_set: ?doc_set.ResolvedDocSet = null;
     defer if (base_resolved_doc_set) |*set| set.deinit(alloc);
     var base_resolved_doc_set_ref: ?*const doc_set.ResolvedDocSet = null;
-    const match_all_anchor = graphQueriesNeedAllDocuments(graph_queries);
+    const match_all_anchor = req.query == .match_all and (req.full_text == null or req.full_text.? == .match_all) and
+        req.dense == null and req.sparse == null and graphQueriesNeedAllDocuments(graph_queries);
     if (match_all_anchor) {
         base_resolved_doc_set = .all;
         base_resolved_doc_set_ref = &base_resolved_doc_set.?;

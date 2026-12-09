@@ -82,13 +82,14 @@ pub const PageArena = struct {
     fn fitInto(chunk: *Chunk, len: usize, alignment: Alignment) ?[*]u8 {
         const base = @intFromPtr(chunk.bytes());
         const start = alignment.forward(base + chunk.used) - base;
-        if (start + len > chunk.capacity) return null;
+        if (start > chunk.capacity or len > chunk.capacity - start) return null;
         chunk.used = start + len;
         return chunk.bytes() + start;
     }
 
     fn newChunk(self: *PageArena, capacity: usize) ?*Chunk {
-        const raw = self.child.rawAlloc(@sizeOf(Chunk) + capacity, .of(Chunk), @returnAddress()) orelse return null;
+        const size = std.math.add(usize, @sizeOf(Chunk), capacity) catch return null;
+        const raw = self.child.rawAlloc(size, .of(Chunk), @returnAddress()) orelse return null;
         const chunk: *Chunk = @ptrCast(@alignCast(raw));
         chunk.* = .{ .next = self.head, .capacity = capacity, .used = 0 };
         self.head = chunk;
@@ -98,7 +99,7 @@ pub const PageArena = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         const self: *PageArena = @ptrCast(@alignCast(ctx));
         if (self.head) |chunk| if (fitInto(chunk, len, alignment)) |ptr| return ptr;
-        const exact = len + alignment.toByteUnits();
+        const exact = std.math.add(usize, len, alignment.toByteUnits() - 1) catch return null;
         const step = self.next_step;
         const chunk = (if (exact < step) self.newChunk(step) else null) orelse self.newChunk(exact) orelse return null;
         self.next_step = @min(max_step, step * 2);
@@ -119,7 +120,7 @@ pub const PageArena = struct {
             return true;
         }
         const chunk = self.isLast(memory) orelse return false;
-        if (chunk.used - memory.len + new_len > chunk.capacity) return false;
+        if (new_len - memory.len > chunk.capacity - chunk.used) return false;
         chunk.used = chunk.used - memory.len + new_len;
         return true;
     }
@@ -168,4 +169,15 @@ test "page arena reset keeps one chunk for the next page" {
         arena.reset();
     }
     try std.testing.expectEqual(after_warmup, counting.allocations);
+}
+
+test "page arena rejects unrepresentable allocations and growth" {
+    var arena = PageArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize)));
+    _ = try a.alloc(u8, 1);
+    const last = try a.alloc(u8, 2);
+    try std.testing.expect(!a.resize(last, std.math.maxInt(usize)));
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize)));
 }

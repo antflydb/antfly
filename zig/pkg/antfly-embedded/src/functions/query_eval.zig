@@ -353,8 +353,9 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
         const datums = try decision_eval.evaluateBatchWithLimits(scratch, provider, &agg.expr.program, rows, compiled.parameters, limits);
         var sum: f64 = 0;
         var count: usize = 0;
-        var low: ?f64 = null;
-        var high: ?f64 = null;
+        var extreme: ?f64 = null;
+        const minimum = std.mem.eql(u8, agg.kind, "min");
+        const maximum = std.mem.eql(u8, agg.kind, "max");
         var buckets: std.StringArrayHashMapUnmanaged(struct { value: Json, count: usize }) = .empty;
         for (datums) |datum| {
             const value = try datumJson(datum);
@@ -371,10 +372,14 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
                     .float => value.float,
                     else => return error.FunctionTypeMismatch,
                 };
-                sum += number;
-                if (!std.math.isFinite(sum)) return error.FunctionTypeMismatch;
-                low = if (low) |current| @min(current, number) else number;
-                high = if (high) |current| @max(current, number) else number;
+                if (minimum) {
+                    extreme = @min(extreme orelse number, number);
+                } else if (maximum) {
+                    extreme = @max(extreme orelse number, number);
+                } else {
+                    sum += number;
+                    if (!std.math.isFinite(sum)) return error.FunctionTypeMismatch;
+                }
             }
         }
         if (std.mem.eql(u8, agg.kind, "terms")) {
@@ -393,10 +398,8 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
                 .{ .integer = @intCast(count) }
             else if (std.mem.eql(u8, agg.kind, "avg"))
                 (if (count == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(count)) })
-            else if (std.mem.eql(u8, agg.kind, "min"))
-                (if (low) |value| .{ .float = value } else .null)
-            else if (std.mem.eql(u8, agg.kind, "max"))
-                (if (high) |value| .{ .float = value } else .null)
+            else if (minimum or maximum)
+                (if (extreme) |value| .{ .float = value } else .null)
             else
                 .{ .float = sum };
             try d.put(scratch, &output, agg.name, value);
@@ -510,11 +513,12 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     var direct_result: types.SearchResult = .{ .alloc = a, .hits = direct_hits, .total_hits = 4 };
     defer direct_result.deinit();
     const direct_stage =
-        \\{"scope":"candidates","candidate_count":4,"compute":{"x":{"literal":1}},"where":{"gte":[{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"},{"literal":0.8}]},"order_by":[{"expression":{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"}}],"aggregations":{"literal":{"type":"avg","expression":{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"}}}}
+        \\{"scope":"candidates","candidate_count":4,"compute":{"x":{"literal":1}},"where":{"gte":[{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"},{"literal":0.8}]},"order_by":[{"expression":{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"}}],"aggregations":{"largest":{"type":"max","expression":{"literal":1e308}},"literal":{"type":"avg","expression":{"call":"ai_probability","input":{"field":"body"},"statement":"Refund?","decider":"local"}}}}
     ;
     try apply(a, .{ .evaluation_json = direct_stage, .evaluation_limit = 4, .limit = 4 }, &direct_result, &meta, options);
     const direct_summary = try std.json.parseFromSlice(Json, a, meta.evaluation_json.?, .{});
     defer direct_summary.deinit();
+    try std.testing.expectEqual(@as(f64, 1e308), direct_summary.value.object.get("aggregations").?.object.get("largest").?.float);
     try std.testing.expectEqual(@as(i64, 3), direct_summary.value.object.get("batches").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), direct_summary.value.object.get("aggregations").?.object.get("literal").?.float, 0.001);
     try std.testing.expectEqual(@as(usize, 4), direct_result.hits.len);

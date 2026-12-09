@@ -19059,7 +19059,8 @@ test "httpx SQL LATERAL original campaign executes captured native table relatio
                 // bindings themselves when the caller asks for them.
                 const bindings = try a.alloc(?system_catalog.ResolvedTable, if (input.resolve_many.include_storage_bindings) input.resolve_many.storage_names.len else 0);
                 defer a.free(bindings);
-                for (bindings, input.resolve_many.storage_names) |*binding, name| {
+                for (bindings, 0..) |*binding, i| {
+                    const name = input.resolve_many.storage_names[i];
                     const id: u64 = if (std.mem.eql(u8, name, "usage_records")) 7 else if (std.mem.eql(u8, name, "balance_records")) 8 else return error.TableNotFound;
                     binding.* = .{ .table_id = id, .name = name, .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = id, .schema_json = self.schema, .read_schema_json = "", .indexes_json = "{}" } else null };
                 }

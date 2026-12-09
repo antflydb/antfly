@@ -19037,7 +19037,7 @@ pub const ApiHttpServer = struct {
             };
             switch (try server.queryIndexCatalogState(table_name, req)) {
                 .missing => |name| {
-                    public_table_http.recordMissingQueryIndex(name);
+                    try query_request_diagnostics.recordMissingIndex(server.alloc, name);
                     return error.QueryIndexNotFound;
                 },
                 else => {},
@@ -19051,7 +19051,7 @@ pub const ApiHttpServer = struct {
                 .resolve => |server| switch (try server.queryIndexCatalogState(table_name, req)) {
                     .catalog_valid => .rebuilding,
                     .missing => |name| blk: {
-                        public_table_http.recordMissingQueryIndex(name);
+                        try query_request_diagnostics.recordMissingIndex(server.alloc, name);
                         break :blk .index_not_found;
                     },
                     .unattributed => .invalid_request,

@@ -7062,24 +7062,27 @@ pub fn searchPublicQueryJson(
     owned.req.graph_index_complete_snapshot = true;
 
     const DbSearchQuery = struct {
-        const Result = db_mod.types.SearchResult;
+        const Result = struct {
+            search: db_mod.types.SearchResult,
+            meta: query_api.QueryResponseMeta,
+        };
         pub fn run(_: @This(), h: *Handle, req: db_mod.types.SearchRequest) !Result {
-            return h.database().*.search(h.alloc, req);
+            var search = try h.database().*.search(h.alloc, req);
+            errdefer search.deinit();
+            const aggregations = try liteQueryAggregationsAlloc(h, req, &search);
+            return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
     var result = runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err);
-    defer result.deinit();
-
-    var meta: query_api.QueryResponseMeta = .{};
-    defer meta.deinit(handle.alloc);
-    meta.aggregation_results = liteQueryAggregationsAlloc(handle, owned.req, &result) catch |err| return capi.mapError(err);
+    defer result.search.deinit();
+    defer result.meta.deinit(handle.alloc);
 
     var response = query_api.encodeQueryResponses(
         handle.alloc,
         table_name,
         owned.req,
-        meta,
-        result,
+        result.meta,
+        result.search,
     ) catch |err| return capi.mapError(err);
     defer response.deinit(handle.alloc);
 
@@ -7102,17 +7105,15 @@ fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, 
     const Aggregate = struct {
         fn run(h: *Handle, out_list: *std.ArrayListUnmanaged(aggregations_mod.SearchAggregationResult), source_req: db_mod.types.SearchRequest, aggregations_json: []const u8) !void {
             const a = h.alloc;
-            var full = source_req;
-            full.offset = 0;
-            full.include_stored = true;
+            const plan = @import("../api/aggregation_plan.zig");
+            var full = plan.aggregationCollectionRequest(source_req, plan.aggregationFullResultBudget(), source_req.identity_read_generation);
             full.aggregations_json = "";
             full.relation_aggregations_json = "";
             full.captured_relations = &.{};
+            full.relation_aggregation_sources = .{};
             full.graph_queries = &.{};
-            full.limit = aggregations_mod.max_aggregation_source_hits + 1;
-            var source = try h.database().*.search(a, full);
+            var source = try plan.collectFullResult(a, source_req, full, plan.SearchCapability.borrow(h.database()), "lite");
             defer source.deinit();
-            if (source.total_hits > aggregations_mod.max_aggregation_source_hits) return error.QueryCandidateBudgetExceeded;
             const requests = try query_api.parseAggregationRequestsJson(a, aggregations_json);
             defer query_api.freeAggregationRequests(a, requests);
             const computed = try aggregations_mod.computeSearchAggregations(a, requests, source, .{
@@ -7158,7 +7159,10 @@ fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, 
             const graph = for (result.graph_results) |graph| {
                 if (std.mem.eql(u8, graph.name, name)) break graph;
             } else return error.InvalidQueryRequest;
-            for (graph.nodes) |node| if (node.table == null) try ids.append(arena, node.key);
+            for (graph.nodes) |node| {
+                if (node.table) |table| if (!std.mem.eql(u8, table, req.graph_owning_table)) continue;
+                try ids.append(arena, node.key);
+            }
         } else if (result.relationMembers(from)) |members| {
             for (members) |id| try ids.append(arena, id);
         } else {

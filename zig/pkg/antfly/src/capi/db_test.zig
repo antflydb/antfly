@@ -5736,7 +5736,7 @@ test "capi search json computes aggregations over named relations" {
     // Each list keeps the fusion window, so the text list holds both "alpha"
     // documents while the page holds one.
     try std.testing.expectEqual(@as(i64, 2), Count.total(aggregations.get("lexical").?));
-    try std.testing.expect(Count.total(aggregations.get("all").?) >= 2);
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("all").?));
 }
 
 test "capi search json returns stamped identity generation" {
