@@ -582,31 +582,16 @@ def test_artifact_row_filter_checks_bound_source_image(
     if source_kind == "graph":
         api.post(
             "/tables/row_sources/indexes/links",
-            {"type": "graph", "edge_types": [{"name": "cites"}]},
+            {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
         )
         api.batch_write(
             "row_sources",
-            {"inserts": {"start:1": {"id": "start:1"}, "source:1": source}},
-        )
-        api.post(
-            "/graphs/row_lineage",
             {
-                "labels": [{"name": "Document", "table": "row_sources"}],
-                "relationships": [
-                    {
-                        "name": "CITES",
-                        "index": "links",
-                        "source_label": "Document",
-                        "target_label": "Document",
-                        "stored_type": "cites",
-                    }
-                ],
-            },
-        )
-        api.post(
-            "/graphs/row_lineage/query",
-            {
-                "query": "MATCH (a:Document {id:'start:1'}), (b:Document {id:'source:1'}) CREATE (a)-[:CITES]->(b)"
+                "inserts": {
+                    "start:1": {"id": "start:1", "links": ["source:1"]},
+                    "source:1": source,
+                },
+                "sync_level": "full_index",
             },
         )
         binding = {

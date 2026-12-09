@@ -9252,6 +9252,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.context_dependency_db.",
             "storage.db.core.",
             "storage.db.context_host_json.",
+            "storage.db.context_host_wire.",
             "storage.db.embedding_activity_cache.",
             "storage.db.managed_admission_owner.",
             "storage.db.result_collectors.",
