@@ -5700,13 +5700,13 @@ test "capi search json computes aggregations over named relations" {
         handle.db.close();
         cleanupTestDir(path);
     }
-    try handle.db.addIndex(.{ .name = "dv_v1", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}" });
+    try handle.db.addIndex(.{ .name = "dv_v1", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\",\"external\":true}" });
     try handle.db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
     try handle.db.batch(.{ .writes = &.{
-        .{ .key = "doc:a", .value = "{\"embedding\":[1,0],\"title\":\"alpha\",\"tag\":\"x\"}" },
-        .{ .key = "doc:b", .value = "{\"embedding\":[0.9,0.1],\"title\":\"alpha beta\",\"tag\":\"y\"}" },
-        .{ .key = "doc:c", .value = "{\"embedding\":[0,1],\"title\":\"gamma\",\"tag\":\"y\"}" },
-    } });
+        .{ .key = "doc:a", .value = "{\"_embeddings\":{\"dv_v1\":[1,0]},\"title\":\"alpha\",\"tag\":\"x\"}" },
+        .{ .key = "doc:b", .value = "{\"_embeddings\":{\"dv_v1\":[0.9,0.1]},\"title\":\"alpha beta\",\"tag\":\"y\"}" },
+        .{ .key = "doc:c", .value = "{\"_embeddings\":{\"dv_v1\":[0,1]},\"title\":\"gamma\",\"tag\":\"y\"}" },
+    }, .sync_level = .full_index });
 
     // Ordinary aggregations count every match; `from` reads one relation.
     const request =
@@ -5729,7 +5729,8 @@ test "capi search json computes aggregations over named relations" {
     const Count = struct {
         fn total(value: std.json.Value) i64 {
             var sum: i64 = 0;
-            for (value.object.get("buckets").?.array.items) |bucket| sum += bucket.object.get("doc_count").?.integer;
+            const buckets = value.object.get("buckets") orelse return 0;
+            for (buckets.array.items) |bucket| sum += bucket.object.get("doc_count").?.integer;
             return sum;
         }
     };
