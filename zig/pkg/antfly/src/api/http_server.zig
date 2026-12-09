@@ -8782,7 +8782,7 @@ pub const ApiHttpServer = struct {
         snapshot: ?*const metadata_api.AdminSnapshot,
         snapshot_index: ?*const RuntimeStatusSnapshotIndex,
     ) !?runtime_status.LocalTableRuntimeStatuses {
-        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, snapshot_index, null, false);
+        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, snapshot_index, null, .best_available);
     }
 
     const IndexRuntimeTarget = struct {
@@ -8796,7 +8796,7 @@ pub const ApiHttpServer = struct {
         target: IndexRuntimeTarget,
         snapshot: *const metadata_api.AdminSnapshot,
     ) !?runtime_status.LocalTableRuntimeStatuses {
-        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, null, target, false);
+        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, null, target, .best_available);
     }
 
     fn lifecycleTableRuntimeStatusesWithSnapshot(
@@ -8804,8 +8804,10 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         snapshot: *const metadata_api.AdminSnapshot,
     ) !?runtime_status.LocalTableRuntimeStatuses {
-        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, null, null, true);
+        return try self.localTableRuntimeStatusesWithSnapshotIndexOptions(table_name, snapshot, null, null, .include_writer);
     }
+
+    const StatusObservation = enum { best_available, include_writer, published };
 
     fn localTableRuntimeStatusesWithSnapshotIndexOptions(
         self: *ApiHttpServer,
@@ -8813,7 +8815,7 @@ pub const ApiHttpServer = struct {
         snapshot: ?*const metadata_api.AdminSnapshot,
         snapshot_index: ?*const RuntimeStatusSnapshotIndex,
         target_index: ?IndexRuntimeTarget,
-        include_write_owner_snapshot: bool,
+        observation: StatusObservation,
     ) !?runtime_status.LocalTableRuntimeStatuses {
         var items = std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus).empty;
         var item_indexes = std.AutoHashMapUnmanaged(u64, usize).empty;
@@ -8826,7 +8828,8 @@ pub const ApiHttpServer = struct {
         var read_needs_owner_snapshot = false;
         var read_statuses_present = false;
         if (self.table_reads) |source| {
-            if (try source.localRuntimeStatuses(self.alloc, table_name)) |statuses| {
+            const read_statuses = if (observation == .published) try source.publishedRuntimeStatuses(self.alloc, table_name) else try source.localRuntimeStatuses(self.alloc, table_name);
+            if (read_statuses) |statuses| {
                 var owned = statuses;
                 if (owned.items.len == 0) {
                     owned.deinit(self.alloc);
@@ -8848,21 +8851,22 @@ pub const ApiHttpServer = struct {
                 try self.appendRemoteRuntimeStatusesFromSnapshot(&items, &item_indexes, table_name, admin_snapshot, target_index);
             }
         }
-        const should_read_owner_snapshot = include_write_owner_snapshot or if (snapshot == null)
+        const should_read_owner_snapshot = (observation == .include_writer) or if (snapshot == null)
             self.table_reads == null or !read_statuses_present or read_needs_owner_snapshot
         else
             items.items.len == 0 or !read_statuses_present or read_needs_owner_snapshot;
         if (should_read_owner_snapshot and self.table_writes != null) {
             // Local write-owner statuses are best-effort immutable snapshots:
             // a shard that is not hosted locally must not fail the request.
-            const owner_statuses = self.table_writes.?.localRuntimeStatuses(self.alloc, table_name) catch |err| blk: {
+            const owner_result = if (observation == .published) self.table_writes.?.publishedRuntimeStatuses(self.alloc, table_name) else self.table_writes.?.localRuntimeStatuses(self.alloc, table_name);
+            const owner_statuses = owner_result catch |err| blk: {
                 std.log.warn("index status local write-source runtime statuses unavailable table={s} err={s}", .{ table_name, @errorName(err) });
                 break :blk null;
             };
             if (owner_statuses) |statuses| {
                 var owned = statuses;
                 errdefer owned.deinit(self.alloc);
-                if (include_write_owner_snapshot) {
+                if (observation == .include_writer) {
                     // Lifecycle classification needs the writer observation in
                     // addition to the best read/remote observation. A read DB
                     // can legitimately be fresh for its retained generation
@@ -9551,7 +9555,7 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         snapshot: ?*const metadata_api.AdminSnapshot,
     ) !?tables_api.TableStorageStatus {
-        return try self.bestEffortSingleTableStorageStatusWithSnapshotIndex(table_name, snapshot, null);
+        return try self.bestEffortSingleTableStorageStatusWithSnapshotIndex(table_name, snapshot, null, .best_available);
     }
 
     fn bestEffortSingleTableStorageStatusWithSnapshotIndex(
@@ -9559,6 +9563,7 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         snapshot: ?*const metadata_api.AdminSnapshot,
         snapshot_index: ?*const RuntimeStatusSnapshotIndex,
+        observation: StatusObservation,
     ) !?tables_api.TableStorageStatus {
         const table_id = if (snapshot) |value|
             if (snapshot_index) |index|
@@ -9579,10 +9584,12 @@ pub const ApiHttpServer = struct {
             if (expected_group_count == 0) return null;
         }
 
-        var local_statuses = (try self.localTableRuntimeStatusesWithSnapshotIndex(
+        var local_statuses = (try self.localTableRuntimeStatusesWithSnapshotIndexOptions(
             table_name,
             snapshot,
             snapshot_index,
+            null,
+            observation,
         )) orelse return null;
         defer local_statuses.deinit(self.alloc);
 
@@ -12500,6 +12507,7 @@ pub const ApiHttpServer = struct {
                 table.name,
                 snapshot,
                 &runtime_index,
+                .published,
             )) orelse continue;
             try items.append(alloc, status);
         }
@@ -65030,6 +65038,41 @@ test "system catalog NDJSON reuses one query definition without administrative s
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqual(@as(usize, 20), fake.queries);
     try std.testing.expectEqual(@as(usize, 1), fake.bindings);
+}
+
+test "cold serving catalog lists a routed table while storage is recovering" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        calls: usize = 0,
+        live_calls: usize = 0,
+        fn live(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8) !?runtime_status.LocalTableRuntimeStatuses {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.live_calls += 1;
+            return error.UnexpectedStorageOpen;
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.StaleTopologyMustNotBeRead;
+        }
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, _: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(input == .list_tables);
+            self.calls += 1;
+            return std.json.Stringify.valueAlloc(a, @import("../system_catalog/projection.zig").TableListing{ .revision = 9, .entries = &.{.{ .name = "docs", .table = .{ .table_id = 1, .name = "docs", .indexes_json = tables_api.default_indexes_json, .placement_role = "data" } }}, .ranges = @constCast(&[_]metadata_table_manager.RangeRecord{.{ .table_id = 1, .group_id = 2, .start_key = "", .end_key = null }}) }, .{});
+        }
+    };
+    var fake = Fake{};
+    var server = ApiHttpServer.init(alloc, .{}, .{ .ptr = &fake, .vtable = &.{ .status = Fake.status, .admin_snapshot = Fake.admin, .system_catalog = Fake.catalog } }, null, null);
+    defer server.deinit();
+    server.table_reads = .{ .ptr = &fake, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .local_runtime_statuses = Fake.live } };
+    server.table_writes = .{ .ptr = &fake, .vtable = &.{ .batch = undefined, .local_runtime_statuses = Fake.live } };
+    const body = try server.encodeCatalogTableList(.{}, .{}, null);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"name\":\"docs\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.live_calls);
 }
 
 test "system catalog table listing never joins stale topology with current bindings" {

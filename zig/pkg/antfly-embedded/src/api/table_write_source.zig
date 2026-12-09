@@ -101,6 +101,9 @@ pub const TableWriteSource = struct {
     supports_transaction_producer_phases: bool = false,
     /// Resolve validates the epoch against the acquired storage owner before apply.
     validates_local_decision_route: bool = false,
+    /// Group-local reads and batches acquire the same identity-checked
+    /// owner registry. Callers may admit both while excluding transitions.
+    shares_group_owner_with_reads: bool = false,
 
     pub const VTable = struct {
         activate_range_tracking: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("operation.zig").RequestContext) anyerror!void = null,
@@ -701,6 +704,12 @@ pub const TableWriteSource = struct {
             sync_level: db_mod.types.SyncLevel,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?distributed_txn.CommitOutcome = null,
+        /// Immutable publication only. Never opens an owner or asks storage to refresh.
+        published_runtime_statuses: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+        ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -1569,6 +1578,15 @@ pub const TableWriteSource = struct {
     ) !?u64 {
         const fn_ptr = self.vtable.apply_document_artifact_child_range_batch_group_local orelse return null;
         return try BoundaryAbi.call("apply_document_artifact_child_range_batch_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, artifact_name, child_batch });
+    }
+
+    pub fn publishedRuntimeStatuses(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+    ) !?runtime_status.LocalTableRuntimeStatuses {
+        const fn_ptr = self.vtable.published_runtime_statuses orelse return null;
+        return try BoundaryAbi.call("published_runtime_statuses", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
     }
 
     pub fn localRuntimeStatuses(

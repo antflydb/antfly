@@ -150,6 +150,12 @@ pub const RelationalStatementRead = struct {
     pub const VTable = struct {
         close: *const fn (*anyopaque) void,
         range_proofs: ?*const fn (*anyopaque, std.mem.Allocator, usize) anyerror![]OwnerRangeProof = null,
+        /// Immutable publication only. Never opens an owner or asks storage to refresh.
+        published_runtime_statuses: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+        ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
     };
     const Abi = @import("../runtime_callback_abi.zig").Boundary(VTable);
 
@@ -1511,6 +1517,15 @@ pub const TableReadSource = struct {
         }
         const fn_ptr = self.vtable.graph_edges_group_local orelse return null;
         return try BoundaryAbi.call("graph_edges_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+    }
+
+    pub fn publishedRuntimeStatuses(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+    ) !?runtime_status.LocalTableRuntimeStatuses {
+        const fn_ptr = self.vtable.published_runtime_statuses orelse return null;
+        return try BoundaryAbi.call("published_runtime_statuses", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
     }
 
     pub fn localRuntimeStatuses(
