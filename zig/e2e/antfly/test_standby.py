@@ -40,6 +40,7 @@ from conftest import (
     lookup_key_path,
     maybe_preserve_tempdir,
     resolve_binary_path,
+    wait_for_listener,
     wait_for_server,
 )
 from port_reservations import LoopbackPortReservations
@@ -1371,6 +1372,163 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             assert int(after["snapshot"]["current_lsn"]) == before_lsn
         finally:
             canonical_node.close()
+
+
+def test_standby_requires_hybrid_tls_with_private_ca(
+    ha_cluster: HACluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024")
+    group = "SecP384r1MLKEM1024"
+    groups = subprocess.run(
+        [openssl, "list", "-tls1_3", "-tls-groups"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if groups.returncode or group not in groups.stdout.strip().split(":"):
+        pytest.skip(f"The OpenSSL command must support {group}")
+
+    cert = tmp_path / "ca.pem"
+    key = tmp_path / "private.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-days",
+            "1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    pem = tmp_path / "proxy.pem"
+    pem.write_bytes(cert.read_bytes() + key.read_bytes())
+    proxy_config = tmp_path / "haproxy.cfg"
+
+    table_name = "standby_pq_transport"
+    ha_cluster.primary.start()
+    ha_cluster.primary.create_table(table_name)
+    shard_id, table_id = _table_identity_from_catalog(ha_cluster.primary, table_name)
+    ha_cluster.primary.reset_ha_state()
+    ha_cluster.configure_table_identity(shard_id=shard_id, table_id=table_id)
+    ha_cluster.primary.start()
+
+    seed = ha_cluster.seed_standby_catalog_from_primary()
+    ha_cluster.standby.start(enable_replication=False)
+    bootstrapped = ha_cluster.standby.admin_post(
+        "/bootstrap",
+        {
+            "manifest_path": str(seed["manifest_path"]),
+            "content_root": str(seed["content_root"]),
+        },
+    )
+    ha_cluster.activate_seeded_slot(seed, bootstrapped)
+    monkeypatch.setenv("ANTFLY_STANDBY_TLS_KEY_EXCHANGE", "require_mlkem1024")
+
+    for case, proxy_group in (
+        ("classical", "X25519"),
+        ("untrusted_ca", group),
+        ("trusted_hybrid", group),
+    ):
+        if case == "untrusted_ca":
+            monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
+        else:
+            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(cert))
+        with LoopbackPortReservations("127.0.0.1") as ports:
+            port = ports.reserve()
+            proxy_config.write_text(
+                "defaults\n"
+                "    mode tcp\n"
+                "    timeout connect 5s\n"
+                "    timeout client 30s\n"
+                "    timeout server 30s\n"
+                "listen wal\n"
+                f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
+                f"crt {pem} curves {proxy_group} alpn http/1.1\n"
+                f"    server primary 127.0.0.1:{ha_cluster.primary.port}\n",
+                encoding="utf-8",
+            )
+            with (tmp_path / f"{case}.log").open("w") as logs:
+                proxy = ports.handoff_to(
+                    (port,),
+                    lambda: subprocess.Popen(
+                        [haproxy, "-db", "-f", str(proxy_config)],
+                        stdout=logs,
+                        stderr=subprocess.STDOUT,
+                    ),
+                )
+                try:
+                    assert wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                        tmp_path / f"{case}.log"
+                    ).read_text()
+                    control = subprocess.run(
+                        [
+                            openssl,
+                            "s_client",
+                            "-quiet",
+                            "-tls1_3",
+                            "-connect",
+                            f"127.0.0.1:{port}",
+                            "-groups",
+                            proxy_group,
+                            "-verify_return_error",
+                            "-verify_hostname",
+                            "localhost",
+                            "-CAfile",
+                            str(cert),
+                        ],
+                        input="GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    assert control.stdout.startswith("HTTP/1.1 200 "), control.stderr
+                    ha_cluster.standby.upstream_url = f"https://localhost:{port}"
+                    if case != "trusted_hybrid":
+                        error_name = (
+                            "TlsAlert"
+                            if case == "classical"
+                            else "TlsCertificateNotVerified"
+                        )
+                        with pytest.raises(RuntimeError, match=f"error\\.{error_name}"):
+                            ha_cluster.standby.restart()
+                        continue
+
+                    ha_cluster.standby.restart()
+                    _wait_for_standby_applied(
+                        ha_cluster, seed["backup_lsn"], require_live_replication=True
+                    )
+                    _write_and_wait_for_standby_durability(
+                        ha_cluster, table_name, {"doc:pq": {"title": "hybrid WAL"}}
+                    )
+                    assert (
+                        _wait_for_standby_lookup(ha_cluster, table_name, "doc:pq")[
+                            "title"
+                        ]
+                        == "hybrid WAL"
+                    )
+                finally:
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
 
 
 def test_standby_streams_public_writes_restarts_and_rejects_writes(

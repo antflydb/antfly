@@ -435,9 +435,25 @@ upstream WAL fetches. Both settings also accept `require_mlkem1024`.
 Configure the peer URLs and replication upstream with HTTPS addresses
 that terminate TLS at a trusted proxy with the required group. Data
 servers register their peer address with `--raft-advertise-url`.
-Metadata peers use `metadata.raft_urls`. Test
-elections, snapshots and standby catch-up through those addresses before
-enforcing the policy. Keep each backend listener on its private network.
+Metadata peers use `metadata.raft_urls`. For a private PKI, mount the PEM
+trust bundle and set `ANTFLY_RAFT_TLS_CA_FILE` or
+`ANTFLY_STANDBY_TLS_CA_FILE` to its absolute path in the corresponding
+client process. Each setting replaces system trust roots for that
+transport. The client still verifies the certificate against the
+configured peer or upstream hostname. Test elections, snapshots and
+standby catch-up through these addresses before enforcing the policy.
+Keep each backend listener on its private network.
+
+The standby qualification exercises WAL fetch, replay and acknowledgment
+over the ML-KEM-1024 hybrid group. It checks that the standby refuses a
+classical-only proxy and a hybrid proxy whose certificate it cannot
+verify. Run it with the same HAProxy and OpenSSL binaries used for
+ingress qualification.
+
+```sh
+uv run --project zig/e2e/antfly pytest -q \
+  zig/e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca
+```
 
 For public HTTPS and PostgreSQL, the
 [HAProxy configuration](../devops/haproxy/antfly-pq.cfg) is an example

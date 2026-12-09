@@ -38,6 +38,8 @@ pub const StdHttpExecutorConfig = struct {
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
     tls_key_exchange: httpx.tls.KeyExchangePolicy = .compatible,
+    /// An absolute PEM path replaces the platform trust roots for this transport.
+    tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
     /// disabled for Kubernetes headless Services: an old Pod can remain
     /// connectable after the Service authority has moved to a new endpoint.
@@ -54,7 +56,7 @@ pub const StdHttpExecutorConfig = struct {
     max_requests_per_connection: u32 = 32,
 
     fn usesHttpx(self: StdHttpExecutorConfig) bool {
-        return self.resolve_before_connect or self.tls_key_exchange != .compatible;
+        return self.resolve_before_connect or self.tls_key_exchange != .compatible or self.tls_ca_file != null;
     }
 };
 
@@ -529,6 +531,7 @@ pub const StdHttpExecutor = struct {
             .keep_alive = false,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
             .tls_key_exchange = cfg.tls_key_exchange,
+            .tls_ca_file = cfg.tls_ca_file,
         };
     }
 

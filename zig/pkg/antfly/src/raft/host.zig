@@ -306,15 +306,21 @@ pub const HttpHostConfig = struct {
 };
 
 pub fn peerHttpExecutorConfig(configured: transport.StdHttpExecutorConfig) !transport.StdHttpExecutorConfig {
-    return requirePeerKeyExchange(configured, @import("antfly_platform").env.getenvSlice("ANTFLY_RAFT_TLS_KEY_EXCHANGE"));
+    const env = @import("antfly_platform").env;
+    return configurePeerTls(configured, env.getenvSlice("ANTFLY_RAFT_TLS_KEY_EXCHANGE"), env.getenvSlice("ANTFLY_RAFT_TLS_CA_FILE"));
 }
 
-fn requirePeerKeyExchange(configured: transport.StdHttpExecutorConfig, setting: ?[]const u8) !transport.StdHttpExecutorConfig {
-    const raw = setting orelse return configured;
-    const Policy = @FieldType(transport.StdHttpExecutorConfig, "tls_key_exchange");
-    const minimum = std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
+fn configurePeerTls(configured: transport.StdHttpExecutorConfig, setting: ?[]const u8, ca_file: ?[]const u8) !transport.StdHttpExecutorConfig {
     var result = configured;
-    result.tls_key_exchange = @fromBackingInt(@max(@backingInt(configured.tls_key_exchange), @backingInt(minimum)));
+    if (setting) |raw| {
+        const Policy = @FieldType(transport.StdHttpExecutorConfig, "tls_key_exchange");
+        const minimum = std.meta.stringToEnum(Policy, raw) orelse return error.InvalidRaftTlsKeyExchange;
+        result.tls_key_exchange = @fromBackingInt(@max(@backingInt(configured.tls_key_exchange), @backingInt(minimum)));
+    }
+    result.tls_ca_file = configured.tls_ca_file orelse ca_file;
+    if (result.tls_ca_file) |path| {
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
+    }
     return result;
 }
 
@@ -1571,7 +1577,7 @@ pub const HttpHost = struct {
     pub fn init(alloc: std.mem.Allocator, configured: HttpHostConfig, deps: HttpHostDeps) !HttpHost {
         var cfg = configured;
         cfg.executor = try peerHttpExecutorConfig(cfg.executor);
-        if (deps.request_executor != null and cfg.executor.tls_key_exchange != .compatible)
+        if (deps.request_executor != null and (cfg.executor.tls_key_exchange != .compatible or cfg.executor.tls_ca_file != null))
             return error.RaftTlsPolicyRequiresNativeExecutor;
         var worker_leases: [5]?backend_runtime_mod.BackendRuntime.WorkerLease = @splat(null);
         errdefer for (&worker_leases) |*slot| {
@@ -3310,9 +3316,11 @@ test "http host starts listener and serves health route" {
 
 test "raft peer TLS policy protects the owned transport and isolated workers" {
     const alloc = std.testing.allocator;
-    const configured = try requirePeerKeyExchange(.{}, "require_mlkem1024");
-    try std.testing.expectError(error.InvalidRaftTlsKeyExchange, requirePeerKeyExchange(.{}, "invalid"));
-    const floor = try requirePeerKeyExchange(configured, "compatible");
+    const ca_file = if (@import("builtin").os.tag == .windows) "C:\\antfly\\raft-ca.pem" else "/antfly/raft-ca.pem";
+    const configured = try configurePeerTls(.{}, "require_mlkem1024", ca_file);
+    try std.testing.expectError(error.InvalidRaftTlsKeyExchange, configurePeerTls(.{}, "invalid", null));
+    try std.testing.expectError(error.InvalidCaFilePath, configurePeerTls(.{}, null, "relative.pem"));
+    const floor = try configurePeerTls(configured, "compatible", null);
     try std.testing.expectEqual(.require_mlkem1024, floor.tls_key_exchange);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3335,6 +3343,7 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
     defer host.deinit();
     try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executors);
     try std.testing.expectEqual(.require_mlkem1024, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_key_exchange);
+    try std.testing.expectEqualStrings(ca_file, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_ca_file.?);
     try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, host.request_executor.execute(alloc, .{
         .method = .POST,
         .uri = "http://127.0.0.1:1/raft/v1/message",

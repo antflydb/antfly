@@ -11965,15 +11965,18 @@ pub const DataServer = struct {
             std.meta.stringToEnum(httpx.tls.KeyExchangePolicy, raw) orelse return error.InvalidStandbyTlsKeyExchange
         else
             .compatible;
+        const ca_file = platform.env.getenvSlice("ANTFLY_STANDBY_TLS_CA_FILE");
+        if (ca_file) |path| {
+            if (!std.fs.path.isAbsolute(path)) return error.InvalidCaFilePath;
+        }
         if (cfg.executor) |executor| {
-            if (policy != .compatible) return error.StandbyTlsPolicyRequiresNativeExecutor;
+            if (policy != .compatible or ca_file != null) return error.StandbyTlsPolicyRequiresNativeExecutor;
             return executor;
         }
         if (self.hot_standby_standby_replication_http_executor == null) {
-            self.hot_standby_standby_replication_http_executor = antfly.common.http.StdHttpExecutor.init(
-                self.alloc,
-                hotStandbyStandbyReplicationHTTPExecutorConfig(policy),
-            );
+            var executor_config = hotStandbyStandbyReplicationHTTPExecutorConfig(policy);
+            executor_config.tls_ca_file = ca_file;
+            self.hot_standby_standby_replication_http_executor = antfly.common.http.StdHttpExecutor.init(self.alloc, executor_config);
         }
         return self.hot_standby_standby_replication_http_executor.?.executor();
     }
