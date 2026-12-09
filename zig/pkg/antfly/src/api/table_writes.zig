@@ -7232,6 +7232,10 @@ pub const ProvisionedTableWriteSource = struct {
         // share the resident DB while that operation is active. Ordinary
         // writes, restores, and generation changes remain read-exclusive.
         operation_allows_reads: bool = false,
+        // A shared batch cohort retains a single lifecycle fence. Its members
+        // commit under the owner DB's apply guard, which can be dropped while
+        // a writer stages immutable vectors outside its primary transaction.
+        document_batch_users: usize = 0,
         structural_active: bool = false,
         // Set only by the synchronous create/drop path while structural
         // admission is held for one named index. Status may retain sibling
@@ -10725,7 +10729,7 @@ pub const ProvisionedTableWriteSource = struct {
         try cancellation.check();
     }
 
-    const GroupReadAdmission = enum { exclusive, shared_owner };
+    const GroupReadAdmission = enum { exclusive, shared_owner, document_batch };
 
     const GroupAdmissionBlocker = enum { retiring, structural, restore, reader, status, group_operation, transition, generation };
 
@@ -10745,6 +10749,7 @@ pub const ProvisionedTableWriteSource = struct {
             reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
             try self.waitForGroupOperation(io, cancellation);
         }
+        if (admission == .document_batch and self.tryJoinDocumentBatchLocked(table_name, group_id)) return;
         self.activityEntryLocked(table_name, group_id).operation_waiters += 1;
         errdefer self.cancelGroupOperationWaiterLocked(table_name, group_id);
         while (true) {
@@ -10779,9 +10784,25 @@ pub const ProvisionedTableWriteSource = struct {
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
             entry.startOperation(operation_name, trace_id);
-            entry.operation_allows_reads = admission == .shared_owner;
+            entry.operation_allows_reads = admission != .exclusive;
+            entry.document_batch_users = @intFromBool(admission == .document_batch);
             return;
         }
+    }
+
+    fn tryJoinDocumentBatchLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+        if (self.retiring_replica_groups.contains(group_id)) return false;
+        if (self.findTableActivityLocked(table_name, null)) |index| {
+            const activity = self.active_table_activities.items[index];
+            if (activity.structural_active or activity.structural_waiters != 0 or activity.restore_preparations != 0 or activity.structuralReconcileReserved()) return false;
+        }
+        const index = self.findTableActivityLocked(table_name, group_id) orelse return false;
+        const activity = &self.active_table_activities.items[index];
+        if (activity.document_batch_users == 0 or activity.document_batch_users >= 8 or
+            activity.operation_waiters != 0 or activity.transition_waiters != 0 or activity.generation_preparation_active) return false;
+        std.debug.assert(activity.operation_active and activity.operation_allows_reads);
+        activity.document_batch_users += 1;
+        return true;
     }
 
     fn cancelGroupOperationWaiterLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
@@ -10896,6 +10917,10 @@ pub const ProvisionedTableWriteSource = struct {
         const index = self.findTableActivityLocked(table_name, group_id) orelse unreachable;
         std.debug.assert(self.active_table_activities.items[index].operation_active);
         const finished = &self.active_table_activities.items[index];
+        if (finished.document_batch_users != 0) {
+            finished.document_batch_users -= 1;
+            if (finished.document_batch_users != 0) return false;
+        }
         if (finished.operation_id != 0) {
             std.log.info("antfly_stall_group_release group={d} holder={s} operation={d} held_ms={d}", .{
                 group_id, finished.operation_name, finished.operation_id, startupCatchUpMonotonicMs() -| finished.operation_start_ms,
@@ -11239,6 +11264,16 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
         return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, operation_name);
+    }
+
+    fn tryBeginDocumentBatch(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+        const io = self.tableActivityIo();
+        self.table_activity_mutex.lockUncancelable(io);
+        defer self.table_activity_mutex.unlock(io);
+        if (self.tryJoinDocumentBatchLocked(table_name, group_id)) return true;
+        if (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)) return false;
+        self.activityEntryLocked(table_name, group_id).document_batch_users = 1;
+        return true;
     }
 
     fn tryBeginStartupCatchUpGroupOperation(
@@ -22369,14 +22404,42 @@ pub const ProvisionedTableWriteSource = struct {
         return if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
     }
 
+    fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
+        const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
+        if ((!local_route and self.raft_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
+            req.writes.len == 0 or req.sync_level != .write) return false;
+        // Only the ordinary public write shape can overlap. New private
+        // controls automatically fall back to serialized operation admission.
+        inline for (comptime std.meta.fieldNames(db_mod.types.BatchRequest)) |name| {
+            if (comptime !std.mem.eql(u8, name, "writes") and !std.mem.eql(u8, name, "timestamp_ns") and
+                !std.mem.eql(u8, name, "sync_level") and !std.mem.eql(u8, name, "row_policy_database") and
+                !std.mem.eql(u8, name, "row_policy_principal_proof") and !std.mem.eql(u8, name, "row_policy_admitted_at_seconds"))
+            {
+                const value = @field(req, name);
+                switch (@typeInfo(@TypeOf(value))) {
+                    .optional => if (value != null) return false,
+                    .pointer => if (value.len != 0) return false,
+                    else => if (value != @field(db_mod.types.BatchRequest{}, name)) return false,
+                }
+            }
+        }
+        const owner = (if (local_route) self.groupLocalWriteSource() else self.local_write_source) orelse return false;
+        if (!owner.shares_group_owner_with_reads) return false;
+        return if (owner.vtable.concurrent_document_batches) |check| check(owner.ptr) else false;
+    }
+
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
         const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
         db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
-        const admission = self.batchReadAdmission(group);
+        const admission: GroupReadAdmission = if (self.documentBatchAdmission(group, req)) .document_batch else self.batchReadAdmission(group);
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id, @src().fn_name) else self.tryBeginGroupOperation(table_name, group.group_id, @src().fn_name)) {
+            } else if (switch (admission) {
+                .document_batch => self.tryBeginDocumentBatch(table_name, group.group_id),
+                .shared_owner => self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id, @src().fn_name),
+                .exclusive => self.tryBeginGroupOperation(table_name, group.group_id, @src().fn_name),
+            }) {
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             } else {
@@ -34453,6 +34516,56 @@ test "cold serving startup inspection hands the group slot to a queued batch" {
     defer std.testing.allocator.free(retry);
     try std.testing.expectEqual(@as(usize, 1), retry.len);
     try std.testing.expectEqual(@as(u64, 7), retry[0].group_id);
+}
+
+test "cold serving same group document batch proceeds during another batch's source wait" {
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        completed: usize = 0,
+
+        fn supports(_: *anyopaque) bool {
+            return true;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.UnexpectedTopLevelBatch;
+        }
+        fn local(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table: []const u8, req: db_mod.types.BatchRequest) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, req.writes[0].key, "vector")) {
+                // Keep this invocation on the stack as a deferred prepare does.
+                var inner: GroupBatch = .{ .group_id = group_id };
+                defer inner.deinit(alloc);
+                try inner.writes.append(alloc, .{ .key = "document", .value = "{}" });
+                var checks: usize = 0;
+                try self.source.applyProvisionedGroupBatch(alloc, table, inner, .{ .writes = inner.writes.items }, .{ .ptr = &checks, .check_fn = cancelIfBlocked });
+                try std.testing.expectEqual(@as(usize, 1), self.completed);
+                try std.testing.expect(!self.source.tryBeginGroupOperation(table, group_id, @src().fn_name));
+            }
+            self.completed += 1;
+            return {};
+        }
+        fn cancelIfBlocked(ptr: *const anyopaque) !void {
+            const checks: *usize = @ptrCast(@alignCast(@constCast(ptr)));
+            checks.* += 1;
+            if (checks.* > 1) return error.SecondDocumentBlocked;
+        }
+    };
+    const a = std.testing.allocator;
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var fixture = Fixture{ .source = &source };
+    source.local_write_source = .{ .ptr = &fixture, .shares_group_owner_with_reads = true, .vtable = &.{
+        .batch = Fixture.batch,
+        .batch_group_local = Fixture.local,
+        .concurrent_document_batches = Fixture.supports,
+    } };
+    var outer: GroupBatch = .{ .group_id = 7 };
+    defer outer.deinit(a);
+    try outer.writes.append(a, .{ .key = "vector", .value = "{}" });
+    try source.applyProvisionedGroupBatch(a, "docs", outer, .{ .writes = outer.writes.items }, .none);
+    try std.testing.expectEqual(@as(usize, 2), fixture.completed);
+    try std.testing.expect(source.tryBeginGroupOperation("docs", 7, @src().fn_name));
+    source.endGroupOperation("docs", 7);
 }
 
 test "cold serving write admission with a pinned reader and queued transition" {
