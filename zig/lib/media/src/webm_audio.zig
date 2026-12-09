@@ -95,13 +95,17 @@ pub const audio_track_type: u8 = 2;
 /// Segment and Cluster elements (used by live/streamed recordings such as
 /// MediaRecorder output) and all three Matroska lacing modes.
 pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudio {
-    const segment_payload = try segmentPayload(audio_bytes, .{});
+    return demuxControlled(allocator, audio_bytes, .{});
+}
+
+pub fn demuxControlled(allocator: std.mem.Allocator, audio_bytes: []const u8, control: Control) !DemuxedAudio {
+    const segment_payload = try segmentPayload(audio_bytes, control);
     var state = DemuxState{};
     errdefer state.access_units.deinit(allocator);
     errdefer state.access_unit_times_ns.deinit(allocator);
     errdefer state.padding.deinit(allocator);
 
-    try parseSegment(allocator, segment_payload, &state);
+    try parseSegmentControlled(allocator, segment_payload, &state, control);
 
     const track = state.track orelse return error.UnsupportedAudioFormat;
     const codec = track.codec orelse return error.UnsupportedAudioFormat;
@@ -219,16 +223,21 @@ pub const DemuxState = struct {
 };
 
 pub fn parseSegment(allocator: std.mem.Allocator, payload: []const u8, state: *DemuxState) !void {
+    return parseSegmentControlled(allocator, payload, state, .{});
+}
+
+fn parseSegmentControlled(allocator: std.mem.Allocator, payload: []const u8, state: *DemuxState, control: Control) !void {
     var cursor: usize = 0;
     while (cursor < payload.len) {
+        try control.check();
         const elem = try readElementHeader(payload, cursor);
         switch (elem.id) {
             info_id => try parseInfo(try elementPayload(payload, elem), state),
-            tracks_id => try parseTracks(try elementPayload(payload, elem), state),
+            tracks_id => try parseTracksControlled(try elementPayload(payload, elem), state, control),
             cluster_id => {
                 const track = state.track orelse return error.UnsupportedAudioFormat;
                 const cluster_bytes = payload[elem.data_start..];
-                const consumed = try parseCluster(
+                const consumed = try parseClusterControlled(
                     cluster_bytes,
                     elem.size,
                     track.number,
@@ -237,6 +246,7 @@ pub fn parseSegment(allocator: std.mem.Allocator, payload: []const u8, state: *D
                     &state.access_unit_times_ns,
                     state.timestamp_scale_ns,
                     &state.padding,
+                    control,
                 );
                 cursor = elem.data_start + consumed;
                 continue;
@@ -369,6 +379,20 @@ pub fn parseCluster(
     timestamp_scale_ns: u64,
     padding: *std.ArrayList(BlockPadding),
 ) !usize {
+    return parseClusterControlled(remaining, known_size, target_track, allocator, access_units, access_unit_times_ns, timestamp_scale_ns, padding, .{});
+}
+
+fn parseClusterControlled(
+    remaining: []const u8,
+    known_size: ?u64,
+    target_track: u64,
+    allocator: std.mem.Allocator,
+    access_units: *std.ArrayList([]const u8),
+    access_unit_times_ns: *std.ArrayList(u64),
+    timestamp_scale_ns: u64,
+    padding: *std.ArrayList(BlockPadding),
+    control: Control,
+) !usize {
     const limit: usize = if (known_size) |sz| blk: {
         const cast_size = std.math.cast(usize, sz) orelse return error.UnsupportedAudioFormat;
         if (cast_size > remaining.len) return error.UnsupportedAudioFormat;
@@ -379,6 +403,7 @@ pub fn parseCluster(
     // Matroska requires a cluster's Timestamp to precede its blocks.
     var cluster_ticks: u64 = 0;
     while (cursor < limit) {
+        try control.check();
         if (known_size == null) {
             const peek = readElementHeader(remaining, cursor) catch break;
             if (!isClusterChildId(peek.id)) break;
@@ -395,7 +420,7 @@ pub fn parseCluster(
                 cluster_ticks,
                 timestamp_scale_ns,
             ),
-            block_group_id => try parseBlockGroup(
+            block_group_id => try parseBlockGroupControlled(
                 try elementPayload(remaining, elem),
                 target_track,
                 allocator,
@@ -404,6 +429,7 @@ pub fn parseCluster(
                 cluster_ticks,
                 timestamp_scale_ns,
                 padding,
+                control,
             ),
             else => {},
         }
@@ -426,11 +452,26 @@ pub fn parseBlockGroup(
     timestamp_scale_ns: u64,
     padding: *std.ArrayList(BlockPadding),
 ) !void {
+    return parseBlockGroupControlled(payload, target_track, allocator, access_units, access_unit_times_ns, cluster_ticks, timestamp_scale_ns, padding, .{});
+}
+
+fn parseBlockGroupControlled(
+    payload: []const u8,
+    target_track: u64,
+    allocator: std.mem.Allocator,
+    access_units: *std.ArrayList([]const u8),
+    access_unit_times_ns: *std.ArrayList(u64),
+    cluster_ticks: u64,
+    timestamp_scale_ns: u64,
+    padding: *std.ArrayList(BlockPadding),
+    control: Control,
+) !void {
     var cursor: usize = 0;
     const first = access_units.items.len;
     var pending_discard: ?[]const u8 = null;
 
     while (cursor < payload.len) {
+        try control.check();
         const elem = try readElementHeader(payload, cursor);
         switch (elem.id) {
             block_id => {
@@ -1001,6 +1042,22 @@ test "WebM joint video and audio index reuses the block prefix" {
     const bytes = "\x1a\x45\xdf\xa3\x87\x42\x82\x84webm" ++
         "\x18\x53\x80\x67" ++ [_]u8{0x80 | segment.len} ++ segment;
     try std.testing.expect(try hasSupportedTrack(bytes, .{}));
+    const Cancel = struct {
+        checks: usize = 0,
+        stop_at: ?usize = null,
+
+        fn check(context: ?*const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(context.?)));
+            self.checks += 1;
+            if (self.checks == self.stop_at) return error.Canceled;
+        }
+    };
+    var cancel = Cancel{};
+    const control = Control{ .context = &cancel, .check_fn = Cancel.check };
+    var demuxed = try demuxControlled(std.testing.allocator, bytes, control);
+    demuxed.deinit();
+    cancel = .{ .stop_at = cancel.checks };
+    try std.testing.expectError(error.Canceled, demuxControlled(std.testing.allocator, bytes, control));
     // Track selection needs no Cluster payload, even in a live Segment.
     const live_header = "\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff";
     const tracks_header = "\x16\x54\xae\x6b";

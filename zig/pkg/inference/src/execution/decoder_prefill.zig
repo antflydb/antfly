@@ -1477,7 +1477,9 @@ pub const Runtime = struct {
             self.state.isPaged())
         {
             const rows = nativeChunkRows(cb, self.forward.context.gpt_config.*, request.sequence_length, request.plan.chunk_rows);
-            if (rows) |bounded_rows| if (request.sequence_length > bounded_rows and try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows)) {
+            if (rows) |bounded_rows| if (request.sequence_length > bounded_rows) {
+                if (!try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows))
+                    return error.MemoryBudgetExceeded;
                 owned = false;
                 defer cb.free(embeddings);
                 return self.runEmbeddingChunks(embeddings, request, bounded_rows);

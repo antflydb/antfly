@@ -3140,14 +3140,15 @@ fn containerAudioSampleBound(allocator: std.mem.Allocator, bytes: []const u8, op
     const kind = generic.detectFormatWithOptions(bytes, options) orelse return null;
     if (kind != .webm and kind != .mp4) return null;
     var budget = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = allocator, .limit = generic.default_decode_working_bytes };
-    try options.control.check();
+    const control = @import("antfly_media").source.Control{ .context = options.control.context, .check_fn = options.control.check_fn };
+    try control.check();
     if (kind == .webm) {
-        var track = generic.webm.demux(budget.allocator(), bytes) catch |err| return if (budget.denied) error.AudioTooLarge else err;
+        var track = @import("antfly_media").webm_audio.demuxControlled(budget.allocator(), bytes, control) catch |err| return if (budget.denied) error.AudioTooLarge else err;
         defer track.deinit();
         const bound = (try generic.webm.sampleUpperBound(track, options.control)) orelse return null;
         return .{ .samples = bound.samples, .rate = bound.rate };
     }
-    var track = generic.mp4.demux(budget.allocator(), bytes) catch |err| return if (budget.denied) error.AudioTooLarge else err;
+    var track = @import("antfly_media").mp4_audio.demuxControlled(budget.allocator(), bytes, control) catch |err| return if (budget.denied) error.AudioTooLarge else err;
     defer track.deinit();
     try options.control.check();
     const frames: usize, const rate: u32 = switch (track.codec) {

@@ -168,8 +168,8 @@ antfly inference generate /models/gemma4 'Describe this video.' \
 
 The CLI, native generation library, and inference gateway support video. Named
 gateway targets declare `video: supported` under `inference_capabilities`.
-With the E2B or E4B audio projector, the same video prompt includes the supported
-MP4 or WebM soundtrack. For example, use `Transcribe the spoken words exactly.`
+With a compatible E2B, E4B, or 12B audio projector, the same video prompt includes
+the supported MP4 or WebM soundtrack. For example, use `Transcribe the spoken words exactly.`
 with `--video clip.webm`. The Google 26B-A4B QAT projector accepts visual input
 only. To analyze dialogue with 26B-A4B, transcribe the soundtrack first and
 include the transcript as text alongside the video. For speech-only requests,

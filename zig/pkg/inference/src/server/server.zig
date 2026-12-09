@@ -15963,16 +15963,31 @@ pub const Node = struct {
             prompt = expanded;
         }
         const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        var media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
-            allocator,
-            model_dir,
-            messages,
-            gpt_config,
-            qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
-            if (audio_projector) |store| &store.gguf.parsed else null,
-            control,
-            inspection,
-        );
+        var media_admission = media: {
+            const AdmittedAllocator = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
+            // Packet tables are temporary and may grow before the generation
+            // reservation. Charge growth to the process and free it before
+            // acquiring that reservation.
+            var probe = AdmittedAllocator{
+                .backing = std.heap.smp_allocator,
+                .session = model.session.withAdmissionControl(control),
+            };
+            defer probe.deinit();
+            const probe_allocator = if (audio_projector != null and AdmittedAllocator.fromAllocator(allocator) == null)
+                probe.allocator()
+            else
+                allocator;
+            break :media generation.nativeGenerationMediaAdmissionWithInspection(
+                probe_allocator,
+                model_dir,
+                messages,
+                gpt_config,
+                qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
+                if (audio_projector) |store| &store.gguf.parsed else null,
+                control,
+                inspection,
+            ) catch |err| return if (err == error.OutOfMemory) probe.admission_error orelse err else err;
+        };
         const preliminary_media_allowance = generation.nativeGenerationPreliminaryMediaTokenAllowance(messages, gpt_config);
         const prompt_token_limit = try generation.nativeGenerationPromptTokenLimit(
             gpt_config,

@@ -190,7 +190,7 @@ Local Gemma 4 generators with a projector accept one video per request, alongsid
 text but not image or audio parts anywhere in that request. Earlier turns can contain
 text. `context_management` rejects video, because it only plans text. Generators
 target one frame per second and uniformly cap the selection at 32 across the clip.
-Local E2B and E4B projectors can also consume audio embedded in that video.
+Compatible E2B, E4B, and 12B projectors can also consume audio embedded in that video.
 MP4 accepts supported AAC and ALAC tracks. For WebM with Opus or Vorbis,
 the first audio track must carry its codec initialization data. A silent video
 and a model with a vision-only projector use the selected frames alone.
