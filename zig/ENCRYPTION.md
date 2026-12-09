@@ -429,6 +429,18 @@ calls for immediate acceleration by National Security Systems owners,
 operators and vendors.
 [Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [U.S. government joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
+Qualify a deployment for post-quantum operation as a whole. Record the
+configured minimum and observed result for each connection and durable
+proof family. Track exceptions by endpoint or format and include recovery
+clients in the inventory. Test these controls independently.
+
+| Boundary | Acceptance evidence |
+| --- | --- |
+| Client, Raft, standby and recovery traffic | Every hop carrying plaintext or key material negotiates the configured ML-KEM group. Include both sides of TLS termination and separately check ML-DSA authentication where required. Classical-only handshakes, and classical server identities under the strict authentication policy, fail before the operation. |
+| Portable backups, file keys and recovery copies | Inventory the archive and page ciphers, each key wrapper and version, and how offline keys reach recovery operators. Antfly uses symmetric wrappers for local keyrings and direct symmetric AWS KMS operations. Qualify any external public-key wrapper or delivery mechanism separately. Require approved KEMs for new public-key protection, and test restore with the destination provider and recovery identity. |
+| Durable proofs and enrollment | Enroll ML-DSA verifiers before enforcing the new minimum for fresh proofs. Test that activation survives restart, voter replacement and restore. Retain historical verification keys for pre-migration backups and prevent restored historical metadata from authorizing fresh classical proofs. |
+| Customer-encrypted SQL values | Inventory passphrase strength and any external key distribution independently of table encryption and TLS. The supported `pgp_sym_*` functions produce passphrase-based OpenPGP for PostgreSQL compatibility. They neither enroll a recipient KEM key nor select the database's encryption policy. |
+
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 For Amazon S3, record CloudTrail data events for a backup and recovery
 drill using a fresh object key and a small single-request upload. Verify
@@ -735,7 +747,12 @@ provider and key version, and the channel used to send the backup and its
 recovery material. Qualify a restore from an isolated recovery environment
 using the enforced TLS policy and retained verification keys. Tightening
 TLS protects subsequent transfers. Assess earlier transfers separately
-when deciding which backup and recovery material to rotate.
+when deciding which backup and recovery material to rotate. If a key or
+plaintext may already have been exposed, a new transport policy or a
+rewrap of the same data key cannot protect the captured copies. Rekey
+retained archives when the data key may be compromised and separately
+retire old archive versions and recovery copies according to retention
+policy.
 
 For each format, track the signer, verification key generation and
 oldest readable proof version. Upgrade verifiers and recovery readers
