@@ -22636,7 +22636,10 @@ pub const DataServer = struct {
         const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
-        const format = if (inherited_rows)
+        const restored_lineage = if (req.restore_staging) |command| command.carriesArtifactLineage() else false;
+        const format = if (restored_lineage)
+            api.restore_artifact_lineage_reader
+        else if (inherited_rows)
             api.context_inherited_rows_reader
         else if (row_evidence)
             api.context_row_evidence_reader
@@ -47176,6 +47179,26 @@ fn consumerTests() type {
             var audit_decoded = try data_raft_batch.decode(alloc, audit_bytes);
             defer audit_decoded.deinit(alloc);
             try std.testing.expect(audit_decoded.batch.req.restore_staging.?.qualifiesMissingArtifactAudiences());
+
+            const lineage_floor = protocol.batch_restore_artifact_lineage_protocol_version;
+            request.restore_staging.?.import_page.artifact_page = false;
+            request.restore_staging.?.import_page.artifact_audience_page = false;
+            request.restore_staging.?.import_page.artifact_owner_audience_page = false;
+            request.restore_staging.?.import_page.artifact_missing_audience_page = false;
+            request.restore_staging.?.import_page.artifact_lineage_page = true;
+            request.restore_staging.?.import_page.artifacts = &.{.{
+                .key = "archived lineage",
+                .value = "{}",
+                .source_context_declaration = "{}",
+            }};
+            try std.testing.expectEqual(lineage_floor, try DataServer.requiredRaftBatchProtocolVersion(alloc, request));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(request, lineage_floor - 1, 100));
+            const lineage_bytes = try data_raft_batch.encode(alloc, "docs", try DataServer.raftBatchRequestForActiveProtocol(request, lineage_floor, 100));
+            defer alloc.free(lineage_bytes);
+            var lineage_decoded = try data_raft_batch.decode(alloc, lineage_bytes);
+            defer lineage_decoded.deinit(alloc);
+            try std.testing.expect(lineage_decoded.batch.req.restore_staging.?.carriesArtifactLineage());
+            try std.testing.expectEqualStrings("{}", lineage_decoded.batch.req.restore_staging.?.import_page.artifacts[0].source_context_declaration.?);
         }
 
         test "data runtime provisioned cache warmup defers the linked serving owner" {

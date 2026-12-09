@@ -13605,18 +13605,22 @@ pub const DB = struct {
                 },
                 .import_page, .rewrite_page => |page| {
                     if (req.writes.len +| req.deletes.len > 128 or page.timestamps.len != req.writes.len or page.next.len > 8 * 1024 * 1024) return error.InvalidRestoreStagingCommand;
+                    const metadata_page = page.artifact_page or page.artifact_lineage_page or page.projection_page or page.source_generation_proof_page;
                     if ((page.artifact_missing_audience_page and !page.artifact_page) or
                         (page.artifact_owner_audience_page and !page.artifact_audience_page) or
                         (page.artifact_audience_page and !page.artifact_page) or
                         page.artifacts.len > (if (page.source_generation_proof_page) @as(usize, 1024) else 128) or
-                        @as(u8, @intFromBool(page.artifact_page)) + @as(u8, @intFromBool(page.projection_page)) + @as(u8, @intFromBool(page.source_generation_proof_page)) > 1 or
-                        ((page.artifact_page or page.projection_page or page.source_generation_proof_page) and (control != .import_page or req.writes.len != 0 or req.deletes.len != 0)) or
-                        (!page.artifact_page and !page.projection_page and !page.source_generation_proof_page and page.artifacts.len != 0)) return error.InvalidRestoreStagingCommand;
+                        @as(u8, @intFromBool(page.artifact_page)) + @as(u8, @intFromBool(page.artifact_lineage_page)) +
+                            @as(u8, @intFromBool(page.projection_page)) + @as(u8, @intFromBool(page.source_generation_proof_page)) > 1 or
+                        (metadata_page and (control != .import_page or req.writes.len != 0 or req.deletes.len != 0)) or
+                        (!metadata_page and page.artifacts.len != 0) or
+                        (page.artifact_lineage_page and (req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
+                            req.transforms.len != 0 or req.merge_artifacts.len != 0 or page.population != null or page.source_effects != 0))) return error.InvalidRestoreStagingCommand;
                     var timestamps: std.StringHashMapUnmanaged(u64) = .empty;
                     defer timestamps.deinit(self.alloc);
                     var ttl_sources: std.StringHashMapUnmanaged(i128) = .empty;
                     defer ttl_sources.deinit(self.alloc);
-                    if (page.document_timestamps != null and (relationalColumns(self) != null or page.artifact_page or page.projection_page or page.source_generation_proof_page)) return error.InvalidRestoreStagingCommand;
+                    if (page.document_timestamps != null and (relationalColumns(self) != null or metadata_page)) return error.InvalidRestoreStagingCommand;
                     var input_bytes: usize = 0;
                     var previous_artifact: ?[]const u8 = null;
                     var has_document_artifacts = false;
@@ -13626,9 +13630,23 @@ pub const DB = struct {
                     defer if (audience_progress) |*progress| progress.deinit();
                     var owner_identity_buf: [audience.max_server_table_identity_len]u8 = undefined;
                     const owner_identity = audience.formatServerTableIdentity(&owner_identity_buf, self.core.identity_namespace.table_id);
+                    var lineage_validation = std.heap.ArenaAllocator.init(self.alloc);
+                    defer lineage_validation.deinit();
                     for (page.artifacts) |artifact| {
+                        const declaration = artifact.source_context_declaration orelse "";
+                        if (page.artifact_lineage_page != (declaration.len != 0) or
+                            (!page.artifact_lineage_page and artifact.source_context_declaration != null))
+                            return error.InvalidRestoreStagingCommand;
+                        input_bytes +|= artifact.key.len +| artifact.value.len +| declaration.len;
+                        if (input_bytes > audience.max_archived_lineage_batch_bytes) return error.TransactionTooLarge;
                         const audience_entry = page.artifact_page and std.mem.startsWith(u8, artifact.key, &audience.publication_audience_prefix);
-                        if (page.source_generation_proof_page) {
+                        if (page.artifact_lineage_page) {
+                            _ = lineage_validation.reset(.retain_capacity);
+                            const a = lineage_validation.allocator();
+                            try audience.validateArchivedLineageEntry(a, artifact.key, artifact.value);
+                            const archived = try audience.parseArchivedLineageKey(a, artifact.key);
+                            if (!self.core.byteRange().contains(archived.doc)) return error.KeyOutOfRange;
+                        } else if (page.source_generation_proof_page) {
                             const portable = @import("../portable_backup.zig");
                             const accepted = @import("relational/integrity/generation_admission.zig");
                             if (!std.mem.startsWith(u8, artifact.key, portable.source_generation_admission_prefix) or
@@ -13657,14 +13675,12 @@ pub const DB = struct {
                         } else if (!(if (page.projection_page) isMergeArtifactKey(artifact.key) else isRestoreArtifactKey(artifact.key))) return error.InvalidRestoreStagingCommand;
                         if (previous_artifact) |previous| if (std.mem.order(u8, previous, artifact.key) != .lt) return error.InvalidRestoreStagingCommand;
                         previous_artifact = artifact.key;
-                        if (!page.source_generation_proof_page and !audience_entry) {
+                        if (!page.artifact_lineage_page and !page.source_generation_proof_page and !audience_entry) {
                             has_document_artifacts = true;
                             const owner = (try internal_keys.decodeDocumentComponentAlloc(self.alloc, artifact.key)) orelse return error.InvalidRestoreStagingCommand;
                             defer self.alloc.free(owner);
                             if (!self.core.byteRange().contains(owner)) return error.KeyOutOfRange;
                         }
-                        input_bytes = std.math.add(usize, input_bytes, artifact.key.len +| artifact.value.len) catch return error.TransactionTooLarge;
-                        if (input_bytes > 16 * 1024 * 1024) return error.TransactionTooLarge;
                     }
                     const population_version: ?u64 = if (page.population != null) population: {
                         var progress = try @import("restore_staging.zig").Progress.decode(self.alloc, page.next);
@@ -13694,10 +13710,11 @@ pub const DB = struct {
                     }
                     var apply_req = req;
                     apply_req.restore_staging = null;
-                    apply_req.sync_level = if (page.artifact_page or page.source_generation_proof_page) .write else .full_index;
+                    const primary_only = page.artifact_page or page.artifact_lineage_page or page.source_generation_proof_page;
+                    apply_req.sync_level = if (primary_only) .write else .full_index;
                     var apply_opts = opts;
-                    apply_opts.wait_for_sync_level = !page.artifact_page and !page.source_generation_proof_page;
-                    apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
+                    apply_opts.wait_for_sync_level = !primary_only;
+                    apply_opts.restore_staging = .{ .expected = page.expected, .next = page.next, .scope = page.scope, .rewrite = control == .rewrite_page, .source_effects = page.source_effects, .artifact_page = page.artifact_page, .artifact_lineage_page = page.artifact_lineage_page, .projection_page = page.projection_page, .source_generation_proof_page = page.source_generation_proof_page, .population = page.population };
                     apply_opts.restore_timestamps = &timestamps;
                     apply_opts.restore_ttl_sources = if (page.document_timestamps != null) &ttl_sources else null;
                     apply_opts.restore_document_version_floor = if (page.document_timestamps) |metadata| metadata.version_floor else 0;
@@ -52316,6 +52333,81 @@ pub const DB = struct {
         return self.prepareRestoreStagingPageInternal(alloc, scope, source, max_rows, cancellation, program);
     }
 
+    fn prepareRestoreArtifactLineage(
+        source: *DB,
+        a: Allocator,
+        next: *@import("restore_staging.zig").Progress,
+        max_rows: usize,
+        cancellation: types.CancellationToken,
+    ) !?[]const @import("restore_staging.zig").Artifact {
+        const staging = @import("restore_staging.zig");
+        const scope = next.scope;
+        if (!scope.preserve_artifacts or scope.audience_bindings.len == 0 or
+            !next.rows_complete or next.projection_cursor.len != 0) return null;
+        const previous = next.lineage_cursor orelse "";
+        if (next.lineage_cursor != null and previous.len == 0) return null;
+
+        if (try portable_backup.restoredAudienceArchiveScope(a, source.core.store, scope.digest()) == null) {
+            if (previous.len != 0) return error.RestoreStagingScopeChanged;
+            return null;
+        }
+        var read = try source.core.store.beginReadTxn();
+        defer read.abort();
+        var cursor = try read.openCursor();
+        defer cursor.close();
+        const prefix = &context_dependency_store.archived_lineage_prefix;
+        var entry = try cursor.seekAtOrAfter(if (previous.len == 0) prefix else previous);
+        if (previous.len != 0) {
+            if (entry == null or !std.mem.eql(u8, entry.?.key, previous)) return error.RestoreStagingScopeChanged;
+            entry = try cursor.next();
+        } else if (entry == null or !std.mem.startsWith(u8, entry.?.key, prefix)) return null;
+
+        const catalog = @import("catalog/enrichment_catalog.zig");
+        const catalog_bytes = read.get(@import("artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        const configs = if (catalog_bytes) |bytes| try catalog.deserializeCatalog(a, bytes) else &.{};
+        var declarations: std.StringHashMapUnmanaged([]const u8) = .empty;
+        for (configs) |cfg| {
+            if (cfg.supportsRestoredLineage()) try declarations.put(a, cfg.name, cfg.context_sources_json);
+        }
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var page: std.ArrayList(staging.Artifact) = .empty;
+        var continuation: std.ArrayList(u8) = .empty;
+        defer continuation.deinit(a);
+        var bytes: usize = 0;
+        var scanned: usize = 0;
+        while (entry) |row| : (entry = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, prefix)) {
+                entry = null;
+                break;
+            }
+            if (scanned == max_rows) break;
+            if (cancellation.isCancelled()) return error.Canceled;
+            _ = scratch.reset(.retain_capacity);
+            const key = try context_dependency_store.parseArchivedLineageKey(scratch.allocator(), row.key);
+            if (!source.core.byteRange().contains(key.doc)) return error.KeyOutOfRange;
+            if (declarations.get(key.artifact)) |declaration| {
+                const size = row.key.len +| row.value.len +| declaration.len;
+                if (size > context_dependency_store.max_archived_lineage_batch_bytes) return error.TransactionTooLarge;
+                if (bytes + size > context_dependency_store.max_archived_lineage_batch_bytes) break;
+                try page.append(a, .{
+                    .key = try a.dupe(u8, row.key),
+                    .value = try a.dupe(u8, row.value),
+                    .source_context_declaration = declaration,
+                });
+                bytes += size;
+            }
+            continuation.clearRetainingCapacity();
+            try continuation.appendSlice(a, row.key);
+            scanned += 1;
+        }
+        next.lineage_cursor = if (entry == null) "" else try a.dupe(u8, continuation.items);
+        return page.items;
+    }
+
     fn prepareRestoreStagingPageInternal(self: *DB, alloc: Allocator, scope: @import("restore_staging.zig").Scope, source: *DB, max_rows: usize, cancellation: types.CancellationToken, program: ?*const @import("relational/schema_change/rewrite_staging.zig").ProgramSet) !@import("restore_staging.zig").PreparedPage {
         const staging = @import("restore_staging.zig");
         if (max_rows == 0 or max_rows > 128 or source.open_mode != .query_readonly or !source.core.identity_namespace.eql(scope.source_namespace)) return error.InvalidRestoreStagingCommand;
@@ -52359,6 +52451,17 @@ pub const DB = struct {
             } } } };
         }
         if (next.rewrite) |rewrite| if (rewrite.snapshot_complete) return .{ .arena = arena, .phase = next.phase, .batch = null };
+        if (try prepareRestoreArtifactLineage(source, owned, &next, max_rows, cancellation)) |artifacts| {
+            const encoded_progress = try next.encode(owned);
+            return .{ .arena = arena, .phase = next.phase, .batch = .{ .sync_level = .write, .restore_staging = .{ .import_page = .{
+                .expected = staging.digest(raw),
+                .next = encoded_progress,
+                .scope = scope.digest(),
+                .timestamps = &.{},
+                .artifact_lineage_page = true,
+                .artifacts = artifacts,
+            } } } };
+        }
         if (scope.preserve_artifacts and (!next.artifacts_complete or next.rows_complete)) {
             // Import immutable generated inputs before primary rows. Normal
             // row preparation can then rebuild target-local index identities
@@ -52368,6 +52471,7 @@ pub const DB = struct {
             var artifacts_cursor = try read.openCursor();
             defer artifacts_cursor.close();
             const projections = next.rows_complete;
+            if (projections) next.lineage_cursor = null;
             var write_plan = if (!projections) try self.core.index_manager.acquireWritePlanSnapshot() else null;
             defer if (write_plan) |*view| view.release();
             const continuation = if (projections) &next.projection_cursor else &next.artifact_cursor;
@@ -52852,6 +52956,7 @@ pub const DB = struct {
             }
         }
         next.phase = phase;
+        if (phase == .canceled) next.lineage_cursor = null;
         const encoded = try next.encode(alloc);
         defer alloc.free(encoded);
         try txn.put(staging.key, encoded);
@@ -174726,17 +174831,69 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer a.free(historical_owner);
     const declaration = try contextSourcesTestDeclarationAlloc(a, "{\"organization\":{\"document\":{\"key_from\":\"/org\"},\"fields\":[\"voice\"]}}");
     defer a.free(declaration);
+    var context = try @import("enrichment/context_sources.zig").parseStoredJson(a, declaration);
+    defer context.deinit();
+    const archived_output = "sealed summary bytes";
+    var output_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archived_output, &output_digest, .{});
+    const manifest = try audience.encodeManifestAlloc(a, .{
+        .version = 2,
+        .generation = 1,
+        .input_fingerprint = @splat(9),
+        .config_digest = context.digest(),
+        .output_digest = output_digest,
+        .frontier = "{\"srv:10\":\"original cut\"}",
+        .inputs = &.{.{
+            .source = "organization",
+            .table_id = "srv:10",
+            .key = "doc",
+            .revision = @splat(7),
+            .row_digest = audience.sourceRowDigest("{}"),
+        }},
+    });
+    defer a.free(manifest);
+    const archived_key = try audience.archivedLineageKeyAlloc(a, "doc", "own");
+    defer a.free(archived_key);
+    const tampered_key = try audience.archivedLineageKeyAlloc(a, "doc", "tampered");
+    defer a.free(tampered_key);
     {
         var source = try DB.open(a, source_dir.path(), source_options);
         defer source.close();
         try source.batch(.{ .writes = &.{.{ .key = "doc", .value = "{}" }} });
-        try source.addEnrichment(.{ .name = "archived_only", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+        for ([_][]const u8{ "archived_only", "own", "tampered" }) |name| {
+            try source.addEnrichment(.{ .name = name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
+        }
+        for ([_][]const u8{ "own", "tampered" }, [_][]const u8{ archived_output, "wrong output" }) |name, output| {
+            const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", name);
+            defer a.free(key);
+            try source.core.store.put(key, output);
+        }
+        try source.core.store.put(archived_key, manifest);
+        try source.core.store.put(tampered_key, manifest);
+
+        // Model the sealed decoder's completed checkpoint. Its archive block
+        // decoding and verification are exercised by the portable backup suite.
+        const checkpoint = try std.json.Stringify.valueAlloc(a, .{
+            .scope = scope.digest(),
+            .proof_digest = @as([32]u8, @splat(8)),
+            .audience_archive_scope = scope.source_artifact_digest,
+            .phase = "done",
+        }, .{});
+        defer a.free(checkpoint);
+        try source.core.store.put(portable_backup.cohort_import_checkpoint_key, checkpoint);
         try source.core.store.put(raw, "");
         try source.core.store.put(older, "");
-        try source.core.store.put(raw_owner, "");
-        try source.core.store.put(audience.publication_audience_prefix ++ "own\x00\x00", "");
         try source.core.store.put(historical_owner, "");
-        try source.core.store.put(audience.publication_audience_prefix ++ "related\x00\x00srv:7", "");
+        for ([_][]const u8{
+            raw_owner,
+            audience.publication_audience_prefix ++ "own\x00\x00",
+            audience.publication_audience_prefix ++ "related\x00\x00srv:7",
+            audience.publication_audience_prefix ++ "tampered\x00\x00srv:10",
+        }) |key| {
+            const qualified_key = try audience.rebindPublicationAudienceToArchive(a, key, scope.source_artifact_digest);
+            defer a.free(qualified_key);
+            try source.core.store.put(qualified_key, "");
+        }
     }
     var readonly = source_options;
     readonly.open_mode = .query_readonly;
@@ -174744,7 +174901,7 @@ test "db restore staged pages preserve publication audiences across bounded page
     defer source.close();
     var target = try DB.open(a, target_dir.path(), target_options);
     defer target.close();
-    for ([_][]const u8{ "legacy", "legacy_second", "own" }) |name| {
+    for ([_][]const u8{ "legacy", "legacy_second", "own", "tampered" }) |name| {
         try target.addEnrichment(.{ .name = name, .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}", .context_sources_json = declaration });
     }
     try target.reserveRestoreStaging(a, scope.plan_id, scope.plan_digest, scope.target_namespace);
@@ -174759,7 +174916,8 @@ test "db restore staged pages preserve publication audiences across bounded page
 
     var audience_pages: usize = 0;
     var policy_pages: usize = 0;
-    for (0..20) |i| {
+    var lineage_pages: usize = 0;
+    for (0..40) |i| {
         var prepared = try target.prepareRestoreStagingPage(a, scope, &source, 1, .none);
         defer prepared.deinit();
         const request = prepared.batch orelse return error.TestUnexpectedResult;
@@ -174789,6 +174947,18 @@ test "db restore staged pages preserve publication audiences across bounded page
                 try std.testing.expectError(error.InvalidRestoreStagingCommand, target.batch(invalid));
             }
         }
+        if (decoded.req.restore_staging.?.carriesArtifactLineage()) {
+            lineage_pages += 1;
+            const bytes = try replication_effects_mod.encodeBatchMutationRequestAlloc(a, decoded.req);
+            defer a.free(bytes);
+            var record = begin_record;
+            record.payload = bytes;
+            var replay = try replication_effects_mod.decodeBatchMutationRequest(a, record);
+            defer replay.deinit();
+            try std.testing.expectEqual(replication_effects_mod.restore_artifact_lineage_version, replay.value.schema_version);
+            try std.testing.expect(replay.value.request.restore_staging.?.carriesArtifactLineage());
+            try std.testing.expect(try replication_effects_mod.decodeRestoreFinishForReplay(a, record) == null);
+        }
         try target.batch(decoded.req);
         target.close();
         target = try DB.open(a, target_dir.path(), target_options);
@@ -174796,6 +174966,15 @@ test "db restore staged pages preserve publication audiences across bounded page
     } else return error.TestUnexpectedResult;
     try std.testing.expect(audience_pages >= 3);
     try std.testing.expect(policy_pages >= 3);
+    try std.testing.expectEqual(@as(usize, 2), lineage_pages);
+    try std.testing.expectError(error.NotFound, target.core.store.get(a, archived_key));
+    try std.testing.expectError(error.NotFound, target.core.store.get(a, tampered_key));
+    var restored = (try target.readContextArtifactPublication(a, "doc", "own")) orelse return error.TestUnexpectedResult;
+    defer restored.deinit(a);
+    try std.testing.expectEqualStrings(archived_output, restored.payload);
+    try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "original cut") == null);
+    try std.testing.expectError(error.ArtifactLineageUnavailable, target.readContextArtifactPublication(a, "doc", "tampered"));
     try target.batch(.{ .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .validated } } });
     try target.batch(.{ .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .published } } });
     try std.testing.expectError(error.NotFound, target.core.store.get(a, raw));

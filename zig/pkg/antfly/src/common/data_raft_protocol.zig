@@ -109,7 +109,9 @@ pub const batch_graph_upload_journal_protocol_version: u16 = 93;
 pub const batch_context_row_evidence_protocol_version: u16 = 94;
 /// Version 95 retains exact inherited rows in a publication intent.
 pub const batch_context_inherited_rows_protocol_version: u16 = 95;
-pub const batch_protocol_version: u16 = batch_context_inherited_rows_protocol_version;
+/// Version 96 restores bound lineage through an authenticated owner mapping.
+pub const batch_restore_artifact_lineage_protocol_version: u16 = 96;
+pub const batch_protocol_version: u16 = batch_restore_artifact_lineage_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.context_dependency) |command| if (command.carries_inherited_rows) return batch_context_inherited_rows_protocol_version;
@@ -120,6 +122,7 @@ pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     }
     if (req.context_dependency) |command| if (command.carries_inherited_audience) return batch_inherited_context_audience_protocol_version;
     if (req.restore_staging) |command| {
+        if (command.carriesArtifactLineage()) return batch_restore_artifact_lineage_protocol_version;
         if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;
         if (command.bindsArtifactAudiences()) return batch_restore_owner_audience_protocol_version;
         if (command.carriesArtifactAudiences()) return batch_restore_context_audience_protocol_version;

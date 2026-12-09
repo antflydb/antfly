@@ -2502,7 +2502,49 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Scoped restore artifacts share the normal presence, source-index,
             // target-cardinality and journal transaction; extra control writes are
             // appended too late in the pipeline for those derived invariants.
-            for (opts.restore_artifacts) |artifact| {
+            const context_store = @import("enrichment/context_dependency_store.zig");
+            var restored_lineage = context_store.Plan.init(commit_alloc);
+            defer restored_lineage.deinit();
+            if (opts.restore_staging != null and opts.restore_staging.?.artifact_lineage_page) {
+                const staging = @import("restore_staging.zig");
+                const core = S.ownerField(self, "core").*;
+                // The audience check scans an ordered prefix as well as
+                // checking point keys. Probe transactions cannot open cursors.
+                var read = try core.store.beginReadTxn();
+                defer read.abort();
+                const current = (try staging.optional(&read)) orelse return error.RestoreStagingScopeChanged;
+                var progress = try staging.Progress.decode(commit_alloc, current);
+                defer progress.deinit();
+                const catalog = @import("catalog/enrichment_catalog.zig");
+                const encoded_configs = read.get(@import("artifact_inventory.zig").enrichment_key) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                const configs = if (encoded_configs) |bytes| try catalog.deserializeCatalog(commit_alloc, bytes) else &.{};
+                var declarations: std.StringHashMapUnmanaged([]const u8) = .empty;
+                defer declarations.deinit(commit_alloc);
+                for (configs) |cfg| {
+                    if (cfg.supportsRestoredLineage()) try declarations.put(commit_alloc, cfg.name, cfg.context_sources_json);
+                }
+                var reader: context_store.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+                var scratch = std.heap.ArenaAllocator.init(commit_alloc);
+                defer scratch.deinit();
+                for (opts.restore_artifacts) |artifact| {
+                    _ = scratch.reset(.retain_capacity);
+                    const a = scratch.allocator();
+                    const archived = try context_store.parseArchivedLineageKey(a, artifact.key);
+                    const target = declarations.get(archived.artifact) orelse continue;
+                    const key = try internal_keys.artifactNamedPrefixAlloc(a, archived.doc, "asset", archived.artifact);
+                    const output = read.get(key) catch |err| switch (err) {
+                        error.NotFound => continue,
+                        else => return err,
+                    };
+                    _ = try context_store.planRestoreBoundManifest(a, reader.reader(), &restored_lineage, archived.doc, archived.artifact, artifact.value, output, artifact.source_context_declaration orelse return error.InvalidRestoreStagingCommand, target, progress.value.scope);
+                }
+                for (restored_lineage.puts.items) |write| {
+                    try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = write.key, .value = write.value });
+                }
+            } else for (opts.restore_artifacts) |artifact| {
                 try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = artifact.key, .value = artifact.value });
             }
             for (effective_req.merge_artifacts) |row| {

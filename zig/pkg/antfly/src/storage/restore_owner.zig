@@ -703,6 +703,203 @@ test "restore owner verified decoder portable resumes and preserves vector proje
     try testVerifiedDecoder(true);
 }
 
+test "restore owner verified decoder restores bound lineage from a sealed cohort archive" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const local = @import("antfly_local_sources");
+    const lineage = local.storage_db_enrichment_context_dependency_store;
+    const contexts = local.storage_db_enrichment_context_sources;
+    const source_namespace: local.storage_db_doc_identity.Namespace = .{ .table_id = 11, .shard_id = 101, .range_id = 101 };
+    const target_namespace: local.storage_db_doc_identity.Namespace = .{ .table_id = 12, .shard_id = 102, .range_id = 102 };
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const source_path = try std.fmt.allocPrint(alloc, "{s}/source", .{root});
+    defer alloc.free(source_path);
+    const target_path = try std.fmt.allocPrint(alloc, "{s}/target", .{root});
+    defer alloc.free(target_path);
+    const decoder_path = try std.fmt.allocPrint(alloc, "{s}/decoder", .{root});
+    defer alloc.free(decoder_path);
+    const source_file_path = try std.fmt.allocPrint(alloc, "{s}/source.afb", .{root});
+    defer alloc.free(source_file_path);
+    const location = try std.fmt.allocPrint(alloc, "file://{s}", .{root});
+    defer alloc.free(location);
+
+    var runtime = try db.background_runtime.BackendRuntime.init(alloc, .{ .backend = .manual, .filesystem_io = io });
+    defer runtime.deinit();
+    const target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false, .identity_namespace = target_namespace };
+    var source_options = target_options;
+    source_options.identity_namespace = source_namespace;
+    var source = try db.DB.open(alloc, source_path, source_options);
+    defer source.close();
+    var target = try db.DB.open(alloc, target_path, target_options);
+    defer target.close();
+
+    var declaration = try contexts.parsePublicJson(alloc,
+        \\{"tone":{"document":{"key_from":"/tone"},"fields":["voice"]}}
+    , "");
+    defer declaration.deinit();
+    const canonical = try declaration.canonicalJsonAlloc(alloc);
+    defer alloc.free(canonical);
+    const producer: db.types.EnrichmentConfig = .{
+        .name = "brief",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json =
+        \\{"type":"generator","config":{"provider":"antfly","model":"test-generator"}}
+        ,
+        .context_sources_json = canonical,
+    };
+    try source.addEnrichment(producer);
+    try target.addEnrichment(producer);
+
+    const tone =
+        \\{"voice":"warm"}
+    ;
+    const content =
+        \\{"tone":"tone:1"}
+    ;
+    try source.batch(.{ .writes = &.{
+        .{ .key = "tone:1", .value = tone },
+        .{ .key = "article:1", .value = content },
+        .{ .key = "article:2", .value = content },
+    } });
+    const output = "retained cohort output";
+    const output_digest = std.crypto.hash.sha2.Sha256;
+    var digest: [output_digest.digest_length]u8 = undefined;
+    output_digest.hash(output, &digest, .{});
+    for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        var plan = lineage.Plan.init(alloc);
+        defer plan.deinit();
+        {
+            var read = try source.core.store.beginReadTxn();
+            defer read.abort();
+            var reader: lineage.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+            const capture = try lineage.planRegister(alloc, reader.reader(), &plan, doc, producer.name, &.{}, declaration.digest());
+            _ = try lineage.planPublish(alloc, reader.reader(), &plan, doc, producer.name, .{
+                .capture = capture,
+                .tuples = &.{},
+                .input_fingerprint = @splat(4),
+                .frontier = "{\"srv:11\":\"archive cut\"}",
+                .output_digest = digest,
+                .record_publication_audience = true,
+                .inputs = &.{.{ .source = "tone", .table_id = "srv:11", .key = "tone:1", .revision = @splat(5), .row_digest = lineage.sourceRowDigest(tone) }},
+            });
+        }
+        const output_key = try local.storage_internal_keys.artifactNamedPrefixAlloc(alloc, doc, "asset", producer.name);
+        defer alloc.free(output_key);
+        try plan.put(output_key, output);
+        const writes = try alloc.alloc(local.storage_docstore.KVPair, plan.puts.items.len);
+        defer alloc.free(writes);
+        for (writes, plan.puts.items) |*write, put| write.* = .{ .key = put.key, .value = put.value };
+        try source.core.store.putBatch(writes, plan.deletes.items);
+    }
+
+    const identity = try source.relationalTopologyIdentity();
+    const fence: local.storage_db_relational_integrity_topology.Fence = .{
+        .role = .backup_snapshot,
+        .transition_id = 901,
+        .attempt = 1,
+        .peer_group_id = 101,
+        .owner_group_id = 101,
+        .admission_epoch = identity.next_epoch,
+        .namespace = identity.namespace,
+        .catalog_digest = identity.catalog_digest,
+    };
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .begin }, null);
+    const seal = try source.sealBackupCohort("lineage-cut", fence, .none);
+    try source.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+    {
+        const file = try dir.dir.createFile(io, "source.afb", .{});
+        defer file.close(io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try source.exportBackupCohortPortable(seal, &writer.interface, .{}, .none);
+        try writer.interface.flush();
+        try file.sync(io);
+    }
+    var integrity = try backups.artifactIntegrityAlloc(alloc, io, .portable, source_file_path);
+    defer integrity.deinit(alloc);
+    var artifact_digest: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
+    const artifact: metadata_staging.SourceArtifact = .{
+        .target_group_id = 102,
+        .source_namespace = source_namespace,
+        .format = .portable,
+        .snapshot_path = "source.afb",
+        .artifact_size_bytes = integrity.size_bytes,
+        .artifact_sha256 = artifact_digest,
+        .cohort_seal = seal,
+    };
+    const schema = try local.storage_schema.serializeSchema(alloc, target.core.schema orelse .{});
+    defer alloc.free(schema);
+    const scope: staging.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_namespace = source_namespace,
+        .target_namespace = target_namespace,
+        .source_artifact_digest = artifact_digest,
+        .source_descriptor_digest = try artifact.digest(alloc),
+        .target_schema_digest = staging.digest(schema),
+        .preserve_artifacts = true,
+        .audience_bindings = &.{.{ .source_table = 11, .target_table = 12 }},
+    };
+    const Apply = struct {
+        target: *db.DB,
+        index: u64 = 0,
+        lineage_pages: usize = 0,
+        fn propose(ptr: *anyopaque, request: db.types.BatchRequest, context: operation.RequestContext) !void {
+            try context.ensureActive();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.restore_staging.?.carriesArtifactLineage()) self.lineage_pages += 1;
+            self.index += 1;
+            var batch = request;
+            var progress = (try self.target.restoreStagingStatus(std.testing.allocator)) orelse return error.TestUnexpectedResult;
+            defer progress.deinit();
+            batch.restore_staging_scope = progress.value.scope.digest();
+            try @import("server_db_adapter.zig").applyOrdered(self.target, batch, .{ .index = self.index, .term = 1 });
+        }
+    };
+    var apply: Apply = .{ .target = &target };
+    const env: Environment = .{
+        .io = io,
+        .runtime = &runtime,
+        .location_options = .{ .filesystem_io = io },
+        .cache_path = decoder_path,
+        .proposer = .{ .ptr = &apply, .propose = Apply.propose },
+    };
+    try target.reserveRestoreStagingScoped(alloc, scope);
+    _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .begin }, .{});
+    for (0..256) |_| {
+        const page = try executeResident(alloc, &target, env, .{
+            .scope = scope,
+            .action = .import_page,
+            .source = .{ .location = location, .artifact = artifact },
+            .max_rows = 1,
+        }, .{});
+        if (page.phase == .imported) break;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), apply.lineage_pages);
+
+    const validated = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .validate }, .{});
+    try std.testing.expectEqual(staging.Phase.validated, validated.phase);
+    const published = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
+    try std.testing.expectEqual(staging.Phase.published, published.phase);
+    for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        var restored = (try target.readContextArtifactPublication(alloc, doc, producer.name)) orelse return error.TestUnexpectedResult;
+        defer restored.deinit(alloc);
+        try std.testing.expectEqualStrings(output, restored.payload);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:12") != null);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:11") == null);
+        try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "archive cut") == null);
+        const passive = try lineage.archivedLineageKeyAlloc(alloc, doc, producer.name);
+        defer alloc.free(passive);
+        try std.testing.expectError(error.NotFound, target.core.store.get(alloc, passive));
+    }
+}
+
 test "restore owner verified decoder portable range binding is immutable and durable" {
     const alloc = std.testing.allocator;
     const range_state = @import("antfly_local_sources").storage_db_range_state;

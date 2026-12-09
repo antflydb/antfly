@@ -1865,6 +1865,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "portable backup relationships preserve parallel identities and arbitrary endpoints",
             "relationship key value decoding releases truncated and failed allocations",
             "AFB2 relationship inventory requires reader version three",
+            "AFB2 artifact lineage inventory requires the lineage reader",
+            "portable lineage blocks require reader support and decode to passive archive keys",
             "document batch round-trip",
             "file reader detects same-size archive replacement between passes",
             "bounded block readers reject stored payload before allocation and accept exact limits",

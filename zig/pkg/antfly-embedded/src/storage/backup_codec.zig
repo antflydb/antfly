@@ -73,6 +73,8 @@ pub const BlockType = enum(u8) {
     source_proof_batch = 0x1D,
     /// Exact versioned relationship artifact keys and portable edge values.
     graph_relationship_batch = 0x1E,
+    /// Output-bound lineage staged as evidence, without restoring a grant.
+    artifact_lineage_batch = 0x1F,
     blob_header = 0x20,
     blob_chunk = 0x21,
     footer_index = 0x22,
