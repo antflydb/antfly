@@ -462,9 +462,13 @@ connection pool. The separate strict metadata test verifies concurrent routing
 reads, leader election and a routing read after failover. It also pauses one
 metadata voter across 1,650 mutations, waits for log compaction, and verifies
 that a V1 snapshot upload over strict TLS lets the voter recover every
-registration. Data Raft snapshot transfer over strict TLS still needs
-qualification.
-[Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py)
+registration. A separate native managed data fixture exercises V2 live upload
+and pinned bootstrap fetch over the same strict TLS profile. It verifies the
+enrolled peer identities, reopens the recovered data under the recipient's own
+keys, and publishes a prepared replica after the donor stops. Production data
+Raft still limits automatic log compaction to single-voter groups. Scheduling
+and recovery for multi-voter data groups need separate cluster qualification.
+[Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group with both the hybrid-only and strict

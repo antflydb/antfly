@@ -3365,6 +3365,19 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const consensus = @import("storage/snapshot_payload_store.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
+    const Proxy = struct { listener_port: u16, url: []const u8 };
+    const SnapshotProxies = struct { receiver: Proxy, donor: Proxy };
+    var proxies = if (std.c.getenv("ANTFLY_TEST_MANAGED_SNAPSHOT_TLS_PROXIES")) |encoded|
+        try std.json.parseFromSlice(SnapshotProxies, a, std.mem.span(encoded), .{})
+    else
+        null;
+    defer if (proxies) |*parsed| parsed.deinit();
+    if (proxies) |parsed| {
+        for ([_]Proxy{ parsed.value.receiver, parsed.value.donor }) |route| {
+            try std.testing.expect(route.listener_port != 0);
+            try std.testing.expect(std.mem.startsWith(u8, route.url, "https://"));
+        }
+    }
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", a);
@@ -3590,14 +3603,18 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try std.testing.expect(peer.protected(ciphertext));
     try std.testing.expect(std.mem.indexOf(u8, ciphertext, marker) == null);
     for ([_]bool{ false, true }) |upgraded| {
-        var host = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } } }, .{});
+        var host = try HttpHost.init(a, .{
+            .host = .{ .local_node_id = 2 },
+            .listener = if (proxies) |p| httpListenerConfig("127.0.0.1", p.value.receiver.listener_port) else .{},
+            .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } },
+        }, .{});
         defer host.deinit();
         host.server.snapshot_upload_handler = .{ .ptr = &authority, .vtable = &.{ .handle_snapshot_upload = TestAuthority.install } };
         const policy_only: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed };
         host.server.cfg.managed_peer_authority = if (upgraded) configured else policy_only;
         try host.start();
-        const base = try host.baseUri(a);
-        defer a.free(base);
+        const base = if (proxies) |p| p.value.receiver.url else try host.baseUri(a);
+        defer if (proxies == null) a.free(base);
         const uri = try transport.routes.Routes.join(a, base, "/raft/v2/snapshot/upload/managed-probe-test");
         defer a.free(uri);
         const request: raft_engine.runtime.snapshot_transport_iface.SnapshotSendRequest = .{ .group_id = 31, .from = 1, .to = 2, .term = 3, .snapshot = .{ .metadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } }, .data = ciphertext }, .locator = .{ .snapshot_id = "managed-probe-test", .uri = uri, .format = .chunked_manifest_v2 } };
@@ -3692,7 +3709,11 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     donor_auth.open_checkpoint = TestAuthority.openCheckpoint;
     var recipient_auth = configured;
     recipient_auth.local_node_id = 2;
-    var donor = try HttpHost.init(a, .{ .host = .{ .local_node_id = 1 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir1 } } }, .{});
+    var donor = try HttpHost.init(a, .{
+        .host = .{ .local_node_id = 1 },
+        .listener = if (proxies) |p| httpListenerConfig("127.0.0.1", p.value.donor.listener_port) else .{},
+        .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir1 } },
+    }, .{});
     defer donor.deinit();
     donor.server.cfg.managed_peer_authority = donor_auth;
     var recipient = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir2, .managed_peer_authority = recipient_auth } } }, .{});
@@ -3704,8 +3725,8 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     authority.published_metadata = meta;
     authority.published_receipt = try consensus.writeBytes(a, io, authority.published_dir, meta.index, meta.term, ciphertext, .{ .owner = "donor-wal", .keyring_path = keys });
     const id = peer.artifactId(try authority.checkpointGeneration());
-    const base = try donor.baseUri(a);
-    defer a.free(base);
+    const base = if (proxies) |p| p.value.donor.url else try donor.baseUri(a);
+    defer if (proxies == null) a.free(base);
     const fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &id);
     defer a.free(fetch_path);
     const uri = try transport.routes.Routes.join(a, base, fetch_path);

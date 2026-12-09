@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -32,10 +33,16 @@ import requests
 
 from conftest import (
     DEFAULT_ANTFLY_BIN,
+    LoopbackPortReservations,
     StatefulAntflyServer,
     _data_command,
     internal_service_headers,
     resolve_binary_path,
+)
+from test_post_quantum_ingress import (
+    _raft_tls_proxy,
+    _require_tls_support,
+    _tls_certificate,
 )
 
 ZIG_ROOT = Path(__file__).resolve().parents[2]
@@ -147,6 +154,71 @@ def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=Fa
     cleanup.callback(worker.join)
     cleanup.callback(recorder.shutdown)
     return f"http://127.0.0.1:{recorder.server_port}", traffic
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls(request, tmp_path):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, pq_certificate=True)
+    ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    driver = request.getfixturevalue("managed_raft_driver")
+
+    with LoopbackPortReservations("127.0.0.1") as ports, ExitStack() as stack:
+        backend_ports = ports.reserve_many(2)
+        frontend_ports = ports.reserve_many(2)
+        routes = {}
+        logs = {}
+        for role, frontend, backend in zip(
+            ("receiver", "donor"), frontend_ports, backend_ports, strict=True
+        ):
+            routes[role] = {
+                "listener_port": backend,
+                "url": f"https://localhost:{frontend}",
+            }
+            logs[role] = stack.enter_context(
+                _raft_tls_proxy(
+                    haproxy,
+                    tmp_path / role,
+                    pem,
+                    group,
+                    [(frontend, backend)],
+                    lambda start, port=frontend: ports.handoff_to((port,), start),
+                )
+            )
+
+        def run_fixture():
+            return subprocess.run(
+                [
+                    driver,
+                    "--test-filter",
+                    "http host negotiates managed snapshots with enrolled peer roots",
+                    "--require-no-skips",
+                ],
+                cwd=ZIG_ROOT,
+                env={
+                    **os.environ,
+                    "ANTFLY_RAFT_TLS_KEY_EXCHANGE": "require_mlkem1024_mldsa87",
+                    "ANTFLY_RAFT_TLS_CA_FILE": str(ca),
+                    "ANTFLY_TEST_MANAGED_SNAPSHOT_TLS_PROXIES": json.dumps(routes),
+                },
+                check=True,
+                timeout=120,
+            )
+
+        ports.handoff_to(backend_ports, run_fixture)
+        for role, route in (
+            ("receiver", '"POST /raft/v2/snapshot/upload/'),
+            ("donor", '"GET /raft/v2/snapshot/fetch/'),
+        ):
+            traffic = logs[role].read_text()
+            assert any(
+                route in line and line.split()[5].startswith("2")
+                for line in traffic.splitlines()
+            ), traffic
 
 
 @requires_pre_managed_server
