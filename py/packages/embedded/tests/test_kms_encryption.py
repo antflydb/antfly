@@ -356,13 +356,15 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
             pytest.skip("set ANTFLY_BINARY to run packaged directory rotation")
         binary = str(local)
     ring, calls, denied, _, _, _ = kms
-    writer, recovery = ring("writer", WRITER), ring("recovery", RECOVERY)
+    writer = ring("writer", WRITER)
+    recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
     root = tmp_path / "primary"
     options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
     with af.open(root, directory_keyring=writer, **options) as db:
         db.batch_json({"inserts": {"patient": {"version": 1}}})
     envelope = root / "directory.key"
     original = envelope.read_bytes()
+    assert original[:8] == b"AFSE\x01\x00\x01\x00"
     command = [binary, "storage", "rewrap-directory-primary", root, options["directory_owner"], writer, recovery]
     # An old decrypt entry in the replacement keyring must not count as having
     # rotated to its active recipient.
@@ -383,6 +385,7 @@ def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_p
         ("TrentService.Decrypt", RECOVERY),
     ]
     published = envelope.read_bytes()
+    assert published[:8] == b"AFSE\x02\x00\x02\x00"
     assert published != original
     writer.unlink()
     denied.add(WRITER)
