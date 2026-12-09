@@ -49,13 +49,15 @@ def benchmark(args, root):
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
     key = root / "key.json"
+    cipher_flags = ["--cipher", args.cipher] if args.cipher else []
+    file_cipher_flags = cipher_flags if args.rotation or args.encrypted_files else []
 
     def keyring(path, name):
+        entry = {"id": name, "key": secrets.token_hex(32)}
+        if args.cipher:
+            entry["cipher"] = args.cipher
         with path.open("x") as stream:
-            json.dump(
-                {"active": name, "keys": [{"id": name, "key": secrets.token_hex(32)}]},
-                stream,
-            )
+            json.dump({"active": name, "keys": [entry]}, stream)
 
     keyring(key, "archive")
     source_credentials = []
@@ -73,7 +75,7 @@ def benchmark(args, root):
     expected = {}
     expected_hashes = {}
     subprocess.run(
-        [*lite, *source_credentials, "init", source],
+        [*lite, *source_credentials, "init", source, *file_cipher_flags],
         check=True,
         stdout=subprocess.DEVNULL,
     )
@@ -213,6 +215,7 @@ def benchmark(args, root):
                         }
                     )
         return {
+            "cipher": args.cipher,
             "rows": args.rows,
             "raw_value_bytes_per_row": args.value_bytes,
             "verified_values_per_output": args.rows if args.verify_all else len(probes),
@@ -242,6 +245,7 @@ def benchmark(args, root):
                         "--out",
                         archive,
                         *credentials,
+                        *(cipher_flags if credentials else []),
                     ]
                 )
                 archive_bytes = sum(
@@ -260,6 +264,7 @@ def benchmark(args, root):
                         "--staging-dir",
                         staging,
                         *credentials,
+                        *file_cipher_flags,
                     ]
                 )
                 verify(restored, destination_credentials)
@@ -308,6 +313,7 @@ def benchmark(args, root):
         }
         ratios[operation] = times["afe"] / times["afb"]
     return {
+        "cipher": args.cipher,
         "rows": args.rows,
         "raw_value_bytes_per_row": args.value_bytes,
         "encrypted_source_and_destination": args.encrypted_files,
@@ -345,6 +351,11 @@ def main():
         "--verify-all",
         action="store_true",
         help="Check every generated document value in bounded pages outside the timing",
+    )
+    parser.add_argument(
+        "--cipher",
+        choices=("aes256-gcm", "xchacha20-poly1305"),
+        help="Set the archive, encrypted Lite file, and local key wrapper cipher",
     )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)

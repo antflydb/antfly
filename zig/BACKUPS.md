@@ -293,6 +293,9 @@ Add `--encrypted-files` to benchmark an encrypted source and destination
 with independent file keys. The benchmark checks that the restored file
 requires its destination key. AFE restore and inspection receive a regular
 file as the staging path so they must succeed without scratch.
+Add `--cipher aes256-gcm` to measure AES-256-GCM for AFE archives, mounted
+Lite files and local key wrappers. The source and restored Lite files use
+separate keys when running with `--encrypted-files`.
 
 Two macOS arm64 Debug runs used 1,024 documents with 32 KiB of seeded random
 input per document. Three alternating trials per format in each run verified

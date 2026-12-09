@@ -36,6 +36,7 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     const db = try std.fs.path.join(paths, &.{ root, "owner.aflite" });
     const snapshot_path = try std.fs.path.join(paths, &.{ root, "copy.aflite" });
     const restored = try std.fs.path.join(paths, &.{ root, "restored.aflite" });
+    const imported = try std.fs.path.join(paths, &.{ root, "imported.aflite" });
     const clear = try std.fs.path.join(paths, &.{ root, "clear.aflite" });
     const archive = try std.fs.path.join(paths, &.{ root, "backup.afe" });
     const db_keys = try std.fs.path.join(paths, &.{ root, "db-keys" });
@@ -107,8 +108,26 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     try std.testing.expect(failed.value.source.file_protection == null);
     try std.testing.expect(failed.value.source.sha256 == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "db-keys", .data = original });
-    try Cli.run(&.{ "--file-keyring", db_keys, "backup", db, "--out", archive, "--keyring", backup_keys });
-    try Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--staging-dir", root });
+    try std.testing.expectError(error.BackupKeyRequired, Cli.run(&.{ "--file-keyring", db_keys, "backup", db, "--out", archive, "--cipher", "aes256-gcm" }));
+    try Cli.run(&.{ "--file-keyring", db_keys, "backup", db, "--out", archive, "--keyring", backup_keys, "--cipher", "aes256-gcm" });
+    {
+        const encrypted_backup = @import("antfly_local_sources").storage_encrypted_backup;
+        var backup_ring = Keyring{ .alloc = a, .io = io, .path = backup_keys };
+        var file = try std.Io.Dir.cwd().openFile(io, archive, .{});
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = file.reader(io, &buf);
+        const verified = try encrypted_backup.verify(a, backup_ring.provider(), &reader.interface, 64 << 20);
+        defer verified.deinit(a);
+        try std.testing.expectEqual(.aes256_gcm, verified.cipher);
+    }
+    try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "restore", archive, "--out", restored, "--keyring", backup_keys, "--cipher", "aes256-gcm" }));
+    try Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--staging-dir", root, "--cipher", "aes256-gcm" });
+    try std.testing.expectError(error.UnexpectedLiteFileCipher, Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--replace", "--cipher", "xchacha20-poly1305" }));
+    try std.testing.expectError(error.InvalidArguments, Cli.run(&.{ "--file-keyring", db_keys, "restore", snapshot_path, "--out", imported, "--cipher", "aes256-gcm" }));
+    try Cli.run(&.{ "--file-keyring", db_keys, "init", imported, "--cipher", "aes256-gcm" });
+    try std.testing.expectError(error.UnexpectedLiteFileCipher, Cli.run(&.{ "--file-keyring", db_keys, "import", imported, "--from", archive, "--keyring", backup_keys, "--cipher", "xchacha20-poly1305" }));
+    try Cli.run(&.{ "--file-keyring", db_keys, "import", imported, "--from", archive, "--keyring", backup_keys, "--cipher", "aes256-gcm" });
     try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "status", restored }));
     try std.testing.expectError(error.Unavailable, Cli.run(&.{ "--file-keyring", backup_keys, "status", restored }));
     try Cli.run(&.{ "init", clear });
@@ -119,8 +138,8 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     try Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--staging-dir", root, "--replace" });
     try tmp.dir.writeFile(io, .{ .sub_path = "db-keys", .data = original });
     var ring = Keyring{ .alloc = a, .io = io, .path = db_keys };
-    for ([_][]const u8{ snapshot_path, restored }) |path| {
-        var opened = try LiteDb.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = ring.provider() });
+    for ([_][]const u8{ snapshot_path, restored, imported }) |path| {
+        var opened = try LiteDb.openWithOptions(a, path, .query_readonly, .{ .file_key_provider = ring.provider(), .file_cipher = .aes256_gcm });
         defer opened.close();
         var doc = (try opened.db.lookup(a, "private-key", .{})) orelse return error.NotFound;
         defer doc.deinit(a);

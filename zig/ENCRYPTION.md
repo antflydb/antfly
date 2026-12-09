@@ -638,6 +638,21 @@ antfly lite --file-keyring old-keys.json rekey old.aflite \
 antfly lite --file-keyring data-keys.json check migrated.aflite
 ```
 
+Export directly from Lite with `lite backup --cipher aes256-gcm` and an
+archive keyring. On portable restore or import, use `--cipher aes256-gcm`
+to select the destination file cipher and mount its `--file-keyring`. The
+archive's `--keyring` independently authenticates the backup. Replacing
+an encrypted destination preserves its enrolled key and cipher. An explicit
+suite must match that destination. Physical Lite copies preserve the source
+suite and use `rekey` for a cipher change.
+
+```sh
+antfly lite --file-keyring data-keys.json backup data.aflite \
+  --out retained.afe --keyring recovery.json --cipher aes256-gcm
+antfly lite --file-keyring data-keys.json restore retained.afe \
+  --out recovered.aflite --keyring recovery.json --cipher aes256-gcm
+```
+
 Embedded Zig callers can set `Connection.Options.file_cipher` to
 `.aes256_gcm` to select it on creation and require that suite when
 opening an existing file. Stable snapshots preserve the file suite.
