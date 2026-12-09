@@ -73,6 +73,7 @@ class Server:
         self.base = f"http://127.0.0.1:{args.port}/db/v1/tables"
         self.lock = threading.Lock()
         self.phases = {}
+        self.admission_blockers = {}
         self.splits = 0
         self.seen_counter = False
         self.leaf_splits = 0
@@ -92,8 +93,16 @@ class Server:
             ) as response:
                 body = response.read()
         except HTTPError as exc:
+            with exc:
+                raw = exc.read(65536)
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, UnicodeError):
+                parsed = None
+            code = parsed.get("error") if isinstance(parsed, dict) else None
+            detail = code if isinstance(code, str) else repr(raw[:512])
             raise RuntimeError(
-                f"{req.get_method()} {path}: HTTP {exc.code}: {exc.read(512)!r}"
+                f"{req.get_method()} {path}: HTTP {exc.code}: {detail}"
             ) from exc
         return json.loads(body) if body else {}
 
@@ -106,6 +115,14 @@ class Server:
                     if m:
                         with self.lock:
                             self.phases[int(m[1])] = m[2]
+                elif "antfly_stall_admission " in line:
+                    m = re.search(r"batch=(\d+) group=(\d+) blocker=(\w+)", line)
+                    if m:
+                        with self.lock:
+                            self.admission_blockers[int(m[1])] = {
+                                "group": int(m[2]),
+                                "blocker": m[3],
+                            }
                 elif "antfly_bench_derived_worker_hbc index=build_vec " in line:
                     fields = dict(re.findall(r"(\w+)=(\d+)", line))
                     with self.lock:
@@ -409,7 +426,12 @@ def run(args):
                                     phase = server.phases.get(
                                         token, "no correlated server phase observed"
                                     )
-                                record("outstanding", phase=phase)
+                                    admission = server.admission_blockers.get(token)
+                                record(
+                                    "outstanding",
+                                    phase=phase,
+                                    last_admission_blocker=admission,
+                                )
 
                             await_ack(future, outstanding)
                         except Exception as exc:

@@ -260,13 +260,17 @@ pub const Store = struct {
         }
     };
 
-    fn waitWriteAdmissionLocked(self: *Store) void {
+    fn checkpointBlocksAppend(self: *const Store) bool {
         const suffix_limit = self.wal_admission_bytes + @max(16 * 1024, self.wal_admission_bytes / 4);
+        return self.checkpoint_publishing or (self.checkpoint_running and self.opened.store.wal_committed_bytes >= suffix_limit);
+    }
+
+    fn waitWriteAdmissionLocked(self: *Store) void {
         var waiting = false;
         defer if (waiting) {
             _ = self.checkpoint_write_waiters.fetchSub(1, .release);
         };
-        while (self.checkpoint_publishing or (self.checkpoint_running and self.opened.store.wal_committed_bytes >= suffix_limit)) {
+        while (self.checkpointBlocksAppend()) {
             if (!waiting) {
                 waiting = true;
                 _ = self.checkpoint_write_waiters.fetchAdd(1, .release);
@@ -1999,6 +2003,21 @@ pub const Store = struct {
         @import("db/write_stall_trace.zig").sourcePhase("source_admission");
         self.lock();
         defer self.mutex.unlock();
+        // Checkpoint publication preserves all durable identities. A retry
+        // whose references already exist consumes no suffix capacity. GC
+        // and migration still require the normal rescue/admission protocol.
+        if (self.checkpointBlocksAppend() and !self.poisoned and self.marking == null and
+            self.collection == null and self.migration_temporary_limit.load(.acquire) == 0)
+        {
+            for (prepared) |item| {
+                const found = try self.opened.locateHashed(&item.reference.digest, vector_block.keyHash(&item.reference.digest), std.math.maxInt(u64), null);
+                if (found != .vector) break;
+                verifyLiveLocatedValue(found.vector, item.reference.dims) catch break;
+            } else {
+                self.stats.prepare_batches += 1;
+                return;
+            }
+        }
         self.waitWriteAdmissionLocked();
         @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
@@ -7047,7 +7066,9 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         source: *Store,
         prepared: payload.Prepared,
         failure: ?anyerror = null,
+        finished: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
+            defer self.finished.store(true, .release);
             Store.prepare(self.source, &.{self.prepared}) catch |err| {
                 self.failure = err;
             };
@@ -7060,6 +7081,17 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         pending.join();
     };
     if (pause_phase == .publication or admission) {
+        // Reuse is already durable. A retry can acknowledge this payload
+        // while a distinct new identity still has to wait for publication.
+        var retry: Write = .{ .source = &source, .prepared = .{ .reference = ref1, .artifact = first } };
+        const retry_thread = try std.Thread.spawn(.{}, Write.run, .{&retry});
+        MarkInterleaving.awaitFlag(&retry.finished) catch |err| {
+            Interleave.resume_work.store(true, .release);
+            retry_thread.join();
+            return err;
+        };
+        retry_thread.join();
+        if (retry.failure) |err| return err;
         writer = try std.Thread.spawn(.{}, Write.run, .{&write});
         const wait_started = time.monotonicNs();
         while (source.checkpoint_write_waiters.load(.acquire) == 0) {
