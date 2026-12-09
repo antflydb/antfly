@@ -435,11 +435,13 @@ set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
 `ANTFLY_STANDBY_TLS_KEY_EXCHANGE=require_hybrid` for the native standby's
 upstream WAL fetches. Both settings also accept `require_mlkem1024` and
 `require_mlkem1024_mldsa87`.
-Configure the peer URLs and replication upstream with HTTPS addresses
-that terminate TLS at a trusted proxy with the required group. Data
+Configure HTTPS for the peer URLs, metadata orchestration URLs and replication
+upstream. Terminate TLS at a trusted proxy with the required group. Data
 servers register the proxy address with `--raft-advertise-url`.
-Put metadata proxy addresses in `metadata.raft_urls`. On each metadata
-node, use `--raft-host` and `--raft-port` to bind the private backend
+Put metadata Raft proxy addresses in `metadata.raft_urls` and metadata API
+proxy addresses in `metadata.orchestration_urls`. Use those same API
+addresses for any explicit data-server `--metadata-api` settings. On each
+metadata node, use `--raft-host` and `--raft-port` to bind the private Raft
 listener the proxy forwards to. For a private PKI, mount the PEM
 trust bundle and set `ANTFLY_RAFT_TLS_CA_FILE` or
 `ANTFLY_STANDBY_TLS_CA_FILE` to its absolute path in the corresponding
@@ -448,6 +450,17 @@ transport. The client still verifies the certificate against the
 configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
+
+The data Raft qualification uses ML-KEM-1024 and ML-DSA-87 for data peer
+requests and data-to-metadata control calls. It rejects a classical-only
+data listener, commits a write on the successor while the original data
+leader is offline, and reads that value after the original voter rejoins.
+The test keeps metadata consensus on private loopback. The separate
+strict metadata Raft test verifies leader election and failover. When both
+groups used strict TLS in the same six-process deployment, metadata
+linearizable reads timed out during data registration. That combined
+deployment and Raft snapshot transfer still need qualification.
+[Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group with both the hybrid-only and strict

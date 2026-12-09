@@ -26,7 +26,14 @@ import pytest
 import requests
 
 import conftest as harness
-from test_backup_restore import _metadata_quorum_leader_id
+from helpers import wait_until
+from test_backup_restore import (
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _lookup_doc_from_url,
+    _metadata_quorum_leader_id,
+    _seed_cluster_docs_when_writable,
+)
 
 
 def _require_tls_support(openssl, group, pq_certificate):
@@ -394,51 +401,20 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
                     process.kill()
                     process.wait(timeout=5)
 
-        @contextmanager
         def proxy(tls_group, *, reserved=False):
-            proxy_config = tmp_path / f"{tls_group}.cfg"
-            proxy_config.write_text(
-                "global\n"
-                "    log stdout format raw local0\n"
-                "defaults\n"
-                "    mode http\n"
-                "    log global\n"
-                "    option httplog\n"
-                "    timeout connect 2s\n"
-                "    timeout client 15s\n"
-                "    timeout server 15s\n"
-                + "".join(
-                    f"listen raft{i}\n"
-                    f"    bind 127.0.0.1:{proxy_ports[i]} ssl ssl-min-ver TLSv1.3 "
-                    f"crt {pem} curves {tls_group} alpn http/1.1\n"
-                    f"    server metadata 127.0.0.1:{raft_ports[i]}\n"
-                    for i in node_ids
-                ),
-                encoding="utf-8",
+            def start_process(start):
+                if reserved:
+                    return ports.handoff_to(tuple(proxy_ports.values()), start)
+                return start()
+
+            return _raft_tls_proxy(
+                haproxy,
+                tmp_path / tls_group,
+                pem,
+                tls_group,
+                [(proxy_ports[i], raft_ports[i]) for i in node_ids],
+                start_process,
             )
-            log = tmp_path / f"{tls_group}.log"
-            with log.open("w") as output:
-
-                def start():
-                    return subprocess.Popen(
-                        [haproxy, "-db", "-f", str(proxy_config)],
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                    )
-
-                process = (
-                    ports.handoff_to(tuple(proxy_ports.values()), start)
-                    if reserved
-                    else start()
-                )
-                try:
-                    for port in proxy_ports.values():
-                        assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}"), (
-                            log.read_text()
-                        )
-                    yield log
-                finally:
-                    stop(process)
 
         processes = {}
 
@@ -522,3 +498,230 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
             successor = wait_for_quorum(survivors)
             assert successor in survivors, accepted.read_text()
             assert "POST /raft/" in accepted.read_text()
+
+
+@contextmanager
+def _raft_tls_proxy(haproxy, directory, pem, group, listeners, start_process):
+    config, log = directory / "raft.cfg", directory / "raft.log"
+    directory.mkdir()
+    config.write_text(
+        "global\n"
+        "    log stdout format raw local0\n"
+        "defaults\n"
+        "    mode http\n"
+        "    log global\n"
+        "    option httplog\n"
+        "    timeout connect 2s\n"
+        "    timeout client 15s\n"
+        "    timeout server 15s\n"
+        + "".join(
+            f"listen peer{index}\n"
+            f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
+            f"crt {pem} curves {group} alpn http/1.1\n"
+            f"    server raft 127.0.0.1:{backend}\n"
+            for index, (port, backend) in enumerate(listeners)
+        ),
+        encoding="utf-8",
+    )
+    with log.open("w") as output:
+
+        def start():
+            return subprocess.Popen(
+                [haproxy, "-db", "-f", str(config)],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
+
+        process = start_process(start)
+        try:
+            for port, _ in listeners:
+                assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                    log.read_text()
+                )
+            yield log
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, pq_certificate=True)
+    ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    if not Path(binary).is_file():
+        pytest.skip("Set ANTFLY_BIN to a built Antfly server")
+    # The metadata Raft test qualifies its own peer network. Here the data
+    # voters use strict TLS both for Raft and for metadata control requests.
+    monkeypatch.delenv("ANTFLY_RAFT_TLS_KEY_EXCHANGE", raising=False)
+    monkeypatch.delenv("ANTFLY_RAFT_TLS_CA_FILE", raising=False)
+
+    with ExitStack() as resources, ExitStack() as data_proxy, requests.Session() as api:
+
+        class TlsCluster(ThreeByThreeBackupCluster):
+            def _write_config(self):
+                super()._write_config()
+                control_ports = self.port_reservations.reserve_many(3)
+                self.meta_control_urls = [
+                    f"https://localhost:{port}" for port in control_ports
+                ]
+                self.peer_ports = self.port_reservations.reserve_many(3)
+                config = json.loads(self.config_path.read_text())
+                config["metadata"]["orchestration_urls"] = dict(
+                    enumerate(self.meta_control_urls, start=1)
+                )
+                self.data_config_path = self.root / "data-tls.json"
+                self.data_config_path.write_text(json.dumps(config), encoding="utf-8")
+                resources.enter_context(
+                    _raft_tls_proxy(
+                        haproxy,
+                        tmp_path / "metadata",
+                        pem,
+                        group,
+                        list(
+                            zip(control_ports, self.metadata_admin_ports, strict=True)
+                        ),
+                        lambda start: self.port_reservations.handoff_to(
+                            control_ports, start
+                        ),
+                    )
+                )
+                self.first_data_log = data_proxy.enter_context(
+                    self.data_proxy("data-first", group, reserved=True)
+                )
+
+            def _data_command(self, index):
+                command = super()._data_command(index)
+                command[command.index("--config") + 1] = str(self.data_config_path)
+                for i, flag in enumerate(command):
+                    if flag == "--metadata-api":
+                        position = self.metadata_admin_urls.index(command[i + 1])
+                        command[i + 1] = self.meta_control_urls[position]
+                return [
+                    "/usr/bin/env",
+                    "ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87",
+                    f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
+                    *command,
+                    "--raft-advertise-url",
+                    f"https://localhost:{self.peer_ports[index]}",
+                ]
+
+            def data_proxy(self, name, tls_group, *, reserved=False):
+                def start_process(start):
+                    if reserved:
+                        return self.port_reservations.handoff_to(self.peer_ports, start)
+                    return start()
+
+                return _raft_tls_proxy(
+                    haproxy,
+                    tmp_path / name,
+                    pem,
+                    tls_group,
+                    list(zip(self.peer_ports, self.data_raft_ports, strict=True)),
+                    start_process,
+                )
+
+        cluster = TlsCluster(binary)
+        success = False
+        try:
+            table, key = "pq_data_raft", "z:document"
+            api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+            _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 3})
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table), timeout_s=90
+            )
+            _seed_cluster_docs_when_writable(
+                cluster, api, table, {key: {"phase": "before"}}
+            )
+            assert wait_until(
+                lambda: "POST /raft/v1/batch" in cluster.first_data_log.read_text(),
+                timeout_s=10,
+            )
+
+            metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert metadata_leader is not None
+
+            def snapshot():
+                return cluster.metadata_snapshot(metadata_leader - 1)
+
+            group_id = next(
+                int(row["group_id"])
+                for row in snapshot()["ranges"]
+                if int(row["table_id"]) == cluster.table_ids[table]
+                and row["start_key"] <= key
+                and (row["end_key"] is None or key < row["end_key"])
+            )
+
+            def leader(excluded=0):
+                return next(
+                    (
+                        int(row["leader_store_id"])
+                        for row in snapshot()["merged_group_statuses"]
+                        if int(row["group_id"]) == group_id
+                        and row["leader_known"]
+                        and int(row["leader_store_id"]) not in (0, excluded)
+                    ),
+                    None,
+                )
+
+            first = wait_until(leader, timeout_s=30)
+            assert first in (4, 5, 6)
+            data_proxy.close()
+            with cluster.data_proxy("data-classical", "X25519") as rejected:
+                cluster.data_procs[first - 4].kill()
+                cluster.data_procs[first - 4].wait(timeout=10)
+                assert wait_until(
+                    lambda: "no suitable key share" in rejected.read_text(),
+                    timeout_s=20,
+                ), rejected.read_text()
+
+            accepted = data_proxy.enter_context(
+                cluster.data_proxy("data-recovered", group)
+            )
+            successor = wait_until(lambda: leader(first), timeout_s=45)
+            assert successor in ({4, 5, 6} - {first}), accepted.read_text()
+            assert wait_until(
+                lambda: "POST /raft/v1/batch" in accepted.read_text(), timeout_s=10
+            )
+            successor_url = cluster.data_api_urls[successor - 4]
+            assert wait_until(
+                lambda: (
+                    _lookup_doc_from_url(api, successor_url, table, key, timeout_s=2)
+                    == {"phase": "before"}
+                ),
+                timeout_s=30,
+            )
+            expected = {"phase": "after"}
+            write = api.post(
+                f"{successor_url}/tables/{table}/batch",
+                json={"inserts": {key: expected}, "sync_level": "write"},
+                timeout=30,
+            )
+            assert write.ok, write.text
+            cluster.restart_crashed_node(metadata=False, index=first - 4)
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table), timeout_s=90
+            )
+            for base in cluster.data_api_urls:
+                assert wait_until(
+                    lambda: (
+                        _lookup_doc_from_url(api, base, table, key, timeout_s=2)
+                        == expected
+                    ),
+                    timeout_s=30,
+                )
+            success = True
+        finally:
+            cluster.stop(test_failed=not success)

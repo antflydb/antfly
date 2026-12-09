@@ -35567,6 +35567,12 @@ const RemoteMetadataSource = struct {
         io_impl: *std.Io.Threaded,
     ) !RemoteMetadataSource {
         if (base_uris.len == 0) return error.MissingMetadataApi;
+        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{
+            .keep_alive = true,
+            // An immutable private restore plan may fill its canonical
+            // limit; the outer JSON string can escape every source byte.
+            .max_response_bytes = @import("../metadata/restore_staging.zig").max_encoded_bytes * 2 + 4096,
+        });
         const http_executors = try alloc.alloc(
             antfly.raft.transport.std_http_executor.StdHttpExecutor,
             remote_metadata_http_executor_pool_size,
@@ -35577,12 +35583,7 @@ const RemoteMetadataSource = struct {
             alloc.free(http_executors);
         }
         for (http_executors) |*executor| {
-            executor.initSharedInPlace(alloc, .{
-                .keep_alive = true,
-                // An immutable private restore plan may fill its canonical
-                // limit; the outer JSON string can escape every source byte.
-                .max_response_bytes = @import("../metadata/restore_staging.zig").max_encoded_bytes * 2 + 4096,
-            }, io_impl);
+            try executor.initSharedInPlaceFallible(alloc, executor_config, io_impl);
             executors_initialized += 1;
         }
         return try initBase(alloc, base_uris, http_executors, &.{}, io_impl.io());
