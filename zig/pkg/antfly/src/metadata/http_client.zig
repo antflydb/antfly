@@ -1502,7 +1502,7 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            409 => if ((input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
@@ -5897,6 +5897,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
+        .managed_checkpoint_authority => @import("managed_checkpoint_policy.zig").Authority.max_wire_bytes,
         .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
         .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
         .managed_table_point_route => @import("managed_table_birth.zig").PointRoute.max_encoded_bytes,

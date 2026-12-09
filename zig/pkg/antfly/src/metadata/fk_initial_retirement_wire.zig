@@ -85,6 +85,7 @@ pub const Control = union(enum) {
     preflight_enrollment: @import("store_root_enrollment.zig").Request,
     enrollment_status: @import("store_root_enrollment.zig").Identity,
     pq_pins: [2]@import("store_root_enrollment.zig").Identity,
+    managed_checkpoint_authority: @import("managed_checkpoint_policy.zig").Query,
     authorized_page: SignedPageRequest,
     preflight_ack: AckRequest,
     ack_status: AckRequest,

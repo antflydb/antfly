@@ -23,6 +23,23 @@ const group_ids = local.common_group_ids;
 
 const magic = "AFCPQF1\x00";
 
+/// Read the retained policy together with the current pinned identities of
+/// the requesting voter and its peer. The ticket authenticates the requester.
+pub const Query = struct {
+    ticket: @import("managed_table_file.zig").TicketRequest,
+    peer: u64,
+    cohort: [32]u8,
+};
+
+pub const Authority = struct {
+    pub const max_wire_bytes = 24 * 1024;
+
+    cohort: [32]u8,
+    policy_revision: ?u64,
+    local: ?@import("store_root_enrollment.zig").PqPin,
+    remote: ?@import("store_root_enrollment.zig").PqPin,
+};
+
 pub const Scope = struct {
     metadata_incarnation: incarnation.MetadataClusterIncarnation,
     data_group: u64,
@@ -108,11 +125,15 @@ fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
 /// The cohort at activation is evidence of rollout, while later admitted
 /// cohorts of the same group continue to inherit the strict policy.
 pub fn requiresMldsa87(scope: Scope, raw: ?[]const u8) !bool {
+    return (try readActivation(scope, raw)) != null;
+}
+
+pub fn readActivation(scope: Scope, raw: ?[]const u8) !?Activation {
     try scope.validate();
-    const encoded = raw orelse return false;
+    const encoded = raw orelse return null;
     const current = try Activation.decode(encoded);
     if (!std.meta.eql(scope, current.scope)) return error.InvalidCheckpointProofPolicy;
-    return true;
+    return current;
 }
 
 /// Compare one live row to its authenticated replacement before installing

@@ -106,6 +106,7 @@ const StoreRootSigning = @import("antfly_local_sources").storage_db_root_signing
 const managed_file = @import("../managed_table_file.zig");
 const managed_birth = @import("../managed_table_birth.zig");
 const managed_cohort = @import("../managed_replica_cohort.zig");
+const checkpoint_policy = @import("../managed_checkpoint_policy.zig");
 
 pub const AppliedMetadataCheckpoint = apply_contract.AppliedMetadataCheckpoint;
 /// Cleanup may outlive the apply lock after successful commit. Release this
@@ -23870,6 +23871,7 @@ pub const RaftApplyStore = struct {
                 }, .{});
             },
             .pq_pins => |identities| return store_root_enrollment.encodePqPins(alloc, try self.resolveStoreRootPqPins(group_id, identities)),
+            .managed_checkpoint_authority => |request| return self.managedCheckpointAuthorityJson(alloc, group_id, request),
             .enrollment_status, .authorized_page => {
                 const identity = if (control == .enrollment_status) control.enrollment_status else control.authorized_page.identity;
                 var txn = try self.store.beginReadTxn();
@@ -23937,22 +23939,26 @@ pub const RaftApplyStore = struct {
     /// responsible for obtaining a linearizable metadata read before use.
     /// Only a current, enrolled legacy root can produce an absent pin.
     pub fn resolveStoreRootPqPins(self: *RaftApplyStore, group: u64, identities: [2]store_root_enrollment.Identity) ![2]?store_root_enrollment.PqPin {
-        if (identities[0].node_id == identities[1].node_id or identities[0].store_id == identities[1].store_id)
-            return error.StoreRootEnrollmentChanged;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
+        return self.resolveStoreRootPqPinsTxn(&txn, group, identities);
+    }
+
+    fn resolveStoreRootPqPinsTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, identities: [2]store_root_enrollment.Identity) ![2]?store_root_enrollment.PqPin {
+        if (identities[0].node_id == identities[1].node_id or identities[0].store_id == identities[1].store_id)
+            return error.StoreRootEnrollmentChanged;
         var key_buf: [256]u8 = undefined;
-        const raw_incarnation = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&key_buf, group))) orelse return error.StoreRootEnrollmentChanged;
+        const raw_incarnation = (try stagingGet(txn, try metadataIncarnationKeyForGroup(&key_buf, group))) orelse return error.StoreRootEnrollmentChanged;
         const cluster = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
         var result: [2]?store_root_enrollment.PqPin = undefined;
         for (identities, &result) |identity, *pin| {
             if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster)) return error.StoreRootEnrollmentChanged;
-            const current = (try self.loadStoreHeaderTxn(&txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
+            const current = (try self.loadStoreHeaderTxn(txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
             defer metadata_table_manager.freeStore(self.alloc, current);
             if (!current.live or current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
                 !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
-            const enrolled = (try self.storeRootEnrollmentTxn(&txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-            pin.* = if (try self.storeRootPqKeyTxn(&txn, group, enrolled)) |public|
+            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+            pin.* = if (try self.storeRootPqKeyTxn(txn, group, enrolled)) |public|
                 .{ .key_id = enrolled.pq_key_id.?, .public_key = public.* }
             else
                 null;
@@ -26175,34 +26181,66 @@ pub const RaftApplyStore = struct {
 
     fn managedFileTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest, purpose: managed_file.TicketPurpose) ![]u8 {
         try request.verify(purpose);
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const ticket = try self.managedFileTicketTxn(arena.allocator(), &txn, group, request);
+        return switch (purpose) {
+            .provision => std.json.Stringify.valueAlloc(alloc, ticket.file, .{}),
+            .attest_cohort, .offer_file => error.InvalidCatalogMutation,
+            .bootstrap => std.json.Stringify.valueAlloc(alloc, ticket, .{}),
+        };
+    }
+
+    fn managedFileTicketTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, request: managed_file.TicketRequest) !managed_file.BootstrapTicket {
         if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
+        _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_file_provision_ticket_version);
+        const store = try self.requireManagedFileStoreTxn(txn, group, request.identity);
+        defer metadata_table_manager.freeStore(self.alloc, store);
+        if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
+        try self.requireStoreRootEnrollmentTxn(txn, group, request.identity);
+        const authority = (try self.managedRangeAuthorityTxn(a, txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
+        var key: [256]u8 = undefined;
+        const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
+        const raw = (try stagingGet(txn, address)) orelse return error.MetadataMutationOutcomeUnknown;
+        const entry = try managed_file.validateStored(a, group, address, raw);
+        if (!std.meta.eql(entry.plan.identity, request.identity)) return error.StoreRootEnrollmentChanged;
+        const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group, authority, entry.plan, store, true);
+        return .{
+            .file = .{ .authority = authority, .entry = entry, .reporter = request.reporter },
+            .cohort_json = cohort_bytes,
+        };
+    }
+
+    fn managedCheckpointAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: checkpoint_policy.Query) ![]u8 {
+        try query.ticket.verify(.bootstrap);
+        if (query.peer == 0 or query.peer == query.ticket.identity.node_id) return error.StoreRootEnrollmentChanged;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_provision_ticket_version);
-        const store = try self.requireManagedFileStoreTxn(&txn, group, request.identity);
-        defer metadata_table_manager.freeStore(self.alloc, store);
-        if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
-        try self.requireStoreRootEnrollmentTxn(&txn, group, request.identity);
-        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
-        var key: [256]u8 = undefined;
-        const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
-        const raw = (try stagingGet(&txn, address)) orelse return error.MetadataMutationOutcomeUnknown;
-        const entry = try managed_file.validateStored(a, group, address, raw);
-        if (!std.meta.eql(entry.plan.identity, request.identity)) return error.StoreRootEnrollmentChanged;
-        const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, &txn, group, authority, entry.plan, store, true);
-        const ticket: managed_file.Ticket = .{
-            .authority = authority,
-            .entry = entry,
-            .reporter = request.reporter,
-        };
-        return switch (purpose) {
-            .provision => std.json.Stringify.valueAlloc(alloc, ticket, .{}),
-            .attest_cohort, .offer_file => error.InvalidCatalogMutation,
-            .bootstrap => std.json.Stringify.valueAlloc(alloc, managed_file.BootstrapTicket{ .file = ticket, .cohort_json = cohort_bytes }, .{}),
-        };
+        const ticket = try self.managedFileTicketTxn(a, &txn, group, query.ticket);
+        const commitment = ticket.file.entry.plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, query.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        var members = try ticket.verifiedCohort(a, query.ticket);
+        defer members.deinit();
+        const peer = for (members.value.replicas) |member| {
+            if (member.identity.node_id == query.peer) break member.identity;
+        } else return error.StoreRootEnrollmentChanged;
+        const pins = try self.resolveStoreRootPqPinsTxn(&txn, group, .{ query.ticket.identity, peer });
+        var buf: [96]u8 = undefined;
+        const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = query.ticket.identity.metadata_incarnation, .data_group = query.ticket.range_group };
+        const raw = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, scope.data_group));
+        const activation = try checkpoint_policy.readActivation(scope, raw);
+        if (activation != null and (pins[0] == null or pins[1] == null)) return error.StoreRootEnrollmentChanged;
+        return std.json.Stringify.valueAlloc(alloc, checkpoint_policy.Authority{
+            .cohort = commitment,
+            .policy_revision = if (activation) |current| current.revision else null,
+            .local = pins[0],
+            .remote = pins[1],
+        }, .{});
     }
 
     fn requireManagedFileStoreTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !metadata.StoreRecord {
@@ -58162,8 +58200,10 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| {
-            if (bytes.len == 0 or bytes.len > 8192) return error.CatalogCommandTooLarge;
-            try out.append(alloc, @backingInt(if (command == .apply_store_root_enrollment) TransitionTag.apply_store_root_enrollment else TransitionTag.ack_initial_fk_retirement));
+            const enrollment = command == .apply_store_root_enrollment;
+            const limit: usize = if (enrollment) store_root_enrollment.max_command_bytes else 8192;
+            if (bytes.len == 0 or bytes.len > limit) return error.CatalogCommandTooLarge;
+            try out.append(alloc, @backingInt(if (enrollment) TransitionTag.apply_store_root_enrollment else TransitionTag.ack_initial_fk_retirement));
             try appendRequiredString(alloc, &out, bytes);
         },
         .initialize_metadata_incarnation => |incarnation| {
@@ -58829,8 +58869,9 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             break :blk .{ .apply_managed_table_file = try readRequiredString(alloc, encoded, &pos) };
         },
         .apply_store_root_enrollment => blk: {
-            if (encoded.len > 8208) return error.CatalogCommandTooLarge;
-            break :blk .{ .apply_store_root_enrollment = try readRequiredString(alloc, encoded, &pos) };
+            const proof = try borrowRequiredString(encoded, &pos);
+            if (proof.len == 0 or proof.len > store_root_enrollment.max_command_bytes) return error.CatalogCommandTooLarge;
+            break :blk .{ .apply_store_root_enrollment = try alloc.dupe(u8, proof) };
         },
         .ack_initial_fk_retirement => blk: {
             if (encoded.len > 8208) return error.CatalogCommandTooLarge;
@@ -91415,6 +91456,18 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         const mounted_file = try provisioner.ManagedFileOwnerRef.open(a, io, native_node.*, boot_ticket.file, secret, fields.path, grant_secret);
         ranges.attachFile(second_group, mounted_file);
     }
+    const proof_query: checkpoint_policy.Query = .{ .ticket = requests[0], .peer = tickets[1].file.entry.plan.identity.node_id, .cohort = tickets[0].file.entry.plan.cohort_digest.? };
+    const proof_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
+    const proof_authority = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, proof_json, .{});
+    try std.testing.expectEqual(proof_query.cohort, proof_authority.cohort);
+    try std.testing.expect(proof_authority.policy_revision == null and proof_authority.local == null and proof_authority.remote == null);
+    var bad_proof_query = proof_query;
+    bad_proof_query.cohort[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = bad_proof_query }));
+    bad_proof_query = proof_query;
+    bad_proof_query.peer = proof_query.ticket.identity.node_id;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = bad_proof_query }));
+
     var altered_bootstrap = tickets[0];
     altered_bootstrap.file.authority.range.start_key = "";
     try std.testing.expectError(error.StoreRootEnrollmentChanged, altered_bootstrap.verifiedCohort(scratch, requests[0]));

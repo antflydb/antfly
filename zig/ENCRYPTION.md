@@ -696,8 +696,11 @@ Focused tests cover the proof format and the metadata policy that binds
 activation to a cluster and data group. The policy comparison rejects
 replacement snapshots that remove an activation, rewind its revision,
 or change its cohort at the same revision. The offer transport can
-use these proofs through an authority port. The live metadata resolver,
-snapshot grants and metadata snapshot installation still need wiring.
+use these proofs through an authority port. The internal catalog
+read authenticates the requesting voter with its bootstrap ticket
+and resolves the peer's current enrollment and the policy revision
+in the same metadata transaction. Hosted offer workers, snapshot
+grants and metadata snapshot installation still need wiring.
 [Checkpoint proof format](pkg/antfly/src/raft/transport/managed_checkpoint_proof.zig) · [Checkpoint proof policy](pkg/antfly/src/metadata/managed_checkpoint_policy.zig)
 
 For chunked transfers, verify ML-DSA-87 during grant negotiation. Give
