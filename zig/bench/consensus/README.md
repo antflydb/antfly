@@ -276,6 +276,20 @@ zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /p
 
 The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.
 
+For a staged native Raft return, pass `--raft-return-authorizations <path>`
+to the distributed data server. The file is a JSON array with one item per
+local returned shard. Each item contains the signed export's `plan` object
+and an `authorized` string containing the independently approved 32-byte
+plan digest in hexadecimal. The local node must be in the plan's target
+voter list, and the returned replica must have a persisted Raft catalog
+record and its staged WAL and native checkpoint.
+
+The server checks that the elected local Raft replica still owns the catalog
+route before replaying an imported `Idempotency-Key`. A changed payload
+conflicts with the imported receipt. A key absent from the imported set is
+rejected. This path currently serves imported receipts, with fresh writes
+and multi-voter native returns still subject to qualification.
+
 ## Public research-job lifecycle
 
 From `zig/`, run the same production metadata executable with each agent-job backend.

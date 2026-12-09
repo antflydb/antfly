@@ -115,6 +115,13 @@ pub fn encodeProtocolBarrier(
     );
 }
 
+/// Canonical client payload used for stable identities across engines.
+pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_mod.types.BatchRequest) ![]u8 {
+    var request = incoming;
+    request.seed_report = null;
+    return encode(alloc, table, request);
+}
+
 pub fn encode(alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.BatchRequest) ![]u8 {
     return try encodeWithStorageOwnerDescriptor(alloc, table_name, req, null);
 }

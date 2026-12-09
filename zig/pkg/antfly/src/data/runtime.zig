@@ -878,6 +878,7 @@ const IndexRepairRoutingIndex = struct {
 
 const CliConfig = struct {
     quepaxa_data: bool = false,
+    raft_return_authorizations: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
     experimental: bool = false,
     bind_host: ?[]const u8 = null,
@@ -5035,6 +5036,7 @@ pub const DataServerConfig = struct {
     raft_bind_port: u16 = 0,
     enable_data_raft: bool = true,
     quepaxa_peer_key: ?[32]u8 = null,
+    native_raft_returns: []const antfly.raft.return_admission.NativeAuthorization = &.{},
     data_raft_state_backend: antfly.raft.ReplicaStateBackend = .wal,
     replica_root_dir: []const u8,
     replica_catalog_path: ?[]const u8 = null,
@@ -17948,13 +17950,41 @@ pub const DataServer = struct {
         id: u128,
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        const shards = self.quepaxa_shards orelse return error.IdentifiedBatchUnsupported;
         if (fence.route.execution != .raft) return error.IdentifiedBatchUnsupported;
-        return switch (shards.route(fence.route.group_id)) {
-            .mounted => |table_host| table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
-            .unavailable => error.PreDispatchDecisionAdmissionUnavailable,
-            .raft => error.IdentifiedBatchUnsupported,
+        if (self.quepaxa_shards) |shards| switch (shards.route(fence.route.group_id)) {
+            .mounted => |table_host| return table_host.batchIdentified(alloc, fence, table_name, req, cancellation, id),
+            .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
+            .raft => {},
         };
+        return self.replayNativeReturnBatch(alloc, fence, table_name, req, cancellation, id);
+    }
+
+    pub fn replayNativeReturnBatch(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        id: u128,
+    ) !void {
+        if (fence.route.execution != .raft or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
+        const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
+        const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
+        if (!provider.hasNativeReturn(fence.route.group_id)) return error.IdentifiedBatchUnsupported;
+        const deadline_ns = self.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+        var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, false);
+        defer admission.deinit();
+        const canonical = try data_raft_batch.encodeIdentifiedRows(alloc, table_name, req);
+        defer alloc.free(canonical);
+
+        try cancellation.check();
+        try fence.admission_cancellation.check();
+        if (!self.data_raft_mutex.tryLock()) return error.PreDispatchDecisionAdmissionUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const replay = (try raft.host.http_host.host.replayReturnedRequest(fence.route.group_id, id, canonical)) orelse
+            return error.IdentifiedBatchUnsupported;
+        _ = try replay.requireSuccess();
     }
 
     fn localRaftBatchGroupLocal(
@@ -27943,9 +27973,18 @@ pub const DataServer = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var desired: std.AutoHashMapUnmanaged(u64, antfly.raft.PlacementIntent) = .empty;
+        const return_provider = if (self.data_raft) |raft| raft.host.owned_wal_replica_provider else null;
         for (snapshot.placement_intents) |intent| {
-            if (quepaxaPlacementHere(snapshot, intent, registration))
+            if (quepaxaPlacementHere(snapshot, intent, registration)) {
                 try desired.put(a, intent.record.group_id, intent);
+            } else if (authority == .linearizable and intent.record.bootstrap_mode == .persisted and
+                intent.record.local_node_id == registration.node_id and intent.store_id == registration.store_id)
+            {
+                if (return_provider) |provider| {
+                    if (provider.hasNativeReturn(intent.record.group_id))
+                        host.releaseReturnedRoute(intent.record.group_id);
+                }
+            }
         }
         const mounted = try host.mountedGroups(a);
         if (mounted.len == 0 and desired.count() == 0) return;
@@ -33073,6 +33112,9 @@ pub const DataServer = struct {
         cfg: DataServerConfig,
         metadata_api_urls: []const []const u8,
     ) !DataServer {
+        if (cfg.native_raft_returns.len != 0 and (!cfg.enable_data_raft or
+            cfg.store_registration == null or cfg.data_raft_state_backend != .wal))
+            return error.UnsupportedRaftReturnHost;
         var owned_backend_runtime: ?backend_runtime_mod.BackendRuntimeHandle = null;
         errdefer if (owned_backend_runtime) |*runtime| runtime.deinit();
         var backend_runtime = cfg.backend_runtime;
@@ -33231,6 +33273,7 @@ pub const DataServer = struct {
                         },
                         .data_apply_storage_context = cfg.storage_kernel_context_handle orelse if (storage_kernel_context) |context| context.handle else null,
                         .native_snapshot_delegate = data_raft_apply.?.nativeSnapshotDelegate(),
+                        .native_raft_returns = cfg.native_raft_returns,
                     }, .{}, .{
                         .transition_runtime = null,
                     });
@@ -41051,6 +41094,11 @@ pub fn runFromIterator(
     defer metadata_api_urls.deinit(alloc);
     if ((cli.node_id == null) != (cli.store_id == null)) return error.InvalidArguments;
     const auth_enabled = resolveAuthEnabled(cli, if (loaded_config) |*cfg| cfg else null);
+    var return_authorizations = if (cli.raft_return_authorizations) |path|
+        try antfly.raft.return_admission.NativeAuthorizations.load(alloc, setup_io.io(), path)
+    else
+        null;
+    defer if (return_authorizations) |*owned| owned.deinit();
     const quepaxa_peer_key: ?[32]u8 = if (cli.quepaxa_data) blk: {
         const encoded = (try resolveTrustedPrincipalConfigValue(alloc, if (secret_store_initialized) &secret_store else null, "antfly.quepaxa.peer_key")) orelse return error.MissingQuePaxaPeerKey;
         defer {
@@ -41264,6 +41312,7 @@ pub fn runFromIterator(
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",
         .raft_bind_port = cli.raft_bind_port orelse 0,
         .quepaxa_peer_key = quepaxa_peer_key,
+        .native_raft_returns = if (return_authorizations) |owned| owned.entries else &.{},
         .replica_root_dir = resolved.replica_root_dir,
         .replica_catalog_path = resolved.replica_catalog_path,
         .snapshot_root_dir = resolved.snapshot_root_dir,
@@ -41559,6 +41608,11 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         }
         if (std.mem.eql(u8, arg, "--store-id")) {
             cfg.store_id = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidArguments, 10);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--raft-return-authorizations")) {
+            if (cfg.raft_return_authorizations != null) return error.InvalidArguments;
+            cfg.raft_return_authorizations = args.next() orelse return error.InvalidArguments;
             continue;
         }
         if (std.mem.eql(u8, arg, "--quepaxa-data")) {
@@ -41887,6 +41941,7 @@ fn printUsage(argv0: []const u8) void {
         \\  --node-id <id>                 Register this split data process as metadata node <id>
         \\  --store-id <id>                Register this split data process as metadata store <id>
         \\  --quepaxa-data                 Serve assigned QuePaxa table replicas
+        \\  --raft-return-authorizations <path>  Read approved native Raft return plans
         \\  --store-role <role>            Registered store role (default: data)
         \\  --failure-domain <name>        Registered store failure domain
         \\  --raft-tick-ms <ms>            Consensus progress interval, 1-1000 (default: 100)

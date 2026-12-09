@@ -42,6 +42,44 @@ pub const Application = struct {
     }
 };
 
+/// Operator-provisioned plan and its independently approved digest.
+pub const NativeAuthorization = struct {
+    plan: handoff.ReturnPlan,
+    authorized: [32]u8,
+
+    pub fn validate(self: NativeAuthorization) !void {
+        if (!std.mem.eql(u8, &try self.plan.digest(), &self.authorized)) return error.ConflictingHandoff;
+    }
+};
+
+pub const NativeAuthorizations = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []const NativeAuthorization,
+
+    pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !NativeAuthorizations {
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1024 * 1024));
+        defer alloc.free(encoded);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer arena.deinit();
+        const scratch = arena.allocator();
+        const Item = struct { plan: handoff.ReturnPlan, authorized: []const u8 };
+        const supplied = try std.json.parseFromSliceLeaky([]const Item, scratch, encoded, .{ .allocate = .alloc_always });
+        const entries = try scratch.alloc(NativeAuthorization, supplied.len);
+        for (entries, supplied) |*entry, item| {
+            entry.plan = item.plan;
+            if (item.authorized.len != 64) return error.ConflictingHandoff;
+            _ = std.fmt.hexToBytes(&entry.authorized, item.authorized) catch return error.ConflictingHandoff;
+            try entry.validate();
+        }
+        return .{ .arena = arena, .entries = entries };
+    }
+
+    pub fn deinit(self: *NativeAuthorizations) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const Binding = struct {
     plan: handoff.ReturnPlan,
     authorized: [32]u8,

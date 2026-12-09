@@ -147,6 +147,18 @@ pub const Host = struct {
         if (opened) |value| value.deinit();
     }
 
+    /// The reconciliation owner has confirmed persisted Raft placement for
+    /// an authorized return. Drain the previous mount before releasing its
+    /// routing reservation.
+    pub fn releaseReturnedRoute(self: *Host, group: u64) void {
+        self.retire(group);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.groups.get(group)) |entry| {
+            if (entry.replica == null) _ = self.groups.remove(group);
+        }
+    }
+
     /// Call after stopping reconciliation and draining the listeners.
     pub fn deinit(self: *Host) void {
         var entries = self.groups.iterator();

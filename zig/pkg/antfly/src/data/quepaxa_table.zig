@@ -819,7 +819,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             try requireRows(req);
             if (req.sync_level != .write) return error.UnsupportedWriteGuarantee;
             const fingerprint = blk: {
-                const canonical = try @import("raft_batch.zig").encode(a, table, req);
+                const canonical = try @import("raft_batch.zig").encodeIdentifiedRows(a, table, req);
                 defer a.free(canonical);
                 break :blk request_identity.digest(canonical);
             };

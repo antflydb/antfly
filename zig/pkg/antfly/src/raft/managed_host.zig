@@ -59,6 +59,7 @@ pub const ManagedHostDeps = struct {
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
     raft_returns: []const return_admission.Binding = &.{},
+    native_raft_returns: []const return_admission.NativeAuthorization = &.{},
 };
 
 pub const ManagedHttpHostConfig = struct {
@@ -78,6 +79,7 @@ pub const ManagedHttpHostDeps = struct {
     read_state_observer: ?state_machine.ReadStateObserver = null,
     data_apply_storage_context: ?*anyopaque = null,
     raft_returns: []const return_admission.Binding = &.{},
+    native_raft_returns: []const return_admission.NativeAuthorization = &.{},
 };
 
 pub const ManagedSyncResult = struct {
@@ -169,6 +171,7 @@ pub const ManagedHost = struct {
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
             deps.raft_returns,
+            deps.native_raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -497,6 +500,7 @@ pub const ManagedHttpHost = struct {
             deps.data_apply_storage_context,
             deps.native_snapshot_delegate,
             deps.raft_returns,
+            deps.native_raft_returns,
         );
         errdefer prepared_deps.deinit(alloc);
 
@@ -1064,7 +1068,20 @@ fn prepareHostDeps(
     data_apply_storage_context: ?*anyopaque,
     native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate,
     raft_returns: []const return_admission.Binding,
+    native_raft_returns: []const return_admission.NativeAuthorization,
 ) !PreparedHostDeps {
+    if (native_raft_returns.len != 0) {
+        if (!linked_storage or cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or
+            wal_replica_state_cfg.wal.no_sync or replica_apply_store_no_sync or base.runtime_hooks.apply_queue != null or
+            base.runtime_hooks.state_machine == null or native_snapshot_delegate == null or
+            data_snapshot_builder != null or raft_returns.len != 0) return error.UnsupportedRaftReturnHost;
+        for (native_raft_returns) |entry| {
+            try entry.validate();
+            if (cfg.metadata_group_id == entry.plan.target_group or
+                std.mem.indexOfScalar(u64, entry.plan.target_voters, cfg.local_node_id) == null)
+                return error.ConflictingHandoff;
+        }
+    }
     if (raft_returns.len != 0) {
         try return_admission.validateBindings(raft_returns);
         if (cfg.replica_state_backend != .wal or cfg.replica_root_dir == null or replica_apply_store_no_sync or
@@ -1084,6 +1101,7 @@ fn prepareHostDeps(
         }
     }
     var prepared = PreparedHostDeps{ .host = base };
+    errdefer prepared.deinit(alloc);
     var effective_metadata_builder = metadata_snapshot_builder;
     var effective_data_builder = data_snapshot_builder;
     var applied_sink: ?state_machine.AppliedIndexSink = null;
@@ -1171,6 +1189,11 @@ fn prepareHostDeps(
                     .state = wal_replica_state_cfg,
                     .flush_on_deinit = wal_flush_on_deinit,
                     .raft_returns = raft_returns,
+                    .native_raft_returns = native_raft_returns,
+                    .native_return_application = if (comptime linked_storage) (if (native_raft_returns.len != 0)
+                        @import("../data/raft_return_writer.zig").nativeApplication(prepared.owned_data_store.?)
+                    else
+                        null) else null,
                     .data_proposal_admission = base.data_proposal_admission,
                 }, base_factory);
                 prepared.owned_wal_replica_provider = owned_provider;

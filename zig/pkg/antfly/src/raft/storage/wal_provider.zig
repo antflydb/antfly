@@ -28,6 +28,8 @@ pub const WalReplicaProviderConfig = struct {
     flush_on_deinit: bool = true,
     /// Explicit authorization and application evidence outlive the provider.
     raft_returns: []const returned.Binding = &.{},
+    native_raft_returns: []const returned.NativeAuthorization = &.{},
+    native_return_application: ?returned.Application = null,
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
 };
 
@@ -49,6 +51,7 @@ pub const WalReplicaProvider = struct {
     cfg: WalReplicaProviderConfig,
     root_dir: []u8,
     base_factory: host.ReplicaDescriptorFactory,
+    native_return_arena: ?std.heap.ArenaAllocator = null,
     states: std.AutoHashMapUnmanaged(u64, *wal_replica_state.WalReplicaState) = .empty,
 
     pub fn init(
@@ -56,12 +59,32 @@ pub const WalReplicaProvider = struct {
         cfg: WalReplicaProviderConfig,
         base_factory: host.ReplicaDescriptorFactory,
     ) !WalReplicaProvider {
-        try returned.validateBindings(cfg.raft_returns);
+        var effective = cfg;
+        var owned: ?std.heap.ArenaAllocator = null;
+        errdefer if (owned) |*arena| arena.deinit();
+        if (cfg.native_raft_returns.len != 0) {
+            const application = cfg.native_return_application orelse return error.MissingRaftReturnApplication;
+            if (application.format != .native) return error.WrongHandoffApplication;
+            owned = std.heap.ArenaAllocator.init(alloc);
+            const scratch = owned.?.allocator();
+            const bindings = try scratch.alloc(returned.Binding, cfg.raft_returns.len + cfg.native_raft_returns.len);
+            @memcpy(bindings[0..cfg.raft_returns.len], cfg.raft_returns);
+            for (cfg.native_raft_returns, bindings[cfg.raft_returns.len..]) |entry, *binding| {
+                var plan = entry.plan;
+                plan.source_voters = try scratch.dupe(u64, plan.source_voters);
+                plan.target_voters = try scratch.dupe(u64, plan.target_voters);
+                binding.* = .{ .plan = plan, .authorized = entry.authorized, .application = application };
+            }
+            effective.raft_returns = bindings;
+            effective.native_raft_returns = &.{};
+        }
+        try returned.validateBindings(effective.raft_returns);
         return .{
             .alloc = alloc,
-            .cfg = cfg,
+            .cfg = effective,
             .root_dir = try alloc.dupe(u8, cfg.root_dir),
             .base_factory = base_factory,
+            .native_return_arena = owned,
         };
     }
 
@@ -73,6 +96,7 @@ pub const WalReplicaProvider = struct {
             self.alloc.destroy(state.*);
         }
         self.states.deinit(self.alloc);
+        if (self.native_return_arena) |*arena| arena.deinit();
         self.alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -178,6 +202,11 @@ pub const WalReplicaProvider = struct {
         if (self.returnBinding(record.group_id) != null and
             (record.bootstrap_mode != .persisted or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null)) return false;
         return self.base_factory.acceptsRecord(record);
+    }
+
+    pub fn hasNativeReturn(self: *const WalReplicaProvider, group: u64) bool {
+        const entry = self.returnBinding(group) orelse return false;
+        return entry.application.format == .native;
     }
 
     fn returnBinding(self: *const WalReplicaProvider, group: u64) ?returned.Binding {
