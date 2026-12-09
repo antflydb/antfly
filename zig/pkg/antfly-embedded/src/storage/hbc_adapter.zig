@@ -3035,6 +3035,29 @@ const ExperimentalPostingReadState = struct {
         return null;
     }
 
+    const PendingDeltaScan = struct {
+        id: u64,
+        bytes: []const u8,
+
+        fn inFileOrder(_: void, a: @This(), b: @This()) bool {
+            return @intFromPtr(a.bytes.ptr) < @intFromPtr(b.bytes.ptr);
+        }
+    };
+
+    fn admitDeltaScans(self: *ExperimentalPostingReadState, pending: []PendingDeltaScan, index: usize, dims: usize, metric: u8) !void {
+        // All slices belong to a single immutable segment. Sort their offsets
+        // before the first payload access, after selecting the winning versions.
+        std.mem.sortUnstable(PendingDeltaScan, pending, {}, PendingDeltaScan.inFileOrder);
+        for (pending) |item| {
+            var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
+            errdefer directory.deinit();
+            if (directory.reader.dims != dims or directory.reader.metric != metric or
+                directory.reader.posting_count != 1 or directory.scanBytes(item.id, false) == null)
+                return error.InvalidQuantizedDirectory;
+            try self.delta_scan_blocks.putNoClobber(self.alloc, item.id, .{ .segment_index = index, .directory = directory });
+        }
+    }
+
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         self.leaf_scan_shadows_ready = false;
         self.latest_leaf_delta.clearRetainingCapacity();
@@ -3045,6 +3068,10 @@ const ExperimentalPostingReadState = struct {
         // Only the newest row that survives immutable and WAL mutations can
         // serve reads. Account for superseded bytes from the authenticated
         // outer index without faulting their payloads or allocating readers.
+        // Stage at most 8192 descriptors per window. Payloads stay pinned
+        // in the segment throughout selection and admission.
+        var pending: std.ArrayListUnmanaged(PendingDeltaScan) = .empty;
+        defer pending.deinit(self.alloc);
         var index = self.segments.len;
         while (index > 1) {
             index -= 1;
@@ -3089,13 +3116,14 @@ const ExperimentalPostingReadState = struct {
                     continue;
                 }
                 const bytes = try segment.nestedContainerAt(key.index);
-                var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, bytes);
-                errdefer directory.deinit();
-                if (directory.reader.dims != dims or directory.reader.metric != metric or
-                    directory.reader.posting_count != 1 or directory.scanBytes(key.id, false) == null)
-                    return error.InvalidQuantizedDirectory;
-                try self.delta_scan_blocks.putNoClobber(self.alloc, key.id, .{ .segment_index = index, .directory = directory });
+                try pending.append(self.alloc, .{ .id = key.id, .bytes = bytes });
+                if (pending.items.len == 8192) {
+                    try self.admitDeltaScans(pending.items, index, dims, metric);
+                    pending.clearRetainingCapacity();
+                }
             }
+            try self.admitDeltaScans(pending.items, index, dims, metric);
+            pending.clearRetainingCapacity();
         }
         var segment_bytes: u64 = 0;
         for (self.retained_segments) |segment| segment_bytes +|= segment.bytes().len;
@@ -26772,6 +26800,58 @@ test "posting WAL suffix replaces values without modifying retained readers" {
     }
     try std.testing.expectEqualStrings("old", (try parent.value(41, .vector_metadata)).?);
     try std.testing.expectEqualStrings("second", (try next.value(41, .vector_metadata)).?);
+}
+
+test "posting WAL restart replays repeated base and quantized patches across committed batches" {
+    const alloc = std.testing.allocator;
+    const original: [8192]u8 = @splat(19);
+    var changed = original;
+    changed[4095] = 97;
+    const kinds = [_]vectorindex_posting_wal.RecordKind{ .base, .quantized_checkpoint };
+    var checkpoint = vectorindex_posting_segment.Writer.init(alloc);
+    defer checkpoint.deinit();
+    for (0..8) |id| for (kinds) |kind| {
+        try checkpoint.appendValueAt(id, experimentalPostingSegmentKind(kind).?, 1, &original);
+    };
+    const bytes = try checkpoint.build();
+    defer alloc.free(bytes);
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    defer {
+        state.deinit();
+        alloc.destroy(state);
+    }
+    // The retained restart had up to 21 mutations per value. Encode each
+    // transition once, then run the native framed parser and recovery path.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var forward: [kinds.len][]const u8 = undefined;
+    var backward: [kinds.len][]const u8 = undefined;
+    for (kinds, 0..) |kind, k| {
+        forward[k] = try vectorindex_posting_wal.encodeReplacementPatchAlloc(arena.allocator(), kind, &original, &changed);
+        backward[k] = try vectorindex_posting_wal.encodeReplacementPatchAlloc(arena.allocator(), kind, &changed, &original);
+    }
+    var writer = vectorindex_posting_wal.Writer.init(alloc);
+    defer writer.deinit();
+    for (0..21) |round| {
+        const seq = round + 2;
+        for (0..8) |id| for (0..kinds.len) |k| {
+            try writer.append(.mutation, round + 1, id, seq, if (round % 2 == 0) forward[k] else backward[k]);
+        };
+        try writer.commit(round + 1, seq);
+    }
+    const durable = try alloc.dupe(u8, writer.bytes());
+    defer alloc.free(durable);
+    var wal: posting_segment_store_mod.RecoveredWal = .{
+        .alloc = alloc,
+        .bytes = durable,
+        .replay = try vectorindex_posting_wal.Replay.parse(alloc, durable),
+    };
+    defer wal.replay.deinit();
+    try state.materializeWal(&wal);
+    for (0..8) |id| for (kinds) |kind| {
+        try std.testing.expectEqualSlices(u8, &changed, (try state.value(id, kind)).?);
+    };
+    try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
 }
 
 test "partitioned posting WAL recovery preserves patch order and fails atomically" {

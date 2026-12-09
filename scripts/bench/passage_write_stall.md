@@ -64,3 +64,18 @@ Use `--read-start-after-batches 16` to time the first 16 writes before the concu
 For a latency qualification, pass `--write-max-ms`, `--dense-p95-ms`, `--document-ready-ms` and `--dense-ready-ms` with budgets for the test machine and workload. The driver exits unsuccessfully when a supplied budget is exceeded or its measurement is missing. Write latency covers dispatch to acknowledgement. Dense latency includes scheduled dispatch delay. The readiness clocks start at process launch. Runs without budgets retain the diagnostic completion criteria.
 
 With write-stall tracing enabled, the worst-write trace joins database apply-lock holder intervals and source-checkpoint wakeups to the waiter. The raw log also records shard dense-query phases from read admission through kernel return, including error exits.
+
+## Matched diagnostic on revision `80e5e0ad15`
+
+The 4-vCPU, 8-GiB Linux guest acknowledged all 128 build batches of 128 rows. Write latency was 333 ms at p50, 1.552 s at p95, 2.461 s at p99 and 168.949 s at maximum. The trace for that maximum spent 168.385 s between source-checkpoint admission and preparation. WAL sync took 122 ms on the same request.
+
+| Serving-table dense reads | Scheduled | Completed | Skipped at eight in flight | p95 of completed | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before build writes | 408 | 96 | 312 | 66.004 s | 68.676 s |
+| During the build | 401 | 325 | 76 | 10.624 s | 22.263 s |
+
+The serving-only phase ran first. Its slowest request started after both owners had opened. It resolved metadata for 517 of 521 exact candidates and spent 32.5 s in metadata lookup and 11.1 s in artifact reads. Cache state changed between phases.
+
+After restart the catalog succeeded at 2.005 s and the serving table returned a dense hit at 2.668 s. The acknowledged build-table document succeeded at 95.564 s after 15 five-second timeouts. Its owner spent 90.479 s loading indexes, including 42.373 s materializing posting WAL records and 25.751 s opening delta scan directories. Opening source-vector blocks on this restart took 76 ms. These are diagnostic timings for the named revision.
+
+The repeated-patch regression in `antfly-cold-split-test` uses eight synthetic postings, two value kinds and 21 committed updates per value. The retained build-table WAL contained 23,241 replacement patches across the same two kinds, with a maximum of 21 patches per value. The small case verifies ordered reconstruction and the serving-cache accounting independently of guest storage latency.
