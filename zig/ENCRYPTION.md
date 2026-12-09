@@ -530,15 +530,22 @@ Hybrid key establishment protects session confidentiality. For
 post-quantum server authentication, supply a PEM with an ML-DSA-87 leaf
 key and a chain issued and trusted under your post-quantum PKI. Use a
 single server identity on the listener when clients must authenticate
-with ML-DSA-87. The ingress qualification also tests an ML-DSA-87
-certificate with OpenSSL and libpq, and confirms both listeners reject
-clients that accept only a classical handshake signature. Qualify
-certificate issuance, rotation and trust for every deployed client.
-Go clients that connect to an ML-DSA identity need Go 1.27 or later
-and the relevant trust roots. The native Zig HTTP client currently
-supports hybrid ML-KEM key exchange with classical certificate
-signatures. Keep a separately qualified endpoint for that client
-until it can verify the post-quantum chain.
+with ML-DSA-87. The ingress qualification verifies an ML-DSA-87 server
+certificate issued by a separate ML-DSA-87 CA with OpenSSL and libpq.
+It also confirms both listeners reject clients that accept only a
+classical handshake signature. Qualify certificate issuance, rotation
+and trust for every deployed client.
+For a Go client process that requires post-quantum authentication,
+use Go 1.27.5 or later with `GODEBUG=tlsauth=pq` and the appropriate
+trust roots. This process-wide setting was verified against OpenSSL
+with both an ML-DSA-87 leaf and an ML-DSA-87 CA. It rejects an RSA-issued
+leaf even when the leaf key uses ML-DSA-87.
+[Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
+
+The native Zig HTTP client currently supports hybrid ML-KEM key
+exchange with classical certificate signatures. Keep a separately
+qualified endpoint for that client until it can verify the
+post-quantum chain.
 [OpenSSL post-quantum TLS](https://openssl-corporation.org/post/2026-04-22-icmc26-day-2/)
 
 The separate store-root migration adds an ML-DSA-87

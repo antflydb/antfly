@@ -65,11 +65,13 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
 
     cert = tmp_path / "certificate.pem"
     key = tmp_path / "private.pem"
+    ca_cert = cert
+    certificate_request = tmp_path / "request.pem" if pq_certificate else cert
     subprocess.run(
         [
             openssl,
             "req",
-            "-x509",
+            *(["-new"] if pq_certificate else ["-x509", "-days", "1"]),
             "-newkey",
             certificate_key,
             "-nodes",
@@ -77,17 +79,65 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
             "/CN=localhost",
             "-addext",
             "subjectAltName=DNS:localhost",
-            "-days",
-            "1",
             "-keyout",
             str(key),
             "-out",
-            str(cert),
+            str(certificate_request),
         ],
         check=True,
         capture_output=True,
         timeout=15,
     )
+    if pq_certificate:
+        ca_cert = tmp_path / "ca.pem"
+        ca_key = tmp_path / "ca-key.pem"
+        subprocess.run(
+            [
+                openssl,
+                "req",
+                "-x509",
+                "-newkey",
+                certificate_key,
+                "-nodes",
+                "-subj",
+                "/CN=Antfly PQ test CA",
+                "-days",
+                "1",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+                str(ca_key),
+                "-out",
+                str(ca_cert),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        subprocess.run(
+            [
+                openssl,
+                "x509",
+                "-req",
+                "-in",
+                str(certificate_request),
+                "-CA",
+                str(ca_cert),
+                "-CAkey",
+                str(ca_key),
+                "-set_serial",
+                "2",
+                "-days",
+                "1",
+                "-copy_extensions",
+                "copy",
+                "-out",
+                str(cert),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
     pem = tmp_path / "proxy.pem"
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
 
@@ -157,7 +207,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                             "-verify_hostname",
                             "localhost",
                             "-CAfile",
-                            str(cert),
+                            str(ca_cert),
                             *(["-sigalgs", sigalgs] if sigalgs else []),
                         ],
                         input=request,
@@ -205,7 +255,7 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
                         "PGCONNECT_TIMEOUT": "5",
                         "PGSSLNEGOTIATION": "direct",
                         "PGSSLMODE": "verify-full",
-                        "PGSSLROOTCERT": str(cert),
+                        "PGSSLROOTCERT": str(ca_cert),
                         "PGGSSENCMODE": "disable",
                     },
                     capture_output=True,

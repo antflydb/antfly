@@ -48,12 +48,18 @@ Both database and inference requests use this transport. Any separate
 inference endpoint also needs hybrid TLS support.
 
 Use `NewMLKEM1024TLSHTTPClient` in the same configuration to require
-`SecP384r1MLKEM1024` on every connection. To require ML-DSA-87 server
-authentication as well, build with Go 1.27 or later and trust only the
-intended post-quantum CA for these endpoints. Configure the server with
-an ML-DSA-87 identity and verify that the deployed certificate chain
-and clients use that policy. Both constructors apply normal Go
-certificate verification.
+`SecP384r1MLKEM1024` on every connection. Both constructors apply Go's
+certificate and hostname verification.
+
+To require post-quantum server authentication, build with Go 1.27.5
+or later and start the client process with `GODEBUG=tlsauth=pq`. This
+setting applies to all Go TLS connections in the process. Configure the
+server with an ML-DSA-87 leaf and a post-quantum certificate chain, and
+pass its CA to the SDK. Go 1.27.4 and 1.27.5 can fail to negotiate an
+all-ML-DSA chain with OpenSSL 3.5 under the default authentication
+policy. The Go 1.27.5 PQ-only setting was verified with an ML-DSA-87
+chain and rejected an ML-DSA-87 leaf issued by an RSA CA.
+[Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
 
 ## Usage
 
