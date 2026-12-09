@@ -10645,7 +10645,7 @@ test "gemma4 video CUDA projects resident frames and matches native patch projec
             try std.testing.expectEqual(@as(usize, 32), fallback.timestamps_us.len);
             try std.testing.expectEqual(@as(i64, 0), fallback.timestamps_us[0]);
             try std.testing.expectEqual(@as(i64, 60000000), fallback.timestamps_us[31]);
-            const prompt = try @import("gemma4_multimodal.zig").expandVideoPromptText(a, "<|video|>", fallback.timestamps_us, false);
+            const prompt = try @import("gemma4_multimodal.zig").expandVideoPromptText(a, "<|video|>", fallback.timestamps_us, .none);
             defer a.free(prompt);
             try std.testing.expect(std.mem.endsWith(u8, prompt, "01:00 <|image|>"));
         }

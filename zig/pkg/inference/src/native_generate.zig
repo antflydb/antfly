@@ -560,7 +560,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
-    const prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
+    var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
         allocator,
         opts.model_dir,
         &messages,
@@ -605,6 +605,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         @intCast(@max(opts.max_tokens, 1)),
         if (draft_model != null and opts.speculation_policy != .off and opts.speculative_k > 0) 1 else 0,
     );
+
+    try prompt_media_admission.accountVisibility(prompt_tokens);
 
     if (opts.print_chat_template_status) {
         print("chat_template={}\n", .{apply_chat_template});

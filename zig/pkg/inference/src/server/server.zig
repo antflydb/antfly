@@ -15963,7 +15963,7 @@ pub const Node = struct {
             prompt = expanded;
         }
         const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
+        var media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
             allocator,
             model_dir,
             messages,
@@ -15998,6 +15998,7 @@ pub const Node = struct {
         var count: usize = 0;
         while (count < encoded.attention_mask.len and encoded.attention_mask[count] != 0) : (count += 1) {}
         const total = try generation.estimateNativeGenerationPromptTokenCount(count, media_admission.token_allowance, gpt_config, null, @intCast(@max(max_tokens, 1)), speculative_bonus_tokens);
+        try media_admission.accountVisibility(total);
         return .{
             .allocator = allocator,
             .token_count = total,
@@ -20265,6 +20266,7 @@ pub const Node = struct {
             var msg_images = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_images.deinit(allocator);
             var msg_video: ?[]const u8 = null;
+            var video_text_offset: ?usize = null;
             var msg_audio = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_audio.deinit(allocator);
             var msg_parts = std.ArrayListUnmanaged(generation.Message.ContentPart).empty;
@@ -20356,6 +20358,7 @@ pub const Node = struct {
                                         decoded_video.appendAssumeCapacity(attachment.data);
                                         decoded_video_owned.appendAssumeCapacity(false);
                                         msg_video = attachment.data;
+                                        video_text_offset = text_buf.items.len;
                                     } else {
                                         return error.UnsupportedGenerateMediaMimeType;
                                     }
@@ -20396,6 +20399,7 @@ pub const Node = struct {
                                     decoded_video_owned.appendAssumeCapacity(true);
                                     owns_decoded_data = false;
                                     msg_video = decoded_payload.data;
+                                    video_text_offset = text_buf.items.len;
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
@@ -20464,6 +20468,7 @@ pub const Node = struct {
                 .image_bytes = msg_img_slice,
                 .audio_bytes = msg_audio_slice,
                 .video_bytes = msg_video,
+                .video_text_offset = video_text_offset,
                 .content_parts = msg_part_slice,
             });
             owns_content = false;
@@ -37359,6 +37364,7 @@ test "generate parser gives video its own field without counting it as audio" {
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_audio.len);
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_images.len);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, messages.messages[0].video_bytes.?);
+    try std.testing.expectEqual(@as(?usize, "describe".len), messages.messages[0].video_text_offset);
     try std.testing.expectEqualStrings("describe", messages.messages[0].content);
     try std.testing.expect(messages.messages[0].content_parts == null);
     try std.testing.expect(generateMessagesHaveMedia(messages.messages));
@@ -37418,6 +37424,7 @@ test "generate parser releases video media on every allocation failure" {
             var messages = try target.parseGenerateMessagesWithBudgetAndAttachments(allocator, body, &budget, media);
             defer messages.deinit();
             try std.testing.expectEqual(@as(usize, 1), messages.decoded_video.len);
+            try std.testing.expectEqual(@as(?usize, 1), messages.messages[messages.messages.len - 1].video_text_offset);
         }
     };
     try std.testing.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, parsed.value, &attachments });
