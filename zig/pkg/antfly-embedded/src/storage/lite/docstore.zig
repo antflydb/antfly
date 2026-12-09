@@ -3382,6 +3382,28 @@ const PublicationMutex = struct {
 /// `native_catalog_sink.reserved_prefix`; that module imports this one.
 const native_catalog_sink_prefix = "\x00ncat/";
 
+test "lite writer session distinguishes abandoned and clean opens" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "writer-session.aflite");
+    defer a.free(path);
+
+    var created = try Store.createWithOptions(a, path, .{ .io = std.testing.io });
+    try std.testing.expectEqual(.unknown, created.file.previous_writer);
+    // Model process exit: release descriptors without the Store close barrier.
+    created.file.close();
+    var reader = try Store.openWithOptions(a, path, .{ .io = std.testing.io, .read_only = true });
+    try std.testing.expectEqual(.unknown, reader.file.previous_writer);
+    reader.close();
+    var recovered = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    try std.testing.expectEqual(.unclean, recovered.file.previous_writer);
+    recovered.close();
+    var clean = try Store.openWithOptions(a, path, .{ .io = std.testing.io });
+    defer clean.close();
+    try std.testing.expectEqual(.clean, clean.file.previous_writer);
+}
+
 pub const Store = struct {
     score_cache_owner: u64 = 0,
     allocator: Allocator,
@@ -3824,6 +3846,9 @@ pub const Store = struct {
         if (opts.ride_along_idle_ns) |idle_ns| result.ride_along_idle_ns = idle_ns;
         if (opts.redo_idle_checkpoint_ns) |idle_ns| result.redo_idle_checkpoint_ns = idle_ns;
         errdefer result.close();
+        try result.file.beginStoreWriterSession(false);
+        // A failed open must leave crash evidence for the next successful open.
+        errdefer result.file.writer_session_marked = false;
         // A standalone owner may live for only one CLI invocation, so reopen
         // services its debt. External owners schedule this work themselves:
         // their opens/refreshes run under a connection capture fence and must
@@ -3847,6 +3872,8 @@ pub const Store = struct {
             result.maintainOnce(false) catch |err| result.recordMaintenanceError(err);
         }
         result.maintenance_start_suppressed = opts.externally_locked;
+        if (result.file.previous_writer == .unclean)
+            std.log.info("lite writer opened after unclean shutdown path={s}", .{path});
         return result;
     }
 
@@ -3922,8 +3949,10 @@ pub const Store = struct {
             try native.NativeFile.createWithIo(allocator, io, path, native_opts)
         else
             try native.NativeFile.createWithOptions(allocator, path, native_opts);
+        errdefer file.close();
         file.retirement_work_pages = opts.reclamation.retirement_work_pages;
         file.externally_locked = opts.externally_locked;
+        try file.beginStoreWriterSession(true);
         file.reserve_retirement_capacity = true;
         if (opts.reclamation.max_storage_bytes != 0) file.max_file_bytes = opts.reclamation.max_storage_bytes;
         file.redo_log_budget_bytes = opts.reclamation.max_storage_bytes;
@@ -4251,7 +4280,9 @@ pub const Store = struct {
         // stopped, nothing can land another non-durable commit behind this
         // sync and leave `durable_header` set again with nothing left to
         // clear it.
-        if (!self.read_only) self.syncIndexContents() catch |err| {
+        if (!self.read_only) if (self.syncIndexContents()) |_| {
+            self.file.finishStoreWriterSession() catch |err| std.log.warn("lite clean close marker failed path={s} err={s}", .{ self.file.path, @errorName(err) });
+        } else |err| {
             std.log.warn("lite close: final durability sync failed, closing anyway: {s}", .{@errorName(err)});
         };
         if (self.workspace_reclaimer) |identity| self.resource_manager.?.unregisterReclaimer(identity);

@@ -7174,6 +7174,9 @@ pub const NativeFile = struct {
     path: []u8,
     file: std.Io.File,
     shared_reader: ?*SharedReadHandle = null,
+    /// Previous lifetime Store writer observed under the exclusive path lock.
+    previous_writer: enum { unknown, clean, unclean } = .unknown,
+    writer_session_marked: bool = false,
     writer_lock_file: ?std.Io.File = null,
     sidecar_registration: ?SidecarRegistration = null,
     lifetime_writer_region: ?*shared_lock_region.Region = null,
@@ -11429,6 +11432,38 @@ pub const NativeFile = struct {
         self.lifetime_writer_retry_ns = 0;
     }
 
+    // Ordinary writer locks start empty. Other users (e.g. portable
+    // generation leases) own their lock-file contents and keep them intact.
+    const session_active = "antfly-lite-session-v1:1";
+    const session_closed = "antfly-lite-session-v1:0";
+
+    pub fn beginStoreWriterSession(self: *NativeFile, creating: bool) !void {
+        const lock = self.writer_lock_file orelse return;
+        if (self.externally_locked) return;
+        const io = self.runtime();
+        var bytes: [session_active.len + 1]u8 = undefined;
+        const n = try lock.readPositionalAll(io, &bytes, 0);
+        const previous = bytes[0..n];
+        if (std.mem.eql(u8, previous, session_active)) {
+            if (!creating) self.previous_writer = .unclean;
+        } else if (std.mem.eql(u8, previous, session_closed)) {
+            if (!creating) self.previous_writer = .clean;
+        } else if (n != 0) return;
+
+        try lock.writePositionalAll(io, session_active, 0);
+        if (!self.syncsSkipped()) try lock.sync(io);
+        self.writer_session_marked = true;
+    }
+
+    pub fn finishStoreWriterSession(self: *NativeFile) !void {
+        if (!self.writer_session_marked) return;
+        const lock = self.writer_lock_file.?;
+        const io = self.runtime();
+        try lock.writePositionalAll(io, session_closed, 0);
+        if (!self.syncsSkipped()) try lock.sync(io);
+        self.writer_session_marked = false;
+    }
+
     /// Seal pending commits before handing lifetime ownership back to the
     /// caller. A failed barrier leaves the lease held for retry or close.
     /// No mutation may run after handoff until the caller locks the path.
@@ -11439,6 +11474,7 @@ pub const NativeFile = struct {
         {
             try self.sync();
         }
+        try self.finishStoreWriterSession();
         unregisterOwnSidecarLock(self.runtimeIo(), self.sidecar_registration);
         self.sidecar_registration = null;
         if (self.writer_lock_file) |file| file.close(self.runtime());
