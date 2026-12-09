@@ -38228,6 +38228,16 @@ components:
                   - required:
                       - query
                   - required:
+                      - retrievers
+                  - required:
+                      - fusion
+                  - required:
+                      - rerank
+                  - required:
+                      - post_filter
+                  - required:
+                      - graph
+                  - required:
                       - full_text_search
                   - required:
                       - full_text_index
@@ -38281,14 +38291,6 @@ components:
                       - foreign_sources
                   - required:
                       - execution
-                  - required:
-                      - read_requirements
-                  - required:
-                      - table_target
-                  - required:
-                      - select
-                  - required:
-                      - params
       properties:
         execution:
           $ref: '#/components/schemas/QueryExecution'
