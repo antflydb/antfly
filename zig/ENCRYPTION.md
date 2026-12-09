@@ -1156,6 +1156,18 @@ and replay use the existing accepted-publication and upload-finalization
 receipts, which require a matching intent. Readers below the active
 journal version cannot fetch the new intent records.
 
+To qualify an upgrade, publish an artifact that reads one document by key
+and selects only some of its fields. Check that a caller with a matching
+source row filter can read the artifact. Then change a source field outside
+the projection while keeping the filter and selected values unchanged.
+The old artifact must be withheld. Republish and verify that access
+resumes with the same projection revision. Repeat with an attached
+standby, including replay from a seed taken before the intent and
+promotion after the publication commits. Scope the result to direct
+document inputs. Table-level audience entries and older manifests cannot
+prove which historical row images or field grants a transitive producer
+used.
+
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer
 inputs across tables, requires read permission on each source, and denies
@@ -1253,12 +1265,12 @@ Specialized distributed graph and statistics paths that cannot carry the
 grant reject scoped requests. Qualifying pre-81 and portable restore
 coverage remain open. Persisting the exact transitive source audience
 and its field grants with each downstream publication remains open.
-The storage owner can record inherited source table identities in a
-version 2 manifest bound to the output and write the corresponding
+The storage owner records inherited source table identities in a
+version 2 manifest bound to the output and writes the corresponding
 audience entries in the same transaction. It verifies the entries before
 serving that manifest and withholds it if restore left an unresolved
-identity. Distributed writers still need to negotiate support before
-emitting version 2 manifests.
+identity. Distributed writers negotiate this format through data Raft
+protocol 87 and the standby reader check described below.
 The storage owner exposes a private read for that capture. It returns
 the generated values and source identities from one read transaction.
 The response marks the capture incomplete when publication evidence
