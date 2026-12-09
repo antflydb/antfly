@@ -149,10 +149,12 @@ pub const Group = struct {
         errdefer alloc.free(owned_peers);
         owned_cfg.raft_config.peers = owned_peers;
 
+        var raw_node = try core.RawNode.init(alloc, owned_cfg.raft_config, cfg.storage);
+        raw_node.raft.batch_read_index_heartbeats = true;
         return .{
             .alloc = alloc,
             .cfg = owned_cfg,
-            .raw_node = try core.RawNode.init(alloc, owned_cfg.raft_config, cfg.storage),
+            .raw_node = raw_node,
         };
     }
 

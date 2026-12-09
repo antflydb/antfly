@@ -1670,6 +1670,12 @@ pub const HttpHost = struct {
         // canceled request cannot interrupt another lane's connect syscall.
         transport_config.driver.isolated_worker_executors = executor != null;
         transport_config.driver.isolated_worker_executor_config = cfg.executor;
+        if (transport_config.driver.isolated_worker_executors and cfg.executor.tls_key_exchange != .compatible) {
+            // Each sender owns its own client. Retain its authenticated peer
+            // connections so each batch does not start a fresh handshake.
+            transport_config.driver.isolated_worker_executor_config.keep_alive = true;
+            transport_config.driver.isolated_worker_executor_config.reuse_resolved_connections = true;
+        }
         transport_stack.* = try transport.HttpTransportStack.init(
             alloc,
             transport_config,
@@ -3342,6 +3348,9 @@ test "raft peer TLS policy protects the owned transport and isolated workers" {
     var host = try HttpHost.init(alloc, cfg, .{ .listener_disabled = true });
     defer host.deinit();
     try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executors);
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executor_config.keep_alive);
+    try std.testing.expect(host.transport_stack.driver.cfg.isolated_worker_executor_config.reuse_resolved_connections);
+    try std.testing.expect(!host.cfg.executor.reuse_resolved_connections);
     try std.testing.expectEqual(.require_mlkem1024, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_key_exchange);
     try std.testing.expectEqualStrings(ca_file, host.transport_stack.driver.cfg.isolated_worker_executor_config.tls_ca_file.?);
     try std.testing.expectError(error.TlsKeyExchangePolicyMismatch, host.request_executor.execute(alloc, .{

@@ -88,6 +88,9 @@ const metadata_run_round_trace_max_phases: usize = 32;
 const linearizable_metadata_read_prefix = "metadata:linearizable-read:";
 const linearizable_metadata_read_timeout_ns: u64 = 5 * std.time.ns_per_s;
 const linearizable_metadata_read_retry_ns: u64 = 50 * std.time.ns_per_ms;
+// Pending leader reads are already retried by Raft's periodic heartbeats.
+// Pace caller retries so a slow peer can drain its queue and return a proof.
+const linearizable_metadata_read_max_retry_ns: u64 = 400 * std.time.ns_per_ms;
 const metadata_proposal_driver_wait_ns: u64 = std.time.ns_per_ms;
 const metadata_proposal_passive_wait_ns: u64 = 25 * std.time.ns_per_ms;
 const table_mutation_campaign_max_wait_ms: u32 = 500;
@@ -7994,6 +7997,7 @@ pub const MetadataService = struct {
         else
             local_deadline_ns;
         var next_request_ns: u64 = 0;
+        var retry_ns = linearizable_metadata_read_retry_ns;
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
             if (self.linearizable_read_tracker.isComplete(request_id)) return;
@@ -8007,7 +8011,8 @@ pub const MetadataService = struct {
                         else => return err,
                     };
                 }
-                next_request_ns = now_ns + linearizable_metadata_read_retry_ns;
+                next_request_ns = now_ns + retry_ns;
+                retry_ns = @min(retry_ns * 2, linearizable_metadata_read_max_retry_ns);
             }
             self.lockRuntime();
             {
@@ -14898,6 +14903,7 @@ pub const MetadataHttpService = struct {
         else
             local_deadline_ns;
         var next_request_ns: u64 = 0;
+        var retry_ns = linearizable_metadata_read_retry_ns;
         var request_attempts: usize = 0;
         var not_leader_count: usize = 0;
         var raft_rounds: usize = 0;
@@ -14923,7 +14929,8 @@ pub const MetadataHttpService = struct {
                         else => return err,
                     };
                 }
-                next_request_ns = now_ns + linearizable_metadata_read_retry_ns;
+                next_request_ns = now_ns + retry_ns;
+                retry_ns = @min(retry_ns * 2, linearizable_metadata_read_max_retry_ns);
             }
             var raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
             var drove_progress = false;

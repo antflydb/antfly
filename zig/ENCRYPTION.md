@@ -451,16 +451,16 @@ configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
 
-The data Raft qualification uses ML-KEM-1024 and ML-DSA-87 for data peer
-requests and data-to-metadata control calls. It rejects a classical-only
-data listener, commits a write on the successor while the original data
-leader is offline, and reads that value after the original voter rejoins.
-The test keeps metadata consensus on private loopback. The separate
-strict metadata Raft test verifies concurrent routing reads, leader
-election and a routing read after failover. When both
-groups used strict TLS in the same six-process deployment, metadata
-linearizable reads timed out during data registration. That combined
-deployment and Raft snapshot transfer still need qualification.
+The six-process qualification uses ML-KEM-1024 and ML-DSA-87 for metadata
+and data Raft peers and data-to-metadata control calls. It checks that both
+Raft networks reuse authenticated connections, rejects a classical-only data
+listener, commits a write on the successor while the original data leader is
+offline, and reads that value after the original voter rejoins. Managed Raft
+batches pending ReadIndex probes for quorum confirmation and metadata read
+retries back off when peers are slow. Each strict Raft sender owns its own
+connection pool. The separate strict metadata test verifies concurrent routing
+reads, leader election and a routing read after failover. Raft snapshot
+transfer over strict TLS still needs qualification.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment

@@ -6218,6 +6218,7 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         error.ResponseTooLarge,
         error.ResourceRequestTooLarge,
         error.StoreReportInventoryRejected,
+        error.ConcurrencyUnavailable,
         error.ResourceTemporarilyUnavailable,
         error.CatalogGenerationChanged,
         error.HttpConnectionClosing,
@@ -35567,12 +35568,13 @@ const RemoteMetadataSource = struct {
         io_impl: *std.Io.Threaded,
     ) !RemoteMetadataSource {
         if (base_uris.len == 0) return error.MissingMetadataApi;
-        const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{
+        var executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{
             .keep_alive = true,
             // An immutable private restore plan may fill its canonical
             // limit; the outer JSON string can escape every source byte.
             .max_response_bytes = @import("../metadata/restore_staging.zig").max_encoded_bytes * 2 + 4096,
         });
+        executor_config.reuse_resolved_connections = executor_config.tls_key_exchange != .compatible;
         const http_executors = try alloc.alloc(
             antfly.raft.transport.std_http_executor.StdHttpExecutor,
             remote_metadata_http_executor_pool_size,
@@ -48637,6 +48639,7 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionRefused));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionTimedOut));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.Timeout));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.ConcurrencyUnavailable));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.StoreRegistrationNotVisible));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataIncarnationUnavailable));

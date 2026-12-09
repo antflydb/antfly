@@ -32,6 +32,8 @@ pub const StdHttpExecutorConfig = struct {
     /// permanently growing the owned Threaded executor without bound.
     io_concurrent_limit: u32 = std_http_listener.default_process_io_concurrent_limit,
     keep_alive: bool = false,
+    /// Retain sockets in the resolved HTTP client when keep-alive is enabled.
+    reuse_resolved_connections: bool = false,
     /// Resolve host names before opening a concrete IP socket. Zig 0.16's
     /// `HostName.connect` can corrupt its nested lookup future when a winning
     /// connection cancels the remaining attempts. This transport avoids that
@@ -528,7 +530,7 @@ pub const StdHttpExecutor = struct {
             .retry_policy = .{ .max_retries = 0 },
             .redirect_policy = .{ .follow_redirects = false },
             .max_response_size = cfg.max_response_bytes,
-            .keep_alive = false,
+            .keep_alive = cfg.keep_alive and cfg.reuse_resolved_connections,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
             .tls_key_exchange = cfg.tls_key_exchange,
             .tls_ca_file = cfg.tls_ca_file,

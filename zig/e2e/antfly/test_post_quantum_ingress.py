@@ -561,7 +561,10 @@ def _raft_tls_proxy(haproxy, directory, pem, group, listeners, start_process):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "strict_metadata", [False, True], ids=["data-only", "full-cluster"]
+)
+def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metadata):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
     if not haproxy or not openssl:
@@ -574,10 +577,13 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
     )
     if not Path(binary).is_file():
         pytest.skip("Set ANTFLY_BIN to a built Antfly server")
-    # The metadata Raft test qualifies its own peer network. Here the data
-    # voters use strict TLS both for Raft and for metadata control requests.
     monkeypatch.delenv("ANTFLY_RAFT_TLS_KEY_EXCHANGE", raising=False)
     monkeypatch.delenv("ANTFLY_RAFT_TLS_CA_FILE", raising=False)
+    strict_env = [
+        "/usr/bin/env",
+        "ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87",
+        f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
+    ]
 
     with ExitStack() as resources, ExitStack() as data_proxy, requests.Session() as api:
 
@@ -590,28 +596,43 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
                 ]
                 self.peer_ports = self.port_reservations.reserve_many(3)
                 config = json.loads(self.config_path.read_text())
+                proxy_ports = list(control_ports)
+                backend_ports = list(self.metadata_admin_ports)
+                if strict_metadata:
+                    metadata_peer_ports = self.port_reservations.reserve_many(3)
+                    config["metadata"]["raft_urls"] = {
+                        peer: f"https://localhost:{port}"
+                        for peer, port in enumerate(metadata_peer_ports, start=1)
+                    }
+                    proxy_ports.extend(metadata_peer_ports)
+                    backend_ports.extend(self.metadata_raft_ports)
                 config["metadata"]["orchestration_urls"] = dict(
                     enumerate(self.meta_control_urls, start=1)
                 )
                 self.data_config_path = self.root / "data-tls.json"
                 self.data_config_path.write_text(json.dumps(config), encoding="utf-8")
-                resources.enter_context(
+                self.metadata_tls_log = resources.enter_context(
                     _raft_tls_proxy(
                         haproxy,
                         tmp_path / "metadata",
                         pem,
                         group,
-                        list(
-                            zip(control_ports, self.metadata_admin_ports, strict=True)
-                        ),
+                        list(zip(proxy_ports, backend_ports, strict=True)),
                         lambda start: self.port_reservations.handoff_to(
-                            control_ports, start
+                            tuple(proxy_ports), start
                         ),
                     )
                 )
                 self.first_data_log = data_proxy.enter_context(
                     self.data_proxy("data-first", group, reserved=True)
                 )
+
+            def _metadata_command(self, node_id):
+                command = super()._metadata_command(node_id)
+                if not strict_metadata:
+                    return command
+                command[command.index("--config") + 1] = str(self.data_config_path)
+                return [*strict_env, *command]
 
             def _data_command(self, index):
                 command = super()._data_command(index)
@@ -621,9 +642,7 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
                         position = self.metadata_admin_urls.index(command[i + 1])
                         command[i + 1] = self.meta_control_urls[position]
                 return [
-                    "/usr/bin/env",
-                    "ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87",
-                    f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
+                    *strict_env,
                     *command,
                     "--raft-advertise-url",
                     f"https://localhost:{self.peer_ports[index]}",
@@ -647,6 +666,19 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
         cluster = TlsCluster(binary)
         success = False
         try:
+
+            def reuses_raft_connection(log):
+                seen = set()
+                for line in log.read_text().splitlines():
+                    if '"POST /raft/v1/batch ' not in line:
+                        continue
+                    source, _, listener, *_ = line.split()
+                    connection = (source, listener)
+                    if connection in seen:
+                        return True
+                    seen.add(connection)
+                return False
+
             table, key = "pq_data_raft", "z:document"
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
             _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 3})
@@ -657,9 +689,14 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch):
                 cluster, api, table, {key: {"phase": "before"}}
             )
             assert wait_until(
-                lambda: "POST /raft/v1/batch" in cluster.first_data_log.read_text(),
+                lambda: reuses_raft_connection(cluster.first_data_log),
                 timeout_s=10,
-            )
+            ), cluster.first_data_log.read_text()
+            if strict_metadata:
+                assert wait_until(
+                    lambda: reuses_raft_connection(cluster.metadata_tls_log),
+                    timeout_s=10,
+                ), cluster.metadata_tls_log.read_text()
 
             metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
             assert metadata_leader is not None
