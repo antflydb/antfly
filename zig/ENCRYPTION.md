@@ -1168,6 +1168,13 @@ document inputs. Table-level audience entries and older manifests cannot
 prove which historical row images or field grants a transitive producer
 used.
 
+The packaged macOS ARM64 server passed all three clustered authorization
+cases. They exercised replicated source-row capture, suppression after an
+unprojected field changed, restoration of point access after republication,
+and privacy of row digests in public reports. The primary-to-standby
+qualification for these exact source changes still needs a packaged
+promotion drill. [Cluster authorization](e2e/antfly/test_context_sources_auth.py)
+
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer
 inputs across tables, requires read permission on each source, and denies

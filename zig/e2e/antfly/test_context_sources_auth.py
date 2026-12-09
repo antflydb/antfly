@@ -104,6 +104,38 @@ def _artifact_capture_params(key: str, name: str) -> dict:
     }
 
 
+def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
+    response = requests.get(
+        owner_url,
+        headers=internal_service_headers(),
+        params={
+            "read_consistency": "read_index",
+            "_relational_topology": json.dumps(
+                {
+                    "mode": "context_read",
+                    "context": {
+                        "op": "artifact_projection_evidence",
+                        "key": key,
+                        "names": [name],
+                        "fields": ["_artifacts"],
+                        "include_all_fields": False,
+                    },
+                },
+                separators=(",", ":"),
+            ),
+        },
+        timeout=5,
+    )
+    if response.status_code == 503:
+        return None
+    assert response.status_code == 200, response.text
+    evidence = response.json()[0]
+    if not isinstance(evidence, dict) or "bound" not in evidence:
+        return None
+    manifest = json.loads(evidence["bound"]["manifest"])
+    return manifest if manifest["format"] == 3 else None
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_asset_point_projection_requires_source_access(
     stateful_auth_api: AuthApi, echo_generator
@@ -301,38 +333,6 @@ def test_context_asset_point_projection_requires_source_access(
     consumer_id = api.get("/tables/proof_consumers")["table_id"]
     consumer_url = _artifact_owner_url(api, consumer_id, "consumer:1")
     consumer_params = _artifact_capture_params("consumer:1", "digest")
-    row_evidence_params = {
-        "read_consistency": "read_index",
-        "_relational_topology": json.dumps(
-            {
-                "mode": "context_read",
-                "context": {
-                    "op": "artifact_projection_evidence",
-                    "key": "consumer:1",
-                    "names": ["digest"],
-                    "fields": ["_artifacts"],
-                    "include_all_fields": False,
-                },
-            },
-            separators=(",", ":"),
-        ),
-    }
-
-    def row_evidence():
-        response = requests.get(
-            consumer_url,
-            headers=internal_service_headers(),
-            params=row_evidence_params,
-            timeout=5,
-        )
-        if response.status_code == 503:
-            return None
-        assert response.status_code == 200, response.text
-        evidence = response.json()[0]
-        if not isinstance(evidence, dict) or "bound" not in evidence:
-            return None
-        manifest = json.loads(evidence["bound"]["manifest"])
-        return manifest if manifest["format"] == 3 else None
 
     def consumed(marker):
         response = requests.get(
@@ -359,7 +359,7 @@ def test_context_asset_point_projection_requires_source_access(
         downstream = _wait_until(lambda: consumed(marker), timeout=30)
         assert downstream is not None
         if downstream["complete"]:
-            manifest = row_evidence()
+            manifest = _artifact_row_manifest(consumer_url, "consumer:1", "digest")
             if manifest is not None:
                 break
     assert downstream["complete"], downstream
@@ -561,6 +561,88 @@ def test_context_asset_point_projection_requires_source_access(
     response = api.request_raw("GET", dependencies_path)
     assert response.status_code == 404, response.text
     assert "versions" not in response.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_document_artifact_row_filter_checks_bound_source_image(
+    stateful_auth_api: AuthApi, echo_generator
+):
+    api = stateful_auth_api
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("row_sources", {"num_shards": 1})
+    api.create_table("row_outputs", {"num_shards": 1})
+    source = {"org": "one", "title": "source title", "layout": "first"}
+    api.batch_write("row_sources", {"inserts": {"source:1": source}})
+    api.put(
+        "/tables/row_outputs/artifacts/brief/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "source": {
+                    "document": {"table": "row_sources", "key_from": "/source"},
+                    "fields": ["title"],
+                }
+            },
+        ),
+    )
+    output_id = api.get("/tables/row_outputs")["table_id"]
+    owner_url = _artifact_owner_url(api, output_id, "out:1")
+    path = "/tables/row_outputs/documents/out%3A1?fields=body,_artifacts"
+    _create_user(api, "row_reader", [("row_sources", "read"), ("row_outputs", "read")])
+    api.put(
+        "/auth/v1/users/row_reader/row-filters/row_sources",
+        {"term": {"org": "one"}},
+    )
+
+    def publish(marker):
+        api.batch_write(
+            "row_outputs",
+            {
+                "inserts": {"out:1": {"body": marker, "source": "source:1"}},
+                "sync_level": "enrichments",
+            },
+        )
+
+        def accepted():
+            statement = _statement(api, "row_outputs", "out:1", "brief")
+            return statement if statement and marker in statement else None
+
+        assert _wait_until(accepted, timeout=30), marker
+        return _artifact_row_manifest(owner_url, "out:1", "brief")
+
+    original = None
+    for attempt in range(1, 9):
+        original = publish(f"row publication {attempt}")
+        if original:
+            break
+    assert original is not None
+    assert len(original["inputs"]) == 1
+    first_input = original["inputs"][0]
+    assert first_input["key"] == "source:1"
+    assert first_input["row_digest"].startswith("sha256:")
+
+    _as(api, "row_reader", "row_reader")
+    visible = api.get(path)
+    assert "brief" in visible.get("_artifacts", {}), visible
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.batch_write(
+        "row_sources",
+        {"inserts": {"source:1": {**source, "layout": "second"}}},
+    )
+    assert _artifact_row_manifest(owner_url, "out:1", "brief") == original
+    _as(api, "row_reader", "row_reader")
+    withheld = api.get(path)
+    assert withheld["body"] == visible["body"]
+    assert "brief" not in withheld.get("_artifacts", {}), withheld
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    refreshed = publish("rebound publication")
+    assert refreshed is not None
+    assert refreshed["inputs"][0]["revision"] == first_input["revision"]
+    assert refreshed["inputs"][0]["row_digest"] != first_input["row_digest"]
+    _as(api, "row_reader", "row_reader")
+    rebound = api.get(path)
+    assert "brief" in rebound.get("_artifacts", {}), rebound
 
 
 @pytest.mark.e2e_resource("antfly_process")
