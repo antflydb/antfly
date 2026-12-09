@@ -5058,10 +5058,16 @@ pub const NativeFile = struct {
     /// Relinquish lifetime ownership after the embedded connection finishes initialization.
     /// No mutation may run until its caller holds lockWriterPath again.
     pub fn releaseWriterOwnership(self: *NativeFile) void {
-        self.finishStoreWriterSession() catch |err| {
-            std.log.warn("lite writer handoff marker failed path={s} err={s}", .{ self.path, @errorName(err) });
-        };
-        self.writer_session_marked = false;
+        if (self.writer_session_marked) {
+            if (self.transaction_header == null) {
+                if (self.sync()) |_| {
+                    self.finishStoreWriterSession() catch |err| std.log.warn("lite writer handoff marker failed path={s} err={s}", .{ self.path, @errorName(err) });
+                } else |err| {
+                    std.log.warn("lite writer handoff sync failed path={s} err={s}", .{ self.path, @errorName(err) });
+                }
+            }
+            self.writer_session_marked = false;
+        }
         if (self.writer_lock_file) |file| file.close(self.runtime());
         self.writer_lock_file = null;
         self.externally_locked = true;
