@@ -450,6 +450,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const host_ffn_check_step = b.step("test-metal-host-ffn", "Check quantized host FFN outputs, command traces and failure ownership");
+    const packed_projection_cache_check_step = b.step("test-metal-packed-projection-cache", "Check Metal Q4 projection and Q6 argmax cache ownership and failure recovery");
     if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
         const host_ffn = b.addExecutable(.{ .name = "metal-host-ffn-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
             .target = b.graph.host,
@@ -464,6 +465,9 @@ pub fn build(b: *std.Build) void {
         host_ffn.root_module.addCSourceFile(.{ .file = b.path("scripts/check_metal_host_ffn.m"), .flags = &.{"-fobjc-arc"} });
         const run_host_ffn = b.addRunArtifact(host_ffn);
         host_ffn_check_step.dependOn(&run_host_ffn.step);
+        const run_packed_projection_cache = b.addRunArtifact(host_ffn);
+        run_packed_projection_cache.addArg("--packed-projection-cache");
+        packed_projection_cache_check_step.dependOn(&run_packed_projection_cache.step);
         const ternary_attention = b.addExecutable(.{ .name = "metal-ternary-attention-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
             .target = b.graph.host,
             .optimize = .fast,
@@ -480,6 +484,7 @@ pub fn build(b: *std.Build) void {
         host_ffn_check_step.dependOn(&run_ternary_attention.step);
     } else {
         host_ffn_check_step.dependOn(&b.addFail("Metal host FFN checks require a macOS host and target.").step);
+        packed_projection_cache_check_step.dependOn(&b.addFail("The Metal packed projection check requires a macOS host and target.").step);
     }
 
     const row_families_step = b.step("test-metal-row-families", "Qualify native row, audio and rotary families against independent references");

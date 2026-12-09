@@ -16,6 +16,7 @@
 #include "../src/backends/metal_kernels.m"
 #include "metal_host_ffn_trace.h"
 #include "metal_host_ternary_ffn_check.h"
+#include "metal_packed_projection_check.h"
 
 typedef int (*HostFfn)(termite_metal_decode_runtime *, const float *, const float *, size_t,
     size_t, size_t, uint32_t, size_t, size_t, size_t, size_t, size_t, float *);
@@ -220,6 +221,12 @@ int main(int argc, const char **argv) { @autoreleasepool {
 #endif
     termite_metal_decode_runtime *runtime = termite_metal_decode_runtime_create();
     if (runtime == NULL) return 1;
+    if (argc == 2 && strcmp(argv[1], "--packed-projection-cache") == 0) {
+        int rc = check_packed_projection_cache(runtime);
+        if (rc == 0) rc = check_bounded_q6_cache(runtime);
+        termite_metal_decode_runtime_destroy(runtime);
+        return rc;
+    }
     if (argc == 2 && (strcmp(argv[1], "--benchmark-ternary-gpu") == 0 || strcmp(argv[1], "--benchmark-ternary-host") == 0)) {
         ternary_ffn_host_timing = strcmp(argv[1], "--benchmark-ternary-host") == 0;
         const int rc = check_host_ternary_ffn(runtime, true);
