@@ -171,7 +171,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .serverless => role_imports.configureServerless(b, role_mod, link_libc),
         }
         if (unit == .local_query) {
-            const tests = b.addTest(.{ .name = "local-query-dispatch-tests", .root_module = role_mod, .filters = &.{"opaque query dispatcher"} });
+            const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = "local-query-dispatch-tests", .root_module = role_mod, .filters = &.{"opaque query dispatcher"} });
             const run = b.addRunArtifact(tests);
             run.has_side_effects = true;
             b.step("local-query-dispatch-test", "Verify opaque query capabilities without storage layouts").dependOn(&run.step);
