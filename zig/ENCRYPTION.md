@@ -512,8 +512,10 @@ The ingress qualification test connects to Antfly's HTTP and SQL
 listeners through the proxy, verifies the certificate, runs a SQL
 query, and requires a handshake failure from a classical-only client
 on both ports. The ML-KEM-1024 case also checks rejection of clients
-that offer only `X25519MLKEM768`. Set `ANTFLY_HAPROXY`,
-`ANTFLY_PQ_OPENSSL` and `ANTFLY_PSQL` to the respective binaries as needed.
+that offer only `X25519MLKEM768`. All three cases passed with the
+packaged Antfly server and CLI on macOS, HAProxy 3.2.28, OpenSSL 3.5.9,
+and PostgreSQL 18.7. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` and
+`ANTFLY_PSQL` to the respective binaries as needed.
 
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
@@ -561,16 +563,22 @@ a classical server identity and a missing issuer. Qualify the policy
 against each deployed endpoint.
 [RFC 9881 certificate identifiers](https://www.rfc-editor.org/rfc/rfc9881.html) · [IETF ML-DSA TLS specification](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/)
 
-The separate store-root migration adds an ML-DSA-87
-verifier for initial foreign-key retirement proofs.
-[Store-root migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+The separate post-quantum migration in PR #2007 adds ML-DSA-87 for
+initial foreign-key retirement proofs and Linux SELinux approval
+signatures. Its retirement enrollment binds the new verifier to the
+registered physical root. A recovery set includes the enrolled metadata
+snapshot and both root signing checkpoints. The SELinux catalog
+retains its minimum signing algorithm after withdrawal and restart.
+[Post-quantum migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
 
-The Zig branch still uses Ed25519 for these durable proof families.
+These durable proof families still use Ed25519 in the encryption branch.
+SELinux can migrate with PR #2007.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
+| Managed table-file offers, work requests and acknowledgments | The physical owner signs requests and proofs that metadata accepts. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
