@@ -10895,7 +10895,7 @@ pub const DataServer = struct {
         const bridge = antfly.public_api.kernel_bridge;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
         if (hint.standby_journal and !self.artifactJournalStandbysSupport(
-            @import("../storage/hot_standby/replication_api.zig").dag_publication_resolution_journal_reader,
+            @import("../storage/hot_standby/replication_api.zig").dag_publication_preseal_abort_journal_reader,
         )) return error.TableTopologyProtocolUpgradeRequired;
         const upload = hint.custody();
         const transaction = upload.transactionId();
@@ -18275,6 +18275,8 @@ pub const DataServer = struct {
     fn abortDurableDagPublicationImpl(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
+        const dag = member.dag orelse return error.InvalidDagDomain;
+        const seal = dag.publication_upload orelse return error.InvalidDagDomain;
         var route = member.route;
         route.admission_cancellation = budget.token();
         try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
@@ -18285,10 +18287,10 @@ pub const DataServer = struct {
                 .commit_version = version,
                 .external_decision_owner = owner,
                 .dag_publication_cycle = graph_cycle,
+                .dag_abort_upload = if (dag.standby_journal and !graph_cycle) seal.upload else null,
             } },
         }, budget.token());
-        if (graph_cycle) return;
-        const seal = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
+        if (graph_cycle or dag.standby_journal) return;
         const upload = seal.upload;
         try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
             .sync_level = .write,
@@ -21174,7 +21176,10 @@ pub const DataServer = struct {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
         const api = @import("../storage/hot_standby/replication_api.zig");
-        const format = if (req.dag_source_fence != null)
+        const preseal_abort = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_abort_upload != null else false;
+        const format = if (preseal_abort)
+            api.dag_publication_preseal_abort_journal_reader
+        else if (req.dag_source_fence != null)
             api.dag_source_fence_journal_reader
         else if (journaled_upload or inherited_intent)
             api.artifact_upload_journal_reader

@@ -54,6 +54,7 @@ pub const BatchMutationPayload = struct {
     dag_publication_seal: ?replicated_mutation.DagPublicationSeal = null,
     dag_publication_activation: ?replicated_mutation.DagPublicationActivation = null,
     dag_publication_resolution: ?replicated_mutation.DagPublicationResolution = null,
+    dag_publication_preseal_abort: ?replicated_mutation.DagPublicationPresealAbort = null,
     journaled_finalize_outcome: ?replicated_mutation.JournaledFinalizeOutcome = null,
     accepted_inherited_publication: ?struct {} = null,
     context_dependency_effects: ?replicated_mutation.ContextDependencyEffects = null,
@@ -90,7 +91,7 @@ pub const BatchMutationPayload = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome") or std.mem.eql(u8, name, "dag_source_fence_raft_entry") or std.mem.eql(u8, name, "dag_publication_seal") or std.mem.eql(u8, name, "dag_publication_activation") or std.mem.eql(u8, name, "dag_publication_resolution"))
+            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome") or std.mem.eql(u8, name, "dag_source_fence_raft_entry") or std.mem.eql(u8, name, "dag_publication_seal") or std.mem.eql(u8, name, "dag_publication_activation") or std.mem.eql(u8, name, "dag_publication_resolution") or std.mem.eql(u8, name, "dag_publication_preseal_abort"))
                 value != null
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -115,7 +116,8 @@ pub const dag_source_fence_journal_version: u32 = 42;
 pub const dag_publication_seal_journal_version: u32 = 43;
 pub const dag_publication_activation_journal_version: u32 = 44;
 pub const dag_publication_resolution_journal_version: u32 = 45;
-pub const artifact_journal_format = dag_publication_resolution_journal_version;
+pub const dag_publication_preseal_abort_journal_version: u32 = 46;
+pub const artifact_journal_format = dag_publication_preseal_abort_journal_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -183,6 +185,21 @@ pub fn encodeDagPublicationResolutionAlloc(alloc: Allocator, frame: replicated_m
         .schema_version = dag_publication_resolution_journal_version,
         .request = .{},
         .dag_publication_resolution = frame,
+    }, .{});
+}
+
+const DagPublicationPresealAbortEnvelope = struct {
+    schema_version: u32,
+    request: struct {},
+    dag_publication_preseal_abort: replicated_mutation.DagPublicationPresealAbort,
+};
+
+pub fn encodeDagPublicationPresealAbortAlloc(alloc: Allocator, frame: replicated_mutation.DagPublicationPresealAbort) ![]u8 {
+    try frame.validate();
+    return std.json.Stringify.valueAlloc(alloc, DagPublicationPresealAbortEnvelope{
+        .schema_version = dag_publication_preseal_abort_journal_version,
+        .request = .{},
+        .dag_publication_preseal_abort = frame,
     }, .{});
 }
 
@@ -1267,6 +1284,16 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    if (parsed.value.schema_version == dag_publication_preseal_abort_journal_version or parsed.value.dag_publication_preseal_abort != null) {
+        if (parsed.value.schema_version != dag_publication_preseal_abort_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
+        const strict = std.json.parseFromSlice(DagPublicationPresealAbortEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBatchRequest,
+        };
+        defer strict.deinit();
+        try (parsed.value.dag_publication_preseal_abort orelse return error.InvalidBatchRequest).validate();
+        return parsed;
+    }
     if (parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null) {
         if (parsed.value.schema_version != dag_publication_resolution_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
         const strict = std.json.parseFromSlice(DagPublicationResolutionEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
@@ -1463,6 +1490,7 @@ pub fn decodeRestoreFinishForReplay(
         dag_publication_seal: ?struct {} = null,
         dag_publication_activation: ?struct {} = null,
         dag_publication_resolution: ?struct {} = null,
+        dag_publication_preseal_abort: ?struct {} = null,
         schema_version: u32 = 1,
         apply_schema_version: ?u32 = null,
         ordinary_raft_entry: ?db_types.OrderedApplyReceipt = null,
@@ -1488,7 +1516,8 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    if (parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null or
+    if (parsed.value.schema_version == dag_publication_preseal_abort_journal_version or parsed.value.dag_publication_preseal_abort != null or
+        parsed.value.schema_version == dag_publication_resolution_journal_version or parsed.value.dag_publication_resolution != null or
         parsed.value.schema_version == dag_publication_activation_journal_version or parsed.value.dag_publication_activation != null or
         parsed.value.schema_version == dag_publication_seal_journal_version or parsed.value.dag_publication_seal != null or
         parsed.value.schema_version == dag_source_fence_journal_version or

@@ -932,8 +932,16 @@ Commit rechecks the accepted remote authority votes before publishing the
 edge. Cycle rejection retains the rejection and terminal receipt. A
 retryable abort removes the upload without retiring its candidate.
 These writes retire custody and advance the standby cursor atomically.
-Automatic graph upload journaling still requires authority vote replay,
-pre-seal abort recovery, and a data Raft protocol gate.
+Format 46 records an abort before the source seals its upload. It binds
+the upload incarnation to the external decision owner and decision
+version. The standby resolves the transaction, removes the unclaimed
+upload, and advances the Raft receipt and replay cursor in one batch,
+including when its seed predates BEGIN. Data Raft protocol 89 carries
+this scoped abort command. Metadata protocol 283 binds the journal
+choice into the prepared transaction manifest so coordinator recovery
+uses the same policy. Automatic graph upload journaling still requires
+standby replay of the authority votes and their lifecycle on all
+participating groups.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

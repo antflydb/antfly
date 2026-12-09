@@ -95,7 +95,9 @@ pub const batch_restore_missing_audience_protocol_version: u16 = 86;
 pub const batch_inherited_context_audience_protocol_version: u16 = 87;
 /// Version 88 carries versioned artifact upload journal controls.
 pub const batch_artifact_standby_journal_protocol_version: u16 = 88;
-pub const batch_protocol_version: u16 = batch_artifact_standby_journal_protocol_version;
+/// Version 89 carries an ordered abort of a specific marked graph upload.
+pub const batch_graph_publication_abort_protocol_version: u16 = 89;
+pub const batch_protocol_version: u16 = batch_graph_publication_abort_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
     if (req.artifact_publication_transport) |upload| if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;

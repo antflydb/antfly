@@ -230,6 +230,11 @@ pub fn applyReplicatedTransactionMutationInternal(
             if (resolve.dag_publication_cycle and (raft_entry == null or resolve.external_decision_owner == null or
                 resolve.status != .aborted or resolve.completion_owner != null or resolve.replication_source_permit != null or req.restore_staging_scope != null))
                 return error.InvalidBatchRequest;
+            if (resolve.dag_abort_upload != null and
+                (raft_entry == null or resolve.external_decision_owner == null or resolve.status != .aborted or
+                    resolve.dag_publication_cycle or resolve.completion_owner != null or resolve.replication_source_permit != null or
+                    req.restore_staging_scope != null))
+                return error.InvalidBatchRequest;
             if (resolve.dag_source_acceptances.len != 0 and (raft_entry == null or
                 resolve.external_decision_owner == null or resolve.status != .committed or
                 resolve.completion_owner != null or resolve.replication_source_permit != null or req.restore_staging_scope != null))
@@ -271,7 +276,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                     return;
                 }
                 if (resolve.external_decision_owner) |owner| {
-                    try db.resolveExternalTransaction(.{ .dag_publication_cycle = resolve.dag_publication_cycle, .dag_source_acceptances = resolve.dag_source_acceptances, .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
+                    try db.resolveExternalTransaction(.{ .dag_publication_cycle = resolve.dag_publication_cycle, .dag_abort_upload = resolve.dag_abort_upload, .dag_source_acceptances = resolve.dag_source_acceptances, .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
                 } else try db.resolveReplicatedTransactionAtOrderedReceipt(
                     resolve.txn_id,
                     resolve.status,
