@@ -76,10 +76,22 @@ def managed_raft_driver():
     return str(ZIG_ROOT / "zig-out/bin/managed-raft-recovery-tests")
 
 
-def record_traffic(cleanup, port, capture_json_path, deny=None):
+def record_traffic(cleanup, port, capture_json_path, deny=None, *, keep_alive=False):
     traffic = []
 
     class Recorder(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1" if keep_alive else "HTTP/1.0"
+
+        def setup(self):
+            super().setup()
+            self.backend = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                self.backend.close()
+
         def forward(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if deny is not None and deny(self.path, body):
@@ -87,9 +99,8 @@ def record_traffic(cleanup, port, capture_json_path, deny=None):
                     503, "full catalog read disabled during scoped checkpoint"
                 )
                 return
-            backend = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             try:
-                backend.request(
+                self.backend.request(
                     self.command,
                     self.path,
                     body=body,
@@ -99,7 +110,7 @@ def record_traffic(cleanup, port, capture_json_path, deny=None):
                         if k.lower() not in ("host", "connection")
                     },
                 )
-                response = backend.getresponse()
+                response = self.backend.getresponse()
                 payload = response.read()
                 captured = json.loads(body) if self.path == capture_json_path else None
                 traffic.append((self.command, self.path, response.status, captured))
@@ -115,11 +126,14 @@ def record_traffic(cleanup, port, capture_json_path, deny=None):
                 self.end_headers()
                 self.wfile.write(payload)
             except ConnectionRefusedError:
+                self.backend.close()
                 self.send_error(503, "peer restarting")
-            except BrokenPipeError:
-                pass
-            finally:
-                backend.close()
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                http.client.RemoteDisconnected,
+            ):
+                self.close_connection = True
 
         do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
 

@@ -394,6 +394,7 @@ def test_generated_dag_upload_journal_rollout(profile, monkeypatch, request):
                 port,
                 catalog_route,
                 deny=deny,
+                keep_alive=True,
             )
             traffic.append(attempts)
             return original_command(
