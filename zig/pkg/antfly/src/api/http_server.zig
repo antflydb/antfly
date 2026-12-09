@@ -22284,9 +22284,9 @@ pub const ApiHttpServer = struct {
         report: std.json.Value,
         has_row_evidence: bool = false,
 
-        fn publicReport(self: ArtifactDependencyRead) !std.json.Value {
+        fn publicReport(self: ArtifactDependencyRead, a: std.mem.Allocator) !std.json.Value {
             // Shared by the immediate response and both freshness outcomes.
-            try @import("antfly_local_sources").storage_db_context_api.redactDependencyReportRowDigests(self.report);
+            try @import("antfly_local_sources").storage_db_context_api.redactDependencyReportRowDigests(a, self.report);
             return self.report;
         }
     };
@@ -22376,19 +22376,11 @@ pub const ApiHttpServer = struct {
 
         fn addManifest(self: *ArtifactLineage, a: std.mem.Allocator, version: std.json.Value) !void {
             if (version != .object) return error.InvalidDependencyState;
-            const format = version.object.get("format") orelse return error.InvalidDependencyState;
             const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
-            if (format != .integer or (format.integer != store.manifest_format and format.integer != store.manifest_format_with_inherited_audience and
-                format.integer != store.manifest_format_with_row_digests))
-                return error.InvalidDependencyState;
-            try store.validateManifestRowDigests(version.object, format.integer == store.manifest_format_with_row_digests);
+            _ = try store.manifestEvidence(a, version.object);
             const inherited = version.object.get("inherited_source_table_ids");
-            if (format.integer == store.manifest_format_with_inherited_audience and inherited == null) return error.InvalidDependencyState;
             if (inherited) |identities| {
-                if (format.integer == store.manifest_format) return error.InvalidDependencyState;
-                if (identities != .array or identities.array.items.len == 0) return error.InvalidDependencyState;
                 for (identities.array.items) |identity| {
-                    if (identity != .string) return error.InvalidDependencyState;
                     if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
                     try self.add(a, identity.string, "", null);
                 }
@@ -22684,7 +22676,7 @@ pub const ApiHttpServer = struct {
             const scratch = initial.allocator();
             const read = try self.readArtifactDependencies(scratch, table, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, read.report);
-            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(), .{}), .json = true };
+            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(a), .{}), .json = true };
         }
         const owner = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
@@ -22697,7 +22689,7 @@ pub const ApiHttpServer = struct {
             const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, outcome.read.report);
             if (outcome.pending.len == 0) {
-                var report = try outcome.read.publicReport();
+                var report = try outcome.read.publicReport(a);
                 if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
@@ -22707,7 +22699,7 @@ pub const ApiHttpServer = struct {
                     .message = "the artifact did not become current before the wait ended",
                     .retryable = true,
                     .pending = outcome.pending,
-                    .dependencies = try outcome.read.publicReport(),
+                    .dependencies = try outcome.read.publicReport(a),
                 }, .{}), .json = true };
             }
             sleepNs(50 * std.time.ns_per_ms);

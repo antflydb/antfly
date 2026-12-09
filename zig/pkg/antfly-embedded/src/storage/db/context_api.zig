@@ -64,7 +64,7 @@ pub fn dependencyReportAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
             if (std.mem.indexOf(u8, manifest, "\"row_digest\":") != null) {
                 var decoded = try store.decodeManifestAlloc(alloc, manifest);
                 defer decoded.deinit();
-                if (!try redactManifestRowDigests(&decoded.parsed.value)) return error.InvalidDependencyState;
+                if (!try redactManifestRowDigests(alloc, &decoded.parsed.value)) return error.InvalidDependencyState;
                 has_row_evidence = true;
                 if (view == .public) {
                     const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
@@ -81,26 +81,28 @@ pub fn dependencyReportAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
     return .{ .json = try out.toOwnedSlice(alloc), .has_row_evidence = has_row_evidence };
 }
 
-fn redactManifestRowDigests(manifest: *std.json.Value) !bool {
+fn redactManifestRowDigests(a: std.mem.Allocator, manifest: *std.json.Value) !bool {
     if (manifest.* != .object) return error.InvalidDependencyState;
     const obj = &manifest.object;
     const format = obj.getPtr("format") orelse return error.InvalidDependencyState;
     if (format.* != .integer) return error.InvalidDependencyState;
-    const has_row_evidence = format.integer == store.manifest_format_with_row_digests;
-    try store.validateManifestRowDigests(obj.*, has_row_evidence);
-    if (!has_row_evidence) return false;
-    for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
+    const evidence = try store.manifestEvidence(a, obj.*);
+    if (!evidence.hasRows()) return false;
+    if (evidence.direct_rows) {
+        for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
+    }
+    if (evidence.inherited_rows) _ = obj.orderedRemove("inherited_rows");
     format.* = .{ .integer = if (obj.contains("inherited_source_table_ids")) store.manifest_format_with_inherited_audience else store.manifest_format };
     return true;
 }
 
 /// Keep the public report compatible with readers of manifests without
 /// private row-image evidence.
-pub fn redactDependencyReportRowDigests(report: std.json.Value) !void {
+pub fn redactDependencyReportRowDigests(a: std.mem.Allocator, report: std.json.Value) !void {
     if (report != .object) return error.InvalidDependencyState;
     const versions = report.object.get("versions") orelse return error.InvalidDependencyState;
     if (versions != .array) return error.InvalidDependencyState;
-    for (versions.array.items) |*manifest| _ = try redactManifestRowDigests(manifest);
+    for (versions.array.items) |*manifest| _ = try redactManifestRowDigests(a, manifest);
 }
 
 /// Each declared source of `artifact` with its effective tracking: ranked
@@ -279,12 +281,12 @@ test "dependency report redacts historical row evidence without changing revisio
         \\"}],"absent":[]},
         \\  {"format":3,"inputs":[{"key":"source:2","row_digest":"
     ++ digest ++
-        \\"}],"absent":[],"inherited_source_table_ids":["table:2"]}
+        \\"}],"absent":[],"inherited_source_table_ids":["srv:2"]}
         \\]}
     , .{});
     defer report.deinit();
 
-    try redactDependencyReportRowDigests(report.value);
+    try redactDependencyReportRowDigests(alloc, report.value);
     const versions = report.value.object.get("versions").?.array.items;
     try std.testing.expectEqual(@as(i64, store.manifest_format), versions[0].object.get("format").?.integer);
     try std.testing.expectEqual(@as(i64, store.manifest_format_with_inherited_audience), versions[1].object.get("format").?.integer);
@@ -292,7 +294,29 @@ test "dependency report redacts historical row evidence without changing revisio
     const public = try std.json.Stringify.valueAlloc(alloc, report.value, .{});
     defer alloc.free(public);
     try std.testing.expect(std.mem.indexOf(u8, public, "row_digest") == null);
-    try redactDependencyReportRowDigests(report.value);
+    try redactDependencyReportRowDigests(alloc, report.value);
+}
+
+test "dependency report strips inherited row keys and digests before returning public lineage" {
+    const a = std.testing.allocator;
+    const raw = try store.encodeManifestAlloc(a, .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(0),
+        .config_digest = @splat(0),
+        .output_digest = @splat(3),
+        .inherited_source_table_ids = &.{"srv:1"},
+        .inherited_rows = &.{.{ .table_id = "srv:1", .key = "private-key", .row_digest = @splat(2) }},
+    });
+    defer a.free(raw);
+    var manifest = try store.decodeManifestAlloc(a, raw);
+    defer manifest.deinit();
+    try std.testing.expect(try redactManifestRowDigests(a, &manifest.parsed.value));
+    const fields = manifest.value().object;
+    try std.testing.expectEqual(@as(i64, store.manifest_format_with_inherited_audience), fields.get("format").?.integer);
+    try std.testing.expectEqualStrings("srv:1", fields.get("inherited_source_table_ids").?.array.items[0].string);
+    try std.testing.expect(!fields.contains("inherited_rows"));
+    try std.testing.expect(!try redactManifestRowDigests(a, &manifest.parsed.value));
 }
 
 test "private reverse lineage shares its evidence across descendant rows" {

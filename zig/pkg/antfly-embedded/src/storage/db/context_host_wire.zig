@@ -119,17 +119,7 @@ pub const CapturedArtifactRowEvidence = struct {
     /// Null if any input in the batch requires table-wide scope.
     rows: ?[]const Row,
 
-    pub const Row = struct {
-        table_id: []const u8,
-        key: []const u8,
-        row_digest: [71]u8,
-
-        pub fn fromBound(row: @import("enrichment/context_dependency_store.zig").BoundSourceRow) Row {
-            var result: Row = .{ .table_id = row.table_id, .key = row.key, .row_digest = undefined };
-            _ = std.fmt.bufPrint(&result.row_digest, "sha256:{x}", .{&row.row_digest}) catch unreachable;
-            return result;
-        }
-    };
+    pub const Row = @import("enrichment/context_dependency_store.zig").BoundSourceRow.Wire;
 };
 
 pub const ArtifactProjectionEvidence = union(enum) {

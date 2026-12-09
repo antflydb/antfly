@@ -413,8 +413,8 @@ pub fn applyCommittedEffects(alloc: Allocator, txn: anytype, effects: []const Co
         if (!contextEffectKey(key)) return error.InvalidContextDependencyCommand;
         if (effect.value) |value| {
             const decoded = try unbase64Alloc(a, value);
-            if (!allow_row_digests and (try store.intentEvidence(a, key, decoded)).row_digests)
-                return error.InvalidContextDependencyCommand;
+            const evidence = try store.intentEvidence(a, key, decoded);
+            if (!allow_row_digests and evidence.row_digests) return error.InvalidContextDependencyCommand;
             try txn.put(key, decoded);
         } else {
             txn.delete(key) catch |err| switch (@as(anyerror, err)) {

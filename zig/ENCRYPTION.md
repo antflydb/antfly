@@ -1159,8 +1159,11 @@ A service-only owner read can capture the rows consumed to produce the
 exact upstream artifact payload from the same storage snapshot. It
 returns row evidence for fully bound direct document sources. Row evidence
 is unavailable for incomplete audiences, legacy manifests without row
-commitments, query membership, or conflicting versions of a source row. Carrying these row
-commitments through downstream publication and restore is still pending.
+commitments, query membership, or conflicting versions of a source row.
+Manifest format 4 can retain a complete set of inherited rows and bind it
+to the published output. Public reports omit those row keys and digests.
+Replicated production of format 4 requires a new Raft and standby floor.
+Downstream authorization and cross-namespace restore remain pending.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
