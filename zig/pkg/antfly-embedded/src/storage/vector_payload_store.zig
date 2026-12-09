@@ -228,7 +228,7 @@ pub const Store = struct {
 
     directory: ?*@import("source_location_directory.zig").Directory = null,
 
-    pub const CheckpointPhase = enum { stage, publication };
+    pub const CheckpointPhase = enum { stage, validating, publication };
 
     fn waitCheckpointLocked(self: *Store) void {
         if (!self.checkpoint_running) return;
@@ -2578,6 +2578,9 @@ pub const Store = struct {
         }
         for (build.staged, validated) |block, *reader| {
             if (stage.cancelled()) return error.Canceled;
+            if (@import("builtin").is_test and validated_count == 0) {
+                if (self.checkpoint_test_hook) |hook| try hook(self, .validating);
+            }
             reader.* = try native.validateStagedBlock(&input.store, block);
             validated_count += 1;
         }
@@ -7041,6 +7044,8 @@ test "source vector payloads transaction index allocation failures retain prior 
 test "source vector payloads published readers and WAL suffix progress during checkpoint staging" {
     try checkPublishedCheckpointProgress(false, .stage, false, false);
     try checkPublishedCheckpointProgress(true, .stage, false, false);
+    try checkPublishedCheckpointProgress(false, .validating, false, false);
+    try checkPublishedCheckpointProgress(true, .validating, false, false);
     try checkPublishedCheckpointProgress(false, .publication, false, false);
     try checkPublishedCheckpointProgress(false, .stage, true, false);
     try checkPublishedCheckpointProgress(true, .stage, true, true);
@@ -7168,7 +7173,11 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
     } else {
         // The staged prefix cannot include this later artifact. Publication
         // must preserve its WAL extent and reuse its immutable payload bytes.
-        try Store.prepare(&source, &.{.{ .reference = ref2, .artifact = second }});
+        writer = try std.Thread.spawn(.{}, Write.run, .{&write});
+        try MarkInterleaving.awaitFlag(&write.finished);
+        writer.?.join();
+        writer = null;
+        if (write.failure) |err| return err;
         const after_append = try Store.resolve(&source, alloc, "model-b", ref2);
         defer alloc.free(after_append);
         try std.testing.expectEqualSlices(u8, second, after_append);
