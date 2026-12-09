@@ -646,6 +646,17 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     ).status_code
                     == 403
                 )
+                for role in (decrypt_role, *diagnosis_roles):
+                    requests.post(
+                        membership, auth=admin, json={"role": role}, timeout=5
+                    ).raise_for_status()
+                decrypted = session.get(document, params={"decrypt": "true"}, timeout=5)
+                assert decrypted.status_code == 200, decrypted.text
+                assert decrypted.json() == private_row
+                assert (
+                    decrypted.headers["X-Antfly-Version"]
+                    == reopened.headers["X-Antfly-Version"]
+                )
 
 
 @pytest.fixture
