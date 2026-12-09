@@ -383,7 +383,7 @@ test "independent maintenance concurrent shutdown callers both join physical cal
         }
         fn run(raw: *anyopaque, work: Owner.Work) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (work == .upload) {
+            if (work == .source_checkpoint) {
                 self.entered.set(self.io);
                 self.release.waitUncancelable(self.io);
                 self.retired.store(true, .release);
