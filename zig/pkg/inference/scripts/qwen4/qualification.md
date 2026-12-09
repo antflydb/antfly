@@ -52,6 +52,23 @@ The December 9 run used the final worker with a 1,600 MiB scratch budget and 96 
 
 Native decoded one stream 6.7% faster and finished the 512-token reply 0.43 s sooner. vLLM led on four-client throughput and first-text latency. The four simultaneous 9K requests each allowed up to 32 output tokens. Native generated 122, 120 and 125 tokens across the three waves, and vLLM generated 128 each time. All 12 native 512-token concurrent replies matched their serial text. [December 9 serving trials](gb10-nvfp4-serving-20261209.csv)
 
+### Wide NVFP4 expert projections during prefill
+
+The follow-up compares the HTTP worker at `10b4244199` with a worker that uses the existing 64-route, 32-column MMA schedule on packets of at least 768 tokens. Both use the same GB10, pinned RadixArk weights, compatibility tokenizer, retain-all FP8 KV, 1,600 MiB of request scratch and 96 work units. Each process warmed the model before timing. The serving benchmark uses the seed `qwen4-nvfp4-gb10`. The 9K prompts use five distinct prefixes and allow up to 32 greedy output tokens. The four-client waves use separate prompts. The GPU process audit excludes samples that overlapped another workload.
+
+| Warm workload | PR worker | Wide groups | Trials per worker |
+| --- | ---: | ---: | ---: |
+| First visible text, 9,022–9,025 prompt tokens | 4.391 s | 4.245 s | 10 |
+| First visible text, 16,355 prompt tokens | 7.750 s | 7.402 s | 1 |
+| Four simultaneous 9K prompts, time until all finish | 19.252 s | 18.331 s | 3 waves |
+| Single-stream decode, 128 output tokens, after first text | 42.62 tok/s | 42.77 tok/s | 3 |
+
+The 9K figures are medians over two passes through five prefixes in opposite orders. First text arrived 146 ms sooner (3.3%). Four-client waves finished 921 ms sooner (4.8%). The PR worker ran before and after the optimized worker. All 41 timed optimized replies matched their PR controls in prompt count, completion count and text hash. A separate 9,024-token replay through the resident qualifier matched all 32 generated token IDs. The HTTP trials include the four-client waves and both F16 and FP8 KV at 767, 768, 769 and 1,536 prompt tokens. Each KV boundary case had one timing pair. First-text differences there ranged from 11 ms sooner to 43 ms later. [Individual serving trials](gb10-nvfp4-wide-prefill.csv)
+
+In the PR worker's Nsight trace, routed expert projections accounted for 711 ms of the 3.98 s spent in GPU kernels during a 9,024-token prefill. On 2,048-token packets with uniform or skewed expert assignments, the 64-route schedule reduced isolated gate/up and down projection time by 25–31%. At 768 tokens the reduction was 6–14%. Results at 512 were mixed. The selected schedule preserved the four-way split-K reduction and matched the eight-route kernel bit for bit. A 64-column pipelined schedule changed BF16 results and was excluded.
+
+Both grouped schedules matched the single-route projection on 144 synthetic routes, including masked rows and partial groups. For the first two experts from the release checkpoint, all 49,152 BF16 values also matched the independent CPU oracle. CUDA memcheck reported zero errors. The CUDA-enabled Qwen4 unit target passed 247 tests and skipped three.
+
 ### Earlier tuning trials
 
 The following measurements predate the loader memory and scratch lifetime changes. They compare schedules on the original and tuned native workers.

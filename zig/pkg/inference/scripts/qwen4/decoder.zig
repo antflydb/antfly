@@ -93,7 +93,7 @@ const Gpu = struct {
             // This runner loads only GGUF weights. The ModelOpt operations
             // belong to standalone CUDA modules loaded by the resident worker.
             switch (op) {
-                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .packed_bf16_f32_rows_2048, .unpack_bf16_exponent_tiles, .shared_expert_f32 => continue,
+                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32, .packed_bf16_f32_rows_2048, .unpack_bf16_exponent_tiles, .shared_expert_f32 => continue,
                 else => {},
             }
             const name = switch (op) {

@@ -64,10 +64,11 @@ def weights(model, projection, k, n):
 
 def check(cuda, module, model, projection, k, n, repeat):
     w, ws, global_w, global_x = weights(model, projection, k, n)
-    ids = torch.tensor([1, 0, 1, 1, 0, 0, 1, 0] * 2, dtype=torch.int32)
+    copies = 18 if model is None else 2
+    ids = torch.tensor([1, 0, 1, 1, 0, 0, 1, 0] * copies, dtype=torch.int32)
     if model is None:
         ids[-1] = 2  # A masked route is outside the two-expert bank.
-    ids[1] = 1  # Overflow one eight-row group and leave another partial.
+    ids[1] = 1  # Uneven tails for the two experts.
     valid = ids < 2
     safe_ids = ids.clamp(max=1)
     routes = len(ids)
@@ -116,21 +117,24 @@ def check(cuda, module, model, projection, k, n, repeat):
         [dst, a, sf, tw, ts, route_ptr, outer], [k, n, 2])
     # Compare grouped MMA with the original four-way split-K path, including
     # the invalid-expert bucket, multiple tiles for one expert and tail slots.
-    groups, count = cuda.alloc(routes * 9 * 4), cuda.alloc(4)
-    prefixes, cursors = cuda.alloc(3 * 4), cuda.alloc(3 * 4)
-    run("antfly_group_routed_rows8_count", (1, 1), 256,
-        [groups, count, prefixes, cursors, route_ptr], [routes, 2])
-    run("antfly_group_routed_rows8_scatter", ((routes + 255) // 256, 1), 256,
-        [groups, prefixes, cursors, route_ptr], [routes, 2])
-    group_count = read(count, 1, torch.int32).item()
-    assert group_count == sum((int((ids == e).sum()) + 7) // 8 for e in range(3))
-    grouped = cuda.alloc(routes * n * 2)
-    fn = cuda.function(module, "antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16_sm120")
-    ptrs = [grouped, a, sf, tw, ts, groups, outer]
-    args = [ctypes.c_uint64(ptr) for ptr in ptrs] + [
-        ctypes.c_uint32(k), ctypes.c_uint32(n), ctypes.c_uint32(2), ctypes.c_uint64(count)]
-    cuda.launch(fn, (n // 16, routes, 1), (128, 1, 1), args)
-    assert torch.equal(read(grouped, routes * n, torch.int16), read(dst, routes * n, torch.int16))
+    expected_bits = read(dst, routes * n, torch.int16)
+    for width, columns, schedule in ((8, 16, "routes8_m16n8k64"), (64, 32, "routes64_cols32_k64")):
+        capacity = min(routes, 2 + routes // width + 1)  # Include the masked bucket.
+        groups, count = cuda.alloc(capacity * (1 + width) * 4), cuda.alloc(4)
+        prefixes, cursors = cuda.alloc(3 * 4), cuda.alloc(3 * 4)
+        run(f"antfly_group_routed_rows{width}_count", (1, 1), 256,
+            [groups, count, prefixes, cursors, route_ptr], [routes, 2])
+        run(f"antfly_group_routed_rows{width}_scatter", ((routes + 255) // 256, 1), 256,
+            [groups, prefixes, cursors, route_ptr], [routes, 2])
+        group_count = read(count, 1, torch.int32).item()
+        assert group_count == sum((int((ids == e).sum()) + width - 1) // width for e in range(3))
+        grouped = upload(~expected_bits)  # An unwritten row must fail the comparison.
+        fn = cuda.function(module, f"antfly_routed_e2m1_e4m3_{schedule}_bf16_sm120")
+        ptrs = [grouped, a, sf, tw, ts, groups, outer]
+        args = [ctypes.c_uint64(ptr) for ptr in ptrs] + [
+            ctypes.c_uint32(k), ctypes.c_uint32(n), ctypes.c_uint32(2), ctypes.c_uint64(count)]
+        cuda.launch(fn, (n // columns, capacity, 1), (128, 1, 1), args)
+        assert torch.equal(read(grouped, routes * n, torch.int16), expected_bits), schedule
     wc = torch.stack((w & 15, w >> 4), dim=-1).reshape(2, n, k // 16, 16)
     decoded_w = (decode(wc) * ws.view(torch.float8_e4m3fn).float().unsqueeze(-1)).reshape(2, n, k)
     decoded_a = (decode(codes) * scale.float().unsqueeze(-1)).reshape(routes, k)

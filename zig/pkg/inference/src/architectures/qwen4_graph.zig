@@ -27,6 +27,8 @@ pub const fp8_max_ctx = 32768;
 pub const fp8_chunk_rows = 256;
 pub const grouped_fp8_chunk_rows = 2048;
 pub const nvfp4_group_min_rows = 48;
+// Top-eight routing averages 24 assignments per expert at this packet size.
+const nvfp4_wide_group_min_rows = 768;
 pub const execution_streams = 4;
 const pool_width = 4;
 const packed_kv_head_bytes = 264;
@@ -639,24 +641,25 @@ pub fn Graph(comptime Gpu: type) type {
             try d.gpu.call(op, count, if (grouped) 2 else 16, rows, 256, 0, &.{ d.buf(.query), k, v, selected, d.pos, d.buf(.attention_partials) }, &.{});
             try d.kernel(.retained_attention_finish, 16, rows, 256, &.{ d.buf(.attention_partials), d.buf(.qkv), d.pos, count, d.buf(.core) });
         }
-        // Top-eight routing selects distinct experts. One eight-row descriptor
-        // holds all destinations of an MMA tile. All three projections reuse it.
-        const RouteGroups = struct { table: DevicePtr, count: DevicePtr, capacity: u32 };
+        // All three projections reuse the same table of routed token indices.
+        const RouteGroups = struct { table: DevicePtr, count: DevicePtr, capacity: u32, wide: bool };
         fn calibratedRouteGroups(d: *Decode) !?RouteGroups {
             // Very short packets select too few repeated experts to amortize
             // building the histogram and scattering its route descriptors.
             if (d.r < nvfp4_group_min_rows or d.independent_rows) return null;
             const routes = d.r * 8;
             const experts = 256;
-            const capacity = @min(routes, experts + routes / 8);
+            const wide = d.r >= nvfp4_wide_group_min_rows;
+            const width: u32 = if (wide) 64 else 8;
+            const capacity = @min(routes, experts + routes / width);
             const table = d.buf(.members);
-            const count = table + @as(usize, capacity) * 9 * @sizeOf(u32);
+            const count = table + @as(usize, capacity) * (1 + width) * @sizeOf(u32);
             const prefixes = count + @sizeOf(u32);
             const cursors = prefixes + (experts + 1) * @sizeOf(u32);
             std.debug.assert(cursors + (experts + 1) * @sizeOf(u32) <= table + slotBytes(.members, d.r, d.capacity));
-            try d.kernel(.group_rows8_count, 1, 1, 256, &.{ table, count, prefixes, cursors, d.buf(.ids), routes, experts });
-            try d.kernel(.group_rows8_scatter, divUp(routes, 256), 1, 256, &.{ table, prefixes, cursors, d.buf(.ids), routes, experts });
-            return .{ .table = table, .count = count, .capacity = capacity };
+            try d.kernel(if (wide) .group_rows64_count else .group_rows8_count, 1, 1, 256, &.{ table, count, prefixes, cursors, d.buf(.ids), routes, experts });
+            try d.kernel(if (wide) .group_rows64_scatter else .group_rows8_scatter, divUp(routes, 256), 1, 256, &.{ table, prefixes, cursors, d.buf(.ids), routes, experts });
+            return .{ .table = table, .count = count, .capacity = capacity, .wide = wide };
         }
 
         fn projectNvfp4(d: *Decode, m: Matrix, out: Slot, repeat: u32, groups: ?RouteGroups) !void {
@@ -664,9 +667,13 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(.pack_calibrated_e2m1, divUp(m.k / 16, 128), routes, 128, &.{
                 d.buf(.extra), d.buf(.ids), m.input_scales, m.weight_scales, d.buf(.iq), d.buf(.isc), d.buf(.sums), m.k, repeat, m.experts,
             });
-            if (groups) |g| return d.kernel(.nvfp4_routes8, m.n / 16, g.capacity, 128, &.{
-                d.buf(out), d.buf(.iq), d.buf(.isc), m.p, m.block_scales, g.table, d.buf(.sums), m.k, m.n, m.experts, g.count,
-            });
+            if (groups) |g| {
+                const op: Op = if (g.wide) .nvfp4_routes64_cols32 else .nvfp4_routes8;
+                const columns: u32 = if (g.wide) 32 else 16;
+                return d.kernel(op, m.n / columns, g.capacity, 128, &.{
+                    d.buf(out), d.buf(.iq), d.buf(.isc), m.p, m.block_scales, g.table, d.buf(.sums), m.k, m.n, m.experts, g.count,
+                });
+            }
             try d.kernel(.routed_nvfp4, m.n / 16, routes, 128, &.{
                 d.buf(out), d.buf(.iq), d.buf(.isc), m.p, m.block_scales, d.buf(.ids), d.buf(.sums), m.k, m.n, m.experts,
             });

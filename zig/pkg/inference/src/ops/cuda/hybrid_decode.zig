@@ -67,7 +67,7 @@ pub const Device = struct {
             const module = switch (op) {
                 .mean, .add => 1,
                 .tiled_attention => 2,
-                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8 => 3,
+                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => 3,
                 else => 0,
             };
             const symbol = switch (op) {
@@ -76,7 +76,7 @@ pub const Device = struct {
                 .tiled_attention => programs.paged_causal_prefill.entry,
                 .pack_calibrated_e2m1 => programs.routed_block_scaled_matvec_entries.quantize_nvfp4_calibrated,
                 .pack_nvfp4_tiles => programs.routed_block_scaled_matvec_entries.pack,
-                .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8 => @field(programs.routed_block_scaled_matvec_entries, @tagName(op)),
+                .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .group_rows64_count, .group_rows64_scatter, .nvfp4_routes64_cols32 => @field(programs.routed_block_scaled_matvec_entries, @tagName(op)),
                 .routed_nvfp4 => programs.routed_block_scaled_matvec_entries.nvfp4,
                 else => @tagName(op),
             };
