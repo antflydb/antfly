@@ -298,6 +298,27 @@
       "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
       "replay_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
       "cli_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f"
+    },
+    "medium_projection_screens": {
+      "context": "Same automatic resident package and 870-token prompt. Two fresh KV contexts per process on the 32-output screen. Reference automatic second-request prefill was 847 ms.",
+      "second_prefill_ms_with_matching_32_ids": {
+        "dense_pair_requested_without_grouped_long_profile": 847,
+        "grouped_long_profile": 1038,
+        "routed_pair": 845,
+        "routed_pair_with_fused_activation": 837
+      },
+      "grouped_long_profile_with_dense_pair": {
+        "first_prefill_ms": 1044,
+        "first_differing_output_index_zero_based": 16,
+        "pair_dispatch_marker": "rows=870 in=2816 out=2048"
+      },
+      "untimed_prefill_trace": {
+        "routed_gate_up_single_projection_encoders": 60,
+        "routed_gate_up_gpu_ms": 176.96,
+        "grouped_down_projection_encoders": 30,
+        "grouped_down_gpu_ms": 87.98,
+        "scope": "Stinkbug automatic 870-row prefill, captured MTL encoder counters. Mixed-encoder time is excluded from these two sums."
+      }
     }
   },
   "wolfspider": {
