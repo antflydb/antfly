@@ -1010,18 +1010,19 @@ export class InferenceWeb {
     this._whisper?.unload();
   }
 
-  async transcribe({ audio, max_tokens }) {
+  async transcribe({ audio, max_tokens, prompt }) {
     if (!(audio instanceof Blob || audio instanceof ArrayBuffer || audio instanceof Uint8Array)) {
       throw new TypeError('audio must be a Blob, ArrayBuffer or Uint8Array');
     }
+    if (prompt !== undefined && typeof prompt !== 'string') throw new TypeError('prompt must be a string');
     const worker = this._worker, session = this._whisper, generation = this._whisperGeneration;
     const pcm = await this._decodeAudioSource(audio, 30);
     if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration) {
       throw new DOMException('Transcription was cancelled', 'AbortError');
     }
-    if (worker) return this._workerCall('whisper-run', { pcm, max_tokens }, [pcm.samples.buffer]).then(r => r.result);
+    if (worker) return this._workerCall('whisper-run', { pcm, max_tokens, prompt }, [pcm.samples.buffer]).then(r => r.result);
     this._getAbi();
-    return session.transcribe(pcm, max_tokens);
+    return session.transcribe(pcm, max_tokens, prompt);
   }
 
   async loadWhisperModel(source, config) {

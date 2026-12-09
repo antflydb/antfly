@@ -121,6 +121,9 @@ async function transcriptionResult(inference: Inference) {
   const text: string = result.value.text;
   await inference.transcribe({ audio: new ArrayBuffer(8) });
   await inference.transcribe({ audio: new Uint8Array(8) });
+  await inference.transcribe({ audio: new Uint8Array(8), prompt: "Glossary: Antfly, GLiNER." });
+  // @ts-expect-error A prompt is text, not a list of terms.
+  inference.transcribe({ audio: new Uint8Array(8), prompt: ["Antfly"] });
   // @ts-expect-error Audio is binary, not text or an inference JSON request.
   inference.transcribe({ audio: "a transcript" });
   // @ts-expect-error Transcription has no extraction outputs.

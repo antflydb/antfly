@@ -214,7 +214,10 @@ function whisperFiles(dtype = "F32") {
       new Blob([
         JSON.stringify({
           model: { type: "BPE", vocab: { hello: 0 } },
-          added_tokens: [{ id: 50363, content: "<|notimestamps|>", special: true }],
+          added_tokens: [
+            { id: 50361, content: "<|startofprev|>", special: true },
+            { id: 50363, content: "<|notimestamps|>", special: true },
+          ],
         }),
       ]),
     ],
@@ -247,6 +250,7 @@ test("Whisper inspection recognizes upstream bundles without fetching an extract
     assert.equal(bundle.precision, precision);
     assert.equal(bundle.bytes, weights.size);
     assert.deepEqual(bundle.weights, ["model.safetensors"]);
+    assert.equal(bundle.controls.startOfPrev, 50361);
   }
 });
 

@@ -91,6 +91,10 @@ for (const backend of ["wasm", "webgpu"]) {
             return original.call(this, message, buffer);
           };
           const transcript = await client.transcribe({ audio });
+          const prompted = await client.transcribe({ audio, prompt: "Glossary: fox, dog." });
+          await expectInvalid({ audio, prompt: 5 }, /prompt/i);
+          // Three prompt tokens and the slot opener leave fewer positions than an unprompted call.
+          await expectInvalid({ audio, prompt: "fox", max_tokens: config.max_target_positions - 4 }, /max_tokens/i);
           await expectInvalid({ audio: new Blob() }, /empty|audio/i);
           await expectInvalid({ audio: new Uint8Array([1, 2, 3]) }, /decode|audio/i);
           await expectInvalid({ audio: longWave() }, /30|duration|long/i);
@@ -115,7 +119,7 @@ for (const backend of ["wasm", "webgpu"]) {
             })).value.text;
             if (!stages.includes("reload")) throw Error("Transcription did not reload after cancellation");
           }
-          return { text: transcript.value.text, backend: transcript.backend, reloaded, commands: [...commands] };
+          return { text: transcript.value.text, prompted: prompted.value.text, backend: transcript.backend, reloaded, commands: [...commands] };
         } finally {
           WebGPUOps.prototype.handleWorkerCommand = original;
           client.dispose();
@@ -123,6 +127,7 @@ for (const backend of ["wasm", "webgpu"]) {
       }, { backend, fixturePath });
       assert.equal(result.backend, backend);
       assertTranscript(result.text);
+      assertTranscript(result.prompted);
       if (backend === "webgpu")
         assert(result.commands.some((command) => /matmul|attention|gemm/.test(command)), result.commands.join(", "));
       if (result.reloaded !== undefined) assertTranscript(result.reloaded);

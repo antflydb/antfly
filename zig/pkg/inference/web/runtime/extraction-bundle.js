@@ -100,7 +100,9 @@ function whisperControls(config, tokenizer) {
   // EOS remains valid before any text, even when listed in begin_suppress_tokens.
   for (const id of eos) suppressed.delete(id);
   const beginSuppressed = new Set((config.begin_suppress_tokens ?? []).filter(id => !eos.has(id)));
-  return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1 };
+  // Opens the previous-text slot that a transcription prompt fills; absent from some checkpoints.
+  const startOfPrev = added.find(token => token?.content === '<|startofprev|>')?.id;
+  return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1, startOfPrev: valid(startOfPrev) ? startOfPrev : undefined };
 }
 
 export async function inspectWhisperBundle(files, config, precision, signal, descriptor) {
