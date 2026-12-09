@@ -1369,6 +1369,67 @@ test "multi raft cancels and drops a snapshot from a retired group incarnation" 
     try std.testing.expectEqual(@as(usize, 0), storage_recorder.persisted_snapshots);
 }
 
+test "multi raft discards an in-flight compaction after a learner joins" {
+    var store = core.MemoryStorage.init(std.testing.allocator);
+    defer store.deinit();
+    var storage_recorder = StorageRecorder{ .alloc = std.testing.allocator };
+    defer storage_recorder.deinit();
+    try storage_recorder.registerStore(64, &store);
+    var apply_recorder = ApplyRecorder{
+        .alloc = std.testing.allocator,
+        .block_snapshot_materialization = true,
+    };
+
+    var host = runtime.MultiRaft.init(std.testing.allocator, .{
+        .applied_log_retained_entries = 1,
+        .applied_log_compaction_min_interval_entries = 1,
+    }, .{
+        .group_storage = storage_recorder.iface(),
+        .state_machine = apply_recorder.iface(),
+    });
+    defer host.deinit();
+    defer apply_recorder.release_snapshot_materialization.set(std.testing.io);
+
+    try addSingleNodeGroup(&host, 64, &store, false);
+    const grp = host.group(64).?;
+    try grp.campaign();
+    _ = try drainGroup(&host, 64);
+    try host.propose(64, "before-learner");
+    _ = try drainGroup(&host, 64);
+
+    const start_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (!apply_recorder.snapshot_materialization_started.isSet() and clock.monotonicNs() < start_deadline) {
+        sleepOneMillisecond();
+    }
+    try std.testing.expect(apply_recorder.snapshot_materialization_started.isSet());
+
+    try grp.proposeConfChange(.{ .change_type = .add_learner_node, .node_id = 2 });
+    _ = try drainGroup(&host, 64);
+    try std.testing.expectEqualSlices(core.types.NodeId, &.{2}, grp.status().conf_state.learners);
+    apply_recorder.release_snapshot_materialization.set(std.testing.io);
+
+    const stale_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (host.metricsSnapshot().snapshot_compaction_stale_drops == 0 and clock.monotonicNs() < stale_deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().snapshot_compaction_stale_drops);
+    try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().snapshot_compaction_requests);
+    try std.testing.expectEqual(@as(core.types.Index, 1), try store.storage().firstIndex());
+
+    try grp.proposeConfChange(.{ .change_type = .remove_node, .node_id = 2 });
+    _ = try drainGroup(&host, 64);
+    const completion_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+    while (host.metricsSnapshot().snapshot_compaction_completions == 0 and clock.monotonicNs() < completion_deadline) {
+        _ = try host.drainReady(0);
+        sleepOneMillisecond();
+    }
+    try std.testing.expectEqual(@as(usize, 1), host.metricsSnapshot().snapshot_compaction_completions);
+    try std.testing.expectEqual(@as(core.types.Index, 4), try store.storage().firstIndex());
+    try std.testing.expectEqualSlices(core.types.NodeId, &.{1}, store.snapshot_state.metadata.conf_state.voters);
+    try std.testing.expectEqual(@as(usize, 0), store.snapshot_state.metadata.conf_state.learners.len);
+}
+
 test "multi raft retries a failed snapshot build without requiring another write" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();

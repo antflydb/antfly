@@ -67,6 +67,7 @@ pub const RuntimeConfig = struct {
     max_apply_tasks_per_round: usize = std.math.maxInt(usize),
     applied_log_retained_entries: u64 = 4096,
     applied_log_compaction_min_interval_entries: u64 = 4096,
+    /// Only compact a stable group with one replica, including no learners.
     applied_log_compaction_single_node_only: bool = true,
 };
 
@@ -2383,6 +2384,12 @@ pub const MultiRaft = struct {
         self.snapshot_candidates.clearRetainingCapacity();
     }
 
+    fn snapshotCompactionAllowed(self: *const MultiRaft, conf_state: core.types.ConfState) bool {
+        return !self.cfg.applied_log_compaction_single_node_only or
+            (conf_state.voters.len == 1 and conf_state.voters_outgoing.len == 0 and
+                conf_state.learners.len == 0 and conf_state.learners_next.len == 0 and !conf_state.auto_leave);
+    }
+
     fn dispatchNextSnapshotCompaction(self: *MultiRaft) !void {
         if (self.cfg.applied_log_retained_entries == 0 or self.snapshot_candidates.count() == 0) return;
         defer self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
@@ -2427,7 +2434,13 @@ pub const MultiRaft = struct {
                 continue;
             }
             const compact_index = last_applied - self.cfg.applied_log_retained_entries;
-            if (self.cfg.applied_log_compaction_single_node_only and grp.status().conf_state.voters.len != 1) {
+            const current_conf_state = grp.status().conf_state;
+            if (!selected.conf_state.eql(current_conf_state)) {
+                self.removeSnapshotCandidate(group_id);
+                self.metrics.snapshot_compaction_stale_drops += 1;
+                continue;
+            }
+            if (!self.snapshotCompactionAllowed(current_conf_state)) {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             }
@@ -2549,6 +2562,16 @@ pub const MultiRaft = struct {
                     self.clearSnapshotPublish(result);
                     return;
                 };
+                // Building a checkpoint runs off-thread. Membership can change
+                // before it is safe to make the older log prefix unavailable.
+                const current_conf_state = grp.status().conf_state;
+                if (!completed.metadata.conf_state.eql(current_conf_state) or
+                    !self.snapshotCompactionAllowed(current_conf_state))
+                {
+                    self.metrics.snapshot_compaction_stale_drops += 1;
+                    self.clearSnapshotPublish(result);
+                    return;
+                }
                 const current_compacted_index = grp.raw_node.raft.log.firstIndex() - 1;
                 if (completed.metadata.index < current_compacted_index or
                     completed.compact_index < current_compacted_index)

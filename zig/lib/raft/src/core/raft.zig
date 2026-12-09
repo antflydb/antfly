@@ -2461,14 +2461,6 @@ fn confStateContainsTarget(conf_state: types.ConfState, node_id: types.NodeId) b
         containsNode(conf_state.learners_next, node_id);
 }
 
-fn confStateEq(a: types.ConfState, b: types.ConfState) bool {
-    return std.mem.eql(types.NodeId, a.voters, b.voters) and
-        std.mem.eql(types.NodeId, a.voters_outgoing, b.voters_outgoing) and
-        std.mem.eql(types.NodeId, a.learners, b.learners) and
-        std.mem.eql(types.NodeId, a.learners_next, b.learners_next) and
-        a.auto_leave == b.auto_leave;
-}
-
 fn replayProducesCurrentJointState(
     alloc: std.mem.Allocator,
     base_conf_state: types.ConfState,
@@ -2482,7 +2474,7 @@ fn replayProducesCurrentJointState(
     if (replayed) |replayed_next| {
         var next = replayed_next;
         defer next.deinit(alloc);
-        return confStateEq(next, current_conf_state);
+        return next.eql(current_conf_state);
     }
     return false;
 }

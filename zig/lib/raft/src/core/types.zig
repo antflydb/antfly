@@ -301,6 +301,14 @@ pub const ConfState = struct {
     learners_next: []NodeId = &.{},
     auto_leave: bool = false,
 
+    pub fn eql(a: ConfState, b: ConfState) bool {
+        return std.mem.eql(NodeId, a.voters, b.voters) and
+            std.mem.eql(NodeId, a.voters_outgoing, b.voters_outgoing) and
+            std.mem.eql(NodeId, a.learners, b.learners) and
+            std.mem.eql(NodeId, a.learners_next, b.learners_next) and
+            a.auto_leave == b.auto_leave;
+    }
+
     pub fn clone(self: ConfState, alloc: Allocator) !ConfState {
         const voters = try alloc.dupe(NodeId, self.voters);
         errdefer alloc.free(voters);

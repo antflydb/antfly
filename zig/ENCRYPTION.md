@@ -466,8 +466,11 @@ registration. A separate native managed data fixture exercises V2 live upload
 and pinned bootstrap fetch over the same strict TLS profile. It verifies the
 enrolled peer identities, reopens the recovered data under the recipient's own
 keys, and publishes a prepared replica after the donor stops. Production data
-Raft still limits automatic log compaction to single-voter groups. Scheduling
-and recovery for multi-voter data groups need separate cluster qualification.
+Raft limits automatic log compaction to a stable single replica. Raft checks
+the captured membership before starting a checkpoint and again before
+publishing it. A learner joining during the build leaves the log intact.
+Automatic multi-replica compaction still needs per-group rollout admission
+and cluster recovery qualification.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
