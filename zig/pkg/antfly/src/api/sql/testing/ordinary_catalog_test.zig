@@ -702,6 +702,66 @@ test "SQL catalog ordinary relation completion owns response identities before a
     }
 }
 
+test "SQL catalog ordinary schema preparation refreshes an incomplete route cut within the request budget" {
+    const router = @import("../../table_router.zig");
+    const metadata_api = @import("../../../metadata/api.zig");
+    const tables = @import("../../../metadata/table_manager.zig");
+    const State = struct {
+        calls: usize = 0,
+        table_records: [1]tables.TableRecord = .{.{ .table_id = 1, .name = "items" }},
+        range_records: [2]tables.RangeRecord = .{
+            .{ .table_id = 1, .group_id = 11, .range_id = 1, .start_key = "", .end_key = "x" },
+            .{ .table_id = 1, .group_id = 12, .range_id = 2, .start_key = "x", .end_key = null },
+        },
+        fn node(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn hosted(_: *anyopaque, _: u64) @import("../../../raft/host.zig").HostedReplicaStatus {
+            return .absent;
+        }
+        fn endpoint(_: *anyopaque, _: A, _: u64) !?[]u8 {
+            return error.UnexpectedScalarRoute;
+        }
+        // The first observation precedes a newly published owner's route
+        // report; the transport must refresh the complete cut, not proceed.
+        fn resolve(raw: *anyopaque, alloc: A, groups: []const u64, _: router.RoutePolicy, budget: router.RouteBudget) !?[]router.GroupRoute {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try budget.check();
+            try std.testing.expectEqualSlices(u64, &.{ 11, 12 }, groups);
+            self.calls += 1;
+            if (self.calls == 1) return null;
+            const routes = try alloc.alloc(router.GroupRoute, groups.len);
+            @memset(routes, .local);
+            return routes;
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = group, .metrics = .{} };
+        }
+        fn snapshot(raw: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = try status(raw), .tables = &self.table_records, .ranges = &self.range_records, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn freeSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn routing(raw: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .metadata_group_id = group, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .catalog_revision = 1, .tables = &self.table_records, .ranges = &self.range_records };
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+    };
+    var state: State = .{};
+    var server = http.ApiHttpServer.init(a, .{ .imported_runtime_io = .{ .api = std.testing.io } }, .{ .ptr = &state, .vtable = &.{ .status = State.status, .admin_snapshot = State.snapshot, .free_admin_snapshot = State.freeSnapshot, .routing_snapshot = State.routing, .linearizable_routing_snapshot = State.routing, .free_routing_snapshot = State.freeRouting } }, null, null);
+    defer server.deinit();
+    server.cfg.deployment_mode = .distributed;
+    server.cfg.session_router = .{ .ptr = &state, .vtable = &.{ .local_node_id = State.node, .local_status = State.hosted, .node_base_uri = State.endpoint, .resolve_group_routes = State.resolve } };
+    var transport: @import("../../schema_validation/owner_transport.zig").Transport = .{ .server = &server, .alloc = a };
+    defer transport.deinit();
+    try transport.prepareCohort(&state.range_records, .{});
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try transport.refreshRoutes("items", .{});
+    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 2), transport.routes.?.len);
+}
+
 test "SQL catalog ordinary schema preparation waits for the complete route cut before any admission" {
     const router = @import("../../table_router.zig");
     const State = struct {
