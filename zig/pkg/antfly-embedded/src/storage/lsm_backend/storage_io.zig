@@ -97,6 +97,9 @@ pub const AtomicWriteSink = struct {
         crc32_range: *const fn (*anyopaque, usize, usize) anyerror!u32,
         set_cache_intent: ?*const fn (*anyopaque, AtomicWriteCacheIntent) void = null,
         finish: *const fn (*anyopaque) anyerror!void,
+        /// Sync the file and rename it. The caller must sync the shared parent
+        /// before publishing any reference to this file. Consumes the sink.
+        finish_before_parent_sync: ?*const fn (*anyopaque) anyerror!void = null,
         /// Consumes the writer on success AND failure, like finish. The
         /// returned read-only mapping owns its inode independently of storage.
         finish_source: ?*const fn (*anyopaque) anyerror!@import("../../segment_source.zig").Source = null,
@@ -153,6 +156,17 @@ pub const AtomicWriteSink = struct {
 
     pub fn finish(self: *AtomicWriteSink) !void {
         try BoundaryAbi.call("finish", self.boundary_dispatch, self.vtable.finish, .{self.ptr});
+    }
+
+    /// Returns true if the caller still owes a parent-directory sync. Sinks
+    /// without this capability complete their usual durable publication.
+    pub fn finishBeforeParentSync(self: *AtomicWriteSink) !bool {
+        if (self.vtable.finish_before_parent_sync) |finish_deferred| {
+            try BoundaryAbi.call("finish_before_parent_sync", self.boundary_dispatch, finish_deferred, .{self.ptr});
+            return true;
+        }
+        try self.finish();
+        return false;
     }
 
     /// Discard all bytes and remove any temporary object.
@@ -4356,6 +4370,14 @@ const NativeAtomicWriteSink = struct {
     }
 
     fn finish(ptr: *anyopaque) !void {
+        try finishWithParentPolicy(ptr, true);
+    }
+
+    fn finishBeforeParentSync(ptr: *anyopaque) !void {
+        try finishWithParentPolicy(ptr, false);
+    }
+
+    fn finishWithParentPolicy(ptr: *anyopaque, sync_parent: bool) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         defer self.deinit();
 
@@ -4387,7 +4409,7 @@ const NativeAtomicWriteSink = struct {
             deleteFilePathPosix(self.tmp_path) catch {};
             return err;
         };
-        try syncParentDirectoryPosix(self.final_path);
+        if (sync_parent) try syncParentDirectoryPosix(self.final_path);
     }
 
     fn abort(ptr: *anyopaque) void {
@@ -4411,6 +4433,7 @@ const native_atomic_write_sink_vtable: AtomicWriteSink.VTable = .{
     .crc32_range = NativeAtomicWriteSink.crc32Range,
     .set_cache_intent = NativeAtomicWriteSink.setCacheIntent,
     .finish = NativeAtomicWriteSink.finish,
+    .finish_before_parent_sync = NativeAtomicWriteSink.finishBeforeParentSync,
     .abort = NativeAtomicWriteSink.abort,
 };
 
