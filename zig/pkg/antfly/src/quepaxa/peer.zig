@@ -741,6 +741,26 @@ pub fn Peer(comptime Log: type) type {
             return upper;
         }
 
+        /// A retained snapshot no longer freezes the owner. Complete a fresh
+        /// read quorum, then check the historical hash in the applied history.
+        pub fn validateRetainedPrefix(self: *Self, sink: anytype, expected: FrozenPrefix, random: std.Random, max_entries: usize, max_rounds: usize) !void {
+            const Capture = struct {
+                log: *Log,
+                expected: FrozenPrefix,
+
+                pub fn open(capture: *@This(), applied: u64) !void {
+                    if (applied < capture.expected.index) return error.ReadUnavailable;
+                    const hash = capture.log.prefixHash(capture.expected.index) catch |err| switch (err) {
+                        error.SnapshotRequired => return error.SqlRelationOwnerChanged,
+                        else => return err,
+                    };
+                    if (!std.mem.eql(u8, &hash, &capture.expected.hash)) return error.SqlRelationOwnerChanged;
+                }
+            };
+            var capture: Capture = .{ .log = self.log, .expected = expected };
+            _ = try self.readSnapshot(sink, random, max_entries, max_rounds, &capture);
+        }
+
         fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, rounds: *usize) !void {
             var got = try self.call(self.log.local, slot, .candidate);
             if (got.message == .undecided) {

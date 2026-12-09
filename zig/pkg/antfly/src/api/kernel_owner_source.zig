@@ -10184,7 +10184,6 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
             }
-            const certify = self.source.read_safety_barrier.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
             var budget = self.source.catalog.budget(self.source.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
             while (true) {
                 if (request.cancellation) |token| try token.check();
@@ -10193,20 +10192,18 @@ pub const ProvisionedKernelOwnerSource = struct {
                     return error.ReadUnavailable;
                 };
                 // A historical root holds no mutation fence. Retry only pure
-                // authority checks which could not obtain the Raft mutex or
-                // a completed quorum prefix. Never replace the retained root,
-                // replay a page, or retry a changed term/incarnation/topology.
+                // authority checks which could not establish a quorum prefix.
+                // The retained root stays fixed across retries.
                 self.source.validateRoutedRead(self.alloc, route, self.group, self.table) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                const completed = certify(self.source.read_safety_barrier.ptr, self.group, proof.term, proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
+                self.source.read_safety_barrier.validateRetainedProof(self.group, proof, deadline, request.cancellation orelse .none) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                try proof.validateRetained(completed);
                 return;
             }
         }

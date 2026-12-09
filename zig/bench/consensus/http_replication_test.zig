@@ -335,6 +335,8 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
     const reader = &cluster.peers[2];
     try std.testing.expectEqual(@as(u64, 0), try reader.readBarrier(&sink, rng.random(), 0, 0));
+    const retained = try reader.captureFrozenPrefix(&sink);
+    _ = try reader.validateFrozenPrefix(&sink, retained);
     for ([_][]const u8{ "put:r=one", "put:r=two" }, 1..) |bytes, index| {
         try std.testing.expectEqual(@as(u64, index), try cluster.peers[0].submit(index, bytes, rng.random(), 64));
     }
@@ -358,10 +360,15 @@ test "QuePaxa HTTP read quorum recovers an unannounced write before serving a co
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqualStrings("r", rows[0].key);
     try std.testing.expectEqualStrings("two", rows[0].value);
+    try reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0);
+    var wrong_prefix = retained;
+    wrong_prefix.hash[0] ^= 1;
+    try std.testing.expectError(error.SqlRelationOwnerChanged, reader.validateRetainedPrefix(&sink, wrong_prefix, rng.random(), 0, 0));
     // A later read always requires fresh evidence, including immediately
     // after a successful read with no local writes in between.
     cluster.stop(1);
     try std.testing.expectError(error.QuorumUnavailable, reader.readBarrier(&sink, rng.random(), 0, 0));
+    try std.testing.expectError(error.QuorumUnavailable, reader.validateRetainedPrefix(&sink, retained, rng.random(), 0, 0));
 }
 
 test "QuePaxa HTTP overlapping register reads and writes admit a linearization with preferred replica down" {

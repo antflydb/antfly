@@ -356,6 +356,7 @@ pub const TableHost = struct {
             .wait_read_safe_controlled = waitControlled,
             .capture_frozen = captureFrozen,
             .validate_frozen = validateFrozen,
+            .validate_retained = validateRetained,
         } };
     }
 
@@ -380,6 +381,15 @@ pub const TableHost = struct {
         if (cut.mount_generation != entry.generation) return error.ReadUnavailable;
         const validate = entry.reads.vtable.validate_frozen orelse return error.ReadUnavailable;
         try validate(entry.reads.ptr, group, proof, deadline, cancellation);
+    }
+
+    fn validateRetained(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
+        const self: *TableHost = @ptrCast(@alignCast(ptr));
+        const cut = proof.quepaxa orelse return error.SqlRelationOwnerChanged;
+        const entry = (try self.acquire(group)) orelse return error.SqlRelationOwnerChanged;
+        defer self.release(entry);
+        if (cut.mount_generation != entry.generation) return error.SqlRelationOwnerChanged;
+        try entry.reads.validateRetainedProof(group, proof, deadline, cancellation);
     }
 
     fn wait(ptr: *anyopaque, group: u64, context: []const u8) anyerror!void {
@@ -515,6 +525,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .wait_read_safe_controlled = waitReadSafeControlled,
                 .capture_frozen = captureFrozen,
                 .validate_frozen = validateFrozen,
+                .validate_retained = validateRetained,
             } };
         }
 
@@ -548,6 +559,30 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const prefix: Peer.FrozenPrefix = .{ .index = proof.applied_index, .hash = cut.prefix };
             _ = wait.run(.admission, Peer.validateFrozenPrefix, .{ self.peer, self.sink, prefix }) catch |err| switch (err) {
                 error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable => return error.ReadUnavailable,
+                else => return err,
+            };
+        }
+
+        fn validateRetained(ptr: *anyopaque, group: u64, proof: ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: types.CancellationToken) !void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const config = self.peer.log.config;
+            const cut = proof.quepaxa orelse return error.SqlRelationOwnerChanged;
+            if (group != config.group or proof.native != null or proof.incarnation != 0 or proof.term != 0 or
+                cut.configuration != config.epoch or
+                !std.meta.eql(config.incarnation, @as(?[32]u8, cut.incarnation))) return error.SqlRelationOwnerChanged;
+
+            try cancellation.check();
+            const io = self.peer.io;
+            const remaining = if (deadline) |end| end -| @import("antfly_platform").time.monotonicNs() else std.math.maxInt(u64);
+            if (remaining == 0) return error.DeadlineExceeded;
+            var clock = catalog.RoutingBudget.initIo(null, io);
+            clock.deadline_ns = clock.nowNs() +| @min(remaining, 250 * std.time.ns_per_ms);
+            const wait: ConsensusWait = .{ .io = io, .clock = clock, .cancellation = cancellation };
+            const prefix: Peer.FrozenPrefix = .{ .index = proof.applied_index, .hash = cut.prefix };
+            const entropy: std.Random.IoSource = .{ .io = io };
+            wait.run(.admission, Peer.validateRetainedPrefix, .{ self.peer, self.sink, prefix, entropy.interface(), self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                error.QuorumUnavailable, error.CatalogRoutingSnapshotTimeout, error.PreDispatchDecisionAdmissionUnavailable, error.PayloadUnavailable, error.ReadSlotUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted => return error.ReadUnavailable,
+                error.ConfigurationSealed => return error.SqlRelationOwnerChanged,
                 else => return err,
             };
         }

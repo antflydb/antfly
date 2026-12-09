@@ -1617,15 +1617,26 @@ const QuePaxaWorkHandoff = struct {
         var forged = replacement;
         forged.decision ^= 1;
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
+        const read = successor.readSafetyBarrier();
+        const retained = try read.vtable.capture_frozen.?(read.ptr, group);
+        try read.vtable.validate_frozen.?(read.ptr, group, retained, null, .none);
         try successor.batchOwned(a, fence, binding.table, batch("{\"count\":2}", &write), .none, replacement);
         try voters[2].expectRow(io, "{\"count\":2}");
 
-        const read = successor.readSafetyBarrier();
         const captured = try read.vtable.capture_frozen.?(read.ptr, group);
         try std.testing.expectEqual(try voters[1].replica.appliedIndex(), captured.applied_index);
+        try std.testing.expect(captured.applied_index > retained.applied_index);
+        try read.validateRetainedProof(group, retained, null, .none);
+        var wrong_mount = retained;
+        wrong_mount.quepaxa.?.mount_generation += 1;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, read.validateRetainedProof(group, wrong_mount, null, .none));
+        var wrong_prefix = retained;
+        wrong_prefix.quepaxa.?.prefix[0] ^= 1;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, read.validateRetainedProof(group, wrong_prefix, null, .none));
         try read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none);
         network.isolated.store(members[1].node_id, .release);
         try std.testing.expectError(error.ReadUnavailable, read.vtable.validate_frozen.?(read.ptr, group, captured, null, .none));
+        try std.testing.expectError(error.ReadUnavailable, read.validateRetainedProof(group, retained, null, .none));
 
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));

@@ -54,10 +54,21 @@ pub const ReadSafetyBarrier = struct {
         wait_read_safe_controlled: ?*const fn (*anyopaque, u64, []const u8, Controls) anyerror!void = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
         validate_frozen: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
+        /// Revalidate a retained immutable image against its original prefix.
+        validate_retained: ?*const fn (*anyopaque, u64, FrozenProof, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!void = null,
         /// Immutable images need a quorum-completed prefix, not a freeze of
         /// today's moving commit tip. Returns the ACTUAL completed boundary.
         certify_completed_prefix: ?*const fn (*anyopaque, u64, u64, u64, ?u64, @import("antfly_cancellation").CancellationToken) anyerror!FrozenProof = null,
     };
+
+    pub fn validateRetainedProof(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        if (proof.quepaxa != null) {
+            const validate = self.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
+            return validate(self.ptr, group, proof, deadline, cancellation);
+        }
+        const certify = self.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
+        try proof.validateRetained(try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation));
+    }
 
     pub const CompletedPrefix = struct {
         incarnation: u128,

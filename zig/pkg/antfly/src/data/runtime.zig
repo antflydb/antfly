@@ -13687,7 +13687,7 @@ pub const DataServer = struct {
     fn dataReadSafetyBarrier(self: *DataServer) antfly.raft.ReadSafetyBarrier {
         return .{
             .ptr = self,
-            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .validate_frozen = validateFrozenReadProof, .certify_completed_prefix = certifyCompletedPrefix },
+            .vtable = &.{ .wait_read_safe = waitDataReadSafe, .wait_read_safe_controlled = waitDataReadSafeControlled, .capture_frozen = captureFrozenReadProof, .validate_frozen = validateFrozenReadProof, .validate_retained = validateRetainedReadProof, .certify_completed_prefix = certifyCompletedPrefix },
         };
     }
 
@@ -13912,6 +13912,15 @@ pub const DataServer = struct {
             try io.sleep(.fromMilliseconds(1), .awake);
         }
         return error.ReadUnavailable;
+    }
+
+    fn validateRetainedReadProof(ptr: *anyopaque, group_id: u64, proof: antfly.raft.ReadSafetyBarrier.FrozenProof, deadline: ?u64, cancellation: antfly.db.types.CancellationToken) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const host = self.quepaxa_shards orelse return error.SqlRelationOwnerChanged;
+        switch (host.route(group_id)) {
+            .mounted => |mounted| try mounted.readSafetyBarrier().validateRetainedProof(group_id, proof, deadline, cancellation),
+            .unavailable, .raft => return error.SqlRelationOwnerChanged,
+        }
     }
 
     fn dataGraphReadBarrier(self: *DataServer) antfly.public_api.table_reads.GraphReadBarrier {
