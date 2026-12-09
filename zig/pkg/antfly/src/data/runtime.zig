@@ -19521,9 +19521,8 @@ pub const DataServer = struct {
             return error.Unavailable;
         var proposal = raftBatchRequestForProtocol(req, active_protocol_version >= data_raft_batch.timestamp_protocol_version, realtime_ns);
         const protocol = @import("../common/data_raft_protocol.zig");
-        if (protocol.contextArtifactProtocolVersion(req)) |required| {
-            if (active_protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
-        }
+        const required = @max(protocol.contextArtifactProtocolVersion(req) orelse 0, @import("../api/internal_batch_forwarding.zig").graphPublicationJournalProtocol(req) orelse 0);
+        if (active_protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
         if (comptime linked_storage) {
             if (active_protocol_version >= protocol.batch_context_artifact_output_binding_protocol_version and antfly.db.types.canBindContextArtifactOutput(req)) {
                 proposal.bind_context_artifact_output = true;
@@ -55459,6 +55458,31 @@ fn consumerTests() type {
             try std.testing.expectEqual(dag, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
             try std.testing.expectError(error.Unavailable, DataServer.raftBatchRequestForActiveProtocol(request, dag - 1, 999));
             try std.testing.expectEqualDeep(request, try DataServer.raftBatchRequestForActiveProtocol(request, dag, 999));
+        }
+
+        test "raft graph receipt release requires its own active decoder" {
+            const a = std.testing.allocator;
+            const version = @import("../common/data_raft_protocol.zig").batch_graph_receipt_release_protocol_version;
+            const owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner") = .{
+                .metadata_incarnation = @splat('1'),
+                .operation_id = @splat(2),
+                .admission_digest = @splat(3),
+                .expires_at_unix_ns = 1000,
+            };
+            const request: antfly.db.types.BatchRequest = .{ .transaction = .{ .acknowledge_many = .{
+                .txn_id = @splat(4),
+                .external_decision_owner = owner,
+                .participants = &.{"authority"},
+                .dag_receipt_release = .{ .commit_version = 200, .upload = null },
+            } } };
+            try std.testing.expectEqual(version, try DataServer.requiredRaftBatchProtocolVersion(a, request));
+            try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, DataServer.raftBatchRequestForActiveProtocol(request, version - 1, 999));
+            const admitted = try DataServer.raftBatchRequestForActiveProtocol(request, version, 999);
+            const raw = try data_raft_batch.encode(a, "docs", admitted);
+            defer a.free(raw);
+            var decoded = try data_raft_batch.decode(a, raw);
+            defer decoded.deinit(a);
+            try std.testing.expectEqualDeep(request.transaction, decoded.batch.req.transaction);
         }
 
         test "data raft ordered history completion HTTP treats malformed mutation replies as unknown" {
