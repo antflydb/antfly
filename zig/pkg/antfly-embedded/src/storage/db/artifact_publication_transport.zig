@@ -57,6 +57,7 @@ pub const Request = struct {
     /// Selected before Begin and retained for every stage of this upload.
     /// False is omitted so legacy Raft batch bytes keep their original shape.
     standby_journal: bool = false,
+    graph_journal: bool = false,
     action: enum { begin, chunk, finalize, prune, abandon, discard },
     namespace: Namespace = @splat(0),
     publication_digest: Digest = @splat(0),
@@ -76,7 +77,7 @@ pub const Request = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(Request)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "standby_journal"))
+            const emit = if (comptime std.mem.eql(u8, name, "standby_journal") or std.mem.eql(u8, name, "graph_journal"))
                 value
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -91,6 +92,7 @@ pub const Request = struct {
     }
 
     pub fn validate(self: Request) !void {
+        if (self.graph_journal and (self.action != .begin or !self.standby_journal or self.control)) return error.InvalidBatchRequest;
         if (self.action != .begin and self.control) return error.InvalidBatchRequest;
         if (self.action != .finalize and self.action != .abandon and self.action != .discard and self.created_index != 0) return error.InvalidBatchRequest;
         if (self.action != .abandon and !std.mem.allEqual(u8, &self.observed_progress, 0)) return error.InvalidBatchRequest;
@@ -136,7 +138,7 @@ pub const Request = struct {
     }
 
     pub fn proposedManifest(self: Request) Manifest {
-        return .{ .namespace = self.namespace, .publication_digest = self.publication_digest, .command_digest = self.command_digest, .encoded_len = self.encoded_len, .created_index = 0, .chunk_hashes = self.chunk_hashes, .control = self.control, .standby_journal = self.standby_journal };
+        return .{ .namespace = self.namespace, .publication_digest = self.publication_digest, .command_digest = self.command_digest, .encoded_len = self.encoded_len, .created_index = 0, .chunk_hashes = self.chunk_hashes, .control = self.control, .standby_journal = self.standby_journal, .graph_journal = self.graph_journal };
     }
 
     pub fn decodedChunkAlloc(self: Request, alloc: Allocator) ![]u8 {
@@ -183,8 +185,10 @@ pub const Manifest = struct {
     chunk_hashes: []const Digest,
     control: bool = false,
     standby_journal: bool = false,
+    graph_journal: bool = false,
 
     pub fn validate(self: Manifest) !void {
+        if (self.graph_journal and (!self.standby_journal or self.control)) return error.InvalidBatchRequest;
         if (self.control and reservedBytes(self.encoded_len) > control_staged_bytes / control_upload_slots) return error.InvalidBatchRequest;
         if (std.mem.allEqual(u8, &self.namespace, 0) or
             std.mem.allEqual(u8, &self.publication_digest, 0) or
@@ -366,7 +370,9 @@ fn stageTerminal(txn: anytype, namespace: Namespace, publication_digest: Digest,
 }
 
 fn manifestFlags(manifest: Manifest) u8 {
-    return @as(u8, @intFromBool(manifest.control)) | (@as(u8, @intFromBool(manifest.standby_journal)) << 1);
+    return @as(u8, @intFromBool(manifest.control)) |
+        (@as(u8, @intFromBool(manifest.standby_journal)) << 1) |
+        (@as(u8, @intFromBool(manifest.graph_journal)) << 2);
 }
 
 pub fn encodeManifestAlloc(alloc: Allocator, manifest: Manifest) ![]u8 {
@@ -389,7 +395,7 @@ pub fn encodeManifestAlloc(alloc: Allocator, manifest: Manifest) ![]u8 {
 
 /// The returned chunk hashes borrow `bytes`, which must outlive the Manifest.
 pub fn decodeManifest(bytes: []const u8) !Manifest {
-    if (bytes.len < manifest_header_len or bytes.len > max_manifest_len or !std.mem.eql(u8, bytes[0..4], manifest_magic) or bytes[138] > 3) return error.ArtifactCatalogCorrupt;
+    if (bytes.len < manifest_header_len or bytes.len > max_manifest_len or !std.mem.eql(u8, bytes[0..4], manifest_magic) or bytes[138] > 7) return error.ArtifactCatalogCorrupt;
     const count = std.mem.readInt(u16, bytes[96..98], .little);
     if (count == 0 or count > codec.max_chunks or bytes.len != manifest_header_len + @as(usize, count) * 32) return error.ArtifactCatalogCorrupt;
     const hash_ptr: [*]const Digest = @ptrCast(bytes[manifest_header_len..].ptr);
@@ -403,6 +409,7 @@ pub fn decodeManifest(bytes: []const u8) !Manifest {
         .chunk_hashes = hashes,
         .control = bytes[138] & 1 != 0,
         .standby_journal = bytes[138] & 2 != 0,
+        .graph_journal = bytes[138] & 4 != 0,
     };
     manifest.validate() catch return error.ArtifactCatalogCorrupt;
     if (manifest.created_index == 0) return error.ArtifactCatalogCorrupt;
@@ -638,7 +645,9 @@ pub const RecoveryHint = struct {
     action: enum { finalize, abandon, resume_dag } = .finalize,
     observed_progress: Digest = @splat(0),
     standby_journal: bool = false,
+    graph_journal: bool = false,
     const standby_journal_flag: u8 = 0x80;
+    const graph_journal_flag: u8 = 0x40;
     pub const encoded_len = 133;
 
     pub fn custody(self: RecoveryHint) DagCustody {
@@ -652,7 +661,9 @@ pub const RecoveryHint = struct {
         @memcpy(raw[28..60], &self.publication_digest);
         @memcpy(raw[60..92], &self.root);
         std.mem.writeInt(u64, raw[92..100], self.created_index, .little);
-        raw[100] = @backingInt(self.action) | (if (self.standby_journal) standby_journal_flag else 0);
+        raw[100] = @backingInt(self.action) |
+            (if (self.standby_journal) standby_journal_flag else 0) |
+            (if (self.graph_journal) graph_journal_flag else 0);
         @memcpy(raw[101..133], &self.observed_progress);
         return raw;
     }
@@ -660,8 +671,8 @@ pub const RecoveryHint = struct {
     pub fn decode(raw: []const u8) !?RecoveryHint {
         if (raw.len < 4 or !std.mem.eql(u8, raw[0..4], "APR1")) return null;
         if (raw.len != encoded_len) return error.InvalidBatchRequest;
-        const hint: RecoveryHint = .{ .namespace = raw[4..28].*, .publication_digest = raw[28..60].*, .root = raw[60..92].*, .created_index = std.mem.readInt(u64, raw[92..100], .little), .action = std.enums.fromInt(@FieldType(RecoveryHint, "action"), raw[100] & ~standby_journal_flag) orelse return error.InvalidBatchRequest, .observed_progress = raw[101..133].*, .standby_journal = raw[100] & standby_journal_flag != 0 };
-        if (hint.created_index == 0) return error.InvalidBatchRequest;
+        const hint: RecoveryHint = .{ .namespace = raw[4..28].*, .publication_digest = raw[28..60].*, .root = raw[60..92].*, .created_index = std.mem.readInt(u64, raw[92..100], .little), .action = std.enums.fromInt(@FieldType(RecoveryHint, "action"), raw[100] & ~(standby_journal_flag | graph_journal_flag)) orelse return error.InvalidBatchRequest, .observed_progress = raw[101..133].*, .standby_journal = raw[100] & standby_journal_flag != 0, .graph_journal = raw[100] & graph_journal_flag != 0 };
+        if (hint.created_index == 0 or (hint.graph_journal and !hint.standby_journal)) return error.InvalidBatchRequest;
         try hint.request().validate();
         return hint;
     }
@@ -827,7 +838,7 @@ pub fn recoveryInventory(txn: anytype, namespace: Namespace) !RecoveryInventory 
             !std.mem.eql(u8, &manifest.namespace, &entry.namespace) or !std.mem.eql(u8, &manifest.publication_digest, &entry.publication_digest) or
             !std.mem.eql(u8, &manifest.root(), &entry.root)) return error.ArtifactCatalogCorrupt;
         const progress = try Progress.load(txn, manifest);
-        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index, .standby_journal = manifest.standby_journal };
+        var hint: RecoveryHint = .{ .namespace = namespace, .publication_digest = entry.publication_digest, .root = entry.root, .created_index = entry.created_index, .standby_journal = manifest.standby_journal, .graph_journal = manifest.graph_journal };
         const complete = progress.received == Progress.mask(manifest);
         if (complete) {
             const expected = hint.custody();
@@ -897,6 +908,7 @@ pub const UploadLookup = struct {
 
     pub fn fromBegin(begin: Request) UploadLookup {
         var manifest = begin.proposedManifest();
+        manifest.graph_journal = false;
         manifest.standby_journal = false;
         const legacy = manifest.root();
         manifest.standby_journal = true;
@@ -916,15 +928,64 @@ pub const UploadLookup = struct {
         return error.ArtifactPublicationUploadChanged;
     }
 
-    pub fn observe(self: UploadLookup, txn: anytype) !?bool {
+    const Observed = struct {
+        root: Digest,
+        command_digest: Digest,
+        manifest_format: ?GraphUploadLookup.Format = null,
+    };
+
+    fn find(self: UploadLookup, txn: anytype) !?Observed {
         if (try terminal(txn, self.namespace, self.publication_digest)) |receipt|
-            return try self.matchRoot(receipt.root, receipt.command_digest);
+            return .{ .root = receipt.root, .command_digest = receipt.command_digest };
         const raw = (try optionalGet(txn, &manifestKey(self.namespace, self.publication_digest))) orelse return null;
         const manifest = try decodeManifest(raw);
         if (!std.mem.eql(u8, &manifest.namespace, &self.namespace) or
             !std.mem.eql(u8, &manifest.publication_digest, &self.publication_digest)) return error.ArtifactCatalogCorrupt;
-        const selected = try self.matchRoot(manifest.root(), manifest.command_digest);
-        if (selected != manifest.standby_journal) return error.ArtifactCatalogCorrupt;
+        return .{
+            .root = manifest.root(),
+            .command_digest = manifest.command_digest,
+            .manifest_format = if (manifest.graph_journal) .graph else if (manifest.standby_journal) .journaled else .legacy,
+        };
+    }
+
+    pub fn observe(self: UploadLookup, txn: anytype) !?bool {
+        const observed = (try self.find(txn)) orelse return null;
+        const selected = try self.matchRoot(observed.root, observed.command_digest);
+        if (observed.manifest_format) |format| if ((format == .journaled) != selected or format == .graph)
+            return error.ArtifactCatalogCorrupt;
+        return selected;
+    }
+};
+
+/// Graph producers recover the exact upload format after a leadership change.
+pub const GraphUploadLookup = struct {
+    pub const Format = enum { legacy, journaled, graph };
+
+    upload: UploadLookup,
+    graph_root: Digest,
+
+    pub const mode = "dag_artifact_upload_format";
+
+    pub fn fromBegin(begin: Request) GraphUploadLookup {
+        var manifest = begin.proposedManifest();
+        manifest.standby_journal = true;
+        manifest.graph_journal = true;
+        return .{ .upload = UploadLookup.fromBegin(begin), .graph_root = manifest.root() };
+    }
+
+    pub fn observe(self: GraphUploadLookup, txn: anytype) !?Format {
+        if (std.mem.eql(u8, &self.graph_root, &self.upload.legacy_root) or
+            std.mem.eql(u8, &self.graph_root, &self.upload.journal_root)) return error.InvalidBatchRequest;
+        const observed = (try self.upload.find(txn)) orelse return null;
+        if (!std.mem.eql(u8, &observed.command_digest, &self.upload.command_digest))
+            return error.ArtifactPublicationUploadChanged;
+        const selected: Format = if (std.mem.eql(u8, &observed.root, &self.graph_root))
+            .graph
+        else if (try self.upload.matchRoot(observed.root, observed.command_digest))
+            .journaled
+        else
+            .legacy;
+        if (observed.manifest_format) |format| if (format != selected) return error.ArtifactCatalogCorrupt;
         return selected;
     }
 };
@@ -1021,6 +1082,8 @@ pub fn assembleAlloc(alloc: Allocator, txn: anytype, namespace: Namespace, publi
     // rather than scanning the entire assembled command a second time.
     const decoded_digest = decoded.command.publication_digest;
     if (manifest.control != usesReservedControl(decoded.command.mode, manifest.encoded_len)) return error.ArtifactPublicationUploadChanged;
+    if (manifest.graph_journal and (decoded.command.mode != .publish or decoded.command.producer_kind != .graph))
+        return error.ArtifactPublicationUploadChanged;
     if (!std.mem.eql(u8, &decoded.command.namespace, &namespace) or
         !std.mem.eql(u8, &decoded.command.publication_digest, &publication_digest) or
         !std.mem.eql(u8, &decoded_digest, &manifest.command_digest)) return error.ArtifactPublicationUploadChanged;
@@ -1201,6 +1264,28 @@ test "artifact publication upload stages exact retries and atomically retires qu
     var wrong = journal;
     wrong.journal_root = @splat(23);
     try std.testing.expectError(error.ArtifactPublicationUploadChanged, wrong.observe(&journal_txn));
+
+    var graph_txn: Fake = .{ .alloc = alloc };
+    defer graph_txn.deinit();
+    begin.graph_journal = true;
+    const graph_manifest = begin.proposedManifest();
+    const graph_root = graph_manifest.root();
+    try std.testing.expect(!std.mem.eql(u8, &graph_root, &journal.journal_root));
+    const graph_lookup = GraphUploadLookup.fromBegin(begin);
+    try std.testing.expectEqual(@as(?GraphUploadLookup.Format, null), try graph_lookup.observe(&graph_txn));
+    try std.testing.expectEqual(@as(?GraphUploadLookup.Format, .journaled), try graph_lookup.observe(&journal_txn));
+    try stageBegin(alloc, &graph_txn, graph_manifest, 5);
+    try stageChunkWithJournal(&graph_txn, begin.namespace, begin.publication_digest, graph_root, 0, "bytes", true);
+    try std.testing.expectEqual(@as(?GraphUploadLookup.Format, .graph), try graph_lookup.observe(&graph_txn));
+    const graph_hint = (try nextRecovery(&graph_txn, begin.namespace, 0)).?;
+    try std.testing.expect(graph_hint.standby_journal and graph_hint.graph_journal);
+    try std.testing.expectEqualDeep(graph_hint, (try RecoveryHint.decode(&graph_hint.encode())).?);
+    try stageCompletion(&graph_txn, begin.namespace, begin.publication_digest, graph_root, 5, 6);
+    try std.testing.expectEqual(@as(?GraphUploadLookup.Format, .graph), try graph_lookup.observe(&graph_txn));
+    var downgraded = begin;
+    downgraded.standby_journal = false;
+    try std.testing.expectError(error.InvalidBatchRequest, downgraded.validate());
+
     try stageBegin(alloc, &txn, proposal, 7);
     try std.testing.expectEqual(@as(?bool, false), try lookup.observe(&txn));
     try stageBegin(alloc, &txn, proposal, 8); // lost first reply

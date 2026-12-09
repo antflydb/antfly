@@ -10781,7 +10781,9 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag and !hint.standby_journal)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
+            const graph_recovery = hint.action == .resume_dag or
+                (hint.action == .finalize and (hint.graph_journal or (table_has_dag and !hint.standby_journal)));
+            if (graph_recovery and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -10894,9 +10896,11 @@ pub const DataServer = struct {
         const timeout = platform.time.monotonicNs() +| 5 * std.time.ns_per_s;
         const bridge = antfly.public_api.kernel_bridge;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
-        if (hint.standby_journal and !self.artifactJournalStandbysSupport(
-            @import("../storage/hot_standby/replication_api.zig").dag_receipt_release_journal_reader,
-        )) return error.TableTopologyProtocolUpgradeRequired;
+        if (hint.standby_journal) {
+            const api = @import("../storage/hot_standby/replication_api.zig");
+            const reader = if (hint.graph_journal) api.graph_upload_begin_journal_reader else api.dag_receipt_release_journal_reader;
+            if (!self.artifactJournalStandbysSupport(reader)) return error.TableTopologyProtocolUpgradeRequired;
+        }
         const upload = hint.custody();
         const transaction = upload.transactionId();
         var input: bridge.GeneratedDagPublicationInput = .{
@@ -21225,7 +21229,10 @@ pub const DataServer = struct {
         const authority_vote = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_authority_journal else false;
         const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
-        const format = if (authority_vote or authority_terminal or receipt_release)
+        const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
+        const format = if (graph_begin)
+            api.graph_upload_begin_journal_reader
+        else if (authority_vote or authority_terminal or receipt_release)
             api.dag_receipt_release_journal_reader
         else if (preseal_abort)
             api.dag_publication_preseal_abort_journal_reader

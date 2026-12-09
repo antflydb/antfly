@@ -36535,7 +36535,7 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, artifact_upload_format, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_index_status, dag_activation_candidate, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_accepted_votes, dag_prepared_source, dag_staged_publication_preview, dag_artifact_upload_format, context_maintenance, context_read, artifact_upload_format, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_index: ?@import("dag_activation_contract.zig").IndexStatusRequest = null,
             dag_indexes: ?[]const @import("dag_activation_contract.zig").IndexStatusRequest = null,
@@ -36559,9 +36559,11 @@ pub const DB = struct {
             /// distributed context-source host (graph adjacency, artifacts).
             context: ?@import("context_host_wire.zig").ReadRequest = null,
             artifact_upload: ?@import("artifact_publication_transport.zig").UploadLookup = null,
+            dag_artifact_upload: ?@import("artifact_publication_transport.zig").GraphUploadLookup = null,
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .artifact_upload_format) != (request.value.artifact_upload != null)) return error.InvalidBatchRequest;
+        if ((request.value.mode == .dag_artifact_upload_format) != (request.value.dag_artifact_upload != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
         if (request.value.dag_index != null and request.value.dag_indexes != null) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_index_status) != (request.value.dag_index != null or request.value.dag_indexes != null)) return error.InvalidBatchRequest;
@@ -37010,6 +37012,16 @@ pub const DB = struct {
                     o.* = .{ .index_name = p.index_name, .records_base64 = encoded };
                 }
                 try stream.write(types.LeannPlanStatus{ .proposals = out });
+            },
+            .dag_artifact_upload_format => {
+                const query = request.value.dag_artifact_upload.?;
+                const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+                if (!std.mem.eql(u8, &namespace, &query.upload.namespace)) return error.IdentityNamespaceMismatch;
+                self.core.lockApplyShared();
+                defer self.core.unlockApplyShared();
+                var read = try self.core.store.beginProbeTxn();
+                defer read.abort();
+                try stream.write(try query.observe(&read));
             },
             .artifact_upload_format => {
                 const query = request.value.artifact_upload.?;

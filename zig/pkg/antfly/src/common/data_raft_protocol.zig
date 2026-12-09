@@ -103,10 +103,15 @@ pub const batch_graph_authority_journal_protocol_version: u16 = 90;
 pub const batch_graph_authority_terminal_protocol_version: u16 = 91;
 /// Version 92 carries ordered receipt release for marked graph transactions.
 pub const batch_graph_receipt_release_protocol_version: u16 = 92;
-pub const batch_protocol_version: u16 = batch_graph_receipt_release_protocol_version;
+/// Version 93 binds the graph journal to a staged upload on its first write.
+pub const batch_graph_upload_journal_protocol_version: u16 = 93;
+pub const batch_protocol_version: u16 = batch_graph_upload_journal_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
-    if (req.artifact_publication_transport) |upload| if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;
+    if (req.artifact_publication_transport) |upload| {
+        if (upload.graph_journal) return batch_graph_upload_journal_protocol_version;
+        if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;
+    }
     if (req.context_dependency) |command| if (command.carries_inherited_audience) return batch_inherited_context_audience_protocol_version;
     if (req.restore_staging) |command| {
         if (command.qualifiesMissingArtifactAudiences()) return batch_restore_missing_audience_protocol_version;

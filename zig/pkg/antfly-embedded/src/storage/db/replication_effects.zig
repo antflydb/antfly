@@ -125,7 +125,8 @@ pub const dag_authority_vote_journal_version: u32 = 47;
 pub const dag_authority_activation_journal_version: u32 = 48;
 pub const dag_authority_terminal_journal_version: u32 = 49;
 pub const dag_receipt_release_journal_version: u32 = 50;
-pub const artifact_journal_format = dag_receipt_release_journal_version;
+pub const graph_upload_begin_journal_version: u32 = 51;
+pub const artifact_journal_format = graph_upload_begin_journal_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -306,6 +307,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != restore_missing_audience_version and
         payload.schema_version != inherited_context_audience_intent_version and
         payload.accepted_inherited_publication == null and
+        payload.schema_version != graph_upload_begin_journal_version and
         payload.schema_version != artifact_upload_journal_version and
         payload.schema_version != artifact_upload_finalize_outcome_version and
         db_types.requiresGraphRelationshipProtocol(payload.request))
@@ -359,6 +361,7 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
     if (request.graph_endpoint_cleanup) return 18;
     if (request.merge_proof_adoption != null) return 17;
     if (request.artifact_publication_transport) |upload| {
+        if (upload.graph_journal) return graph_upload_begin_journal_version;
         if (upload.standby_journal) return artifact_upload_journal_version;
         if (request.record_context_artifact_audience) return audience_artifact_finalize_version;
         return if (request.bind_context_artifact_output) bound_artifact_finalize_version else 16;
@@ -1123,6 +1126,29 @@ test "storage.hot_standby marked artifact uploads reject a downgraded envelope" 
     record.payload = legacy;
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
     try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
+
+    const graph_begin: db_types.BatchRequest = .{ .artifact_publication_transport = .{
+        .action = .begin,
+        .namespace = @splat(1),
+        .publication_digest = @splat(4),
+        .command_digest = @splat(4),
+        .encoded_len = 12,
+        .chunk_hashes = &.{@splat(8)},
+        .standby_journal = true,
+        .graph_journal = true,
+    } };
+    const graph_wire = try encodeArtifactPublicationTransportMutationRequestAlloc(alloc, graph_begin, entry);
+    defer alloc.free(graph_wire);
+    record.payload = graph_wire;
+    var marked = try decodeBatchMutationRequest(alloc, record);
+    defer marked.deinit();
+    try std.testing.expectEqual(graph_upload_begin_journal_version, marked.value.schema_version);
+    try std.testing.expectEqualDeep(graph_begin, marked.value.request);
+    const downgraded = try encodeBatchPayloadAlloc(alloc, .{ .schema_version = artifact_upload_journal_version, .request = graph_begin, .artifact_publication_transport_raft_entry = entry });
+    defer alloc.free(downgraded);
+    record.payload = downgraded;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(alloc, record));
 }
 
 test "storage.hot_standby journaled upload finalization carries an exact outcome" {
@@ -1511,7 +1537,7 @@ pub fn decodeBatchMutationRequest(
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
         try @import("merge_proof_adoption.zig").validateRequest(parsed.value.request);
     }
-    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version or parsed.value.schema_version == artifact_upload_journal_version or parsed.value.schema_version == artifact_upload_finalize_outcome_version;
+    const finalize_envelope = parsed.value.schema_version == 16 or parsed.value.schema_version == bound_artifact_finalize_version or parsed.value.schema_version == audience_artifact_finalize_version or parsed.value.schema_version == accepted_inherited_finalize_version or parsed.value.schema_version == artifact_upload_journal_version or parsed.value.schema_version == artifact_upload_finalize_outcome_version or parsed.value.schema_version == graph_upload_begin_journal_version;
     if (finalize_envelope != (parsed.value.artifact_publication_transport_raft_entry != null)) return error.InvalidBatchRequest;
     if (parsed.value.artifact_publication_transport_raft_entry) |entry| {
         if (entry.term == 0 or entry.index == 0 or parsed.value.restore_staging_bootstrap != null) return error.InvalidBatchRequest;
@@ -1613,7 +1639,7 @@ pub fn decodeRestoreFinishForReplay(
         request: struct {
             dag_source_fence: ?struct {} = null,
             artifact_publication: ?struct {} = null,
-            artifact_publication_transport: ?struct { standby_journal: bool = false } = null,
+            artifact_publication_transport: ?struct { standby_journal: bool = false, graph_journal: bool = false } = null,
             context_dependency: ?struct { carries_inherited_audience: bool = false } = null,
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
@@ -1655,8 +1681,8 @@ pub fn decodeRestoreFinishForReplay(
         defer control.deinit();
         return null;
     }
-    const journal_upload = if (parsed.value.request.artifact_publication_transport) |upload| upload.standby_journal else false;
-    if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version or
+    const journal_upload = if (parsed.value.request.artifact_publication_transport) |upload| upload.standby_journal or upload.graph_journal else false;
+    if (journal_upload or parsed.value.schema_version == artifact_upload_journal_version or parsed.value.schema_version == graph_upload_begin_journal_version or
         parsed.value.journaled_finalize_outcome != null or parsed.value.schema_version == artifact_upload_finalize_outcome_version)
     {
         var control = try decodeBatchMutationRequest(alloc, record);

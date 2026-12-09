@@ -45,6 +45,7 @@ pub fn isLookupMode(mode: []const u8) bool {
         dag_authority_revision,
         dag_prepared_source,
         dag_staged_publication_preview,
+        dag_artifact_upload_format,
         dag_authority_receipt,
         dag_accepted_vote,
         dag_accepted_votes,
