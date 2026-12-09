@@ -128,6 +128,7 @@ class RestartProbeTest(unittest.TestCase):
 
         def request(path, body, timeout):
             if "/documents/" in path:
+                self.assertEqual(path, "/build_vec/documents/known?fields=label")
                 point_read.set()
                 return {"label": "known"}
             self.assertTrue(point_read.wait(timeout))
