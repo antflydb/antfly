@@ -47023,7 +47023,7 @@ pub const DB = struct {
         if (existing_json.len == 0) {
             return try std.json.Stringify.valueAlloc(alloc, addition, .{});
         }
-        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{});
+        const existing = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, existing_json, .{ .parse_numbers = false });
         var items = std.json.Array.init(arena_alloc);
         try items.ensureTotalCapacity(2);
         items.appendAssumeCapacity(existing);
@@ -47166,6 +47166,19 @@ pub const DB = struct {
         };
     }
 
+    // A policy is injected as the last conjunct. Preserve that shape so the
+    // residual verifier can restrict visibility before evaluating user clauses.
+    fn combineLogicalFilterWithPolicy(a: Allocator, req: types.SearchRequest, logical: types.TextQuery) !?[]const u8 {
+        const user = (try db_query_search.stripInjectedPolicyAlloc(a, req.filter_query_json, req.authorization_filter_query_json)) orelse return null;
+        var budget = ChunkBoolFilterLoweringBudget{};
+        const lowered = lowerTextQueryToStoredPatternValueAlloc(a, logical, 0, &budget) catch |err| switch (err) {
+            error.UnsupportedQueryRequest => return null,
+            else => return err,
+        };
+        const filter = try combineStoredPatternJsonAlloc(a, a, user, lowered, .conjuncts);
+        return try std.fmt.allocPrint(a, "{{\"conjuncts\":[{s},{s}]}}", .{ filter, req.authorization_filter_query_json });
+    }
+
     fn searchLogicalValuesWithoutTextIndex(self: *DB, alloc: Allocator, req: types.SearchRequest, query: types.TextQuery) !types.SearchResult {
         const values = @import("../../search/value_query.zig");
         if (!req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -47176,8 +47189,24 @@ pub const DB = struct {
         if (req.filter_text) |filter| must[1] = filter;
         const must_not = try preparation.allocator().alloc(types.TextQuery, if (req.exclusion_text != null) 1 else 0);
         if (req.exclusion_text) |filter| must_not[0] = filter;
-        var tree = try values.Tree.prepare(preparation.allocator(), types.TextQuery{ .bool_query = .{ .must = must, .must_not = must_not } });
+        const logical_query: types.TextQuery = .{ .bool_query = .{ .must = must, .must_not = must_not } };
+        var tree = try values.Tree.prepare(preparation.allocator(), logical_query);
         if (req.profile) if (req.value_search_work) |work| try recordLogicalScanPlans(alloc, work, query);
+        if (req.authorization_filter_query_json.len != 0 and
+            (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0))
+        combine: {
+            // This path has no text index. Resolve the logical query and row
+            // policy in the same stored read before the exact page is selected.
+            const a = preparation.allocator();
+            const filter = (try combineLogicalFilterWithPolicy(a, req, logical_query)) orelse break :combine;
+            var scoped = req;
+            scoped.full_text = null;
+            scoped.filter_text = null;
+            scoped.exclusion_text = null;
+            scoped.query = .{ .match_all = {} };
+            scoped.filter_query_json = filter;
+            return self.searchMatchAll(alloc, scoped);
+        }
 
         const Scan = struct {
             db: *DB,
@@ -47338,6 +47367,35 @@ pub const DB = struct {
             if (lifted_bool_filter.exclusion_query_json) |json| execution_req.exclusion_query_json = json;
             if (execution_req.filter_text != null) execution_req.filter_text = null;
             if (execution_req.exclusion_text != null) execution_req.exclusion_text = null;
+        }
+        // Keep retrieval and its index domain intact. An independent logical
+        // filter would otherwise read the candidates before the policy verifier
+        // reads the very same rows, exhausting a one-pass document budget.
+        var policy_arena = std.heap.ArenaAllocator.init(alloc);
+        defer policy_arena.deinit();
+        if (!suppress_text_doc_num_filter and !execution_req.require_algebraic_filter_resolution and
+            execution_req.resolved_text_doc_filter == null and execution_req.authorization_filter_query_json.len != 0 and
+            (execution_req.order_by.len != 0 or execution_req.search_after.len != 0 or execution_req.search_before.len != 0) and
+            execution_req.value_search_execution.allow_scan)
+        {
+            if (execution_req.filter_text) |logical| {
+                const scan_only = blk: {
+                    const entry = (try db_query_search.resolveFilterTextIndexEntry(
+                        .{ .ctx = self, .text_index_entry = textIndexEntryCallback },
+                        execution_req.primary_text_index_name,
+                        execution_req.index_name,
+                    )) orelse break :blk false;
+                    entry.lockAnalysisShared();
+                    defer entry.unlockAnalysisShared();
+                    break :blk try logicalFilterRequiresStoredScan(policy_arena.allocator(), logical, entry);
+                };
+                if (scan_only) {
+                    if (try combineLogicalFilterWithPolicy(policy_arena.allocator(), execution_req, logical)) |combined| {
+                        execution_req.filter_query_json = combined;
+                        execution_req.filter_text = null;
+                    }
+                }
+            }
         }
         const maybe_resolved_text_filter = if (suppress_text_doc_num_filter)
             null
@@ -48089,6 +48147,7 @@ pub const DB = struct {
         alloc: Allocator,
         generation: ?u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) anyerror!?db_query_search.PrimaryResidualPopulation {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         try control.check();
@@ -48100,13 +48159,18 @@ pub const DB = struct {
             if (self.core.identity_visibility.live_generation != at) break :cached null;
             const scope = if (self.core.identity_visibility.live_set) |*value| value else break :cached null;
             if (scope.* == .all) break :cached null;
+            if (duration == 0) if (max_population) |maximum| {
+                if (scope.estimatedCardinality()) |count| {
+                    if (count > maximum) return error.ValueSearchLimitExceeded;
+                }
+            };
             break :cached try doc_set.cloneAlloc(alloc, scope);
         };
         if (cached) |value| {
             var scope = value;
             if (duration == 0) return .{ .rows = scope };
             defer scope.deinit(alloc);
-            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control) };
+            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control, max_population) };
         }
 
         const Scan = struct {
@@ -48121,6 +48185,7 @@ pub const DB = struct {
             keys: [64][]const u8 = undefined,
             count: usize = 0,
             complete_forward: bool = true,
+            remaining: ?u64,
             rows: @import("../../encoding/roaring.zig").RoaringBitmap,
             legacy: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -48139,6 +48204,13 @@ pub const DB = struct {
                 return .@"continue";
             }
 
+            fn admit(state: *@This()) !void {
+                if (state.remaining) |*remaining| {
+                    if (remaining.* == 0) return error.ValueSearchLimitExceeded;
+                    remaining.* -= 1;
+                }
+            }
+
             fn flush(state: *@This()) !void {
                 if (state.count == 0) return;
                 try state.control.check();
@@ -48152,11 +48224,13 @@ pub const DB = struct {
                     const ordinal = forward orelse try doc_identity.lookupLiveOrdinalTxn(a, state.read, key);
                     if (ordinal) |id| if (try doc_identity.lookupStateTxn(state.read, id)) |identity| {
                         if (if (state.generation) |at| identity.isVisibleAt(at) else identity.isLive()) {
+                            if (state.remaining != null and !state.rows.contains(id)) try state.admit();
                             try state.rows.add(id);
                         } else state.complete_forward = false;
                         continue;
                     };
                     state.complete_forward = false;
+                    try state.admit();
                     const copy = try state.alloc.dupe(u8, key);
                     errdefer state.alloc.free(copy);
                     try state.legacy.append(state.alloc, copy);
@@ -48177,6 +48251,7 @@ pub const DB = struct {
             .duration = duration,
             .now = currentTimeNs(),
             .control = control,
+            .remaining = max_population,
             .batch = &batch_arena,
             .rows = .init(alloc),
         };
@@ -48212,6 +48287,7 @@ pub const DB = struct {
         generation: ?u64,
         duration: u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) !doc_set.ResolvedDocSet {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -48221,6 +48297,7 @@ pub const DB = struct {
         var visible = @import("../../encoding/roaring.zig").RoaringBitmap.init(alloc);
         errdefer visible.deinit();
         var iter = scope.ordinal_bitmap.iterator();
+        var remaining = max_population;
         while (true) {
             try control.check();
             _ = scratch.reset(.retain_capacity);
@@ -48234,6 +48311,10 @@ pub const DB = struct {
             const timestamps = try loadDocumentTimestampsMany(self, a, ids);
             for (ordinals[0..count], timestamps) |ordinal, ts| {
                 if (ts != null and ttl_mod.isExpired(ts.?, duration, now)) continue;
+                if (remaining) |*available| {
+                    if (available.* == 0) return error.ValueSearchLimitExceeded;
+                    available.* -= 1;
+                }
                 try visible.add(ordinal);
             }
         }
@@ -154647,6 +154728,21 @@ test "public graph metric borrowed wire document scan producers preserve project
     try std.testing.expectEqual(@as(usize, 1), visitor.count);
 }
 
+fn logicalFilterRequiresStoredScan(a: Allocator, query: types.TextQuery, entry: *const index_manager_mod.IndexManager.TextIndex) anyerror!bool {
+    return switch (query) {
+        .value => |spec| !spec.case_sensitive or spec.text.len == 0 or
+            try db_query_search.valueRepresentation(a, entry.valueProjectionScope(), entry.runtime_schema, entry.text_analysis, spec.field, if (spec.kind == .equals) "keyword" else "substring") == null,
+        .match_all, .match_none => true,
+        .bool_query => |b| blk: {
+            for ([_][]const types.TextQuery{ b.must, b.should, b.must_not }) |children| {
+                for (children) |child| if (!try logicalFilterRequiresStoredScan(a, child, entry)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 fn textQueryHasLogicalValues(query: types.TextQuery) bool {
     return switch (query) {
         .value => true,
@@ -160414,6 +160510,80 @@ test "optional numeric range reconciles witnessed text coverage with primary ide
     try std.testing.expectEqual(@as(usize, 0), excluded.result.hits.len);
 }
 
+test "bounded stored residual verifies public value and row policy in one read" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-filter-and-row-policy");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"source\":\"drive\"}" },
+        .{ .key = "b", .value = "{\"tenant\":\"other\",\"source\":\"drive\"}" },
+        .{ .key = "c", .value = "{\"tenant\":\"allowed\",\"source\":\"calendar\"}" },
+    } });
+    const policy = "{\"term\":{\"tenant\":\"allowed\"}}";
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match_all = {} },
+        .filter_text = .{ .value = .{ .kind = .equals, .field = "source", .text = "drive" } },
+        .filter_query_json = policy,
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 3 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    req.index_name = "ft";
+    req.value_search_execution.max_documents = 3;
+    var indexed = try db.search(a, req);
+    defer indexed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), indexed.hits.len);
+    try std.testing.expectEqualStrings("a", indexed.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+
+    req.order_by = &.{};
+    req.search_after = &.{.{ .string = "0" }};
+    req.value_search_execution.max_documents = 3;
+    var implicit_order = try db.search(a, req);
+    defer implicit_order.deinit();
+    try std.testing.expectEqual(@as(usize, 1), implicit_order.hits.len);
+    try std.testing.expectEqualStrings("a", implicit_order.hits[0].id);
+}
+
+test "bounded stored residual charges a logical row policy during numeric exclusion" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-policy-numeric-exclusion");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"rank\":1}" },
+        .{ .key = "b", .value = "{\"tenant\":\"allowed\",\"rank\":2}" },
+        .{ .key = "c", .value = "{\"tenant\":\"other\",\"rank\":1}" },
+    } });
+    const policy =
+        \\{"value":{"kind":"equals","field":"tenant","text":"allowed"}}
+    ;
+    var req: types.SearchRequest = .{
+        .filter_query_json = policy,
+        .exclusion_query_json = "{\"range\":{\"rank\":{\"gte\":2}}}",
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 5 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 4;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+}
+
 test "optional numeric range prefilters dense search without a text index" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("dense-primary-range");
@@ -160447,7 +160617,7 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(identity_key);
         try txn.commit();
     }
-    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, null)).?;
     defer scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 2), scope.rows.estimatedCardinality());
     try std.testing.expect(scope.legacy == .none);
@@ -160459,7 +160629,8 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(live_key);
         try txn.commit();
     }
-    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, DB.primaryResidualScopeCallback(&db, a, null, .{}, 1));
+    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, 2)).?;
     defer legacy_scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 1), legacy_scope.rows.estimatedCardinality());
     try std.testing.expectEqualStrings("a", legacy_scope.legacy.doc_keys[0]);
@@ -160589,7 +160760,7 @@ test "optional numeric range cold relational scope and ordered cursor prefix han
     }
     const generation = try db.currentIdentityReadGeneration();
     for (0..2) |_| {
-        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{})).?;
+        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{}, null)).?;
         defer population.deinit(a);
         try std.testing.expectEqual(@as(?usize, writes.len), population.rows.estimatedCardinality());
     }

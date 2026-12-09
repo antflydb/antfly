@@ -12919,6 +12919,7 @@ fn isInternalShardFieldName(name: []const u8) bool {
         "_projection_source_fields",
         "_distributed_text_stats",
         "native_doc_id_constraints",
+        "_authorization_filter_query_json",
         "_filter_query_json",
         "_exclusion_query_json",
         "_identity_read_generation",
@@ -13316,6 +13317,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_projection_source_fields",
         "_distributed_text_stats",
         "native_doc_id_constraints",
+        "_authorization_filter_query_json",
         "_filter_query_json",
         "_exclusion_query_json",
         "_identity_read_generation",
@@ -13648,6 +13650,9 @@ fn parseInternalFilterQueryJsonAlloc(
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
+    if (parsed.value.object.get("_authorization_filter_query_json")) |value| {
+        req.authorization_filter_query_json = try parseInternalFilterJsonStringAlloc(alloc, value);
+    }
     if (parsed.value.object.get("_filter_query_json") == null and
         parsed.value.object.get("_exclusion_query_json") == null) return;
 
