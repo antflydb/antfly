@@ -127,7 +127,7 @@ budget is 96 new tokens or the remaining model positions, whichever is smaller.
 The response is text only; the model may return an empty transcript.
 
 To bias the transcript toward known names and terms, pass `prompt`, as in
-`client.transcribe({ audio: file, prompt: "Glossary: Antfly, GLiNER, Heavybit." })`.
+`client.transcribe({ audio: file, prompt: "Glossary: Antfly, GLiNER, EmbeddingGemma." })`.
 Whisper reads the prompt as text that came before the audio, so earlier
 transcript works too. The prompt is not returned. Only its last tokens are used
 (223 for OpenAI checkpoints), and they reduce the positions left for `max_tokens`.
