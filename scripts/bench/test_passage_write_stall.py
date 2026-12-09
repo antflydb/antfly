@@ -16,6 +16,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import hashlib
+import json
 import threading
 import time
 import unittest
@@ -26,7 +28,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from passage_write_stall import (
+    LATENCY_METRICS,
     Server,
+    run,
     await_ack,
     check_budgets,
     probe_restart,
@@ -84,6 +88,56 @@ class LatencyBudgetTest(unittest.TestCase):
 
 
 class OutstandingWriteTest(unittest.TestCase):
+    def test_timed_out_batch_has_its_own_trace_and_is_never_counted_as_acked(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "trial"
+            args = SimpleNamespace(
+                output=root,
+                binary=Path(__file__),
+                rows=3,
+                preload=1,
+                batch=1,
+                dims=2,
+                seed=1,
+                filtered=False,
+                dense_embeddings="vector_store",
+                read_start_after_batches=2,
+                **{k + "_ms": None for k in LATENCY_METRICS},
+            )
+            failed_key = "build_vec-000000002"
+            token = int.from_bytes(
+                hashlib.sha256(failed_key.encode()).digest()[:8], "big"
+            )
+            holder = f"antfly_stall_group_holder batch={token} group=7 holder=startup"
+
+            def request(path, body=None):
+                if path == "/build_vec/indexes/build_vec" and body is None:
+                    return {"status": {"dense_replay_applied_sequence": 0}}
+                if (
+                    path == "/build_vec/batch"
+                    and failed_key in json.loads(body)["inserts"]
+                ):
+                    (root / "server.log").write_text(holder)
+                    raise TimeoutError("batch deadline")
+                return {}
+
+            with (
+                patch("passage_write_stall.Server") as server,
+                patch("passage_write_stall.serving_query"),
+                patch("passage_write_stall.schedule_reads"),
+            ):
+                server.return_value.request.side_effect = request
+                server.return_value.phases = {}
+                server.return_value.admission_blockers = {}
+                with self.assertRaisesRegex(TimeoutError, "batch deadline"):
+                    run(args)
+            report = json.loads((root / "summary.json").read_text())
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["acknowledged_batches"], 1)
+            self.assertEqual(report["worst_write"]["first_key"], "build_vec-000000001")
+            self.assertEqual(report["failed_write"]["first_key"], failed_key)
+            self.assertEqual(report["failed_write"]["trace"], [holder])
+
     def test_reports_while_write_is_pending(self):
         future = Future()
         observations = []
