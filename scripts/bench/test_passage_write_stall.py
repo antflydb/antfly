@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import threading
 import time
 import unittest
@@ -22,7 +25,47 @@ from concurrent.futures import Future
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from passage_write_stall import Server, await_ack, probe_restart
+from passage_write_stall import (
+    Server,
+    await_ack,
+    check_budgets,
+    probe_restart,
+    write_trace,
+)
+
+
+class LatencyBudgetTest(unittest.TestCase):
+    def test_worst_batch_joins_only_its_group_holder_release(self):
+        lines = [
+            "antfly_stall_group_holder batch=12 group=7 holder=apply",
+            "antfly_stall_group_release group=8 holder=apply held_ms=345",
+            "antfly_stall_group_release group=7 holder=apply held_ms=456",
+            "antfly_stall_group_release group=7 holder=apply held_ms=789",
+            "antfly_stall_phase batch=123 phase=other",
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "server.log"
+            path.write_text("\n".join(lines))
+            self.assertEqual(write_trace(path, 12), [lines[0], lines[2]])
+
+    def test_maximum_and_missing_restart_probe_fail_independently(self):
+        receipt = {
+            "write_ms": {"max": 138654},
+            "read_ms": {"p95": 25920},
+            "restart_probes": {"dense": {"first_success_ms": 2000}},
+        }
+        failures = check_budgets(
+            receipt,
+            {
+                "write_max": 10000,
+                "dense_p95": 25920,
+                "document_ready": 1000,
+                "dense_ready": 2000,
+            },
+        )
+        self.assertEqual(set(failures), {"write_max", "document_ready"})
+        self.assertEqual(failures["write_max"]["measured_ms"], 138654)
+        self.assertIsNone(failures["document_ready"]["measured_ms"])
 
 
 class OutstandingWriteTest(unittest.TestCase):
