@@ -45,6 +45,34 @@ pub const source_1 =
         \\    float y = antfly_apply_activation_scalar(gate[gid], p.activation_kind);
         \\    output[gid] = y == 0.0f ? 0.0f : y * up[gid];
         \\}
+        \\kernel void antfly_apply_activation_multiply_ordered_f32(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+        \\    uint total = p.rows * p.dim; if (gid >= total) return;
+        \\    float activated = antfly_apply_activation_scalar(gate[gid], p.activation_kind);
+        \\    output[gid] = activated * up[gid];
+        \\}
+        \\// Matrix tiles use F16 inputs. Short runs keep the F32 input their dot product expects.
+        \\kernel void antfly_apply_routed_activation_pack(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device half *packed [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], device const uint *forward [[buffer(4)]], device const uint *ids [[buffer(5)]], device const uint4 *runs [[buffer(6)]], uint gid [[thread_position_in_grid]]) {
+        \\    if (gid >= p.rows * p.dim) return;
+        \\    const uint expert = ids[forward[gid / p.dim]];
+        \\    const float activated = antfly_apply_activation_scalar(gate[gid], p.activation_kind);
+        \\    const float value = activated * up[gid];
+        \\    if (runs[expert].w == 0u) gate[gid] = value;
+        \\    else packed[gid] = half(value);
+        \\}
+        \\kernel void antfly_apply_routed_activation_pack_four(device float4 *gate [[buffer(0)]], device const float4 *up [[buffer(1)]], device half4 *packed [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], device const uint *forward [[buffer(4)]], device const uint *ids [[buffer(5)]], device const uint4 *runs [[buffer(6)]], uint2 tid [[thread_position_in_grid]]) {
+        \\    const uint vectors_per_row = p.dim / 4u;
+        \\    if (tid.x >= vectors_per_row || tid.y >= p.rows) return;
+        \\    const uint index = tid.y * vectors_per_row + tid.x;
+        \\    const float4 g = gate[index];
+        \\    const float4 activated(antfly_apply_activation_scalar(g.x, p.activation_kind),
+        \\                           antfly_apply_activation_scalar(g.y, p.activation_kind),
+        \\                           antfly_apply_activation_scalar(g.z, p.activation_kind),
+        \\                           antfly_apply_activation_scalar(g.w, p.activation_kind));
+        \\    const float4 value = activated * up[index];
+        \\    const uint expert = ids[forward[tid.y]];
+        \\    if (runs[expert].w == 0u) gate[index] = value;
+        \\    else packed[index] = half4(value);
+        \\}
         \\kernel void antfly_apply_activation_multiply_f16_output(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]], device half *output [[buffer(2)]], constant antfly_metal_apply_activation_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
         \\    uint total = p.rows * p.dim; if (gid >= total) return;
         \\    float y = antfly_apply_activation_scalar(gate[gid], p.activation_kind);

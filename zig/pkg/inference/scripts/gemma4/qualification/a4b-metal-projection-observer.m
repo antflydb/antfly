@@ -20,12 +20,15 @@
 #include <mach/mach_time.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
 
 static char record_key, pipeline_key, encoder_key, function_key;
 static id<MTLCounterSampleBuffer> buffer;
 static NSMutableArray *pages;
 static atomic_uint next_sample;
 static NSMutableArray *completed;
+static NSMutableArray *cpu_pipeline_spans;
 static NSObject *guard;
 static id<MTLDevice> gpu;
 static uint64_t initial_cpu, initial_gpu;
@@ -47,9 +50,19 @@ static void attach(id cb, id encoder, NSNumber *sample) {
     @"sample" : sample ?: @(-1),
     @"dispatches" : [NSMutableArray array]
   } mutableCopy];
+  if (cpu_pipeline_spans)
+    e[@"created_cpu_ns"] = @(ns());
   objc_setAssociatedObject(encoder, &encoder_key, e,
                            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   [record(cb)[@"encoders"] addObject:e];
+}
+static void note_cpu_dispatch(NSMutableDictionary *encoder) {
+  if (!cpu_pipeline_spans || !encoder)
+    return;
+  NSNumber *now = @(ns());
+  if (!encoder[@"first_dispatch_cpu_ns"])
+    encoder[@"first_dispatch_cpu_ns"] = now;
+  encoder[@"last_dispatch_cpu_ns"] = now;
 }
 static NSNumber *samples(MTLComputePassDescriptor *d) {
   if (!buffer)
@@ -74,6 +87,20 @@ static void hook(Class cls, SEL s, id block) {
                       method_getTypeEncoding(m));
 }
 static void observe_encoder(Class c) {
+  SEL barrier = @selector(memoryBarrierWithScope:);
+  if (class_getInstanceMethod(c, barrier)) {
+    IMP sync = orig(c, barrier);
+    hook(c, barrier, ^(id self, MTLBarrierScope scope) {
+      NSMutableDictionary *e = objc_getAssociatedObject(self, &encoder_key);
+      if (e) {
+        NSMutableArray *barriers = e[@"barriers"];
+        if (!barriers)
+          e[@"barriers"] = barriers = [NSMutableArray array];
+        [barriers addObject:@[@([e[@"dispatches"] count]), @(scope)]];
+      }
+      ((void (*)(id, SEL, MTLBarrierScope))sync)(self, barrier, scope);
+    });
+  }
   SEL group = @selector(pushDebugGroup:);
   IMP push = orig(c, group);
   hook(c, group, ^(id self, NSString *label) {
@@ -90,6 +117,25 @@ static void observe_encoder(Class c) {
     objc_setAssociatedObject(self,&pipeline_key,objc_getAssociatedObject(pipe,&function_key) ?: pipe.label ?: @"unlabelled",OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ((void (*)(id, SEL, id))set)(self, p, pipe);
   });
+  if (getenv("A4B_METAL_TRACE_DENSE_SHAPES")) {
+    SEL bytes = @selector(setBytes:length:atIndex:);
+    IMP bind = orig(c, bytes);
+    hook(c, bytes, ^(id self, const void *data, NSUInteger length, NSUInteger index) {
+      NSMutableDictionary *e = objc_getAssociatedObject(self, &encoder_key);
+      NSString *pipeline = objc_getAssociatedObject(self, &pipeline_key);
+      // The Q4 matrix kernels bind the linear parameters at index 3.
+      // Its first three words are rows, input width, and output width.
+      if (e && data && index == 3 && length == 6 * sizeof(uint32_t) &&
+          ([pipeline hasPrefix:@"antfly_q4_0_linear_mm_sg"] ||
+           [pipeline hasPrefix:@"termite_q4_0_linear_mm_sg"])) {
+        uint32_t shape[3];
+        memcpy(shape, data, sizeof(shape));
+        e[@"dense_shape"] = @[@(shape[0]), @(shape[1]), @(shape[2])];
+      }
+      ((void (*)(id, SEL, const void *, NSUInteger, NSUInteger))bind)(
+          self, bytes, data, length, index);
+    });
+  }
   for (NSString *name in @[
          @"dispatchThreads:threadsPerThreadgroup:",
          @"dispatchThreadgroups:threadsPerThreadgroup:"
@@ -100,6 +146,7 @@ static void observe_encoder(Class c) {
     IMP dispatch = orig(c, s);
     hook(c, s, ^(id self, MTLSize grid, MTLSize tg) {
       NSMutableDictionary *e = objc_getAssociatedObject(self, &encoder_key);
+      note_cpu_dispatch(e);
       if (e)
         [e[@"dispatches"] addObject:@[
           objc_getAssociatedObject(self, &pipeline_key) ?: @"unlabelled",
@@ -120,6 +167,7 @@ static void observe_encoder(Class c) {
                objc_getAssociatedObject(self, &encoder_key);
            // Dimensions live on the device. Preserve them there to avoid a
            // trace-induced wait.
+           note_cpu_dispatch(e);
            if (e)
              [e[@"dispatches"] addObject:@[
                objc_getAssociatedObject(self, &pipeline_key) ?: @"unlabelled",
@@ -179,13 +227,51 @@ static void observe_cb(Class c) {
     ((void (*)(id, SEL))commit)(cb, s);
   });
 }
+static void observe_residency(id<MTLDevice> device) {
+  if (@available(macOS 15.0, *)) {
+    static atomic_bool deferred;
+    const char *defer_bytes = getenv("A4B_METAL_DEFER_RESIDENCY_BYTES");
+    const unsigned long long target_bytes = defer_bytes ? strtoull(defer_bytes, NULL, 10) : 0;
+    MTLResidencySetDescriptor *descriptor = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> set = [device newResidencySetWithDescriptor:descriptor error:NULL];
+    if (!set)
+      return;
+    Class c = object_getClass(set);
+    for (NSString *name in @[@"commit", @"requestResidency"]) {
+      SEL selector = NSSelectorFromString(name);
+      if (!class_getInstanceMethod(c, selector))
+        continue;
+      IMP method = orig(c, selector);
+      hook(c, selector, ^(id<MTLResidencySet> self) {
+        if (selector == @selector(requestResidency) && target_bytes != 0 &&
+            self.allocatedSize == target_bytes && !atomic_exchange(&deferred, true)) {
+          // The existing queue attachment makes this set resident at submit.
+          fprintf(stderr, "metal_residency_probe: deferred_bytes=%llu\n", target_bytes);
+          return;
+        }
+        const uint64_t start = ns();
+        ((void (*)(id, SEL))method)(self, selector);
+        const uint64_t elapsed = ns() - start;
+        fprintf(stderr,
+                "metal_residency_probe: method=%s elapsed_ns=%llu bytes=%llu label=%s\n",
+                name.UTF8String, (unsigned long long)elapsed,
+                (unsigned long long)self.allocatedSize, self.label.UTF8String ?: "");
+      });
+    }
+  }
+}
+
 __attribute__((constructor)) static void install(void) {
   @autoreleasepool {
     gpu = MTLCreateSystemDefaultDevice();
     if (!gpu)
       return;
     completed = [NSMutableArray array];
+    if (getenv("A4B_METAL_TRACE_CPU_ENCODING"))
+      cpu_pipeline_spans = [NSMutableArray array];
     guard = [NSObject new];
+    if (getenv("A4B_METAL_TRACE_RESIDENCY"))
+      observe_residency(gpu);
     if ([gpu supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
       for (id<MTLCounterSet> set in gpu.counterSets)
         if ([set.name isEqual:MTLCommonCounterSetTimestamp]) {
@@ -218,9 +304,16 @@ __attribute__((constructor)) static void install(void) {
     // name.
     hook(device_class, create,
          ^void *(id obj, id<MTLFunction> fn, NSError *__autoreleasing *error) {
+           const uint64_t start = cpu_pipeline_spans ? ns() : 0;
            void *raw =
                ((void *(*)(id, SEL, id, NSError *__autoreleasing *))make)(
                    obj, create, fn, error);
+           if (cpu_pipeline_spans) {
+             const uint64_t end = ns();
+             @synchronized(guard) {
+               [cpu_pipeline_spans addObject:@[fn.name ?: @"unnamed", @(start), @(end)]];
+             }
+           }
            if (raw)
              objc_setAssociatedObject((__bridge id)raw, &function_key, fn.name,
                                       OBJC_ASSOCIATION_COPY_NONATOMIC);
@@ -273,13 +366,14 @@ __attribute__((destructor)) static void save(void) {
             e[@"end_tick"] = @(words[i + 1]);
           }
         }
-      NSDictionary *data = @{
+      NSMutableDictionary *data = [@{
         @"buffers" : completed,
         @"sampled" : @(n),
         @"calibration" : @[
           @(initial_cpu), @(initial_gpu), @(cpu), @(g), @(tb.numer), @(tb.denom)
         ]
-      };
+      } mutableCopy];
+      if (cpu_pipeline_spans) data[@"cpu_pipeline_spans"] = cpu_pipeline_spans;
       NSData *json = [NSJSONSerialization dataWithJSONObject:data
                                                      options:0
                                                        error:nil];

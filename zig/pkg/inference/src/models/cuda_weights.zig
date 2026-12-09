@@ -854,7 +854,9 @@ pub fn prepareWithOptions(
                     platform.env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE") == null)
                 {
                     cuda_compute.kernels.gqa_prefill_profile = .mma;
-                    cuda_compute.kernels.long_single_kv_flash_prefill = plan.flash_prefill;
+                    cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
+                } else if (cuda_compute.kernels.gqa_prefill_profile == .flash_f16_sm89 or cuda_compute.kernels.gqa_prefill_profile == .required_flash_f16_sm89) {
+                    cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                 }
                 if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX") == null)
                     cuda_compute.tuned_route_gates.lm_head_q8_1_argmax = true;
@@ -929,7 +931,13 @@ pub fn prepareWithOptions(
         return error.A4bCudaKernelUnavailable;
     }
     cuda_compute.gemma4.a4b_inference = a4b_inference;
-    cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_inference != null and
+    const dense_q16 = dense_gemma4 and blk: {
+        const cfg = host_weights_owner.architecture.gpt;
+        break :blk cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 8 and
+            cfg.attention_head_dim == 256 and cfg.num_global_key_value_heads == 1 and
+            cfg.global_head_dim == 512 and cfg.sliding_window == 1024;
+    };
+    cuda_compute.kernels.f16_gqa16_warp_split_enabled = (a4b_inference != null or dense_q16) and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
@@ -966,9 +974,21 @@ pub fn prepareWithOptions(
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         try uploadPackedGlideWeights(cuda_compute, resident_uploads.items);
     if (packed_glide) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
+    const packed_q4_mirrors = if (!packed_glide and !model_manifest.glide_declared and
+        (gliner_precision == .auto or gliner_precision == .fp32) and
+        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PACKED_DENSE_Q4_MIRROR_UPLOAD") and
+        cuda_compute.canPackMappedQ4MirrorUploads())
+        try uploadPackedMappedQ4Mirrors(cuda_compute, resident_uploads.items)
+    else
+        false;
+    if (packed_q4_mirrors) std.log.info("cuda_a4b: packed dense Q4 and BF16 mirrors bytes={d} weights={d}", .{
+        cuda_compute.packed_dense_weight_storage.len,
+        cuda_compute.resident_weights.count(),
+    });
     var nf4_count: usize = 0;
     var nf4_bytes: usize = 0;
     if (!packed_glide) for (resident_uploads.items) |upload| {
+        if (packed_q4_mirrors and cuda_compute.resident_weights.contains(upload.key)) continue;
         if (upload.mmap_bytes) |bytes| {
             c_file.MmapRegion.adviseBytesSequential(bytes);
             if (a4b_inference != null and bytes.len >= 64 * 1024) {
@@ -1251,6 +1271,19 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
 fn isGlideProjectionWeight(name: []const u8, rank: usize) bool {
     return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
         std.mem.startsWith(u8, name, "model.language_model.layers.")) and std.mem.endsWith(u8, name, ".weight");
+}
+
+fn uploadPackedMappedQ4Mirrors(compute: *cuda_compute_mod.CudaCompute, uploads: []const CudaResidentUpload) !bool {
+    var candidates: std.ArrayList(cuda_compute_mod.CudaCompute.MappedQ4MirrorUpload) = .empty;
+    defer candidates.deinit(compute.allocator);
+    for (uploads) |upload| {
+        const entry: cuda_compute_mod.CudaCompute.MappedQ4MirrorUpload = .{
+            .key = upload.key,
+            .storage = upload.loaded.quantized_storage orelse continue,
+        };
+        if (compute.canPackMappedQ4Mirror(entry)) try candidates.append(compute.allocator, entry);
+    }
+    return compute.tryUploadPackedMappedQ4Mirrors(candidates.items);
 }
 
 fn uploadPackedGlideWeights(compute: *cuda_compute_mod.CudaCompute, uploads: []const CudaResidentUpload) !bool {

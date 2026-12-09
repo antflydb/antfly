@@ -301,6 +301,20 @@ pub const PreparedA4bMoeLayer = struct {
 /// Metal backend. The packed descriptors alias the resident model buffer;
 /// subsequent qLen=1 frames never reconstruct weight wrappers or inspect
 /// GGUF metadata on the host.
+/// Provider slots survive across requests. The routed projections and their
+/// scale vectors belong to each compute handle and must also be ready.
+pub fn hasPreparedMoeLayers(self: *const MetalCompute, config: @import("../../../models/gpt.zig").Config, layer_count: usize) bool {
+    const family = @import("../../../architectures/gemma4_runtime.zig");
+    if (!family.isQualifiedA4bArchitecture(config)) return true;
+    const prepared_layers = family.preparedLayers(@min(config.num_hidden_layers, layer_count));
+    if (prepared_layers > self.a4b_prepared_moe_layers.len) return false;
+    for (self.a4b_prepared_moe_layers[0..prepared_layers]) |*entry| {
+        const state = if (entry.*) |*prepared| prepared else return false;
+        if (!state.complete()) return false;
+    }
+    return true;
+}
+
 pub fn prepareA4bMoeLayer(
     cb: *const ops.ComputeBackend,
     request: *const A4bPreparedMoeLayerRequest,

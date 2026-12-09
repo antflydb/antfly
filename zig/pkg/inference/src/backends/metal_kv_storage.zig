@@ -182,6 +182,7 @@ pub const MetalKvStorage = struct {
     cyclic_page_table_cache: storage_runtime.PageTokenOffsetCache = .{},
     capacity_epoch: u64 = 1,
     cold_bank: ?*ColdKvBank = null,
+    prefill_backing_capacity: usize = 0,
     capacity_owners: [metal_runtime.attention_span_slot_capacity][2]?*storage_runtime.device_capacity.BackingOwner = @splat(@splat(null)),
 
     /// Allocate a MetalKvStorage keyed to `runtime`. The storage does not own
@@ -384,6 +385,15 @@ pub const MetalKvStorage = struct {
             return;
         }
         return error.DeviceKvCapacityLayoutChanged;
+    }
+
+    /// Only used while a fresh, synchronous resident prompt encodes its first
+    /// chunk. The write path still owns concrete page mapping and layer layout.
+    pub fn setPrefillBackingCapacity(storage: *storage_runtime.KvStorageRuntime, tokens: usize) void {
+        const hook = storage.device_write_hook orelse return;
+        if (hook.vtable != &hook_vtable) return;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (self.format == .f16 and self.cold_bank == null) self.prefill_backing_capacity = tokens;
     }
 
     fn reserveSlotCapacity(
@@ -782,6 +792,16 @@ pub const MetalKvStorage = struct {
             else
                 mappedExtent(block_offsets, write.page_size_tokens) catch break :paged -9999;
             const required_tokens = extent.capacity;
+            if (self.prefill_backing_capacity > required_tokens and ring_page_count == 0 and
+                write.total_token_count == write.suffix_token_count and
+                extent.contiguous and block_offsets[0] == 0)
+            reserve: {
+                const pages = std.math.divCeil(usize, self.prefill_backing_capacity, write.page_size_tokens) catch break :reserve;
+                const capacity = std.math.mul(usize, pages, write.page_size_tokens) catch break :reserve;
+                // A decline leaves the ordinary per-layer reservation in
+                // charge. The hint never changes logical page ownership.
+                self.reserveSlotCapacity(slot, capacity, write.page_size_tokens, 0, key_row_bytes, v_row_stride) catch break :reserve;
+            }
             self.reserveSlotCapacity(
                 slot,
                 required_tokens,

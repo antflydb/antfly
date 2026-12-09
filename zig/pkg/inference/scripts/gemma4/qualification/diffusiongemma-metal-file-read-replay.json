@@ -1,0 +1,1883 @@
+{
+  "local_synthetic": {
+    "host": "Local Apple M4 Max",
+    "binary_sha256": "68db0239004b98767ffb738d0a8c2b4041d2da67edf1348a4b2b304627ed3d84",
+    "scope": "Retained Wolfspider replay. Synthetic BF16 file on the local SSD; F_NOCACHE; six physically separate file regions, three rotating orders, one batch of eight experts with seven active groups per arm. The whole projection call includes reads and command execution. Exclude the initial region from medians and retain its individual timings.",
+    "results": [
+      {
+        "dimensions": [
+          2816,
+          1408
+        ],
+        "median_without_first_region_ms": {
+          "serial": 6.561666,
+          "parallel": 3.763208,
+          "contiguous": 7.146667
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 185.17225,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 4.837167,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 0,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 7.550208,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 4.251042,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 7.214917,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 6.7765,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 6.603875,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 6.54875,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 3.64925,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 6.351167,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 3.629708,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 6.616916,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 3.763208,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 7.230625,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 6.709458,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 7.146667,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 6.561666,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 3.959166,
+            "exact": true,
+            "words": 85888
+          }
+        ]
+      },
+      {
+        "dimensions": [
+          704,
+          2816
+        ],
+        "median_without_first_region_ms": {
+          "serial": 3.651083,
+          "parallel": 2.023,
+          "contiguous": 3.930875
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 36.538333,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 2.271791,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 0,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 3.984125,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 2.246917,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 4.0095,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 3.657542,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 3.930875,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 3.588041,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 1.967208,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 3.293375,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 2.028833,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 3.754167,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 2.023,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 3.69975,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 4.03575,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 4.588834,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 3.651083,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 1.979958,
+            "exact": true,
+            "words": 171776
+          }
+        ]
+      }
+    ]
+  },
+  "wolfspider_invoice_pilot": {
+    "host": "Wolfspider",
+    "package_sha256": "1bd0b21579d027c1b5641e7b54ffeb723058e5359d2478d5937442a97effd712",
+    "invoice_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "checkpoint": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+    "environment": {
+      "ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE": "builtin",
+      "ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS": "1",
+      "ANTFLY_INFERENCE_METAL_REUSE_BF16_FILE_STAGING": "1",
+      "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1"
+    },
+    "runs": [
+      {
+        "pair": 0,
+        "arm": "individual-views",
+        "wall_s": 235.58245775010437,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 10250485760,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 71140332000,
+          "media_projection_ns": 26684041000,
+          "prompt_prefill_ns": 61373328000,
+          "refinement_ns": 102839090000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 164212573000,
+          "total_ns": 235352905000,
+          "first_commit_ns": 235352840000,
+          "first_commit_monotonic_ns": 1837862082686000,
+          "first_visible_ns": 235352893000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 0,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      },
+      {
+        "pair": 0,
+        "arm": "batched-views",
+        "wall_s": 202.44240766693838,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 10251042816,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 44953544000,
+          "media_projection_ns": 3000667000,
+          "prompt_prefill_ns": 58839884000,
+          "refinement_ns": 98329622000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 157170084000,
+          "total_ns": 202123628000,
+          "first_commit_ns": 202123096000,
+          "first_commit_monotonic_ns": 1838064544872000,
+          "first_visible_ns": 202123617000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 2860,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      }
+    ],
+    "validated_invoice_first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "repeat_eligible": false,
+    "scope": "Same Wolfspider package and raw invoice PNG, built-in BF16 source arithmetic, automatic scratch admission and full first-pass dumps. Batched and individual expert projections matched all 287 prompt IDs, 15 output IDs and 67,108,864 validated logits. This is one control-first pair. The refinement improvement fell below the 10% repeat gate; most of the process-time difference was before loaded generation.",
+    "initial_admission_failure": {
+      "scratch_limit_bytes": 4294967296,
+      "requested_total_bytes": 4926416320,
+      "resolution": "Use the package's automatic scratch reservation for both arms."
+    }
+  },
+  "wolfspider_checkpoint_read_replay": {
+    "host": "Wolfspider Apple M4 Max",
+    "model": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma/model.gguf",
+    "checkpoint_verification": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "replay_sha256": "68db0239004b98767ffb738d0a8c2b4041d2da67edf1348a4b2b304627ed3d84",
+    "scope": "Retained operation-only replay. The actual DiffusionGemma BF16 GGUF on T9, six layers per projection, F_NOCACHE and rotated order. Timings include the full batch operation. Fixture activations are deterministic synthetic values.",
+    "projections": [
+      {
+        "width": 2816,
+        "columns": 1408,
+        "weights": [
+          "blk.0.ffn_gate_up_exps.weight",
+          "blk.5.ffn_gate_up_exps.weight",
+          "blk.11.ffn_gate_up_exps.weight",
+          "blk.17.ffn_gate_up_exps.weight",
+          "blk.23.ffn_gate_up_exps.weight",
+          "blk.29.ffn_gate_up_exps.weight"
+        ],
+        "median_without_first_region_ms": {
+          "serial": 52.297458,
+          "parallel": 38.243834,
+          "contiguous": 39.927875
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 102.803292,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 64.319042,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 0,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 65.61525,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 64.84775,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 77.06625,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 85.247,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 81.344584,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 85.791625,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 69.122208,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 52.297458,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 26.475709,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 39.927875,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 38.243834,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 37.193542,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 24.299667,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 23.183375,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 21.049166,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 17.870792,
+            "exact": true,
+            "words": 85888
+          }
+        ]
+      },
+      {
+        "width": 704,
+        "columns": 2816,
+        "weights": [
+          "blk.0.ffn_down_exps.weight",
+          "blk.5.ffn_down_exps.weight",
+          "blk.11.ffn_down_exps.weight",
+          "blk.17.ffn_down_exps.weight",
+          "blk.23.ffn_down_exps.weight",
+          "blk.29.ffn_down_exps.weight"
+        ],
+        "median_without_first_region_ms": {
+          "serial": 27.533166,
+          "parallel": 23.703375,
+          "contiguous": 23.714125
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 95.6155,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 33.897167,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 0,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 37.676875,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 33.986458,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 41.543542,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 48.399167,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 41.521667,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 50.424,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 42.410584,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 27.533166,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 19.788083,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 2,
+            "arm": "contiguous",
+            "time_ms": 22.89275,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 23.703375,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "contiguous",
+            "time_ms": 23.714125,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 2,
+            "arm": "serial",
+            "time_ms": 24.745375,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "contiguous",
+            "time_ms": 15.212833,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 14.35375,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 2,
+            "arm": "parallel",
+            "time_ms": 9.777333,
+            "exact": true,
+            "words": 171776
+          }
+        ]
+      }
+    ]
+  },
+  "wolfspider_production_read_replay": {
+    "host": "Wolfspider Apple M4 Max",
+    "model": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma/model.gguf",
+    "checkpoint_verification": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "replay_sha256": "2fdba7de69103f5f0b26542ef423fb2a72898fe74edd2df8748affedbea70b1a",
+    "scope": "Production operation-only replay including a failed staged read with untouched output. The actual DiffusionGemma BF16 GGUF on T9, six layers per projection, F_NOCACHE and rotated order. Timings include the full batch operation. Fixture activations are deterministic synthetic values.",
+    "projections": [
+      {
+        "width": 2816,
+        "columns": 1408,
+        "weights": [
+          "blk.0.ffn_gate_up_exps.weight",
+          "blk.5.ffn_gate_up_exps.weight",
+          "blk.11.ffn_gate_up_exps.weight",
+          "blk.17.ffn_gate_up_exps.weight",
+          "blk.23.ffn_gate_up_exps.weight",
+          "blk.29.ffn_gate_up_exps.weight"
+        ],
+        "median_without_first_region_ms": {
+          "serial": 36.233833,
+          "parallel": 27.207042
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 153.323792,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 62.689084,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 63.737083,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 85.786291,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 88.654791,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 70.13675,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 27.207042,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 36.233833,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 28.79525,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 18.854291,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 15.810958,
+            "exact": true,
+            "words": 85888
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 23.0995,
+            "exact": true,
+            "words": 85888
+          }
+        ]
+      },
+      {
+        "width": 704,
+        "columns": 2816,
+        "weights": [
+          "blk.0.ffn_down_exps.weight",
+          "blk.5.ffn_down_exps.weight",
+          "blk.11.ffn_down_exps.weight",
+          "blk.17.ffn_down_exps.weight",
+          "blk.23.ffn_down_exps.weight",
+          "blk.29.ffn_down_exps.weight"
+        ],
+        "median_without_first_region_ms": {
+          "serial": 26.330834,
+          "parallel": 19.441166
+        },
+        "runs": [
+          {
+            "region": 0,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 64.485125,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 0,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 32.309583,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 32.727083,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 1,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 39.480375,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 44.919333,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 2,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 38.615042,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 15.594084,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 3,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 22.052,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 0,
+            "arm": "serial",
+            "time_ms": 26.330834,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 4,
+            "step": 1,
+            "arm": "parallel",
+            "time_ms": 19.441166,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 0,
+            "arm": "parallel",
+            "time_ms": 10.95,
+            "exact": true,
+            "words": 171776
+          },
+          {
+            "region": 5,
+            "step": 1,
+            "arm": "serial",
+            "time_ms": 19.096958,
+            "exact": true,
+            "words": 171776
+          }
+        ]
+      }
+    ]
+  },
+  "wolfspider_packaged_parallel_reads_invoice": {
+    "host": "Wolfspider",
+    "package_sha256": "41a44d5fe213f81b025e50cb08439918ded20db483636121aab0f8d9f9963041",
+    "invoice_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "checkpoint": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+    "environment": {
+      "ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE": "builtin",
+      "ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_BMM": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_RESIDENT_SOFTMAX": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_READ": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION": "1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS": "1",
+      "ANTFLY_INFERENCE_METAL_REUSE_BF16_FILE_STAGING": "1",
+      "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1"
+    },
+    "runs": [
+      {
+        "pair": 0,
+        "arm": "serial-reads",
+        "wall_s": 213.74093070812523,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 10251534336,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 61836316000,
+          "media_projection_ns": 21252410000,
+          "prompt_prefill_ns": 55283422000,
+          "refinement_ns": 95558444000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 150842032000,
+          "total_ns": 212678348000,
+          "first_commit_ns": 212678228000,
+          "first_commit_monotonic_ns": 1839604401939000,
+          "first_visible_ns": 212678335000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 2860,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      },
+      {
+        "pair": 0,
+        "arm": "parallel-reads",
+        "wall_s": 161.03458858304657,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 9494593536,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 41183920000,
+          "media_projection_ns": 3968827000,
+          "prompt_prefill_ns": 50675823000,
+          "refinement_ns": 68713385000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 119389394000,
+          "total_ns": 160573314000,
+          "first_commit_ns": 160573157000,
+          "first_commit_monotonic_ns": 1839765542011000,
+          "first_visible_ns": 160573299000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 2860,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      },
+      {
+        "pair": 1,
+        "arm": "parallel-reads",
+        "wall_s": 158.80892612505704,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 9387884544,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 43482991000,
+          "media_projection_ns": 10301902000,
+          "prompt_prefill_ns": 46132792000,
+          "refinement_ns": 68597759000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 114730743000,
+          "total_ns": 158213734000,
+          "first_commit_ns": 158213569000,
+          "first_commit_monotonic_ns": 1839924358871000,
+          "first_visible_ns": 158213717000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 2860,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      },
+      {
+        "pair": 1,
+        "arm": "serial-reads",
+        "wall_s": 169.66592091601342,
+        "exact_input": true,
+        "exact_output": true,
+        "answer": "The invoice number is 12345.",
+        "timing": {
+          "peak_cuda_owned_device_buffer_bytes": null,
+          "peak_metal_owned_tensor_bytes": 10332590320,
+          "peak_process_rss_bytes": 9601859584,
+          "model_dir": "/Volumes/T9/antfly-models/diffusiongemma-public-bf16-qualification/generators/diffusiongemma",
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 36858526000,
+          "media_projection_ns": 3881765000,
+          "prompt_prefill_ns": 49010344000,
+          "refinement_ns": 83547390000,
+          "committed_block_encode_ns": 0,
+          "request_ns": 132557891000,
+          "total_ns": 169416417000,
+          "first_commit_ns": 169416281000,
+          "first_commit_monotonic_ns": 1840094468275000,
+          "first_visible_ns": 169416405000
+        },
+        "first_pass_bytes": 268435456,
+        "first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+        "batches": 2860,
+        "views": 13020,
+        "compact_matrices": 10692,
+        "compact_vectors": 2328,
+        "matches_validated_invoice_first_pass": true
+      }
+    ],
+    "validated_invoice_first_pass_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+    "checkpoint_verification_receipt": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066,9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+    "repeat_eligible": true,
+    "median_seconds": {
+      "serial-reads": {
+        "request_ns": 141.6999615,
+        "refinement_ns": 89.552917,
+        "first_commit_ns": 191.0472545,
+        "wall_s": 191.70342581206933
+      },
+      "parallel-reads": {
+        "request_ns": 117.0600685,
+        "refinement_ns": 68.655572,
+        "first_commit_ns": 159.393363,
+        "wall_s": 159.9217573540518
+      }
+    },
+    "scope": "Two alternating fresh-process pairs using the same Wolfspider Nix Zig package, T9 BF16 GGUF, and raw invoice PNG. Both arms used batched views and automatic scratch sizing. Each launch emitted the verified first-pass logit dump. Only parallel staging was varied."
+  },
+  "grouped_preloaded_singleton_vectors": {
+    "scope": "Local Apple M4 Max with compiled production Objective-C++ provider. Synthetic changing BF16 files and nonzero activation/output views. Eight alternating pairs per shape and route occupancy. Compare one synchronous command per singleton with a shared deferred command for preloaded vectors. Exclude the initial compile/use pair from medians.",
+    "replay_sha256": "7308391db6d781808016b54e6666ae86cbfc040927256701946f03121a5ccacb",
+    "warm_medians": {
+      "deferred 2816x1408": {
+        "synchronous_median_ms": 2.114625,
+        "deferred_median_ms": 1.977875
+      },
+      "deferred 704x2816": {
+        "synchronous_median_ms": 1.144458,
+        "deferred_median_ms": 0.958791
+      },
+      "singletons 2816x1408": {
+        "synchronous_median_ms": 2.356959,
+        "deferred_median_ms": 1.6685
+      },
+      "singletons 704x2816": {
+        "synchronous_median_ms": 1.587417,
+        "deferred_median_ms": 0.979959
+      }
+    },
+    "runs": [
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "0",
+        "deferred": "0",
+        "milliseconds": "50.808000",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "0",
+        "deferred": "1",
+        "milliseconds": "2.343833",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "1",
+        "deferred": "1",
+        "milliseconds": "2.024208",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "1",
+        "deferred": "0",
+        "milliseconds": "2.471875",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "2",
+        "deferred": "0",
+        "milliseconds": "1.972209",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "2",
+        "deferred": "1",
+        "milliseconds": "1.622667",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "3",
+        "deferred": "1",
+        "milliseconds": "1.935375",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "3",
+        "deferred": "0",
+        "milliseconds": "1.834875",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "4",
+        "deferred": "0",
+        "milliseconds": "2.177167",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "4",
+        "deferred": "1",
+        "milliseconds": "1.999667",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "5",
+        "deferred": "1",
+        "milliseconds": "1.977875",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "5",
+        "deferred": "0",
+        "milliseconds": "1.919000",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "6",
+        "deferred": "0",
+        "milliseconds": "2.226292",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "6",
+        "deferred": "1",
+        "milliseconds": "1.622875",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "7",
+        "deferred": "1",
+        "milliseconds": "2.013208",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "7",
+        "deferred": "0",
+        "milliseconds": "2.114625",
+        "exact_output_words": "26752"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "0",
+        "deferred": "0",
+        "milliseconds": "16.668125",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "0",
+        "deferred": "1",
+        "milliseconds": "1.388375",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "1",
+        "deferred": "1",
+        "milliseconds": "1.012083",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "1",
+        "deferred": "0",
+        "milliseconds": "1.144458",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "2",
+        "deferred": "0",
+        "milliseconds": "1.102125",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "2",
+        "deferred": "1",
+        "milliseconds": "0.867000",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "3",
+        "deferred": "1",
+        "milliseconds": "0.943750",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "3",
+        "deferred": "0",
+        "milliseconds": "1.129125",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "4",
+        "deferred": "0",
+        "milliseconds": "1.270041",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "4",
+        "deferred": "1",
+        "milliseconds": "0.897833",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "5",
+        "deferred": "1",
+        "milliseconds": "1.127541",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "5",
+        "deferred": "0",
+        "milliseconds": "1.147042",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "6",
+        "deferred": "0",
+        "milliseconds": "1.225250",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "6",
+        "deferred": "1",
+        "milliseconds": "0.958791",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "7",
+        "deferred": "1",
+        "milliseconds": "0.962875",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "deferred",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "7",
+        "deferred": "0",
+        "milliseconds": "1.062625",
+        "exact_output_words": "53504"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "0",
+        "deferred": "0",
+        "milliseconds": "6.187542",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "0",
+        "deferred": "1",
+        "milliseconds": "2.500125",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "1",
+        "deferred": "1",
+        "milliseconds": "1.921500",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "1",
+        "deferred": "0",
+        "milliseconds": "2.356959",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "2",
+        "deferred": "0",
+        "milliseconds": "2.567333",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "2",
+        "deferred": "1",
+        "milliseconds": "1.641584",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "3",
+        "deferred": "1",
+        "milliseconds": "1.657666",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "3",
+        "deferred": "0",
+        "milliseconds": "2.255542",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "4",
+        "deferred": "0",
+        "milliseconds": "2.746292",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "4",
+        "deferred": "1",
+        "milliseconds": "1.720125",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "5",
+        "deferred": "1",
+        "milliseconds": "1.969875",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "5",
+        "deferred": "0",
+        "milliseconds": "2.352083",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "6",
+        "deferred": "0",
+        "milliseconds": "2.477833",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "6",
+        "deferred": "1",
+        "milliseconds": "1.628083",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "7",
+        "deferred": "1",
+        "milliseconds": "1.668500",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "2816",
+        "columns": "1408",
+        "rotation": "7",
+        "deferred": "0",
+        "milliseconds": "2.172709",
+        "exact_output_words": "9856"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "0",
+        "deferred": "0",
+        "milliseconds": "3.093833",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "0",
+        "deferred": "1",
+        "milliseconds": "1.199666",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "1",
+        "deferred": "1",
+        "milliseconds": "0.979959",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "1",
+        "deferred": "0",
+        "milliseconds": "1.453959",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "2",
+        "deferred": "0",
+        "milliseconds": "1.602000",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "2",
+        "deferred": "1",
+        "milliseconds": "0.966958",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "3",
+        "deferred": "1",
+        "milliseconds": "0.926791",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "3",
+        "deferred": "0",
+        "milliseconds": "1.510458",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "4",
+        "deferred": "0",
+        "milliseconds": "1.587417",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "4",
+        "deferred": "1",
+        "milliseconds": "0.999292",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "5",
+        "deferred": "1",
+        "milliseconds": "0.988791",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "5",
+        "deferred": "0",
+        "milliseconds": "1.637792",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "6",
+        "deferred": "0",
+        "milliseconds": "1.605375",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "6",
+        "deferred": "1",
+        "milliseconds": "1.010917",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "7",
+        "deferred": "1",
+        "milliseconds": "0.955291",
+        "exact_output_words": "19712"
+      },
+      {
+        "kind": "singletons",
+        "width": "704",
+        "columns": "2816",
+        "rotation": "7",
+        "deferred": "0",
+        "milliseconds": "1.486875",
+        "exact_output_words": "19712"
+      }
+    ],
+    "correctness": "All output words and guard bytes matched. Injected invalid prefetch fails before modifying output; insufficient output space discards the still-unsubmitted batched singleton commands. Baseline mapped views, serial/batched projection and reused staging regressions passed.",
+    "wolfspider_paris_package_screen": {
+      "package_sha256": "a882d8e0bea34f232c2de2ffed305ea236f39d202575ec3079b57104ab27b18f",
+      "frozen_first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "runs": [
+        {
+          "name": "control",
+          "enabled": false,
+          "oracle": false,
+          "fresh_s": 96.15466579096392,
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10213191920,
+            "peak_process_rss_bytes": 8353579008,
+            "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 22,
+            "output_tokens": 5,
+            "committed_blocks": 1,
+            "decoder_passes": 2,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 27747120000,
+            "media_projection_ns": 0,
+            "prompt_prefill_ns": 28941280000,
+            "refinement_ns": 38489095000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 67431178000,
+            "total_ns": 95178298000,
+            "first_commit_ns": 95177511000,
+            "first_commit_monotonic_ns": 1862976730997000,
+            "first_visible_ns": 95177605000
+          }
+        },
+        {
+          "name": "candidate",
+          "enabled": true,
+          "oracle": false,
+          "fresh_s": 94.71889075008221,
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10213191920,
+            "peak_process_rss_bytes": 8353529856,
+            "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 22,
+            "output_tokens": 5,
+            "committed_blocks": 1,
+            "decoder_passes": 2,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 28218178000,
+            "media_projection_ns": 0,
+            "prompt_prefill_ns": 28500946000,
+            "refinement_ns": 37857882000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 66360133000,
+            "total_ns": 94578311000,
+            "first_commit_ns": 94577179000,
+            "first_commit_monotonic_ns": 1863119732732000,
+            "first_visible_ns": 94578200000
+          }
+        },
+        {
+          "name": "candidate-correctness",
+          "enabled": true,
+          "oracle": true,
+          "fresh_s": 94.536630500108,
+          "timing": {
+            "peak_cuda_owned_device_buffer_bytes": null,
+            "peak_metal_owned_tensor_bytes": 10213191920,
+            "peak_process_rss_bytes": 8376844288,
+            "model_dir": "/Users/ajroetker/antfly/.benchmark-results/a4b/goal-metal-internal-projector-recovery",
+            "architecture": "diffusion-gemma",
+            "prompt_tokens": 22,
+            "output_tokens": 5,
+            "committed_blocks": 1,
+            "decoder_passes": 2,
+            "finish_reason": "eos",
+            "load_and_prompt_ns": 28964155000,
+            "media_projection_ns": 0,
+            "prompt_prefill_ns": 28690170000,
+            "refinement_ns": 36631206000,
+            "committed_block_encode_ns": 0,
+            "request_ns": 65322614000,
+            "total_ns": 94286769000,
+            "first_commit_ns": 94285693000,
+            "first_commit_monotonic_ns": 1863262442691000,
+            "first_visible_ns": 94286715000
+          },
+          "first_pass_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971"
+        }
+      ],
+      "screen_gain": 0.015883527943112607
+    }
+  }
+}

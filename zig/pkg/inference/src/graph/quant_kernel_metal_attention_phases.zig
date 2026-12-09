@@ -155,8 +155,206 @@ test "Metal attention phases reject unknown references and preserve surrounding 
 }
 
 /// Native format phase; arguments retain the caller's static tile/storage layout.
-pub const flash_value_accumulation = "        for (uint kk8 = 0u; kk8 < {d}u; ++kk8) {{ uint {s} = sphys[kk8 * 8u]; simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, {d}u); for (uint dt = 0u; dt < 8u; ++dt) {{ uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) {{ const device half *vbase = v_half + {s} * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); }} else {{ threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) {{ uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); }} simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); }} simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); }} }}\n";
+pub const flash_value_accumulation = "        for (uint kk8 = 0u; kk8 < {d}u; ++kk8) {{ uint {s} = antfly_flash_page_address(p, sphys, kc, kk8 * 8u); simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, {d}u); for (uint dt = 0u; dt < 8u; ++dt) {{ uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) {{ const device half *vbase = v_half + {s} * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); }} else {{ threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) {{ uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = antfly_flash_page_address(p, sphys, kc, kk8 * 8u + vr); sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); }} simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); }} simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); }} }}\n";
 
 pub const flash_full_output = "    if (q0 + 8u <= p.q_len) {{ for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * {d}u + dslice + dt * 8u, q_stride); return; }}\n";
 
 pub const flash_tail_output = "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < {d}u; ++owner) {{ threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += {d}u) {{ uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * {d}u + owner * 64u + d] = so[i]; }} }}\n";
+
+// Two heads from the same GQA group share each K and V matrix loaded by a
+// SIMD group. The score, probability and running state are private to a head.
+pub const flash_paired_prologue =
+    \\    constexpr uint score_offset = 8u * hd * sizeof(half);
+    \\    constexpr uint probability_offset = score_offset + 8u * key_chunk * sizeof(float);
+    \\    constexpr uint page_offset = probability_offset + 8u * key_chunk * sizeof(half);
+    \\    constexpr uint max_offset = page_offset + key_chunk * sizeof(uint);
+    \\    constexpr uint sum_offset = max_offset + 8u * sizeof(float);
+    \\    constexpr uint diagonal_offset = sum_offset + 8u * sizeof(float);
+    \\    constexpr uint stride = diagonal_offset + (64u + 512u) * sizeof(float);
+    \\    const uint q0 = tg.x * 8u, h0 = tg.y * 2u;
+    \\    if (q0 >= p.q_len || h0 + 1u >= p.num_heads || p.head_dim != hd ||
+    \\        p.format != 3u || !p.page_size || (p.page_size & 7u) ||
+    \\        !p.num_kv_heads || p.num_heads % p.num_kv_heads ||
+    \\        (p.num_heads / p.num_kv_heads) % 2u) return;
+    \\    const uint q_stride = p.num_heads * hd, k_stride = p.key_row_bytes / 2u;
+    \\    const uint kv_head_base = h0 / (p.num_heads / p.num_kv_heads) * hd;
+    \\    const float scale = rsqrt(float(hd));
+    \\    threadgroup uint *sphys = (threadgroup uint *)(shmem + page_offset);
+    \\    const bool direct_page_address = antfly_flash_direct_page_address(p);
+    \\    device const half *k_half = (device const half *)encoded_key;
+    \\    device const half *v_half = (device const half *)v_bytes;
+    \\    simdgroup_float8x8 acc[2][8];
+    \\    for (uint a = 0; a < 2; ++a) {
+    \\        threadgroup char *state = shmem + a * stride;
+    \\        threadgroup half *sq = (threadgroup half *)state;
+    \\        threadgroup float *maxima = (threadgroup float *)(state + max_offset);
+    \\        threadgroup float *sums = (threadgroup float *)(state + sum_offset);
+    \\        threadgroup float *diag = (threadgroup float *)(state + diagonal_offset);
+    \\        for (uint i = tid; i < (8u * hd); i += threads) {
+    \\            uint row = q0 + i / hd;
+    \\            sq[i] = row < p.q_len ? half(q[row * q_stride + (h0 + a) * hd + i % hd] * scale) : half(0);
+    \\        }
+    \\        if (tid < 8u) { maxima[tid] = -3.402823466e+38f; sums[tid] = 0.0f; }
+    \\        if (tid < 64u) diag[tid] = 0.0f;
+    \\        for (uint d = 0; d < 8; ++d) acc[a][d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    \\    }
+    \\    const uint first_query = p.query_position_offset + q0;
+    \\    const uint last_query = p.query_position_offset + min(q0 + 7u, p.q_len - 1u);
+    \\    uint start = 0u;
+    \\    if (key_chunk == 32u && p.swa_scan_clamp && p.sliding_window && first_query >= p.sliding_window - 1u) {
+    \\        const uint earliest = first_query - (p.sliding_window - 1u);
+    \\        if (earliest > p.kv_position_offset)
+    \\            start = ((earliest - p.kv_position_offset) / key_chunk) * key_chunk;
+    \\    }
+    \\    for (uint kc = start; kc < p.kv_tokens; kc += key_chunk) {
+    \\        const uint first_key = p.kv_position_offset + kc;
+    \\        const uint last_key = p.kv_position_offset + min(kc + key_chunk - 1u, p.kv_tokens - 1u);
+    \\        if (first_key > last_query) break;
+    \\        if (p.sliding_window && first_query >= last_key && first_query - last_key >= p.sliding_window) continue;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
+pub const flash_paired_body =
+    \\        if (!direct_page_address) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        uint phys = antfly_flash_page_address(p, sphys, kc, sgitg * 8u);
+    \\        device const half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_stride + kv_head_base;
+    \\        simdgroup_float8x8 score[2] = {make_filled_simdgroup_matrix<float, 8>(0.0f),
+    \\                                      make_filled_simdgroup_matrix<float, 8>(0.0f)};
+    \\        for (uint d = 0; d < hd; d += 8u) {
+    \\            simdgroup_half8x8 key;
+    \\            simdgroup_load(key, kbase + d, k_stride, 0, true);
+    \\            for (uint a = 0; a < 2; ++a) {
+    \\                simdgroup_half8x8 query;
+    \\                simdgroup_load(query, (threadgroup half *)(shmem + a * stride) + d, hd);
+    \\                simdgroup_multiply_accumulate(score[a], query, key, score[a]);
+    \\            }
+    \\        }
+    \\        for (uint a = 0; a < 2; ++a)
+    \\            simdgroup_store(score[a], (threadgroup float *)(shmem + a * stride + score_offset) + sgitg * 8u, key_chunk);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+;
+
+pub const flash_paired_hd256_rows =
+    \\        for (uint a = 0; a < 2; ++a) {
+    \\            threadgroup char *state = shmem + a * stride;
+    \\            threadgroup float *ss = (threadgroup float *)(state + score_offset);
+    \\            threadgroup half *sp = (threadgroup half *)(state + probability_offset);
+    \\            threadgroup float *sM = (threadgroup float *)(state + max_offset);
+    \\            threadgroup float *sS = (threadgroup float *)(state + sum_offset);
+    \\            threadgroup float *sdiag = (threadgroup float *)(state + diagonal_offset);
+    \\            for (uint jj = 0u; jj < 2u; ++jj) {
+    \\                const uint j = uint(sgitg) + jj * 4u, qi = q0 + j;
+    \\                const uint query_pos = p.query_position_offset + qi, kk = lane, ki = kc + kk;
+    \\                bool allowed = ki < p.kv_tokens && qi < p.q_len &&
+    \\                    antfly_flash_page_address(p, sphys, kc, kk) != 0xffffffffu;
+    \\
+++ row32_update ++
+    \\                if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; }
+    \\            }
+    \\        }
+    \\
+;
+
+pub const flash_paired_hd512_rows =
+    \\        const uint row = sgitg, query = q0 + row, qpos = p.query_position_offset + query;
+    \\        for (uint a = 0; a < 2; ++a) {
+    \\            threadgroup char *state = shmem + a * stride;
+    \\            threadgroup float *ss = (threadgroup float *)(state + score_offset);
+    \\            threadgroup half *sp = (threadgroup half *)(state + probability_offset);
+    \\            threadgroup float *maxima = (threadgroup float *)(state + max_offset);
+    \\            threadgroup float *sums = (threadgroup float *)(state + sum_offset);
+    \\            threadgroup float *diag = (threadgroup float *)(state + diagonal_offset);
+    \\            float scores[2], row_max = -3.402823466e+38f;
+    \\            for (uint part = 0; part < 2; ++part) {
+    \\                const uint kk = lane + part * 32u, key = kc + kk, kpos = p.kv_position_offset + key;
+    \\                const bool allowed = query < p.q_len && key < p.kv_tokens && kpos <= qpos &&
+    \\                    (!p.sliding_window || qpos - kpos < p.sliding_window) &&
+    \\                    antfly_flash_page_address(p, sphys, kc, kk) != 0xffffffffu;
+    \\                float value = allowed ? ss[row * 64u + kk] : -3.402823466e+38f;
+    \\                if (!isfinite(value)) value = -3.402823466e+38f;
+    \\                scores[part] = value;
+    \\                row_max = max(row_max, value);
+    \\            }
+    \\            const float old_max = maxima[row], new_max = max(old_max, simd_max(row_max));
+    \\            const float corr = new_max > -3.0e+38f ? (old_max > -3.0e+38f ? exp(old_max - new_max) : 0.0f) : 1.0f;
+    \\            float local_sum = 0.0f;
+    \\            for (uint part = 0; part < 2; ++part) {
+    \\                const float value = scores[part];
+    \\                const float prob = new_max > -3.0e+38f && value > -3.0e+38f ? exp(value - new_max) : 0.0f;
+    \\                sp[row * 64u + lane + part * 32u] = half(prob);
+    \\                local_sum += prob;
+    \\            }
+    \\            float row_sum = simd_sum(local_sum);
+    \\            if (lane == 0) { sums[row] = sums[row] * corr + row_sum; maxima[row] = new_max; diag[row * 8u + row] = corr; }
+    \\        }
+    \\
+;
+
+pub const flash_paired_value_and_output =
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        for (uint a = 0; a < 2; ++a) {
+    \\            simdgroup_float8x8 corr;
+    \\            simdgroup_load(corr, (threadgroup float *)(shmem + a * stride + diagonal_offset), 8u);
+    \\            for (uint d = 0; d < 8; ++d) {
+    \\                simdgroup_float8x8 scaled;
+    \\                simdgroup_multiply(scaled, corr, acc[a][d]);
+    \\                acc[a][d] = scaled;
+    \\            }
+    \\        }
+    \\        for (uint kk8 = 0; kk8 < key_chunk / 8u; ++kk8) {
+    \\            const uint first = kk8 * 8u;
+    \\            phys = antfly_flash_page_address(p, sphys, kc, first);
+    \\            simdgroup_half8x8 probability[2];
+    \\            for (uint a = 0; a < 2; ++a)
+    \\                simdgroup_load(probability[a], (threadgroup half *)(shmem + a * stride + probability_offset) + first, key_chunk);
+    \\            for (uint d = 0; d < 8; ++d) {
+    \\                const uint column = kv_head_base + sgitg * 64u + d * 8u;
+    \\                simdgroup_half8x8 value;
+    \\                if (kc + first + 8u <= p.kv_tokens && phys != 0xffffffffu) {
+    \\                    simdgroup_load(value, v_half + phys * p.v_row_stride + column, p.v_row_stride);
+    \\                } else {
+    \\                    threadgroup half *tail = (threadgroup half *)(shmem + score_offset) + sgitg * 64u;
+    \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                    for (uint el = lane; el < 64u; el += 32u) {
+    \\                        const uint token = antfly_flash_page_address(p, sphys, kc, first + el / 8u);
+    \\                        tail[el] = token == 0xffffffffu ? half(0) : v_half[token * p.v_row_stride + column + el % 8u];
+    \\                    }
+    \\                    simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                    simdgroup_load(value, tail, 8u);
+    \\                }
+    \\                for (uint a = 0; a < 2; ++a)
+    \\                    simdgroup_multiply_accumulate(acc[a][d], probability[a], value, acc[a][d]);
+    \\            }
+    \\        }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint valid = min(8u, p.q_len - q0);
+    \\    for (uint a = 0; a < 2; ++a) {
+    \\        threadgroup char *state = shmem + a * stride;
+    \\        threadgroup float *sums = (threadgroup float *)(state + sum_offset);
+    \\        threadgroup float *diag = (threadgroup float *)(state + diagonal_offset);
+    \\        if (tid < 8u) diag[tid * 8u + tid] = sums[tid] > 0.0f ? 1.0f / sums[tid] : 0.0f;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        simdgroup_float8x8 normalize;
+    \\        simdgroup_load(normalize, diag, 8u);
+    \\        device float *result = output + q0 * q_stride + (h0 + a) * hd + sgitg * 64u;
+    \\        for (uint d = 0; d < 8; ++d) {
+    \\            simdgroup_float8x8 scaled;
+    \\            simdgroup_multiply(scaled, normalize, acc[a][d]);
+    \\            if (valid == 8u) {
+    \\                simdgroup_store(scaled, result + d * 8u, q_stride);
+    \\            } else {
+    \\                threadgroup float *tail = (threadgroup float *)(state + score_offset) + sgitg * 64u;
+    \\                simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                simdgroup_store(scaled, tail, 8u);
+    \\                simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\                for (uint el = lane; el < valid * 8u; el += 32u)
+    \\                    result[(el / 8u) * q_stride + d * 8u + el % 8u] = tail[el];
+    \\            }
+    \\        }
+    \\    }
+    \\}
+    \\
+;

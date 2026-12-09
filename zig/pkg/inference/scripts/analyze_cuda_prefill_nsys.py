@@ -14,13 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Summarize the critical path of an Nsight Systems CUDA prefill trace.
+"""Summarize CUDA prefill or Gemma 4 A4B decode in an Nsight Systems trace.
 
 The Nsight SQLite export reports CUDA API time and device time independently.
 Adding those totals is misleading because asynchronous launch work normally
-overlaps the kernels already queued on the device.  This tool anchors the
-request at the first token-embedding kernel and the final argmax kernel, then
-reports device busy/idle time alongside CUDA API totals in the same window.
+overlaps the kernels already queued on the device. Prefill uses token embedding
+and argmax as boundaries. Decode uses the vocabulary-output kernels to select
+complete token intervals after the first sampled token.
 
 It intentionally depends only on Python's standard library so a captured
 trace can be audited on a CPU-only host.
@@ -181,12 +181,143 @@ def summarize(path: Path) -> dict[str, object]:
         connection.close()
 
 
+def summarize_decode(
+    path: Path,
+    engine: str,
+    steps: int,
+    expected_anchors: int | None,
+    skip_tail: int = 0,
+) -> dict[str, object]:
+    if steps < 1:
+        raise ValueError("decode steps must be positive")
+    if skip_tail < 0:
+        raise ValueError("decode tail skip must be nonnegative")
+    names, grid = {
+        "antfly": (
+            (
+                "antfly_argmax_reduce_rows_pairs_f32_w16",
+                "termite_argmax_reduce_rows_pairs_f32_w16",
+            ),
+            None,
+        ),
+        "llama.cpp": (("mul_mat_vec_q",), (262144, 1, 1)),
+    }[engine]
+    source = path.resolve()
+    connection = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
+    try:
+        kernels = """
+            FROM CUPTI_ACTIVITY_KIND_KERNEL AS kernels
+            JOIN StringIds AS strings ON strings.id = kernels.shortName
+        """
+        anchors = connection.execute(
+            "SELECT kernels.end, kernels.globalPid, kernels.deviceId, kernels.contextId, strings.value "
+            + kernels
+            + f"WHERE strings.value IN ({', '.join('?' for _ in names)}) "
+            + (
+                "AND kernels.gridX = ? AND kernels.gridY = ? AND kernels.gridZ = ? "
+                if grid
+                else ""
+            )
+            + "ORDER BY kernels.end",
+            (*names, *(grid or ())),
+        ).fetchall()
+        if expected_anchors is not None and len(anchors) != expected_anchors:
+            raise ValueError(
+                f"expected {expected_anchors} vocabulary outputs, found {len(anchors)}"
+            )
+        if len(anchors) <= steps + skip_tail:
+            raise ValueError(
+                f"{steps} complete intervals and {skip_tail} skipped intervals "
+                f"require at least {steps + skip_tail + 1} vocabulary outputs"
+            )
+        scopes = {tuple(anchor[1:4]) for anchor in anchors}
+        if len(scopes) != 1:
+            raise ValueError(
+                "vocabulary outputs span more than one CUDA process or context"
+            )
+        last = len(anchors) - 1 - skip_tail
+        start, end = anchors[last - steps][0], anchors[last][0]
+        if any(a[0] >= b[0] for a, b in zip(anchors, anchors[1:])):
+            raise ValueError("vocabulary output timestamps must be strictly increasing")
+        durations: dict[tuple[str, int, int, int], int] = defaultdict(int)
+        launches: dict[tuple[str, int, int, int], int] = defaultdict(int)
+        intervals = []
+        for begin, finish, label, x, y, z in connection.execute(
+            "SELECT kernels.start, kernels.end, strings.value, kernels.gridX, kernels.gridY, kernels.gridZ "
+            + kernels
+            + "WHERE kernels.end > ? AND kernels.start < ? "
+            + "AND kernels.globalPid = ? AND kernels.deviceId = ? AND kernels.contextId = ?",
+            (start, end, *next(iter(scopes))),
+        ):
+            key = (label, x, y, z)
+            begin, finish = max(begin, start), min(finish, end)
+            durations[key] += finish - begin
+            launches[key] += 1
+            intervals.append((begin, finish))
+        interval_ms = steps * 1_000_000
+        return {
+            "schema": "antfly.cuda_gemma4_decode_nsys_summary.v1",
+            "source": str(source),
+            "engine": engine,
+            "anchor": {"kernel": anchors[last][4], "grid": grid, "count": len(anchors)},
+            "steps": steps,
+            "skipped_tail_steps": skip_tail,
+            "elapsed_ms_per_step": (end - start) / interval_ms,
+            "captured_kernel_union_ms_per_step": _merged_duration_ns(intervals)
+            / interval_ms,
+            "kernels": [
+                {
+                    "name": key[0],
+                    "grid": key[1:],
+                    "launches": launches[key],
+                    "ms_per_step": elapsed / interval_ms,
+                }
+                for key, elapsed in sorted(
+                    durations.items(), key=lambda item: item[1], reverse=True
+                )
+            ],
+        }
+    finally:
+        connection.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sqlite", type=Path, help="Nsight Systems SQLite export")
     parser.add_argument("--output", type=Path, help="write JSON here instead of stdout")
+    parser.add_argument(
+        "--decode-engine",
+        choices=("antfly", "llama.cpp"),
+        help="select Gemma 4 A4B decode",
+    )
+    parser.add_argument(
+        "--decode-steps",
+        type=int,
+        default=64,
+        help="complete token intervals to report",
+    )
+    parser.add_argument(
+        "--decode-skip-tail",
+        type=int,
+        default=0,
+        help="complete intervals to omit from the end",
+    )
+    parser.add_argument(
+        "--decode-anchor-count",
+        type=int,
+        help="require this many vocabulary-output kernel launches",
+    )
     args = parser.parse_args()
-    summary = summarize(args.sqlite)
+    if args.decode_engine:
+        summary = summarize_decode(
+            args.sqlite,
+            args.decode_engine,
+            args.decode_steps,
+            args.decode_anchor_count,
+            args.decode_skip_tail,
+        )
+    else:
+        summary = summarize(args.sqlite)
     encoded = json.dumps(summary, indent=2, sort_keys=True) + "\n"
     if args.output is None:
         print(encoded, end="")

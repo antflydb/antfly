@@ -5427,14 +5427,16 @@ pub fn decoderRuntimeApplyRmsNormTripleWeightDevice(
     eps: f32,
 ) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
-    if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !first_weight.isDevice() or
         !second_weight.isDevice() or !third_weight.isDevice()) return null;
     if (hidden_size == 0 or input.ndim() != 2 or
         first_weight.ndim() != 1 or second_weight.ndim() != 1 or
         third_weight.ndim() != 1) return null;
     const rows: usize = @intCast(input.dim(0));
-    if (rows == 0 or rows > 32 or @as(usize, @intCast(input.dim(1))) != hidden_size) return null;
+    if (rows == 0 or rows > 896 or @as(usize, @intCast(input.dim(1))) != hidden_size) return null;
+    if (rows <= 32 and antfly_metal_decode_runtime_ready(runtime) == 0) return null;
+    if (rows > 32 and (hidden_size != 2816 or
+        !getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS"))) return null;
     if (@as(usize, @intCast(first_weight.dim(0))) != hidden_size or
         @as(usize, @intCast(second_weight.dim(0))) != hidden_size or
         @as(usize, @intCast(third_weight.dim(0))) != hidden_size) return null;
@@ -7078,6 +7080,7 @@ pub fn decoderRuntimeUploadMoeQ4_0Slots(
     slot_indices: []const u32,
     slot_bytes: []const u8,
     expert_stride: usize,
+    staging: ?*anyopaque,
 ) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return false;
@@ -7090,6 +7093,7 @@ pub fn decoderRuntimeUploadMoeQ4_0Slots(
         slot_indices.len,
         slot_bytes.ptr,
         expert_stride,
+        staging,
     ) == 0;
 }
 
@@ -22670,6 +22674,7 @@ pub extern fn antfly_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_d
     paged_v_row_stride: usize,
     suffix_tokens: usize,
 ) c_int;
+pub extern fn antfly_metal_q4_qkv_shared_input_available(runtime: ?*const RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_encode_quantized_qkv(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
@@ -22691,6 +22696,7 @@ pub extern fn antfly_metal_encode_quantized_qkv(
     v_output_handle: ?*anyopaque,
     v_offset: usize,
     scratch: ?*anyopaque,
+    shared_input_only: u32,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
@@ -23208,6 +23214,7 @@ pub extern fn antfly_metal_decode_runtime_upload_moe_q4_0_slots(
     upload_count: usize,
     slot_bytes: [*c]const u8,
     expert_stride: usize,
+    staging: ?*anyopaque,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_moe_forward_q4_0_slots_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -26898,6 +26905,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     slot: usize,
     in_dim: usize,
     out_dim: usize,
+    reuse_published_mapping: bool,
 ) !?PackedMoeLinearDescriptor {
     if (preparedBindingRetired(self, .linear, slot)) return null;
     const runtime = self.raw_decode_runtime orelse return null;
@@ -26919,6 +26927,24 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     const kind = quantizedRuntimeLinearKind(storage);
     if (kind != .q4_0) return null;
     const format = metalQuantFormatForKind(kind);
+    const descriptor: PackedMoeLinearDescriptor = .{
+        .slot = slot,
+        .format = format,
+        .source_out_dim = meta.source_out_dim,
+        .row_offset = row_offset,
+        .expert_count = expert_count,
+    };
+    const prepared = rawLinearSlotPrepared(self, slot);
+    if (prepared and (self.raw_linear_slot_kinds[slot] != .quantized or
+        self.raw_linear_slot_in_dims[slot] != in_dim or
+        self.raw_linear_slot_out_dims[slot] != flat_out_dim or
+        self.raw_linear_slot_runtime_prepared_kind[slot] != kind)) return null;
+    const span = mappedQuantRawSpan(storage, storage.raw_bytes, @alignOf(u16)) orelse return null;
+    // The caller proved the same raw weight span still owns the same slot
+    // generation. A model-buffer binding already publishes every row in it.
+    if (reuse_published_mapping and prepared and self.raw_linear_slot_model_buffer_bound[slot])
+        return descriptor;
+
     // The resident A4B qualification lane can publish the complete GGUF mmap
     // as one Metal allocation. Every packed expert slot then binds an offset
     // into that allocation, preserving the mmap as the only source of truth.
@@ -26926,7 +26952,6 @@ pub fn decoderRuntimePreparePackedMoeLinear(
         "ANTFLY_METAL_ENABLE_A4B_MODEL_BUFFER",
         "ANTFLY_METAL_DISABLE_A4B_MODEL_BUFFER",
     );
-    const span = mappedQuantRawSpan(storage, storage.raw_bytes, @alignOf(u16)) orelse return null;
     if (model_buffer_requested and !self.raw_model_mapped_buffer_prepared) {
         const source = storage.raw_mmap_source_bytes orelse return null;
         if (source.len == 0 or antfly_metal_decode_runtime_prepare_model_mapped_buffer(
@@ -26937,14 +26962,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
         self.raw_model_mapped_buffer_prepared = true;
     }
 
-    if (rawLinearSlotPrepared(self, slot)) {
-        if (self.raw_linear_slot_kinds[slot] != .quantized or
-            self.raw_linear_slot_in_dims[slot] != in_dim or
-            self.raw_linear_slot_out_dims[slot] != flat_out_dim or
-            self.raw_linear_slot_runtime_prepared_kind[slot] != kind)
-        {
-            return null;
-        }
+    if (prepared) {
         if (model_buffer_requested and !self.raw_linear_slot_model_buffer_bound[slot]) {
             if (antfly_metal_decode_runtime_prepare_quantized_linear_slot_no_copy_region(
                 runtime,
@@ -26959,13 +26977,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
             ) != 0) return null;
             self.raw_linear_slot_model_buffer_bound[slot] = true;
         }
-        return .{
-            .slot = slot,
-            .format = format,
-            .source_out_dim = meta.source_out_dim,
-            .row_offset = row_offset,
-            .expert_count = expert_count,
-        };
+        return descriptor;
     }
 
     // A private upload of the routed expert set duplicates most of the 26B
@@ -26998,13 +27010,7 @@ pub fn decoderRuntimePreparePackedMoeLinear(
     self.raw_linear_slot_runtime_prepared_modes[slot] = .mapped_shared;
     self.raw_linear_slot_disable_mapped_quant_weight[slot] = false;
     self.raw_linear_slot_model_buffer_bound[slot] = model_buffer_requested;
-    return .{
-        .slot = slot,
-        .format = format,
-        .source_out_dim = meta.source_out_dim,
-        .row_offset = row_offset,
-        .expert_count = expert_count,
-    };
+    return descriptor;
 }
 
 /// Describe one packed Q4_0 expert tensor without publishing a Metal buffer.
@@ -29576,6 +29582,38 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
     q_out_dim: usize,
     kv_out_dim: usize,
 ) !?RuntimeLinearTripleResult {
+    return tryGroupedQkv(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_out_dim, kv_out_dim, false);
+}
+
+pub fn tryApplySharedInputQuantizedLinearQkv(
+    self: anytype,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    q_out_dim: usize,
+    kv_out_dim: usize,
+) !?RuntimeLinearTripleResult {
+    if (rows != 1 or in_dim != 2816 or q_out_dim != 4096 or kv_out_dim != 2048) return null;
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_q4_qkv_shared_input_available(runtime) == 0) return null;
+    return tryGroupedQkv(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_out_dim, kv_out_dim, true);
+}
+
+fn tryGroupedQkv(
+    self: anytype,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    q_out_dim: usize,
+    kv_out_dim: usize,
+    shared_input_only: bool,
+) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or rows == 0) return null;
@@ -29589,8 +29627,13 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
     const k_format = metalQuantFormatForKind(k_kind);
     const v_format = metalQuantFormatForKind(v_kind);
     if (q_format == .unsupported or k_format == .unsupported or v_format == .unsupported) return null;
+    if (shared_input_only and (q_format != .q4_0 or k_format != .q4_0 or v_format != .q4_0)) return null;
     if (rows > std.math.maxInt(i32) or q_out_dim > std.math.maxInt(i32) or kv_out_dim > std.math.maxInt(i32)) return null;
-    var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
+    var planes = projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim }) catch |err| {
+        // Separate projections can reuse smaller buffers if the combined bank does not fit.
+        if (shared_input_only and err == error.MetalBufferAllocFailed) return null;
+        return err;
+    };
     var published = false;
     defer if (!published) for (&planes) |*plane| plane.deinit();
     var scratch = MetalTensor.empty;
@@ -29602,7 +29645,7 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
             else => return err,
         };
     }
-    const rc = antfly_metal_encode_quantized_qkv(runtime, @backingInt(q_format), @backingInt(k_format), @backingInt(v_format), q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, planes[0].deviceHandle(), planes[0].deviceByteOffset(), planes[1].deviceHandle(), planes[1].deviceByteOffset(), planes[2].deviceHandle(), planes[2].deviceByteOffset(), scratch.deviceHandle());
+    const rc = antfly_metal_encode_quantized_qkv(runtime, @backingInt(q_format), @backingInt(k_format), @backingInt(v_format), q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, planes[0].deviceHandle(), planes[0].deviceByteOffset(), planes[1].deviceHandle(), planes[1].deviceByteOffset(), planes[2].deviceHandle(), planes[2].deviceByteOffset(), scratch.deviceHandle(), @intFromBool(shared_input_only));
     if (!try ordinaryProjectionDispatch(rc)) return null;
     for (&planes, [3]usize{ q_slot, k_slot, v_slot }, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim }) |*output, slot, width| {
         if (!applyRuntimeLinearBiasDevice(self, slot, output, rows, width)) return error.MetalProjectionBiasDispatchFailed;
@@ -36871,6 +36914,42 @@ test "metal native decoderRuntimeApplyLinear q8_0 device rows match reference" {
             try std.testing.expectApproxEqAbs(expected, actual[r * out_dim + o], 1e-4);
         }
     }
+}
+
+test "shared QKV bank allocation failure declines before encoding" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const width = 4096;
+    const raw: [18 * width]u8 = @splat(0);
+    const storage = QuantizedStorage{
+        .tensor_type = .{ .known = .Q4_0 },
+        .raw_bytes = &raw,
+        .shape = &.{ width, 32 },
+        .raw_owned = false,
+        .allocator = std.testing.allocator,
+    };
+    var bias: [width]f32 = @splat(0);
+    var dummy = [_]f32{0};
+    var stats: ops.NativeQuantTimingStats = .{};
+    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+        .weight = MetalTensor.borrowed(&dummy, 1, &.{0}),
+        .bias = MetalTensor.borrowed(&bias, width, &.{width}),
+        .quantized_storage = @as(?*const QuantizedStorage, &storage),
+        .slot = 0,
+        .in_dim = 32,
+        .out_dim = width,
+        .retain_dense_fallback = false,
+    }, &stats));
+    var input = try MetalTensor.deviceAllocate(runtime, 32 * @sizeOf(f32), .private, &.{ 1, 32 });
+    defer input.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_embedding_workspace(runtime, 32 * 1024));
+    try beginFrame(runtime);
+    defer cancelFrame(runtime) catch {};
+    // A single projection fits the quota. The three-plane bank needs 48 KiB.
+    try std.testing.expectError(error.MetalBufferAllocFailed, tryGroupedQkv(&provider, 0, 0, 0, input, 1, 32, width, width, false));
+    try std.testing.expect(try tryGroupedQkv(&provider, 0, 0, 0, input, 1, 32, width, width, true) == null);
 }
 
 test "metal native qwen embedding workspace quota and frame retirement" {
@@ -47171,9 +47250,20 @@ test "A4B Metal Q4_0 expert slot arena matches dequantized routed FFN" {
     slot_map[3] = 1;
     const uploaded_slots = [_]u32{ 0, 1 };
     var expected: [hidden]f32 = undefined;
+    var baseline: [hidden]f32 = undefined;
     const counters_before = runtimeMemorySnapshot(runtime);
 
-    for (0..2) |pass| {
+    const fused_env = "ANTFLY_INFERENCE_METAL_FUSED_SLOT_ACTIVATION";
+    const old_fused = if (std.c.getenv(fused_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
+    defer if (old_fused) |value| {
+        _ = setenv(fused_env, value.ptr, 1);
+        allocator.free(value);
+    } else {
+        _ = unsetenv(fused_env);
+    };
+
+    for (0..3) |pass| {
+        try std.testing.expectEqual(@as(c_int, 0), setenv(fused_env, if (pass == 2) "1" else "0", 1));
         var route_ids: [top_k]u32 = undefined;
         var route_weights: [top_k]f32 = undefined;
         try beginFrame(runtime);
@@ -47203,12 +47293,24 @@ test "A4B Metal Q4_0 expert slot arena matches dequantized routed FFN" {
                 inter,
             ));
             try std.testing.expect(decoderRuntimePublishMoeExpertSlotMap(&provider, layer, &slot_map));
+        }
+        if (pass < 2) {
+            const staging = if (pass == 1)
+                antfly_metal_buffer_alloc_fresh(runtime, slot_images.len, 0) orelse return error.TestUnexpectedResult
+            else
+                null;
+            defer if (staging) |handle| antfly_metal_buffer_release(handle);
+            if (staging) |handle| {
+                const raw = antfly_metal_buffer_contents(handle) orelse return error.TestUnexpectedResult;
+                @memcpy(@as([*]u8, @ptrCast(raw))[0..slot_images.len], slot_images);
+            }
             try std.testing.expect(decoderRuntimeUploadMoeQ4_0Slots(
                 &provider,
                 layer,
                 &uploaded_slots,
                 slot_images,
                 expert_stride,
+                staging,
             ));
         }
         var output = (try decoderRuntimeMoeForwardQ4_0SlotsDevice(
@@ -47251,6 +47353,11 @@ test "A4B Metal Q4_0 expert slot arena matches dequantized routed FFN" {
         var output_mut = try output.readView();
         defer output_mut.deinit();
         const actual = try tensorHostSlice(&output_mut);
+        if (pass == 0) {
+            @memcpy(&baseline, actual);
+        } else {
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&baseline), std.mem.sliceAsBytes(actual));
+        }
         for (expected, actual, 0..) |want, got, index| {
             if (!std.math.approxEqAbs(f32, want, got, 2e-3)) {
                 std.debug.print("A4B slot arena mismatch pass={d} index={d} expected={d} got={d}\n", .{ pass, index, want, got });
@@ -47259,13 +47366,13 @@ test "A4B Metal Q4_0 expert slot arena matches dequantized routed FFN" {
         }
     }
     const counters_after = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(counters_before.moe_slot_arena_attempt_count + 2, counters_after.moe_slot_arena_attempt_count);
-    try std.testing.expectEqual(counters_before.moe_slot_arena_success_count + 2, counters_after.moe_slot_arena_success_count);
+    try std.testing.expectEqual(counters_before.moe_slot_arena_attempt_count + 3, counters_after.moe_slot_arena_attempt_count);
+    try std.testing.expectEqual(counters_before.moe_slot_arena_success_count + 3, counters_after.moe_slot_arena_success_count);
     try std.testing.expectEqual(counters_before.moe_slot_map_publication_attempt_count + 1, counters_after.moe_slot_map_publication_attempt_count);
     try std.testing.expectEqual(counters_before.moe_slot_map_publication_success_count + 1, counters_after.moe_slot_map_publication_success_count);
-    try std.testing.expectEqual(counters_before.moe_slot_upload_batch_count + 1, counters_after.moe_slot_upload_batch_count);
-    try std.testing.expectEqual(counters_before.moe_slot_upload_count + @as(u64, @intCast(uploaded_slots.len)), counters_after.moe_slot_upload_count);
-    try std.testing.expectEqual(counters_before.moe_slot_upload_bytes + @as(u64, @intCast(slot_images.len)), counters_after.moe_slot_upload_bytes);
+    try std.testing.expectEqual(counters_before.moe_slot_upload_batch_count + 2, counters_after.moe_slot_upload_batch_count);
+    try std.testing.expectEqual(counters_before.moe_slot_upload_count + @as(u64, @intCast(2 * uploaded_slots.len)), counters_after.moe_slot_upload_count);
+    try std.testing.expectEqual(counters_before.moe_slot_upload_bytes + @as(u64, @intCast(2 * slot_images.len)), counters_after.moe_slot_upload_bytes);
 }
 
 const MappedSelectedExpertPageSpan = struct {

@@ -15963,16 +15963,31 @@ pub const Node = struct {
             prompt = expanded;
         }
         const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
-            allocator,
-            model_dir,
-            messages,
-            gpt_config,
-            qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
-            if (audio_projector) |store| &store.gguf.parsed else null,
-            control,
-            inspection,
-        );
+        var media_admission = media: {
+            const AdmittedAllocator = @import("../backends/admitted_allocator.zig").AdmittedAllocator;
+            // Packet tables are temporary and may grow before the generation
+            // reservation. Charge growth to the process and free it before
+            // acquiring that reservation.
+            var probe = AdmittedAllocator{
+                .backing = std.heap.smp_allocator,
+                .session = model.session.withAdmissionControl(control),
+            };
+            defer probe.deinit();
+            const probe_allocator = if (audio_projector != null and AdmittedAllocator.fromAllocator(allocator) == null)
+                probe.allocator()
+            else
+                allocator;
+            break :media generation.nativeGenerationMediaAdmissionWithInspection(
+                probe_allocator,
+                model_dir,
+                messages,
+                gpt_config,
+                qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
+                if (audio_projector) |store| &store.gguf.parsed else null,
+                control,
+                inspection,
+            ) catch |err| return if (err == error.OutOfMemory) probe.admission_error orelse err else err;
+        };
         const preliminary_media_allowance = generation.nativeGenerationPreliminaryMediaTokenAllowance(messages, gpt_config);
         const prompt_token_limit = try generation.nativeGenerationPromptTokenLimit(
             gpt_config,
@@ -15998,6 +16013,7 @@ pub const Node = struct {
         var count: usize = 0;
         while (count < encoded.attention_mask.len and encoded.attention_mask[count] != 0) : (count += 1) {}
         const total = try generation.estimateNativeGenerationPromptTokenCount(count, media_admission.token_allowance, gpt_config, null, @intCast(@max(max_tokens, 1)), speculative_bonus_tokens);
+        try media_admission.accountVisibility(total);
         return .{
             .allocator = allocator,
             .token_count = total,
@@ -18890,6 +18906,7 @@ pub const Node = struct {
                     .message = "prompt exceeds the model context window after reserving output tokens",
                 });
             }
+            if (generationRequestFailure(err) != null) return generationErrorResponse(ctx, err);
             return ctx.status(500).json(.{ .@"error" = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err) });
         };
         defer prompt_estimate.deinit();
@@ -20264,6 +20281,7 @@ pub const Node = struct {
             var msg_images = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_images.deinit(allocator);
             var msg_video: ?[]const u8 = null;
+            var video_text_offset: ?usize = null;
             var msg_audio = std.ArrayListUnmanaged([]const u8).empty;
             defer msg_audio.deinit(allocator);
             var msg_parts = std.ArrayListUnmanaged(generation.Message.ContentPart).empty;
@@ -20355,6 +20373,7 @@ pub const Node = struct {
                                         decoded_video.appendAssumeCapacity(attachment.data);
                                         decoded_video_owned.appendAssumeCapacity(false);
                                         msg_video = attachment.data;
+                                        video_text_offset = text_buf.items.len;
                                     } else {
                                         return error.UnsupportedGenerateMediaMimeType;
                                     }
@@ -20395,6 +20414,7 @@ pub const Node = struct {
                                     decoded_video_owned.appendAssumeCapacity(true);
                                     owns_decoded_data = false;
                                     msg_video = decoded_payload.data;
+                                    video_text_offset = text_buf.items.len;
                                 } else {
                                     return error.UnsupportedGenerateMediaMimeType;
                                 }
@@ -20463,6 +20483,7 @@ pub const Node = struct {
                 .image_bytes = msg_img_slice,
                 .audio_bytes = msg_audio_slice,
                 .video_bytes = msg_video,
+                .video_text_offset = video_text_offset,
                 .content_parts = msg_part_slice,
             });
             owns_content = false;
@@ -21688,6 +21709,8 @@ pub const Node = struct {
                                 .message = "prompt exceeds the model context window after reserving output tokens",
                                 .retryable = false,
                             }
+                        else if (generationRequestFailure(err) != null)
+                            batchGenerationError(err)
                         else
                             .{ .code = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err), .retryable = false };
                         pending[idx] = false;
@@ -37356,6 +37379,7 @@ test "generate parser gives video its own field without counting it as audio" {
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_audio.len);
     try std.testing.expectEqual(@as(usize, 0), messages.decoded_images.len);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, messages.messages[0].video_bytes.?);
+    try std.testing.expectEqual(@as(?usize, "describe".len), messages.messages[0].video_text_offset);
     try std.testing.expectEqualStrings("describe", messages.messages[0].content);
     try std.testing.expect(messages.messages[0].content_parts == null);
     try std.testing.expect(generateMessagesHaveMedia(messages.messages));
@@ -37415,6 +37439,7 @@ test "generate parser releases video media on every allocation failure" {
             var messages = try target.parseGenerateMessagesWithBudgetAndAttachments(allocator, body, &budget, media);
             defer messages.deinit();
             try std.testing.expectEqual(@as(usize, 1), messages.decoded_video.len);
+            try std.testing.expectEqual(@as(?usize, 1), messages.messages[messages.messages.len - 1].video_text_offset);
         }
     };
     try std.testing.checkAllAllocationFailures(backing_allocator, Runner.run, .{ &node, parsed.value, &attachments });
@@ -47706,6 +47731,9 @@ fn generationRequestFailure(err: anyerror) ?GenerationRequestFailure {
         error.UnsupportedInkling2Speculation => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 speculation requires mtp.safetensors, greedy decoding and speculative_k between 1 and 7", .retryable = false },
         error.InvalidInkling2Context, error.InferenceInputTokensExceeded => .{ .status = 400, .code = "INPUT_TOKENS_EXCEEDED", .message = "the generation request exceeds the input or model context limit", .retryable = false },
         error.InvalidInkling2Image => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "Inkling 2 accepts valid user and tool images up to 4096 pixels per side", .retryable = false },
+        error.AudioTooLarge => .{ .status = 400, .code = "AUDIO_TOO_LARGE", .message = "audio decoding exceeds the configured memory limit", .retryable = false },
+        error.AudioInputTooLong => .{ .status = 413, .code = "AUDIO_TOO_LONG", .message = "audio exceeds the model duration limit", .retryable = false },
+        error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput => .{ .status = 400, .code = "INVALID_AUDIO", .message = "unsupported, empty, or corrupt audio input", .retryable = false },
         error.UnsupportedVideoBackend => .{ .status = 400, .code = "UNSUPPORTED_VIDEO_BACKEND", .message = "video input requires a Gemma 4 generator with its projector", .retryable = false },
         error.UnsupportedMixedVideoInput => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "a request with video cannot also contain image or audio parts", .retryable = false },
         error.VideoLimitExceeded => .{ .status = 400, .code = "INVALID_MEDIA_LAYOUT", .message = "generation request may contain one video", .retryable = false },
@@ -47848,6 +47876,19 @@ fn nativeCheckpointErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Resp
         error.NativeKvFrameBusy => modelResourceBusyResponse(ctx),
         else => inferenceFailureResponse(ctx, err),
     };
+}
+
+test "generation rejects missing or invalid soundtracks as a permanent client error" {
+    for ([_]anyerror{ error.UnsupportedAudioFormat, error.EmptyAudioInput, error.InvalidAudioInput }) |err| {
+        const failure = generationRequestFailure(err).?;
+        try std.testing.expectEqual(@as(u16, 400), failure.status);
+        try std.testing.expectEqualStrings("INVALID_AUDIO", failure.code);
+        try std.testing.expect(!failure.retryable);
+    }
+    const duration_failure = generationRequestFailure(error.AudioInputTooLong).?;
+    try std.testing.expectEqual(@as(u16, 413), duration_failure.status);
+    try std.testing.expectEqualStrings("AUDIO_TOO_LONG", duration_failure.code);
+    try std.testing.expect(!duration_failure.retryable);
 }
 
 test "generation deadline errors retain canonical timeout and cancellation responses" {

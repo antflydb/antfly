@@ -1254,7 +1254,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_f32(ANTFLY_CUD
     extern __shared__ float parallel_scores[];
     unsigned int parallel_score_bytes;
     asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(parallel_score_bytes));
-    if (parallel_score_bytes != 0u) {
+    if (parallel_score_bytes != 0u && mask_len == 0u) {
         unsigned int key_start = 0u, key_end = 0u;
 {{visible_key_window}}
         const unsigned int warp_lane = lane & 31u;
@@ -2070,6 +2070,11 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, cons
                                                              unsigned sequence, unsigned heads, unsigned head_dim,
                                                              unsigned first_query, unsigned rows) {
     sdpa_f32_hd72_scores<1>(scores, query, key, sequence, heads, head_dim, first_query, rows);
+}
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q32k32(float *scores, const float *query, const float *key,
+                                                                unsigned sequence, unsigned heads, unsigned head_dim,
+                                                                unsigned first_query, unsigned rows) {
+    sdpa_f32_hd72_scores<4>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
 extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, const float *query, const float *key,
                                                              unsigned sequence, unsigned heads, unsigned head_dim,

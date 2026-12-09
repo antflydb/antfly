@@ -165,14 +165,16 @@ pub fn run(
             if (trace_boundaries) input_ready_ns = clock();
             break :blk try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cfg.hidden_size) });
         };
+        const forward_start_ns = if (trace_boundaries) clock() else 0;
         const result = try gpt.forwardA4bStage(cb, allocator, cfg, hidden, layers[0], layers[1], &context);
+        const forward_return_ns = if (trace_boundaries) clock() else 0;
         defer cb.free(result);
         if (prefill) consumed += rows;
         try w.writeInt(u32, @intCast(seq), .little);
         try w.writeInt(u32, @intCast(rows), .little);
         var output_ready_ns: u64 = 0;
         defer if (trace_boundaries and output_ready_ns != 0) {
-            std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns });
+            std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d} input_setup_ns={d} forward_call_ns={d} output_prepare_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns, forward_start_ns - input_ready_ns, forward_return_ns - forward_start_ns, output_ready_ns - forward_return_ns });
         };
         if (!last) {
             // The header occupies eight bytes in the freshly flushed writer.

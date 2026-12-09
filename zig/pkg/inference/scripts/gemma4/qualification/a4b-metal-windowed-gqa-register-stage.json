@@ -1,0 +1,455 @@
+{
+  "host": "Local Apple M4 Max",
+  "operation": "F16 paged GQA singleton decode, HD256, 16 query heads and 8 KV heads, 1024-token sliding window, page size 16. Split stage produces F32 partial outputs, row maxima and row sums; downstream reducer unchanged.",
+  "workload": "Deterministic synthetic FP32 queries and F16 keys and values, xorshift seed 0x4a91b72d. Each tested pair reads the same buffers. Each arm writes different poison words before the first pair. All output words and both statistics compared bitwise after every pair. Reversed page tables and affine addresses covered.",
+  "method": "Eight alternating GPU pairs per case; each command buffer contains 16 serial stage dispatches with one pipeline. Median microseconds per dispatch after discarding the first pair. Screen includes no package or model startup. Unrelated CPU builds were present on this Mac.",
+  "control_threadgroup_bytes": 14272,
+  "register_threadgroup_bytes": 6080,
+  "scope": "Qualification patch only. Generated stage bitwise checks and diagnostic CLI short screens passed. The wall-clock reduction fell below the 0.6 ms per decode step advancement gate. The local Mac declined resident CLI admission under its default memory reservation. Model-level screening used Stinkbug.",
+  "candidate_source_sha256": "6b32d4c8d68ea4e9ece1ff65534a592082c27770cc66b80faecbc7e74b435cca",
+  "control_source_sha256": "e68514de70db7a848070ec32f1b0ca96ba2ded6503bc4636ddeacf88476baf79",
+  "output_word_comparisons": 26155008,
+  "mismatches": 0,
+  "cases": [
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 8,
+      "kv_tokens": 870,
+      "partial_words": 33024,
+      "control_us": 198.021,
+      "register_us": 102.875
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 8,
+      "kv_tokens": 1024,
+      "partial_words": 33024,
+      "control_us": 157.852,
+      "register_us": 91.37
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 8,
+      "kv_tokens": 1031,
+      "partial_words": 33024,
+      "control_us": 154.779,
+      "register_us": 69.674
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 8,
+      "kv_tokens": 1040,
+      "partial_words": 33024,
+      "control_us": 173.424,
+      "register_us": 113.469
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 8,
+      "kv_tokens": 3750,
+      "partial_words": 33024,
+      "control_us": 185.984,
+      "register_us": 108.969
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 16,
+      "kv_tokens": 870,
+      "partial_words": 66048,
+      "control_us": 30.594,
+      "register_us": 18.703
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 16,
+      "kv_tokens": 1024,
+      "partial_words": 66048,
+      "control_us": 33.833,
+      "register_us": 23.75
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 16,
+      "kv_tokens": 1031,
+      "partial_words": 66048,
+      "control_us": 43.169,
+      "register_us": 27.529
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 16,
+      "kv_tokens": 1040,
+      "partial_words": 66048,
+      "control_us": 48.391,
+      "register_us": 32.094
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 16,
+      "kv_tokens": 3750,
+      "partial_words": 66048,
+      "control_us": 241.081,
+      "register_us": 189.206
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 24,
+      "kv_tokens": 870,
+      "partial_words": 99072,
+      "control_us": 146.734,
+      "register_us": 88.594
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 24,
+      "kv_tokens": 1024,
+      "partial_words": 99072,
+      "control_us": 165.536,
+      "register_us": 95.909
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 24,
+      "kv_tokens": 1031,
+      "partial_words": 99072,
+      "control_us": 181.203,
+      "register_us": 106.349
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 24,
+      "kv_tokens": 1040,
+      "partial_words": 99072,
+      "control_us": 181.143,
+      "register_us": 103.854
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 24,
+      "kv_tokens": 3750,
+      "partial_words": 99072,
+      "control_us": 205.437,
+      "register_us": 122.898
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 32,
+      "kv_tokens": 870,
+      "partial_words": 115584,
+      "control_us": 66.711,
+      "register_us": 39.987
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 32,
+      "kv_tokens": 1024,
+      "partial_words": 132096,
+      "control_us": 161.469,
+      "register_us": 98.276
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 32,
+      "kv_tokens": 1031,
+      "partial_words": 132096,
+      "control_us": 175.344,
+      "register_us": 108.211
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 32,
+      "kv_tokens": 1040,
+      "partial_words": 132096,
+      "control_us": 176.266,
+      "register_us": 107.401
+    },
+    {
+      "addressing": "reversed_pages",
+      "max_splits": 32,
+      "kv_tokens": 3750,
+      "partial_words": 132096,
+      "control_us": 187.753,
+      "register_us": 124.857
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 8,
+      "kv_tokens": 870,
+      "partial_words": 33024,
+      "control_us": 83.18,
+      "register_us": 42.992
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 8,
+      "kv_tokens": 1024,
+      "partial_words": 33024,
+      "control_us": 110.07,
+      "register_us": 56.5
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 8,
+      "kv_tokens": 1031,
+      "partial_words": 33024,
+      "control_us": 89.18,
+      "register_us": 45.513
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 8,
+      "kv_tokens": 1040,
+      "partial_words": 33024,
+      "control_us": 88.18,
+      "register_us": 44.018
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 8,
+      "kv_tokens": 3750,
+      "partial_words": 33024,
+      "control_us": 286.188,
+      "register_us": 153.154
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 16,
+      "kv_tokens": 870,
+      "partial_words": 66048,
+      "control_us": 33.742,
+      "register_us": 20.357
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 16,
+      "kv_tokens": 1024,
+      "partial_words": 66048,
+      "control_us": 35.422,
+      "register_us": 24.198
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 16,
+      "kv_tokens": 1031,
+      "partial_words": 66048,
+      "control_us": 40.609,
+      "register_us": 25.708
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 16,
+      "kv_tokens": 1040,
+      "partial_words": 66048,
+      "control_us": 44.234,
+      "register_us": 28.456
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 16,
+      "kv_tokens": 3750,
+      "partial_words": 66048,
+      "control_us": 281.289,
+      "register_us": 207.445
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 24,
+      "kv_tokens": 870,
+      "partial_words": 99072,
+      "control_us": 81.031,
+      "register_us": 48.326
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 24,
+      "kv_tokens": 1024,
+      "partial_words": 99072,
+      "control_us": 143.836,
+      "register_us": 93.57
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 24,
+      "kv_tokens": 1031,
+      "partial_words": 99072,
+      "control_us": 180.586,
+      "register_us": 104.138
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 24,
+      "kv_tokens": 1040,
+      "partial_words": 99072,
+      "control_us": 180.57,
+      "register_us": 102.081
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 24,
+      "kv_tokens": 3750,
+      "partial_words": 99072,
+      "control_us": 194.727,
+      "register_us": 113.211
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 32,
+      "kv_tokens": 870,
+      "partial_words": 115584,
+      "control_us": 57.383,
+      "register_us": 33.878
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 32,
+      "kv_tokens": 1024,
+      "partial_words": 132096,
+      "control_us": 108.133,
+      "register_us": 88.805
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 32,
+      "kv_tokens": 1031,
+      "partial_words": 132096,
+      "control_us": 175.599,
+      "register_us": 106.104
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 32,
+      "kv_tokens": 1040,
+      "partial_words": 132096,
+      "control_us": 176.086,
+      "register_us": 105.135
+    },
+    {
+      "addressing": "affine",
+      "max_splits": 32,
+      "kv_tokens": 3750,
+      "partial_words": 132096,
+      "control_us": 171.109,
+      "register_us": 117.625
+    }
+  ],
+  "stinkbug_cli": {
+    "host": "Stinkbug",
+    "package_sha256": "fdda0159a05b510d9864fcf05780a1ffb7e2f9f4c2ef1c3234d4af26bc62bbce",
+    "separate_stage_sha256": "6b32d4c8d68ea4e9ece1ff65534a592082c27770cc66b80faecbc7e74b435cca",
+    "runs": [
+      {
+        "arm": "candidate-long",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 461,
+        "prefill_ms": 3524
+      },
+      {
+        "arm": "candidate-long2",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 460,
+        "prefill_ms": 3522
+      },
+      {
+        "arm": "candidate-separate-870",
+        "prompt_count": 870,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_count": 32,
+        "output_sha256": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 447,
+        "prefill_ms": 818
+      },
+      {
+        "arm": "candidate-separate-long",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 449,
+        "prefill_ms": 3524
+      },
+      {
+        "arm": "candidate-separate-long2",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 449,
+        "prefill_ms": 3529
+      },
+      {
+        "arm": "control-870",
+        "prompt_count": 870,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_count": 32,
+        "output_sha256": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 455,
+        "prefill_ms": 816
+      },
+      {
+        "arm": "control-long",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 451,
+        "prefill_ms": 3523
+      },
+      {
+        "arm": "control-long2",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 452,
+        "prefill_ms": 3521
+      },
+      {
+        "arm": "control-separate-870",
+        "prompt_count": 870,
+        "prompt_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "output_count": 32,
+        "output_sha256": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 456,
+        "prefill_ms": 818
+      },
+      {
+        "arm": "control-separate-long",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 453,
+        "prefill_ms": 3526
+      },
+      {
+        "arm": "control-separate-long2",
+        "prompt_count": 3750,
+        "prompt_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_count": 32,
+        "output_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "matched_local_stage_dispatches": 800,
+        "decode_ms": 454,
+        "prefill_ms": 3523
+      }
+    ],
+    "method": "No-build diagnostic on the ordinary resident CLI. Both arms intercept identical stage calls; the candidate binds a separate pipeline compiled from the generated stage and uses 6,080 bytes of dynamic shared memory. Both retain the package shader on all other dispatches. The earlier inline source substitution also modified compilation of the shared entry and is retained as a rejected diagnostic.",
+    "correctness": "For the long prompt, all 32 IDs reproduced the archived long history on both arms. On the medium prompt both arms reproduced each other exactly, including the last 16 IDs, but both differ at index 16 from the archived history for a separately configured medium profile.",
+    "decision": "Long A/B/B/A saves 4.5 ms over 31 decode steps. Medium A/B saves 9 ms over 31 decode steps. Both fell below the 0.6 ms per step screening threshold; retire the candidate to a qualification patch without enabling a production switch."
+  }
+}

@@ -51,6 +51,7 @@ pub const PreparedPrompt = struct {
     ple_token_ids: ?[]i64 = null,
     input_embeddings: ?ops.CT,
     attn_or_mask: ?[]u8,
+    frame_visibility_on_sliding_layers: bool = false,
 
     pub fn deinit(self: *PreparedPrompt, cb: *const ComputeBackend) void {
         self.allocator.free(self.token_ids);

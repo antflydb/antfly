@@ -444,6 +444,7 @@ fn prepareLoadedHostSession(allocator: std.mem.Allocator, model_path: []const u8
     }
     var host_preparation = preparation.weights;
     host_preparation.include_auxiliary_tensors = preparation.backend == .pjrt;
+    host_preparation.bind_native_packed_experts = preparation.backend == .native and host_preparation.intent == .execute;
     var prepared = try host_weights.prepare(allocator, model_path, loaded_model, host_preparation);
     defer prepared.deinit();
     const mf = loaded_model.manifest;
