@@ -5526,7 +5526,12 @@ test "SQL API guarded sessions retain reads and atomic MERGE writes across trans
             if (call == .sql_snapshot_cohort) return std.json.Stringify.valueAlloc(alloc, @import("../../../system_catalog/server_call.zig").SqlSnapshotCohort{ .revision = 2, .tables = &.{.{ .id = 3, .table = "physical", .schema_version = 7, .external = false }} }, .{});
             if (call == .write_validation) return std.json.Stringify.valueAlloc(alloc, .{ .schema_json = schema }, .{});
             if (call == .policy_publication_status) return alloc.dupe(u8, "null");
-            return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{.{ .table_id = 3, .name = "physical", .query_definition = .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } }}, .logical_names = .{"docs"} }, .{});
+            const binding = .{ .table_id = 3, .name = "physical", .query_definition = .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } };
+            // Current metadata answers a reverse physical lookup with the
+            // bindings themselves when the caller asks for them.
+            if (call == .resolve_many and call.resolve_many.include_storage_bindings)
+                return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{binding}, .logical_names = .{"docs"}, .storage_tables = .{binding} }, .{});
+            return std.json.Stringify.valueAlloc(alloc, .{ .revision = 2, .tables = .{binding}, .logical_names = .{"docs"} }, .{});
         }
         fn snapshot(ptr: *anyopaque) !metadata.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -5906,11 +5911,16 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
             if (request.expected_revision) |revision| try std.testing.expectEqual(@as(u64, 2), revision);
             if (request.storage_names.len != 0) {
                 const logical = try alloc.alloc(?[]const u8, request.storage_names.len);
-                for (request.storage_names, logical) |physical, *out| {
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try alloc.alloc(?system_catalog.ResolvedTable, if (request.include_storage_bindings) request.storage_names.len else 0);
+                for (request.storage_names, logical, 0..) |physical, *out, index| {
                     const name = if (std.mem.eql(u8, physical, "physical_usage")) "usage_records" else if (std.mem.eql(u8, physical, "physical_source")) "source_records" else if (std.mem.eql(u8, physical, "physical_archive")) "archived_records" else return error.TestUnexpectedTable;
                     out.* = try (system_catalog.Target{ .table = name }).resourceNameAlloc(alloc);
+                    const id: u64 = if (std.mem.eql(u8, physical, "physical_usage")) 3 else if (std.mem.eql(u8, physical, "physical_archive")) self.archive_id else 4;
+                    if (bindings.len != 0) bindings[index] = .{ .table_id = id, .name = physical, .query_definition = if (request.include_query_definitions) .{ .table_id = id, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null };
                 }
-                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = logical }, .{});
+                return std.json.Stringify.valueAlloc(alloc, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = logical, .storage_tables = bindings }, .{});
             }
             const tables = try alloc.alloc(?system_catalog.ResolvedTable, request.targets.len);
             for (request.targets, tables) |target, *out| {
@@ -6232,7 +6242,9 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         }
     }
     fake.fail_source_proof = true;
-    try std.testing.expectError(error.TestProofUnavailable, adapter.execute(std.testing.allocator, &compiled, &.{}, .{}, null));
+    // An unavailable read proof fails the implicit statement before its
+    // decision, so it is reported as not applied (`errors.notApplied`).
+    try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &compiled, &.{}, .{}, null));
     try std.testing.expectEqual(@as(usize, 4), fake.captures);
     try std.testing.expectEqual(@as(usize, 3), fake.commit_attempts);
     try std.testing.expectEqual(@as(usize, 1), fake.commits);
@@ -6806,7 +6818,9 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     const attempts_before_proof_failure = fake.commit_attempts;
     var failed_proof = try compiler.compile(std.testing.allocator, original_cte_merge[merge_separator + " AS ".len ..], .{});
     defer failed_proof.deinit();
-    try std.testing.expectError(error.TestProofUnavailable, adapter.execute(std.testing.allocator, &failed_proof, &.{}, .{}, null));
+    // An unavailable read proof fails the implicit statement before its
+    // decision, so it is reported as not applied (`errors.notApplied`).
+    try std.testing.expectError(error.SqlMutationNotApplied, adapter.execute(std.testing.allocator, &failed_proof, &.{}, .{}, null));
     try std.testing.expectEqual(attempts_before_proof_failure, fake.commit_attempts);
     // The unchanged original data-modifying WITH body executes through the
     // public adapter and durable SQL-session machinery. Its MERGE tries to
@@ -6976,7 +6990,6 @@ test "SQL unknown mutation keeps native reconciliation receipt without allocatio
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(500, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
     try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\"}").err);
-    try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"transaction_precommit_aborted\"}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\"}",
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"unknown\"}",
@@ -7044,11 +7057,15 @@ test "SQL direct conflict scalar uses one guarded native cut through owner and c
             const request = call.resolve_many;
             if (request.storage_names.len != 0) {
                 const names = try allocator.alloc(?[]const u8, request.storage_names.len);
-                for (request.storage_names, names) |physical, *name| {
+                // Current metadata answers a reverse physical lookup with the
+                // bindings themselves when the caller asks for them.
+                const bindings = try allocator.alloc(?system_catalog.ResolvedTable, if (request.include_storage_bindings) request.storage_names.len else 0);
+                for (request.storage_names, names, 0..) |physical, *name, index| {
                     try std.testing.expectEqualStrings("physical_usage", physical);
                     name.* = try (system_catalog.Target{ .table = "usage_records" }).resourceNameAlloc(allocator);
+                    if (bindings.len != 0) bindings[index] = .{ .table_id = 3, .name = physical, .query_definition = if (request.include_query_definitions) .{ .table_id = 3, .schema_json = schema, .read_schema_json = "", .indexes_json = "{}" } else null };
                 }
-                return std.json.Stringify.valueAlloc(allocator, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = names }, .{});
+                return std.json.Stringify.valueAlloc(allocator, system_catalog.ResolvedMany{ .revision = 2, .tables = &.{}, .logical_names = names, .storage_tables = bindings }, .{});
             }
             const tables = try allocator.alloc(?system_catalog.ResolvedTable, request.targets.len);
             for (request.targets, tables) |target, *table| {

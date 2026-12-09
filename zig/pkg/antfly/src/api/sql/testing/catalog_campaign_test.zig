@@ -527,6 +527,17 @@ const Owner = struct {
                 break :blk try std.json.Stringify.valueAlloc(a, found, .{});
             },
             .snapshot => try @import("../../../system_catalog/operations.zig").snapshotJson(self, a, context),
+            // DROP DATABASE/SCHEMA retire their scope through the metadata
+            // owner, exactly as the production system catalog routes them.
+            .scope_retirement_prepare => |prepare| blk: {
+                if (!context.setting_admin) return error.Forbidden;
+                break :blk try self.store.prepareScopeRetirementManifestJsonWithContext(a, self.metadata_group_id, prepare, context);
+            },
+            .scope_retirement_submit => |submit| try @import("../../../system_catalog/operations.zig").submitScopeRetirement(self, a, context, submit),
+            .scope_retirement_observation => |query| blk: {
+                if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+                break :blk try self.store.scopeRetirementObservationJson(a, self.metadata_group_id, query);
+            },
             else => return error.UnexpectedCatalogCall,
         };
         if (call == .mutate and self.lose_reply_once) {

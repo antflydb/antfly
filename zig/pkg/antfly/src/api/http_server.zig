@@ -31286,7 +31286,10 @@ test "exact replacement protects only changed extension-owned state" {
 
 test "authoritative catalog mutation boundaries reject orphaned semantic producers" {
     const orphan_enrichment =
-        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer\":{\"version\":2,\"provider\":\"antfly\",\"model\":\"model-a\",\"endpoint\":\"antfly:embedded\",\"region\":\"\",\"request_format\":\"\",\"sparse\":false,\"multimodal\":false,\"input_type\":\"\",\"truncate\":\"\"}}";
+        // Service boundaries see the stored catalog form, where the public
+        // `producer` object has already been normalized to the encoded
+        // `producer_json` string.
+        "{\"name\":\"orphan_dense_v1\",\"kind\":\"embedding\",\"field\":\"body\",\"expected_dims\":3,\"producer_json\":\"{\\\"version\\\":2,\\\"provider\\\":\\\"antfly\\\",\\\"model\\\":\\\"model-a\\\",\\\"endpoint\\\":\\\"antfly:embedded\\\",\\\"region\\\":\\\"\\\",\\\"request_format\\\":\\\"\\\",\\\"sparse\\\":false,\\\"multimodal\\\":false,\\\"input_type\\\":\\\"\\\",\\\"truncate\\\":\\\"\\\"}\"}";
     const FakeService = struct {
         alloc: std.mem.Allocator = std.testing.allocator,
         table: metadata_table_manager.TableRecord = .{
@@ -39860,6 +39863,24 @@ test "system catalog validates writes against table-specific extension data shap
             if (input == .resolve) {
                 try std.testing.expectEqualStrings("memories", input.resolve.table);
                 return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedTable{ .table_id = 10, .name = "memories" }, .{});
+            }
+            if (input == .policy_publication_status) return a.dupe(u8, "null");
+            if (input == .resolve_many) {
+                // Batch preparation resolves the physical table's binding.
+                for (input.resolve_many.storage_names) |name| try std.testing.expectEqualStrings("memories", name);
+                for (input.resolve_many.targets) |target| try std.testing.expectEqualStrings("memories", target.table);
+                try std.testing.expect(input.resolve_many.targets.len <= 1 and input.resolve_many.storage_names.len <= 1);
+                const binding: ?system_catalog.ResolvedTable = .{ .table_id = 10, .name = "memories", .query_definition = if (input.resolve_many.include_query_definitions) .{ .table_id = 10, .schema_json = "", .read_schema_json = "", .indexes_json = "{}" } else null };
+                const bindings = [_]?system_catalog.ResolvedTable{binding};
+                const name = try (system_catalog.Target{ .table = "memories" }).resourceNameAlloc(a);
+                defer a.free(name);
+                const reverse = input.resolve_many.storage_names.len != 0;
+                return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                    .revision = 1,
+                    .tables = if (reverse) &.{} else bindings[0..input.resolve_many.targets.len],
+                    .logical_names = if (reverse) &.{name} else &.{},
+                    .storage_tables = if (reverse and input.resolve_many.include_storage_bindings) &bindings else &.{},
+                }, .{});
             }
             try std.testing.expect(input == .write_validation);
             try std.testing.expectEqualStrings("memories", input.write_validation);

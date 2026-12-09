@@ -276,5 +276,5 @@ test "system catalog schema reader table publication shapes release compiled req
             try requireTableImages(a, before, after);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
