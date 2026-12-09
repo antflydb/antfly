@@ -47,6 +47,39 @@ const context_sources = local_sources.storage_db_enrichment_context_sources;
 const lineage = local_sources.storage_db_enrichment_context_dependency_store;
 const AudienceBinding = local_sources.storage_db_restore_staging_contract.AudienceBinding;
 
+/// A single selected table can recover its own document lineage from a
+/// sealed portable archive. Leave producer-free and native restores on the
+/// existing metadata command so they can still roll through older voters.
+pub fn hasSingleTableCohortLineage(alloc: std.mem.Allocator, plan: staging.Plan) !bool {
+    var single: ?staging.Target = null;
+    for (plan.targets) |target| {
+        if (target.empty_generation) continue;
+        if (single != null) return false;
+        single = target;
+    }
+    const target = single orelse return false;
+    if (target.source_artifacts.len == 0 or target.source_artifacts[0].format != .portable) return false;
+
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const configs = try @import("indexes.zig").collectArtifactEnrichmentsFromTableIndexesJson(a, target.table.indexes_json);
+    for (configs) |cfg| {
+        if (cfg.kind != .asset or cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
+            cfg.source != null or cfg.neighbor_context != null or cfg.prior_context != null) continue;
+        var declaration = try context_sources.parseStoredJson(a, cfg.context_sources_json);
+        defer declaration.deinit();
+        if (declaration.sources.len == 0) continue;
+        for (declaration.sources) |source| {
+            if (source.kind != .document) break;
+            if (source.table_id.len == 0) {
+                if (source.table.len != 0) break;
+            } else if (lineage.parseServerTableIdentity(source.table_id) != target.source_table_id) break;
+        } else return true;
+    }
+    return false;
+}
+
 /// The caller has verified the aggregate proof and bound the selected tables.
 /// Rebind by immutable identity so a same-named live table cannot become an
 /// input to a restored producer. Source names remain the admitted labels.
@@ -551,6 +584,28 @@ test "restore staging driver remaps document producers only through adopted coho
     try std.testing.expectEqualStrings(outside, producers[1].object.get("context_sources_json").?.string);
     const privacy = root.object.get("_privacy").?.object.get("enrichments").?.array.items;
     try std.testing.expectEqualStrings(owned, privacy[0].object.get("context_sources_json").?.string);
+
+    const local =
+        \\{"enrichments":[{"name":"brief","kind":"asset","source_field":"body","producer":{"type":"generator","config":{"provider":"antfly","model":"test-generator"}},"context_sources":{"own":{"document":{"key_from":"/parent"},"fields":["title"]}}}]}
+    ;
+    var shards = [_]staging.SourceArtifact{.{
+        .target_group_id = 21,
+        .source_namespace = .{ .table_id = 11, .shard_id = 10, .range_id = 10 },
+        .format = .portable,
+        .snapshot_path = "table.afb",
+        .artifact_size_bytes = 12,
+        .artifact_sha256 = @splat(4),
+    }};
+    targets[1].source_artifacts = &shards;
+    targets[1].table.indexes_json = local;
+    try std.testing.expect(!try hasSingleTableCohortLineage(a, plan));
+    plan.targets = targets[1..];
+    try std.testing.expect(try hasSingleTableCohortLineage(a, plan));
+    targets[1].table.indexes_json = "{}";
+    try std.testing.expect(!try hasSingleTableCohortLineage(a, plan));
+    targets[1].table.indexes_json = local;
+    shards[0].format = .native;
+    try std.testing.expect(!try hasSingleTableCohortLineage(a, plan));
 }
 
 test "restore staging driver retains migration pair without source coverage" {

@@ -876,12 +876,12 @@ pub const Plan = struct {
 
     /// Called after verifying every selected table against the same aggregate
     /// backup proof. Skipped and schema-only tables carry no restored rows.
-    pub fn bindCohortAudiences(self: *Plan, alloc: std.mem.Allocator) !void {
+    pub fn bindCohortAudiences(self: *Plan, alloc: std.mem.Allocator, include_single: bool) !void {
         var count: usize = 0;
         for (self.targets) |target| if (!target.empty_generation) {
             count += 1;
         };
-        if (count == 0) return;
+        if (count == 0 or (count == 1 and !include_single)) return;
         const bindings = try alloc.alloc(OwnerContract.AudienceBinding, count);
         errdefer alloc.free(bindings);
         var index: usize = 0;
@@ -2772,12 +2772,14 @@ test "relational integrity restore staging binds audiences only across a verifie
         .{ .source_table_id = 11, .table = .{ .table_id = 21, .name = "schema_only" }, .ranges = &.{}, .empty_generation = true },
     };
     var plan: Plan = .{ .id = @splat(1), .cohort_digest = @splat(4), .targets = &targets };
-    try plan.bindCohortAudiences(alloc);
+    try plan.bindCohortAudiences(alloc, false);
     defer alloc.free(plan.audience_bindings);
     const expected = [_]OwnerContract.AudienceBinding{ .{ .source_table = 7, .target_table = 17 }, .{ .source_table = 9, .target_table = 19 } };
     try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, &expected), plan.audience_bindings);
     var single: Plan = .{ .id = plan.id, .cohort_digest = plan.cohort_digest, .targets = targets[1..] };
-    try single.bindCohortAudiences(alloc);
+    try single.bindCohortAudiences(alloc, false);
+    try std.testing.expectEqual(@as(usize, 0), single.audience_bindings.len);
+    try single.bindCohortAudiences(alloc, true);
     defer alloc.free(single.audience_bindings);
     try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, expected[0..1]), single.audience_bindings);
     try std.testing.expectError(error.InvalidRestoreStaging, single.validateCohortAudienceBindings(expected[1..]));

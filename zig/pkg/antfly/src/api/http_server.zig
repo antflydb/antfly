@@ -26104,7 +26104,7 @@ pub const ApiHttpServer = struct {
         plan.source_location = req.location;
         plan.source_connection = req.connection orelse return error.InvalidRequest;
         if (proof != null) {
-            try plan.bindCohortAudiences(a);
+            try plan.bindCohortAudiences(a, try driver.hasSingleTableCohortLineage(a, plan));
             try driver.rebindCohortDocumentSources(a, &plan);
         }
         const authorizer: stored_destination_authorization.Authorizer = .{ .manager = self.cfg.user_manager, .auth_enabled = self.cfg.auth_enabled };
