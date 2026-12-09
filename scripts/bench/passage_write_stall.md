@@ -56,3 +56,7 @@ zig build-exe -O ReleaseFast --dep antfly_platform \
 Four readers each issue 512 closed-loop batches of 256 warm ordinal lookups while one publisher fills 1,048,576 other entries. The second distribution spaces page starts 4,096 ordinals apart. Alternate control and candidate runs on the same CPU allocation and compare fill duration with reader p99. This isolates map and lock costs. The HTTP workload includes storage, query execution and queueing.
 
 The reverse lookup benchmark reports nanoseconds per warm batch for 1, 10, 64 and 128 scattered vector IDs. Compare the checksum for each batch size across builds.
+
+Use `--read-start-after-batches 16` to time the first 16 writes before the concurrent reader starts, matching the phase boundary in the Wolfspider replay. `worst_write` in `summary.json` retains the batch ID, key, acknowledgement latency and correlated server events. Timestamps prefixed to the raw server log are the driver's monotonic time when it received each line.
+
+For a latency qualification, pass `--write-max-ms`, `--dense-p95-ms`, `--document-ready-ms` and `--dense-ready-ms` with budgets for the test machine and workload. The driver exits unsuccessfully when a supplied budget is exceeded or its measurement is missing. Write latency covers dispatch to acknowledgement. Dense latency includes scheduled dispatch delay. The readiness clocks start at process launch. Runs without budgets retain the diagnostic completion criteria.
