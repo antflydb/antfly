@@ -2916,6 +2916,68 @@ test "publication audience survives replacement and split without recording reje
     try testing.expectError(error.Forbidden, requirePublicationAudience(alloc, child.reader(), &.{ "summary", "second" }, audience[0..3]));
 }
 
+test "a revised source row requires its own publication intent even for identical output" {
+    const alloc = testing.allocator;
+    var source = MemoryStore{ .alloc = alloc };
+    defer source.deinit();
+    var plan = Plan.init(alloc);
+    defer plan.deinit();
+    const capture = try planRegister(alloc, source.reader(), &plan, "doc", "summary", &.{}, @splat(1));
+    try commit(&source, &plan);
+
+    const output = "unchanged generated result";
+    var output_digest: Digest = undefined;
+    Sha256.hash(output, &output_digest, .{});
+    var inputs = [_]ManifestInput{.{
+        .source = "source",
+        .table_id = "srv:20",
+        .key = "row:1",
+        .revision = @splat(4),
+        .row_digest = sourceRowDigest("{\"title\":\"same\",\"layout\":1}"),
+    }};
+    var input: PublishInput = .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = @splat(2),
+        .frontier = "{\"srv:20\":\"43\"}",
+        .inputs = &inputs,
+        .record_publication_audience = true,
+    };
+    try planPublishIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, input);
+    try commit(&source, &plan);
+    const first_execution = contextExecutionIdentity(&input.input_fingerprint);
+    inputs[0].row_digest = sourceRowDigest("{\"title\":\"same\",\"layout\":2}");
+    input.input_fingerprint = @splat(3);
+    const second_execution = contextExecutionIdentity(&input.input_fingerprint);
+    try planPublishIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, input);
+    try commit(&source, &plan);
+
+    const intent_key = try intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(intent_key);
+    const raw_intent = (try source.reader().get(alloc, intent_key)).?;
+    defer alloc.free(raw_intent);
+    const evidence = try intentEvidence(alloc, intent_key, raw_intent);
+    try testing.expect(evidence.row_digests);
+    try testing.expect(!evidence.inherited_audience);
+
+    try testing.expectError(error.InvalidContextIntent, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, false, second_execution));
+    try testing.expectError(error.EnrichmentSourceChanged, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, first_execution));
+    try testing.expectEqual(@as(usize, 0), plan.deletes.items.len);
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
+
+    try testing.expectEqual(Promotion.inherited, try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, second_execution));
+    try commit(&source, &plan);
+    const raw = (try loadBoundManifest(alloc, source.reader(), "doc", "summary", output)).?;
+    defer alloc.free(raw);
+    var manifest = try decodeManifestAlloc(alloc, raw);
+    defer manifest.deinit();
+    const fields = manifest.value().object;
+    try testing.expectEqual(@as(i64, manifest_format_with_row_digests), fields.get("format").?.integer);
+    const witnessed = fields.get("inputs").?.array.items[0];
+    try testing.expectEqual(inputs[0].row_digest, try manifestRowDigest(witnessed));
+    try testing.expectEqual(inputs[0].revision, parseRevision(witnessed.object.get("revision").?.string).?);
+}
+
 test "inherited publication audience binds to the output without changing the source frontier" {
     const alloc = testing.allocator;
     var source = MemoryStore{ .alloc = alloc };
