@@ -97,14 +97,14 @@ Use `text` for analyzed search and an exact scalar mapping for exact filters and
 
 The compact `x-antfly-types` shorthand still works for simple and multi-field search mappings, but it never enables exact sort on its own. Sort needs the detailed `x-antfly-field` form with `sortable: true`, so that doc-value storage and build cost land only on the scalar fields that asked for them. A mapping change rebuilds physical coverage. Once the write or rebuild visibility barrier completes, clients can issue `order_by` directly: Antfly validates a cold field on first use and fails closed if physical coverage is incomplete. Status reads never warm columns, so a safe but not-yet-validated field can remain `declared` until that first sort.
 
-An unfielded query such as `{"full_text_search":{"query":"cat"}}` searches the
+An unfielded text retriever such as `{"text":{"query":{"query":"cat"}}}` searches the
 `_all` field. Schemaless inferred text contributes to `_all`, but an explicit
 document schema does not automatically include its declared text fields.
 Set `"x-antfly-include-in-all": ["title", "body"]` on the object schema, as above,
 to include those fields in unfielded searches.
 
 A field can be indexed and searchable without contributing to `_all`.
-For example, `{"full_text_search":{"match":"cat","field":"body"}}` searches
+For example, `{"text":{"query":{"match":{"field":"body","text":"cat"}}}}` searches
 `body` directly even when it is not in `x-antfly-include-in-all`. If a fielded
 query finds a document but the unfielded query does not, check this schema
 setting before treating the result as missing index coverage. Changing the
@@ -131,8 +131,7 @@ need to select companion suffixes.
 ```json
 {
   "query": {"contains": "connection-refused", "field": "content"},
-  "execution": {"value_verification": {"allow_scan": true}},
-  "profile": true
+  "execution": {"value_verification": {"allow_scan": true}, "profile": true}
 }
 ```
 
@@ -176,54 +175,85 @@ for the contract and execution constraints.
 
 ## One Request, One Execution Shape
 
-A query request combines several inputs:
+A query request has one key per stage:
 
-- `query` or `full_text_search` supplies the scoring text query.
-- `semantic_search` supplies the vector query.
-- `filter_query` is an AND condition over the main query.
-- `exclusion_query` removes matching documents.
-- `graph_queries` run graph traversals or patterns alongside document search.
+- `query` decides which documents may appear: `bool.filter` and `bool.must` narrow the set, `bool.must_not` excludes.
+- `retrievers` are named ranked lists: `text` (full-text), `semantic` (vector), `graph_metric`, and `traverse` (graph neighbors of another list).
+- `fusion` combines several lists into one ranking.
+- `rerank` reorders the fused candidates in stages: `graph_metric`, `model` (a cross-encoder), `evaluate`; `pruner` drops the weak tail.
+- `graph` runs graph traversals or patterns alongside document search.
 - `aggregations` compute bucket and metric aggregations over the matching documents.
 - `hierarchy` returns direct chunk matches or groups them under their parent documents.
 - `order_by`, `search_after`, and `search_before` control exact ordered pages.
-- `reranker` and `pruner` post-process the selected results.
-- `fields` controls the response projection.
+- `fields` controls the response projection, and `execution` holds `timeout_ms` and `profile`.
 
-The planner normalizes the request into one execution shape. Full-text and semantic search both produce candidates, filters and exclusions narrow the eligible set, graph searches add relationship results, and sort or score ordering decides which page comes back.
+The planner normalizes the request into one execution shape. Retrievers produce candidates, `query` narrows the eligible set, graph operations add relationship results, and sort or score ordering decides which page comes back.
 
 ```json
 {
   "table": "articles",
-  "full_text_search": {
-    "query": "body:database"
+  "query": {"bool": {"filter": [
+    {"term": {"field": "published", "value": true}},
+    {"range": {"created_at": {"gte": "2026-01-01T00:00:00Z"}}}
+  ]}},
+  "retrievers": {
+    "text": {"text": {"query": {"match": {"field": "body", "text": "database"}}}}
   },
-  "filter_query": {
-    "query": "+published:true +created_at:[2026-01-01T00:00:00Z TO *]"
-  },
-  "order_by": [
-    {"field": "created_at", "desc": true}
-  ],
   "fields": ["title", "created_at"],
   "limit": 20,
-  "profile": true
+  "execution": {"profile": true}
 }
 ```
+
+The older top-level fields (`full_text_search`, `semantic_search`, `filter_query`, `exclusion_query`, `merge_config`, `reranker`, `graph_queries`) keep working through the v0.4 series.
+
+### Named Relations
+
+Each stage produces a relation that later parts of the request can name, the way a SQL `WITH` clause names a CTE:
+
+| Reference | Relation |
+|---|---|
+| `$matches` | every document the request matches |
+| `$retrievers.<name>` | one retriever's ranked list |
+| `$fused` | the fused window, before reranking |
+| `$candidates` | the window the rerank stages and `post_filter` see |
+| `$hits` | the returned page |
+| `$graph.<name>` | a graph operation's result |
+
+`hits` is the main output. `aggregations` and `graph` are further outputs computed from these relations; they never change `hits`. A graph operation starts from a relation (`"start": {"result_ref": "$hits"}`), and an aggregation reads one with `from`:
+
+```json
+{
+  "retrievers": {
+    "keywords": {"text": {"query": {"match": {"field": "body", "text": "database"}}}},
+    "meaning": {"semantic": {"index": "body_embedding", "text": "durable storage"}}
+  },
+  "aggregations": {
+    "all_tags": {"type": "terms", "field": "tag"},
+    "page_tags": {"type": "terms", "field": "tag", "from": "$hits"},
+    "keyword_tags": {"type": "terms", "field": "tag", "from": "$retrievers.keywords"}
+  },
+  "limit": 10
+}
+```
+
+A field aggregation reads `$matches` by default. An aggregation over `_computed.<name>` reads `$candidates`, where computed values are available. `post_filter` narrows `$candidates` into `$hits` without changing what `$candidates` aggregations count. Managed table queries support the named sources above. PostgreSQL foreign queries and published serverless searches use `$matches`.
 
 ## Scoring Order Versus Exact Order
 
 Full-text search uses analyzed text fields and returns BM25-style relevance. Use it when exact terms, phrases, field scoping, and lexical constraints matter. Vector search ranks by semantic similarity; use it when meaning matters more than wording. Hybrid search runs both and fuses the ranked sets, most often with Reciprocal Rank Fusion.
 
-When a request includes `semantic_search`, the primary order is semantic score or hybrid relevance. Exact field sorting stays separate on purpose: approximate vector top-k is not "all matching documents sorted by field". A request that could only be served by approximate overfetch and rerank pretending to be exact sort is rejected instead of answered with a misleading page.
+When a request includes a `semantic` retriever, the primary order is semantic score or hybrid relevance. Exact field sorting stays separate on purpose: approximate vector top-k is not "all matching documents sorted by field". A request that could only be served by approximate overfetch and rerank pretending to be exact sort is rejected instead of answered with a misleading page.
 
 ## Filters Shape the Eligible Set
 
-Filters are clauses that must match in addition to the main query. Exclusions remove documents after candidate selection. For scalar fields with native mappings, term, range, boolean, and date filters are evaluated from native field structures rather than parsed JSON.
+Filters are `query` clauses that must match in addition to the retrievers. Exclusions (`bool.must_not`) remove documents after candidate selection. For scalar fields with native mappings, term, range, boolean, and date filters are evaluated from native field structures rather than parsed JSON.
 
 This is what makes exact sort possible: an exact sorted page needs an exact eligible set. A broad filter with an `index_sort`-compatible order is served by scanning sorted segments. A selective filter usually works better as candidate-first doc-values top-N. A filter and sort combination the planner cannot serve exactly fails closed with a stable 422 reason rather than falling back to an unbounded stored-source scan.
 
 ## Graph Queries
 
-`graph_queries` is an operation-keyed DSL. Each named query contains exactly one of `traverse`, `match`, `shortest_path`, or `k_shortest_paths`. A traversal defaults to one hop, and stored documents come back only when the operation enables `include_documents`.
+`graph` is an operation-keyed DSL. Each named query contains exactly one of `traverse`, `match`, `shortest_path`, or `k_shortest_paths`. A traversal defaults to one hop, and stored documents come back only when the operation enables `include_documents`.
 
 Traversal, MATCH edges, shortest paths, and K-shortest paths all use the same stored-edge `direction`: `out` by default, `in` for reverse expansion, and `both` for undirected expansion. Store one physical relationship and select `both` when its semantics are undirected; a reciprocal edge is a second physical relationship and can produce a second binding or path.
 
@@ -231,16 +261,16 @@ Every result is self-describing through `kind`: MATCH returns `bindings` or `agg
 
 ### Seeding From Search Results
 
-`$query_results` seeds a graph operation from the final ranked result page, whether retrieval was lexical, vector, or fused:
+`$hits` seeds a graph operation from the final ranked result page, whether retrieval was lexical, vector, or fused:
 
 ```jsonc
 {
-  "full_text_search": {"query": "database"},
-  "graph_queries": {
+  "retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "database"}}}}},
+  "graph": {
     "citations": {
       "index": "citation_graph",
       "traverse": {
-        "start": {"result_ref": "$query_results", "limit": 20},
+        "start": {"result_ref": "$hits", "limit": 20},
         "edge_types": ["cites"],
         "max_depth": 1,
         "include_documents": true,
@@ -251,10 +281,10 @@ Every result is self-describing through `kind`: MATCH returns `bindings` or `agg
 }
 ```
 
-Traversal and path outputs can seed another operation with `$graph_results.<query-name>`. A path result contributes the endpoint node of each returned path. MATCH produces rows with several aliases, so a downstream selector also names the `binding`:
+Traversal and path outputs can seed another operation with `$graph.<operation-name>`. A path result contributes the endpoint node of each returned path. MATCH produces rows with several aliases, so a downstream selector also names the `binding`:
 
 ```jsonc
-{"result_ref": "$graph_results.authors_and_posts", "binding": "post", "limit": 100}
+{"result_ref": "$graph.authors_and_posts", "binding": "post", "limit": 100}
 ```
 
 Omit `limit` only when the referenced result is complete. Antfly rejects unbounded references to truncated result pages rather than returning a partial answer. Table-qualified identities use `{"key":"…","table":"…"}`; omitting `table`, or naming the queried table explicitly, has the same identity semantics.
@@ -267,7 +297,7 @@ Canonical paths keep that identity on nodes and edges. Each path edge uses typed
 
 ```jsonc
 {
-  "graph_queries": {
+  "graph": {
     "authored_replies": {
       "index": "social_graph",
       "match": {
@@ -320,7 +350,7 @@ This forms authored-post bindings with optional replies, and excludes bindings w
 
 ```jsonc
 {
-  "graph_queries": {
+  "graph": {
     "post_activity": {
       "index": "social_graph",
       "match": {
@@ -386,7 +416,7 @@ First issue an ordered query without a cursor. The response returns a retained
 ```json
 {
   "table": "articles",
-  "filter_query": {"query": "published:true"},
+  "query": {"term": {"field": "published", "value": true}},
   "order_by": [{"field": "created_at", "desc": true}],
   "limit": 20
 }
@@ -400,9 +430,7 @@ shape; replace the token and tuple with the actual response values:
 ```json
 {
   "table": "articles",
-  "filter_query": {
-    "query": "published:true"
-  },
+  "query": {"term": {"field": "published", "value": true}},
   "order_by": [
     {"field": "created_at", "desc": true}
   ],

@@ -97,7 +97,7 @@ func TestHostedCorpusProfilesKeepModelsDimensionsAndRoutingAligned(t *testing.T)
 	if semantic["embedder"].(map[string]any)["api_url"] != "https://inference.example/ai/v1" {
 		t.Fatal(semantic)
 	}
-	if config["provider"] != "antfly" || config["model"] != "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b" {
+	if config["provider"] != "antfly" || config["model"] != "google/embeddinggemma-2:safetensors" {
 		t.Fatal(config)
 	}
 	text := indexes[corpusTextIndex].(map[string]any)

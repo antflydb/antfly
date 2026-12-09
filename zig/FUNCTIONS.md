@@ -91,6 +91,14 @@ Illustrative candidate-scoped query:
 
 `evaluate` is the explicit stage container. JSON named arguments bind to the
 same signature as SQL positional arguments.
+The stage has no interpreter of its own. `functions/evaluate_compiler.zig`
+compiles each `compute` binding, `where`, `order_by` expression and aggregation
+expression into a SQL scalar program, and `sql/decision_eval.zig` runs each one
+over every candidate row at once, the same executor SQL `SELECT` uses. Calls take
+either the named form (`input`, `instructions`, `criteria`, `decider`) or the SQL
+positional form (`{"call": "ai_score", "args": [...]}`). Inference nested in
+another call's input runs in a later wave. Each wave sends one provider batch per
+decider and question set, so a wave that mixes calls still batches each call.
 Return selected computed values under `_computed`, separate from stored fields.
 Required input fields may be fetched without being projected, subject to field
 authorization.

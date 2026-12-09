@@ -195,6 +195,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "runtime status disk scan retries across a reallocation fence and group invalidation remains scoped",
         "data runtime stamps one producer generation on every reported group",
         "data runtime live writer source follows raft apply ownership",
+        "document reader provenance catalog requires the v10 decoder on every replica",
         "placement topology promotes cutover-ready learners to voters",
         "placement topology bootstraps active split destination as a new voter generation",
         "placement topology uses authoritative split peer set during partial projection",

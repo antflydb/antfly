@@ -39,8 +39,6 @@ from .algebraic_index_stats_promotion import AlgebraicIndexStatsPromotion
 from .algebraic_index_stats_resolution import AlgebraicIndexStatsResolution
 from .algebraic_index_stats_resolver_replay import AlgebraicIndexStatsResolverReplay
 from .algebraic_index_stats_source_artifact import AlgebraicIndexStatsSourceArtifact
-from .analyses import Analyses
-from .analyses_result import AnalysesResult
 from .antfly_chunker_config import AntflyChunkerConfig
 from .antfly_embedder_config import AntflyEmbedderConfig
 from .antfly_embedder_config_provider import AntflyEmbedderConfigProvider
@@ -681,6 +679,8 @@ from .extraction_long_document_metadata_window_policy import ExtractionLongDocum
 from .extraction_long_document_options import ExtractionLongDocumentOptions
 from .extraction_long_document_options_mode import ExtractionLongDocumentOptionsMode
 from .extraction_long_document_options_record_identity import ExtractionLongDocumentOptionsRecordIdentity
+from .extraction_model_attribution import ExtractionModelAttribution
+from .extraction_model_attribution_revision_source import ExtractionModelAttributionRevisionSource
 from .extraction_object import ExtractionObject
 from .extraction_object_probability_source import ExtractionObjectProbabilitySource
 from .extraction_object_structure_metadata import ExtractionObjectStructureMetadata
@@ -689,6 +689,8 @@ from .extraction_offset_unit import ExtractionOffsetUnit
 from .extraction_options import ExtractionOptions
 from .extraction_options_overlap import ExtractionOptionsOverlap
 from .extraction_options_word_splitter import ExtractionOptionsWordSplitter
+from .extraction_provenance import ExtractionProvenance
+from .extraction_provenance_version import ExtractionProvenanceVersion
 from .extraction_provider import ExtractionProvider
 from .extraction_reader_options import ExtractionReaderOptions
 from .extraction_record_metadata import ExtractionRecordMetadata
@@ -1060,6 +1062,7 @@ from .hierarchy_evidence import HierarchyEvidence
 from .hierarchy_evidence_canonical import HierarchyEvidenceCanonical
 from .hierarchy_evidence_mention import HierarchyEvidenceMention
 from .hierarchy_group_by import HierarchyGroupBy
+from .hierarchy_group_by_field import HierarchyGroupByField
 from .hierarchy_group_by_level import HierarchyGroupByLevel
 from .hierarchy_match_context import HierarchyMatchContext
 from .hierarchy_match_hit import HierarchyMatchHit
@@ -1290,6 +1293,10 @@ from .inference_read_result_origin import InferenceReadResultOrigin
 from .inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
 from .inference_read_result_status import InferenceReadResultStatus
 from .inference_read_result_transform import InferenceReadResultTransform
+from .inference_reader_attribution import InferenceReaderAttribution
+from .inference_reader_attribution_revision_source import InferenceReaderAttributionRevisionSource
+from .inference_reader_evidence import InferenceReaderEvidence
+from .inference_reader_evidence_kind import InferenceReaderEvidenceKind
 from .inference_request_limits_config import InferenceRequestLimitsConfig
 from .inference_rerank_object import InferenceRerankObject
 from .inference_rerank_object_object import InferenceRerankObjectObject
@@ -2278,12 +2285,16 @@ from .query_candidate_budget_exceeded_error_status import QueryCandidateBudgetEx
 from .query_dependency_error import QueryDependencyError
 from .query_dependency_error_code import QueryDependencyErrorCode
 from .query_evaluation import QueryEvaluation
+from .query_evaluation_aggregation_scope import QueryEvaluationAggregationScope
 from .query_evaluation_aggregations import QueryEvaluationAggregations
 from .query_evaluation_aggregations_additional_property import QueryEvaluationAggregationsAdditionalProperty
 from .query_evaluation_aggregations_additional_property_type import QueryEvaluationAggregationsAdditionalPropertyType
 from .query_evaluation_compute import QueryEvaluationCompute
 from .query_evaluation_order_by_item import QueryEvaluationOrderByItem
+from .query_evaluation_projection import QueryEvaluationProjection
 from .query_evaluation_scope import QueryEvaluationScope
+from .query_evaluation_stage import QueryEvaluationStage
+from .query_evaluation_stage_scope import QueryEvaluationStageScope
 from .query_evaluation_where import QueryEvaluationWhere
 from .query_execution import QueryExecution
 from .query_expression import QueryExpression
@@ -2294,6 +2305,8 @@ from .query_filter_error import QueryFilterError
 from .query_filter_error_error import QueryFilterErrorError
 from .query_filter_error_field import QueryFilterErrorField
 from .query_filter_error_status import QueryFilterErrorStatus
+from .query_fusion import QueryFusion
+from .query_fusion_weights import QueryFusionWeights
 from .query_hierarchy import QueryHierarchy
 from .query_highlight import QueryHighlight
 from .query_hit import QueryHit
@@ -2318,19 +2331,26 @@ from .query_profile_value_verification_plans_item_operation import QueryProfileV
 from .query_profile_value_verification_plans_item_verification import QueryProfileValueVerificationPlansItemVerification
 from .query_request import QueryRequest
 from .query_request_aggregations import QueryRequestAggregations
+from .query_request_computed import QueryRequestComputed
+from .query_request_computed_additional_property import QueryRequestComputedAdditionalProperty
 from .query_request_embeddings import QueryRequestEmbeddings
 from .query_request_foreign_sources import QueryRequestForeignSources
 from .query_request_params import QueryRequestParams
+from .query_request_post_filter import QueryRequestPostFilter
 from .query_request_query import QueryRequestQuery
+from .query_request_retrievers import QueryRequestRetrievers
 from .query_request_select import QueryRequestSelect
+from .query_rerank_stage import QueryRerankStage
 from .query_responses import QueryResponses
 from .query_result import QueryResult
 from .query_result_base import QueryResultBase
 from .query_result_base_aggregations import QueryResultBaseAggregations
-from .query_result_base_analyses import QueryResultBaseAnalyses
 from .query_result_base_evaluation import QueryResultBaseEvaluation
 from .query_result_base_graph_metric_results import QueryResultBaseGraphMetricResults
 from .query_result_base_source_ranking import QueryResultBaseSourceRanking
+from .query_retriever import QueryRetriever
+from .query_retriever_filter import QueryRetrieverFilter
+from .query_retriever_traverse import QueryRetrieverTraverse
 from .query_score_details import QueryScoreDetails
 from .query_strategy import QueryStrategy
 from .query_string_query import QueryStringQuery
@@ -2341,6 +2361,10 @@ from .query_table_privacy_findings_response_428 import QueryTablePrivacyFindings
 from .query_temporarily_unavailable_error import QueryTemporarilyUnavailableError
 from .query_temporarily_unavailable_error_code import QueryTemporarilyUnavailableErrorCode
 from .rate_limit_config import RateLimitConfig
+from .reachable_query import ReachableQuery
+from .reachable_query_reachable import ReachableQueryReachable
+from .reachable_query_reachable_direction import ReachableQueryReachableDirection
+from .reachable_start import ReachableStart
 from .read_receipt import ReadReceipt
 from .read_requirements import ReadRequirements
 from .read_requirements_visibility import ReadRequirementsVisibility
@@ -2556,6 +2580,7 @@ from .seed_outcome_outcome import SeedOutcomeOutcome
 from .seed_outcome_via import SeedOutcomeVia
 from .seed_plan_response import SeedPlanResponse
 from .semantic_query_mode import SemanticQueryMode
+from .semantic_retriever import SemanticRetriever
 from .serper_search_config import SerperSearchConfig
 from .serper_search_config_provider import SerperSearchConfigProvider
 from .serper_search_config_search_type import SerperSearchConfigSearchType
@@ -2565,6 +2590,8 @@ from .set_subject_row_filter_body import SetSubjectRowFilterBody
 from .shard_config import ShardConfig
 from .shards_profile import ShardsProfile
 from .significance_algorithm import SignificanceAlgorithm
+from .similar_query import SimilarQuery
+from .similar_query_similar import SimilarQuerySimilar
 from .sort_field import SortField
 from .sort_profile import SortProfile
 from .sort_profile_candidate_source import SortProfileCandidateSource
@@ -2731,6 +2758,8 @@ from .text_box_seed import TextBoxSeed
 from .text_chunk_options import TextChunkOptions
 from .text_content_part import TextContentPart
 from .text_content_part_type import TextContentPartType
+from .text_retriever import TextRetriever
+from .text_retriever_query import TextRetrieverQuery
 from .tool_call import ToolCall
 from .tool_call_extra_content import ToolCallExtraContent
 from .tool_call_function import ToolCallFunction
@@ -2882,8 +2911,6 @@ __all__ = (
     "AlgebraicIndexStatsResolution",
     "AlgebraicIndexStatsResolverReplay",
     "AlgebraicIndexStatsSourceArtifact",
-    "Analyses",
-    "AnalysesResult",
     "AntflyChunkerConfig",
     "AntflyEmbedderConfig",
     "AntflyEmbedderConfigProvider",
@@ -3516,6 +3543,8 @@ __all__ = (
     "ExtractionLongDocumentOptions",
     "ExtractionLongDocumentOptionsMode",
     "ExtractionLongDocumentOptionsRecordIdentity",
+    "ExtractionModelAttribution",
+    "ExtractionModelAttributionRevisionSource",
     "ExtractionObject",
     "ExtractionObjectProbabilitySource",
     "ExtractionObjectStructureMetadata",
@@ -3524,6 +3553,8 @@ __all__ = (
     "ExtractionOptions",
     "ExtractionOptionsOverlap",
     "ExtractionOptionsWordSplitter",
+    "ExtractionProvenance",
+    "ExtractionProvenanceVersion",
     "ExtractionProvider",
     "ExtractionReaderOptions",
     "ExtractionRecordMetadata",
@@ -3895,6 +3926,7 @@ __all__ = (
     "HierarchyEvidenceCanonical",
     "HierarchyEvidenceMention",
     "HierarchyGroupBy",
+    "HierarchyGroupByField",
     "HierarchyGroupByLevel",
     "HierarchyMatchContext",
     "HierarchyMatches",
@@ -4109,6 +4141,10 @@ __all__ = (
     "InferencePredictRequest",
     "InferencePredictResponse",
     "InferenceProviderType",
+    "InferenceReaderAttribution",
+    "InferenceReaderAttributionRevisionSource",
+    "InferenceReaderEvidence",
+    "InferenceReaderEvidenceKind",
     "InferenceReadObject",
     "InferenceReadObjectObject",
     "InferenceReadRequest",
@@ -4894,9 +4930,13 @@ __all__ = (
     "QueryEvaluationAggregations",
     "QueryEvaluationAggregationsAdditionalProperty",
     "QueryEvaluationAggregationsAdditionalPropertyType",
+    "QueryEvaluationAggregationScope",
     "QueryEvaluationCompute",
     "QueryEvaluationOrderByItem",
+    "QueryEvaluationProjection",
     "QueryEvaluationScope",
+    "QueryEvaluationStage",
+    "QueryEvaluationStageScope",
     "QueryEvaluationWhere",
     "QueryExecution",
     "QueryExpression",
@@ -4907,6 +4947,8 @@ __all__ = (
     "QueryFilterErrorError",
     "QueryFilterErrorField",
     "QueryFilterErrorStatus",
+    "QueryFusion",
+    "QueryFusionWeights",
     "QueryHierarchy",
     "QueryHighlight",
     "QueryHit",
@@ -4931,19 +4973,26 @@ __all__ = (
     "QueryProfileValueVerificationPlansItemVerification",
     "QueryRequest",
     "QueryRequestAggregations",
+    "QueryRequestComputed",
+    "QueryRequestComputedAdditionalProperty",
     "QueryRequestEmbeddings",
     "QueryRequestForeignSources",
     "QueryRequestParams",
+    "QueryRequestPostFilter",
     "QueryRequestQuery",
+    "QueryRequestRetrievers",
     "QueryRequestSelect",
+    "QueryRerankStage",
     "QueryResponses",
     "QueryResult",
     "QueryResultBase",
     "QueryResultBaseAggregations",
-    "QueryResultBaseAnalyses",
     "QueryResultBaseEvaluation",
     "QueryResultBaseGraphMetricResults",
     "QueryResultBaseSourceRanking",
+    "QueryRetriever",
+    "QueryRetrieverFilter",
+    "QueryRetrieverTraverse",
     "QueryScoreDetails",
     "QueryStrategy",
     "QueryStringQuery",
@@ -4954,6 +5003,10 @@ __all__ = (
     "QueryTemporarilyUnavailableError",
     "QueryTemporarilyUnavailableErrorCode",
     "RateLimitConfig",
+    "ReachableQuery",
+    "ReachableQueryReachable",
+    "ReachableQueryReachableDirection",
+    "ReachableStart",
     "ReadReceipt",
     "ReadRequirements",
     "ReadRequirementsVisibility",
@@ -5169,6 +5222,7 @@ __all__ = (
     "SeedOutcomeVia",
     "SeedPlanResponse",
     "SemanticQueryMode",
+    "SemanticRetriever",
     "SerperSearchConfig",
     "SerperSearchConfigProvider",
     "SerperSearchConfigSearchType",
@@ -5178,6 +5232,8 @@ __all__ = (
     "ShardConfig",
     "ShardsProfile",
     "SignificanceAlgorithm",
+    "SimilarQuery",
+    "SimilarQuerySimilar",
     "SortField",
     "SortProfile",
     "SortProfileCandidateSource",
@@ -5344,6 +5400,8 @@ __all__ = (
     "TextChunkOptions",
     "TextContentPart",
     "TextContentPartType",
+    "TextRetriever",
+    "TextRetrieverQuery",
     "ToolCall",
     "ToolCallExtraContent",
     "ToolCallFunction",

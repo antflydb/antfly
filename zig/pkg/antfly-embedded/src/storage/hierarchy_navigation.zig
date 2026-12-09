@@ -28,6 +28,14 @@ pub const unit_fingerprint_field = "_artifact_unit_fingerprint";
 pub const grouped_unit_revision_envelope_field = "_hierarchy_unit_revision_token";
 pub const block_size: u32 = 128;
 
+/// Built-in graph view of the containment edge (`docs/design/query-api.md`
+/// "Hierarchy" / "Graph view"): a synthetic index name, reachable from
+/// `graph`/`graph_queries` like any other, with one edge type whose
+/// properties are `position` and `revision`. There is no catalog entry for
+/// it; `db.zig` recognizes the name before the ordinary `graphIndex` lookup.
+pub const builtin_graph_index_name = "_hierarchy";
+pub const contains_edge_type = "_contains";
+
 pub fn artifactDigestAlloc(alloc: std.mem.Allocator, units: anytype) ![]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("antfly-hierarchy-artifact-v1");

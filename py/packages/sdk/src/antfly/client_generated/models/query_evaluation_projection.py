@@ -7,17 +7,20 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 if TYPE_CHECKING:
-    from ..models.analyses_result import AnalysesResult
+    from ..models.projection_expression import ProjectionExpression
 
 
-T = TypeVar("T", bound="QueryResultBaseAnalyses")
+T = TypeVar("T", bound="QueryEvaluationProjection")
 
 
 @_attrs_define
-class QueryResultBaseAnalyses:
-    """Analysis results like PCA and t-SNE per index embeddings."""
+class QueryEvaluationProjection:
+    """Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`,
+    `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
 
-    additional_properties: dict[str, AnalysesResult] = _attrs_field(init=False, factory=dict)
+    """
+
+    additional_properties: dict[str, ProjectionExpression] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
 
@@ -29,28 +32,28 @@ class QueryResultBaseAnalyses:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
-        from ..models.analyses_result import AnalysesResult
+        from ..models.projection_expression import ProjectionExpression
 
         d = dict(src_dict)
-        query_result_base_analyses = cls()
+        query_evaluation_projection = cls()
 
         additional_properties = {}
         for prop_name, prop_dict in d.items():
-            additional_property = AnalysesResult.from_dict(prop_dict)
+            additional_property = ProjectionExpression.from_dict(prop_dict)
 
             additional_properties[prop_name] = additional_property
 
-        query_result_base_analyses.additional_properties = additional_properties
-        return query_result_base_analyses
+        query_evaluation_projection.additional_properties = additional_properties
+        return query_evaluation_projection
 
     @property
     def additional_keys(self) -> list[str]:
         return list(self.additional_properties.keys())
 
-    def __getitem__(self, key: str) -> AnalysesResult:
+    def __getitem__(self, key: str) -> ProjectionExpression:
         return self.additional_properties[key]
 
-    def __setitem__(self, key: str, value: AnalysesResult) -> None:
+    def __setitem__(self, key: str, value: ProjectionExpression) -> None:
         self.additional_properties[key] = value
 
     def __delitem__(self, key: str) -> None:

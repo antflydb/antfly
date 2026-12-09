@@ -21,6 +21,21 @@ const Allocator = std.mem.Allocator;
 pub const text_processing = @import("text.zig");
 pub const pioneer = @import("pioneer.zig");
 
+pub const ModelAttribution = struct {
+    alias: []const u8,
+    provider: []const u8,
+    model: []const u8,
+    revision: ?[]const u8 = null,
+    revision_source: ?enum { configured, verified_installation, user_declared } = null,
+    identity: ?[]const u8 = null,
+};
+
+pub const Provenance = struct {
+    version: u8 = 1,
+    producer: ModelAttribution,
+    verifiers: []const ModelAttribution = &.{},
+};
+
 pub const Provider = enum {
     antfly,
     pioneer,
@@ -586,10 +601,11 @@ const CloudflareExtractor = struct {
         const json = try std.json.Stringify.valueAlloc(backing, .{
             .object = "extraction",
             .model = cfg.model,
+            .model_attribution = ModelAttribution{ .alias = cfg.model, .provider = @tagName(cfg.provider), .model = cfg.model },
             .schema_version = version,
             .data = rows.items,
             .usage = .{ .input_tokens = input_tokens, .output_tokens = output_tokens },
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         errdefer backing.free(json);
         _ = try control.remaining();
         if (json.len > (req.max_response_bytes orelse 16 * 1024 * 1024)) return error.ResponseTooLarge;
@@ -677,10 +693,11 @@ const PioneerExtractor = struct {
         const json = try std.json.Stringify.valueAlloc(backing, .{
             .object = "extraction",
             .model = cfg.model,
+            .model_attribution = ModelAttribution{ .alias = cfg.model, .provider = @tagName(cfg.provider), .model = cfg.model },
             .schema_version = @as(u32, 1),
             .data = rows.items,
             .usage = .{ .input_tokens = usage.input_tokens, .output_tokens = usage.output_tokens },
-        }, .{});
+        }, .{ .emit_null_optional_fields = false });
         errdefer backing.free(json);
         if (json.len > max_response_bytes) return error.ResponseTooLarge;
         return .{ .allocator = backing, .json = json };

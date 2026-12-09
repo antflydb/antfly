@@ -1,61 +1,34 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
-from ..types import UNSET, Unset
-
-T = TypeVar("T", bound="AnalysesResult")
+T = TypeVar("T", bound="QueryRequestComputedAdditionalProperty")
 
 
 @_attrs_define
-class AnalysesResult:
-    """
-    Attributes:
-        pca (list[float] | Unset):
-        tsne (list[float] | Unset):
-    """
+class QueryRequestComputedAdditionalProperty:
+    """ """
 
-    pca: list[float] | Unset = UNSET
-    tsne: list[float] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        pca: list[float] | Unset = UNSET
-        if not isinstance(self.pca, Unset):
-            pca = self.pca
-
-        tsne: list[float] | Unset = UNSET
-        if not isinstance(self.tsne, Unset):
-            tsne = self.tsne
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
-        field_dict.update({})
-        if pca is not UNSET:
-            field_dict["pca"] = pca
-        if tsne is not UNSET:
-            field_dict["tsne"] = tsne
 
         return field_dict
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        pca = cast(list[float], d.pop("pca", UNSET))
+        query_request_computed_additional_property = cls()
 
-        tsne = cast(list[float], d.pop("tsne", UNSET))
-
-        analyses_result = cls(
-            pca=pca,
-            tsne=tsne,
-        )
-
-        analyses_result.additional_properties = d
-        return analyses_result
+        query_request_computed_additional_property.additional_properties = d
+        return query_request_computed_additional_property
 
     @property
     def additional_keys(self) -> list[str]:

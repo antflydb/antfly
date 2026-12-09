@@ -24,7 +24,10 @@ function responses(graphResult: unknown, operation = "path"): QueryResponses {
 }
 
 describe("graph result admission", () => {
-  it("accepts lossless stored-edge orientation", () => {
+  it.each([
+    canonicalRequest,
+    { graph: canonicalRequest.graph_queries },
+  ])("accepts lossless stored-edge orientation", (request) => {
     expect(() =>
       validateGraphQueryResponses(
         responses({
@@ -53,7 +56,7 @@ describe("graph result admission", () => {
           ],
           stats: { returned_items: 1 },
         }),
-        [canonicalRequest]
+        [request]
       )
     ).not.toThrow();
   });

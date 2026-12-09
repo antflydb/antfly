@@ -17180,6 +17180,20 @@ pub const ApiHttpServer = struct {
         return self.commitPublicBatchWithPolicy(alloc, source, prepared.tables, snapshot.tables, sync_level, request);
     }
 
+    var batch_phase_profile_enabled = std.atomic.Value(u8).init(0);
+    var batch_phase_profile_next_id = std.atomic.Value(u64).init(0);
+
+    fn beginBatchPhaseProfile() ?u64 {
+        if (comptime !builtin.link_libc) return null;
+        var enabled = batch_phase_profile_enabled.load(.monotonic);
+        if (enabled == 0) {
+            enabled = if (platform.env.getenvBool("ANTFLY_BENCH_BATCH_PROFILE")) 2 else 1;
+            batch_phase_profile_enabled.store(enabled, .monotonic);
+        }
+        if (enabled == 1) return null;
+        return batch_phase_profile_next_id.fetchAdd(1, .monotonic);
+    }
+
     fn executePublicTableBatch(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -17193,6 +17207,12 @@ pub const ApiHttpServer = struct {
         if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or req.transaction != null or req.online_source != null) return error.InvalidBatchRequest;
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
+        const stall_batch = db_mod.types.write_stall_trace.batch(req.writes);
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_schema");
+        defer db_mod.types.write_stall_trace.phase(stall_batch, "public_return");
+        const profile_id = beginBatchPhaseProfile();
+        if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=schema writes={d}", .{ id, req.writes.len });
+        defer if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=return", .{id});
         self.validateTableWritesAgainstSchemaWithContext(request, table_name, req.writes) catch |err| switch (err) {
             error.InvalidBatchRequest => return error.InvalidBatchRequest,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
@@ -17235,6 +17255,8 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
+        db_mod.types.write_stall_trace.phase(stall_batch, "public_commit");
+        if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
@@ -18259,7 +18281,7 @@ pub const ApiHttpServer = struct {
         try ensureRequestDeadline(request_deadline_ns);
 
         const foreign_source = foreign_sources.get(table_name) orelse return null;
-        try validateSupportedForeignPublicQueryRequest(request);
+        try foreign_sources_api.validateSupportedPublicQuery(alloc, body, request.*);
 
         if (request.join != null) {
             var parsed_join = if (bound_join) |value| value.* else (try distributed_join.parseBoundJoinRequestWithSecrets(alloc, body, self.cfg.secret_store)) orelse return error.InvalidQueryRequest;
@@ -18282,13 +18304,14 @@ pub const ApiHttpServer = struct {
             );
         }
 
-        return try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, request.*, foreign_source, request_deadline_ns, cancellation);
+        return try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, body, request.*, foreign_source, request_deadline_ns, cancellation);
     }
 
     fn encodeForeignPublicTableQueryResponseAlloc(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        body: []const u8,
         request: anytype,
         foreign_source: foreign_mod.PostgresConfig,
         request_deadline_ns: ?u64,
@@ -18312,16 +18335,7 @@ pub const ApiHttpServer = struct {
         defer query_api.freeAggregationRequests(alloc, aggregation_requests);
         try ensureRequestDeadline(request_deadline_ns);
 
-        const raw_filter_query_json = if (request.filter_query) |query|
-            query.bytes
-        else
-            null;
-        const filter_query_json = try foreign_sources_api.buildEffectiveFilterQueryJsonAlloc(
-            alloc,
-            foreign_source,
-            raw_filter_query_json,
-            request.filter_prefix,
-        );
+        const filter_query_json = try foreign_sources_api.buildPublicQueryFilterJsonAlloc(alloc, foreign_source, body, request);
         defer if (filter_query_json) |query| alloc.free(query);
 
         const foreign_order_by = try cloneForeignSortFieldsAlloc(alloc, request.order_by);
@@ -18444,7 +18458,7 @@ pub const ApiHttpServer = struct {
             try injectRowFilterIntoOpenApiQueryRequest(alloc, &primary_request.value, value);
             injected_filter_owned = true;
         }
-        const primary_json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, primary_request.value, foreign_source, request_deadline_ns, cancellation);
+        const primary_json = try self.encodeForeignPublicTableQueryResponseAlloc(alloc, table_name, primary_body, primary_request.value, foreign_source, request_deadline_ns, cancellation);
         defer alloc.free(primary_json);
 
         var owned_response = try parseOwnedJsonValueAlloc(alloc, primary_json);
@@ -18483,27 +18497,6 @@ pub const ApiHttpServer = struct {
         try ensureRequestActive(cancellation);
         try ensureRequestDeadline(request_deadline_ns);
         return response_json;
-    }
-
-    fn validateSupportedForeignPublicQueryRequest(request: anytype) !void {
-        if (request.read_requirements != null) return error.UnsupportedQueryRequest;
-        if (request.full_text_search != null) return error.UnsupportedQueryRequest;
-        if (request.full_text_index != null) return error.UnsupportedQueryRequest;
-        if (request.semantic_search != null) return error.UnsupportedQueryRequest;
-        if (request.embedding_template != null) return error.UnsupportedQueryRequest;
-        if (request.indexes != null) return error.UnsupportedQueryRequest;
-        if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
-        if (request.embeddings != null) return error.UnsupportedQueryRequest;
-        if (request.distance_under != null) return error.UnsupportedQueryRequest;
-        if (request.distance_over != null) return error.UnsupportedQueryRequest;
-        if (request.merge_config != null) return error.UnsupportedQueryRequest;
-        if (request.reranker != null) return error.UnsupportedQueryRequest;
-        if (request.analyses != null) return error.UnsupportedQueryRequest;
-        if (request.graph_queries != null) return error.UnsupportedQueryRequest;
-        if (request.document_renderer != null) return error.UnsupportedQueryRequest;
-        if (request.pruner != null) return error.UnsupportedQueryRequest;
-        if (request.search_after != null) return error.UnsupportedQueryRequest;
-        if (request.search_before != null) return error.UnsupportedQueryRequest;
     }
 
     fn foreignQueryLimit(limit: ?i64) !?usize {
@@ -27254,14 +27247,18 @@ pub const ApiHttpServer = struct {
     pub fn handleAdmittedPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         table_name: []const u8,
-        body: []const u8,
+        raw_body: []const u8,
         content_type: ?[]const u8,
         borrowed_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
         request_id: []const u8,
     ) !contextual_operations.OwnedResponse {
-        if (isNdjsonContentType(content_type)) return self.handlePublicTableMultiQueryWithCancellation(table_name, body, borrowed_identity, cancellation, null, null, request_id);
+        if (isNdjsonContentType(content_type)) return self.handlePublicTableMultiQueryWithCancellation(table_name, raw_body, borrowed_identity, cancellation, null, null, request_id);
+        // Lower stage keys once, before anything inspects raw request keys.
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse(table_name, raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         const public_started = platform_time.monotonicNs();
         const public_active = self.lake_query_metrics.beginPublic(public_started);
         defer public_active.deinit();
@@ -27433,7 +27430,7 @@ pub const ApiHttpServer = struct {
     pub fn handleAdmittedResolvedTableQueryWithContentTypeCancellation(
         self: *ApiHttpServer,
         table_name: []const u8,
-        body: []const u8,
+        raw_body: []const u8,
         content_type: ?[]const u8,
         authenticated_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
@@ -27443,8 +27440,11 @@ pub const ApiHttpServer = struct {
         bound_dispatch: ?BoundQueryDispatch,
     ) !contextual_operations.OwnedResponse {
         if (isNdjsonContentType(content_type)) {
-            return try self.handlePublicTableMultiQueryWithCancellation(table_name, body, authenticated_identity, cancellation, response_label, bound_join, if (catalog_resolver) |resolver| resolver.request_id else "");
+            return try self.handlePublicTableMultiQueryWithCancellation(table_name, raw_body, authenticated_identity, cancellation, response_label, bound_join, if (catalog_resolver) |resolver| resolver.request_id else "");
         }
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse(table_name, raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         if (self.tryObjectTableQuery(table_name, body, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver, bound_dispatch) catch |err| return self.publicQueryOperationErrorResponse(table_name, body, err)) |response| return response;
         return try self.handlePublicTableQueryWithCancellation(table_name, body, authenticated_identity, cancellation, response_label, bound_join, catalog_resolver);
     }
@@ -27513,11 +27513,16 @@ pub const ApiHttpServer = struct {
 
     pub fn handleAdmittedPublicGlobalMultiQueryWithCancellation(
         self: *ApiHttpServer,
-        body: []const u8,
+        raw_body: []const u8,
         authenticated_identity: ?AuthenticatedIdentity,
         cancellation: ?*const http_common.RequestCancellation,
         request_id: []const u8,
     ) !contextual_operations.OwnedResponse {
+        // A single global query lowers here; NDJSON bodies do not parse as one
+        // value and lower per line in the multi-query loop.
+        const shaped_body = query_contract.lowerPublicQueryShapeAlloc(self.alloc, raw_body) catch |err| return self.publicQueryOperationErrorResponse("", raw_body, err);
+        defer if (shaped_body) |owned| self.alloc.free(owned);
+        const body = shaped_body orelse raw_body;
         const composed = @import("composed_query.zig");
         if (composed.hasSource(self.alloc, body) catch false) {
             const composed_started = @import("antfly_platform").time.monotonicNs();
@@ -28029,8 +28034,11 @@ pub const ApiHttpServer = struct {
             ensureRequestActive(if (cancellation) |value| value.token() else null) catch |err| {
                 return try self.publicQueryOperationErrorResponse(route_table_name orelse "", raw_line, err);
             };
-            const line = std.mem.trim(u8, raw_line, " \t\r");
-            if (line.len == 0) continue;
+            const trimmed_line = std.mem.trim(u8, raw_line, " \t\r");
+            if (trimmed_line.len == 0) continue;
+            const shaped_line = query_contract.lowerPublicQueryShapeAlloc(self.alloc, trimmed_line) catch |err| return try self.publicQueryOperationErrorResponse(route_table_name orelse "", trimmed_line, err);
+            defer if (shaped_line) |owned| self.alloc.free(owned);
+            const line = shaped_line orelse trimmed_line;
 
             const logical_table_name = if (route_table_name) |name| name else blk: {
                 var parsed_table = parseGlobalQueryTable(arena, line) catch |err| {

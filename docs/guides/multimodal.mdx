@@ -171,9 +171,13 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "product_catalog",
-    "semantic_search": "https://images.example.com/query.jpg",
-    "embedding_template": "{{remoteMedia url=this}}",
-    "indexes": ["visual_search"],
+    "retrievers": {
+      "visual": {"semantic": {
+        "index": "visual_search",
+        "text": "https://images.example.com/query.jpg",
+        "template": "{{remoteMedia url=this}}"
+      }}
+    },
     "fields": ["name", "description", "image_url"],
     "limit": 10
   }'
@@ -254,14 +258,15 @@ curl -X POST http://127.0.0.1:8080/db/v1/query \
   -H "Content-Type: application/json" \
   -d '{
     "table": "product_catalog",
-    "semantic_search": "brown leather jacket with zipper",
-    "indexes": ["visual_search"],
-    "reranker": {
+    "retrievers": {
+      "visual": {"semantic": {"index": "visual_search", "text": "brown leather jacket with zipper"}}
+    },
+    "rerank": [{"model": {
       "provider": "antfly",
       "model": "vidore/colqwen2-v1.0",
       "template": "{{name}}{{#if image_url}}{{remoteMedia url=image_url}}{{/if}}",
       "candidate_count": 50
-    },
+    }}],
     "limit": 10
   }'
 ```

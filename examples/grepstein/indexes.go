@@ -27,11 +27,11 @@ const (
 	DefaultInferenceURL     = "http://localhost:8080"
 	DefaultFullTextIndex    = "full_text_index_v0"
 	DefaultEmbeddingIndex   = "embeddings"
-	DefaultEmbeddingModel   = "google/embeddinggemma-2:safetensors@914f7f89142e33e77833254d9c9b90c3cef7303b"
+	DefaultEmbeddingModel   = "google/embeddinggemma-2:safetensors"
 	DefaultEmbeddingPull    = DefaultEmbeddingModel
 	DefaultEmbeddingDims    = 768
 	DefaultChunkerModel     = "fixed-bert-tokenizer"
-	DefaultOCRModel         = "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a"
+	DefaultOCRModel         = "lightonai/LightOnOCR-3-4B:safetensors"
 	DefaultRecognizerModel  = "fastino/gliner2.5-base-v1:safetensors@54785d51df8d86a0d8f2eb212fec15871aad2c4d"
 	DefaultAutographIndex   = "autograph_relations"
 	DefaultAutographAsset   = "relations_v1"

@@ -3126,7 +3126,7 @@ fn preparedSharedKvPrefillEligible(config: Config, overrides: Layer0DecoderOverr
     return sharedKvPrefillBoundary(config, dc.*) != null;
 }
 
-test "Metal E2B shared KV prefill requires exact text geometry and a long prompt" {
+test "Metal E2B shared KV prefill requires dense geometry and an unmasked text suffix" {
     var config: Config = .{
         .family = .gemma,
         .gemma4_channel_protocol = true,
@@ -3152,22 +3152,22 @@ test "Metal E2B shared KV prefill requires exact text geometry and a long prompt
         .kv_sequence_len = 512,
         .kv_cache = .{ .sequence_id = 1, .pool_id = 0, .logical_block_count = 32, .tail_tokens = 0 },
     };
-    try std.testing.expectEqual(@as(?usize, 15), metalE2bSharedKvPrefillBoundary(config, dc));
+    try std.testing.expectEqual(@as(?usize, 15), config.metalE2bSharedKvPrefillDonorLayers());
     try std.testing.expectEqual(@as(?usize, null), sharedKvPrefillBoundary(config, dc));
     dc.query_sequence_len = 2;
-    for ([_]usize{ 8, 9, 511, 512, 513 }) |len| {
+    for ([_]usize{ 8, 9, 10, 511, 512, 513 }) |len| {
         dc.total_sequence_len = len;
         dc.kv_sequence_len = len;
         try std.testing.expectEqual(len >= 9, metalSharedKvTextPrefillContextEligible(dc));
         try std.testing.expectEqual(@as(?usize, if (len < 512) null else 15), metalE2bSharedKvPrefillBoundary(config, dc));
     }
-    dc.total_sequence_len = 512;
-    dc.kv_sequence_len = 512;
     dc.attn_or_mask = &.{0};
-    try std.testing.expectEqual(@as(?usize, null), metalE2bSharedKvPrefillBoundary(config, dc));
+    try std.testing.expect(!metalSharedKvTextPrefillContextEligible(dc));
     dc.attn_or_mask = null;
+    dc.query_sequence_len = 1;
+    try std.testing.expect(!metalSharedKvTextPrefillContextEligible(dc));
     config.shared_layer_intermediate_size = 6144;
-    try std.testing.expectEqual(@as(?usize, null), metalE2bSharedKvPrefillBoundary(config, dc));
+    try std.testing.expectEqual(@as(?usize, null), config.metalE2bSharedKvPrefillDonorLayers());
 }
 
 test "E4B shared KV prefill prepared rows preserve context and decline other consumers" {
@@ -3296,45 +3296,6 @@ test "E4B shared KV prefill excludes query capture and unsupported contexts" {
     model = config;
     model.gemma4_mtp_assistant = true;
     try std.testing.expect(sharedKvPrefillBoundary(model, dc) == null);
-}
-
-/// Evaluate the E2B shared suffix with the ordinary decoder math and the
-/// donor pages that the preceding Metal frame has already published.
-pub fn forwardE2bSharedKvSuffix(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    donor_hidden: CT,
-    context: DecodeContext,
-    ple: CT,
-    donor_layers: usize,
-) !CT {
-    var decode = sharedKvLastRowContext(context);
-    decode.attention_mode = .paged_decode;
-    const overrides = decoderOverridesWithCleanup(.{}, &decode);
-    try validateDecoderForwardCleanup(cb, overrides.cleanup, &decode);
-    const last_row = context.query_sequence_len - 1;
-    const width = try std.math.mul(usize, config.ple_hidden_size, config.num_hidden_layers);
-    const last_ple = try cb.sliceRows2D(allocator, ple, last_row, 1, width);
-    defer freeTensorWithCleanup(cb, last_ple, overrides.cleanup);
-    var hidden = try cb.sliceRows2D(allocator, donor_hidden, last_row, 1, config.hidden_size);
-    errdefer freeTensorWithCleanup(cb, hidden, overrides.cleanup);
-    // Donor KV is already published. Record the read-only suffix separately
-    // so its projections and attention can share a submission.
-    var owns_frame = try cb.decoderRuntimeBeginFrame();
-    defer if (owns_frame) cb.decoderRuntimeCancelFrame() catch {};
-    if (owns_frame) try cb.decoderRuntimeSetActiveFrameRegime(.prefill);
-    for (donor_layers..config.num_hidden_layers) |layer| {
-        try cb.checkExecutionControl();
-        const next = try decoderBlock(cb, allocator, config, hidden, 1, context.total_sequence_len, config.effectiveKVHeadsForLayer(layer), config.effectiveHeadDimForLayer(layer), layer, &decode, last_ple, overrides, null, null, null, null, null, null);
-        if (next != hidden) freeTensorWithCleanup(cb, hidden, overrides.cleanup);
-        hidden = next;
-    }
-    if (owns_frame) {
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        owns_frame = false;
-    }
-    return hidden;
 }
 
 test "E4B shared KV last row retains absolute positions and full donor KV extent" {

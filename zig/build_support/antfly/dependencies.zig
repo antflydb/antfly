@@ -1556,6 +1556,8 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .inference_hf_tokenizer = inference_hf_tokenizer_mod,
         .inference_fixed_tokenizer_data = inference_fixed_tokenizer_data_mod,
         .inference_chunker = inference_chunker_mod,
+        .inference_audio = inference_graph.inference_audio_mod,
+        .media = inference_graph.inference_audio_mod.import_table.get("antfly_media").?,
         .image = image_mod,
         .font = font_mod,
         .pdf = pdf_mod,

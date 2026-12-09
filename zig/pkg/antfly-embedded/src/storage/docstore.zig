@@ -4710,6 +4710,11 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
+        return scanPrefixKeysPageTxn(alloc, &txn, prefix, after_key, limit);
+    }
+
+    pub fn scanPrefixKeysPageTxn(alloc: Allocator, txn: *Txn, prefix: []const u8, after_key: ?[]const u8, limit: usize) ![][]u8 {
+        if (limit == 0) return try alloc.dupe([]u8, &.{});
         var cur = try txn.openPhysicalKeyCursorAdapter();
         defer cur.close();
 
