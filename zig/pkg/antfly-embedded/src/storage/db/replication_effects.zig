@@ -70,6 +70,7 @@ pub const BatchMutationPayload = struct {
     /// Graph owner seals bind a durable receipt to the primary's exact Raft
     /// apply entry; a standby must replay the same term/index.
     graph_retirement_raft_entry: ?db_types.OrderedApplyReceipt = null,
+    dag_source_fence_raft_entry: ?db_types.OrderedApplyReceipt = null,
     /// Imported FK proof becomes target admission only at this exact primary
     /// Raft entry. A standby may not invent a local term/index for its receipt.
     restore_generation_admission_raft_entry: ?db_types.OrderedApplyReceipt = null,
@@ -86,7 +87,7 @@ pub const BatchMutationPayload = struct {
         try writer.beginObject();
         inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
             const value = @field(self, name);
-            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome"))
+            const emit = if (comptime std.mem.eql(u8, name, "context_dependency_effects") or std.mem.eql(u8, name, "accepted_inherited_publication") or std.mem.eql(u8, name, "journaled_finalize_outcome") or std.mem.eql(u8, name, "dag_source_fence_raft_entry"))
                 value != null
             else if (comptime @typeInfo(@TypeOf(value)) == .optional)
                 value != null or writer.options.emit_null_optional_fields
@@ -107,7 +108,8 @@ const accepted_inherited_finalize_version = 39;
 pub const artifact_upload_journal_version = 40;
 pub const artifact_upload_finalize_outcome_version = 41;
 pub const first_artifact_journal_format = committed_context_dependency_version;
-pub const artifact_journal_format = artifact_upload_finalize_outcome_version;
+pub const dag_source_fence_journal_version: u32 = 42;
+pub const artifact_journal_format = dag_source_fence_journal_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -131,6 +133,30 @@ pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !
 pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
     try frame.validate();
     return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = committed_context_dependency_version, .request = .{}, .context_dependency_effects = frame }, .{});
+}
+
+const DagSourceFenceCommand = @import("../../graph/dag_authority.zig").SourceFenceCommand;
+
+const DagSourceFenceEnvelope = struct {
+    schema_version: u32,
+    request: struct { dag_source_fence: DagSourceFenceCommand },
+    dag_source_fence_raft_entry: db_types.OrderedApplyReceipt,
+};
+
+pub fn encodeDagSourceFenceAlloc(
+    alloc: Allocator,
+    request: db_types.BatchRequest,
+    entry: db_types.OrderedApplyReceipt,
+) ![]u8 {
+    try DagSourceFenceCommand.validateRequest(request);
+    if (entry.term == 0 or entry.index == 0) return error.InvalidBatchRequest;
+    const command = request.dag_source_fence orelse return error.InvalidBatchRequest;
+    // A scan cursor contains a physical key and may include arbitrary bytes.
+    return std.json.Stringify.valueAlloc(alloc, DagSourceFenceEnvelope{
+        .schema_version = dag_source_fence_journal_version,
+        .request = .{ .dag_source_fence = command },
+        .dag_source_fence_raft_entry = entry,
+    }, .{ .emit_strings_as_arrays = true });
 }
 
 const graph_apply_envelope_version: u32 = 21;
@@ -843,6 +869,51 @@ pub fn encodeMergeProofAdoptionMutationRequestAlloc(alloc: Allocator, request: d
     return encodeBatchPayloadAlloc(alloc, BatchMutationPayload{ .schema_version = 17, .request = request, .merge_proof_adoption_raft_entry = entry });
 }
 
+test "storage.hot_standby DAG fence journal validates its ordered binary-safe command" {
+    const a = std.testing.allocator;
+    const entry: db_types.OrderedApplyReceipt = .{ .term = 2, .index = 6 };
+    const request: db_types.BatchRequest = .{ .dag_source_fence = .{
+        .action = .scan,
+        .namespace = @splat(1),
+        .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+        .scan = .{
+            .domain = @splat(4),
+            .owner_epoch = 1,
+            .page = .{ .next = "\x00\x00\x00\x00\x00key\xff", .replacements = &.{} },
+        },
+    } };
+    const payload = try encodeDagSourceFenceAlloc(a, request, entry);
+    defer a.free(payload);
+    var record: replication_record.RecordView = .{
+        .kind = .batch_mutation,
+        .payload_codec = .json,
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .lsn = 1,
+        .previous_lsn = 0,
+        .payload = payload,
+    };
+    var decoded = try decodeBatchMutationRequest(a, record);
+    defer decoded.deinit();
+    try std.testing.expectEqual(dag_source_fence_journal_version, decoded.value.schema_version);
+    try std.testing.expectEqual(entry, decoded.value.dag_source_fence_raft_entry.?);
+    try std.testing.expectEqualDeep(request.dag_source_fence.?, decoded.value.request.dag_source_fence.?);
+    try std.testing.expectEqual(null, try decodeRestoreFinishForReplay(a, record));
+
+    const downgraded = try std.mem.replaceOwned(u8, a, payload, "\"schema_version\":42", "\"schema_version\":41");
+    defer a.free(downgraded);
+    record.payload = downgraded;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(a, record));
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeRestoreFinishForReplay(a, record));
+
+    const mixed = try std.mem.replaceOwned(u8, a, payload, "\"request\":{", "\"request\":{\"deletes\":[\"doc\"],");
+    defer a.free(mixed);
+    record.payload = mixed;
+    try std.testing.expectError(error.InvalidBatchRequest, decodeBatchMutationRequest(a, record));
+    try std.testing.expectError(error.InvalidBatchRequest, decodeRestoreFinishForReplay(a, record));
+}
+
 test "storage.hot_standby ordered artifact inventory merge adoption requires a versioned standby entry" {
     const alloc = std.testing.allocator;
     const request: db_types.BatchRequest = .{ .merge_proof_adoption = .{
@@ -1145,6 +1216,20 @@ pub fn decodeBatchMutationRequest(
         .allocate = .alloc_always,
     });
     errdefer parsed.deinit();
+    if (parsed.value.schema_version == dag_source_fence_journal_version or
+        parsed.value.dag_source_fence_raft_entry != null or parsed.value.request.dag_source_fence != null)
+    {
+        if (parsed.value.schema_version != dag_source_fence_journal_version) return error.UnsupportedBatchMutationPayloadVersion;
+        var strict = std.json.parseFromSlice(DagSourceFenceEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidBatchRequest,
+        };
+        defer strict.deinit();
+        if (strict.value.dag_source_fence_raft_entry.term == 0 or strict.value.dag_source_fence_raft_entry.index == 0)
+            return error.InvalidBatchRequest;
+        try DagSourceFenceCommand.validateRequest(parsed.value.request);
+        return parsed;
+    }
     const accepted = parsed.value.accepted_inherited_publication != null;
     const accepted_version = parsed.value.schema_version == accepted_inherited_publication_version or
         parsed.value.schema_version == accepted_inherited_finalize_version;
@@ -1293,6 +1378,7 @@ pub fn decodeRestoreFinishForReplay(
         accepted_inherited_publication: ?struct {} = null,
         context_dependency_effects: ?struct {} = null,
         index_owner_control: ?struct {} = null,
+        dag_source_fence_raft_entry: ?struct {} = null,
         schema_version: u32 = 1,
         apply_schema_version: ?u32 = null,
         ordinary_raft_entry: ?db_types.OrderedApplyReceipt = null,
@@ -1301,6 +1387,7 @@ pub fn decodeRestoreFinishForReplay(
         merge_proof_adoption_raft_entry: ?db_types.OrderedApplyReceipt = null,
         online_source_applied_index: ?u64 = null,
         request: struct {
+            dag_source_fence: ?struct {} = null,
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct { standby_journal: bool = false } = null,
             context_dependency: ?struct { carries_inherited_audience: bool = false } = null,
@@ -1317,6 +1404,13 @@ pub fn decodeRestoreFinishForReplay(
     };
     var parsed = try std.json.parseFromSlice(Projection, alloc, record.payload, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    if (parsed.value.schema_version == dag_source_fence_journal_version or
+        parsed.value.dag_source_fence_raft_entry != null or parsed.value.request.dag_source_fence != null)
+    {
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
     if (parsed.value.accepted_inherited_publication != null or parsed.value.schema_version == accepted_inherited_publication_version or
         parsed.value.schema_version == accepted_inherited_finalize_version)
     {

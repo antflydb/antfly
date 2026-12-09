@@ -900,9 +900,21 @@ sending a begin record. The producer keeps that format through chunk
 sends and finalization. A retry of a legacy upload keeps its original
 format, and a restart with the option disabled can still resume a
 journaled upload on a group that has activated the required protocol.
-Graph custody still needs journal records for its transaction seal
-and resolution before standby replay can reconstruct the held upload.
-Graph source fence changes also require standby replay support.
+Graph source-fence changes use standby journal format 42. The primary
+requires readers that support this format before proposing a fence
+operation. Acquire, scan, release, and activation-job changes commit with
+the journal record at the primary, and with the applied LSN at the
+standby. Both commits retain the original Raft term and index. Existing
+non-graph upload and context journal traffic retains its format 41
+reader requirement. Graph custody still needs journal records for its
+transaction seal and resolution before standby replay can reconstruct
+the held upload.
+The graph WAL regression rejects a format-41 fetch of a fence record and
+verifies that a format-42 reader applies its exact Raft receipt. The
+storage regression exercises recovery after a failed delivery and
+repeat delivery of the same record.
+[Graph standby tests](pkg/antfly/src/storage/hot_standby/graph_endpoint_cleanup_test.zig)
+
 Once data Raft protocol 87 is durable on the publication owner, the
 resolver selects the qualified input reader once per resolution. It
 uses that reader for every generated input in the resolution. An

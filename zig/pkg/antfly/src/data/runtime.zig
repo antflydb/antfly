@@ -21169,12 +21169,21 @@ pub const DataServer = struct {
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
-        if (!journaled_upload and !inherited_intent) return;
-        if (!self.artifactJournalStandbysReady()) return error.TableTopologyProtocolUpgradeRequired;
+        const api = @import("../storage/hot_standby/replication_api.zig");
+        const format = if (req.dag_source_fence != null)
+            api.dag_source_fence_journal_reader
+        else if (journaled_upload or inherited_intent)
+            api.artifact_upload_journal_reader
+        else
+            return;
+        if (!self.artifactJournalStandbysSupport(format)) return error.TableTopologyProtocolUpgradeRequired;
     }
 
     fn artifactJournalStandbysReady(self: *DataServer) bool {
-        const format = @import("../storage/hot_standby/replication_api.zig").artifact_journal_format;
+        return self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").artifact_upload_journal_reader);
+    }
+
+    fn artifactJournalStandbysSupport(self: *DataServer, format: u32) bool {
         lockAtomic(&self.hot_standby_state_mutex);
         defer self.hot_standby_state_mutex.unlock();
         const primary = self.hot_standby_cfg.internal_primary orelse return true;

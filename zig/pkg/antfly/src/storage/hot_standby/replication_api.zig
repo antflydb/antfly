@@ -87,6 +87,8 @@ pub const SlotLifecycleResponse = struct {
 pub const artifact_journal_header = "x-antfly-artifact-journal-format";
 const replication_effects = @import("antfly_local_sources").storage_db_replication_effects;
 pub const artifact_journal_format = replication_effects.artifact_journal_format;
+pub const artifact_upload_journal_reader = replication_effects.artifact_upload_finalize_outcome_version;
+pub const dag_source_fence_journal_reader = replication_effects.dag_source_fence_journal_version;
 
 pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
     const text = raw orelse return 0;

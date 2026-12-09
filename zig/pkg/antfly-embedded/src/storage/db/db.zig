@@ -10523,6 +10523,9 @@ pub const DB = struct {
             }
             return;
         }
+        if (mutation.request.dag_source_fence != null and
+            (sequence == 0 or mutation.receipt != .ordered or mutation.accepted_inherited_publication or mutation.journaled_finalize_outcome != null))
+            return error.InvalidBatchRequest;
         var request = mutation.request;
         var options: BatchExecutionOptions = .{
             .validate_range_ownership = false,
@@ -38507,32 +38510,86 @@ pub const DB = struct {
         try @import("../../graph/dag_authority.zig").SourceFenceCommand.validateRequest(req);
         const command = req.dag_source_fence orelse return error.InvalidBatchRequest;
         const entry = opts.ordered_apply_receipt orelse return error.InvalidBatchRequest;
+        const replication_lsn = opts.replication_applied_lsn_marker;
+        if (entry.term == 0 or entry.index == 0 or replication_lsn == 0) return error.InvalidBatchRequest;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
-        if (!opts.bypass_replication_write_gate) try self.enforceReplicationWriteGate();
-        if (opts.replication_applied_lsn_marker != null or self.local_execution.replication_async_batch_mirror != null)
-            return error.GraphConstraintNotReady;
-
-        var admission = self.core.snapshot_admission.acquireMutation();
-        defer admission.release();
-        try self.tryLockApplyForPortableRuntime();
-        defer self.core.unlockApply();
-        if (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry) == .already_applied) return;
         if (!std.mem.eql(u8, &command.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
             return error.GraphConstraintRevisionChanged;
 
-        var txn = try self.core.store.beginWriteTxn();
-        errdefer txn.abort();
+        const mirror = if (!opts.bypass_replication_write_gate) self.local_execution.replication_async_batch_mirror else null;
+        if (mirror != null and (replication_lsn != null or opts.extra_store_writes.len != 0 or opts.extra_store_deletes.len != 0 or opts.outcome_marker_writes.len != 0))
+            return error.InvalidBatchRequest;
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforceReplicationWriteGate();
+            try self.ensureDurableReplicationStartupBarrier();
+            try self.flushDurableReplicationOutboxes();
+        }
+        var replication_mutation = if (opts.bypass_replication_write_gate) null else self.acquireReplicationMutationShared();
+        defer releaseReplicationMutationShared(&replication_mutation);
+        if (!opts.bypass_replication_write_gate) {
+            try self.enforceReplicationWriteGate();
+            try self.preflightReplicationBatchSyncCommit();
+        }
+        const payload = if (mirror != null) try replication_effects_mod.encodeDagSourceFenceAlloc(self.alloc, req, entry) else null;
+        defer if (payload) |bytes| self.alloc.free(bytes);
+        if (mirror) |publisher| try publisher.publisher.admitRecord(publisher, .{
+            .kind = .restore_batch,
+            .codec = .json,
+            .payload_bytes = payload.?.len,
+            .namespace = self.core.identity_namespace,
+        });
+        {
+            var admission = self.core.snapshot_admission.acquireMutation();
+            defer admission.release();
+            try self.tryLockApplyForPortableRuntime();
+            defer self.core.unlockApply();
+
+            if (replication_lsn) |lsn| if (try self.replicationMutationAlreadyApplied(lsn)) return;
+            const persisted = try readOrderedApplyReceipt(self.alloc, self.core.store);
+            if (replication_lsn != null) {
+                if (persisted) |receipt| if (receipt.index > entry.index) return error.ConflictingOrderedApplyReceipt;
+            }
+            const disposition = try orderedApplyDisposition(persisted, entry);
+            if (disposition == .already_applied and replication_lsn == null) return;
+
+            var txn = try self.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            if (disposition == .apply) {
+                try self.stageDagSourceFenceTxn(&txn, command, entry.index);
+                for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
+                for (opts.extra_store_deletes) |key| try txn.delete(key);
+                for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
+                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+                const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
+                try txn.put(marker.key, marker.value);
+                try self.stageRestoreStagingReplicationOutbox(&txn, payload);
+            }
+            if (replication_lsn) |lsn| {
+                var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
+                const marker = replicationAppliedSequenceWrite(lsn, &lsn_bytes);
+                try txn.put(marker.key, marker.value);
+            }
+            try txn.commit();
+        }
+        releaseReplicationMutationShared(&replication_mutation);
+        if (mirror != null) try self.flushDurableReplicationOutboxes();
+    }
+
+    fn stageDagSourceFenceTxn(
+        self: *DB,
+        txn: anytype,
+        command: @import("../../graph/dag_authority.zig").SourceFenceCommand,
+        apply_index: u64,
+    ) !void {
         switch (command.action) {
             .acquire => {
-                if (try doc_identity.loadNamespaceTxn(&txn)) |stored| {
+                if (try doc_identity.loadNamespaceTxn(txn)) |stored| {
                     if (!stored.eql(self.core.identity_namespace)) return error.GraphConstraintOwnerChanged;
-                } else if (try doc_identity.initializePristineVisibilitySummaryTxn(&txn, self.core.identity_namespace) == null)
+                } else if (try doc_identity.initializePristineVisibilitySummaryTxn(txn, self.core.identity_namespace) == null)
                     return error.GraphConstraintNotReady;
-                try command.requireIncomplete(&txn);
+                try command.requireIncomplete(txn);
                 if (self.core.splitState() != null) return error.GraphConstraintBusy;
-                if (try @import("../retained_effects.zig").load(&txn)) |retained| {
+                if (try @import("../retained_effects.zig").load(txn)) |retained| {
                     if (retained.active() and std.mem.eql(u8, &retained.namespace, &command.namespace))
                         return error.GraphConstraintBusy;
                 }
@@ -38546,41 +38603,34 @@ pub const DB = struct {
                     if (state.phase != .none and state.phase != .finalized and state.phase != .rolled_back)
                         return error.GraphConstraintBusy;
                 }
-                try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
+                try transactions_mod.TxnManager.stageDagSourceFence(txn, command.fence);
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
                 defer scratch.deinit();
-                try @import("artifact_inventory.zig").stageDagReaderFloor(scratch.allocator(), &txn);
+                try @import("artifact_inventory.zig").stageDagReaderFloor(scratch.allocator(), txn);
             },
             .release => {
                 if (command.bindings) |bindings| {
-                    if (!try command.alreadyReleased(&txn)) {
+                    if (!try command.alreadyReleased(txn)) {
                         var scratch = std.heap.ArenaAllocator.init(self.alloc);
                         defer scratch.deinit();
                         for (bindings.producers) |producer| {
-                            try @import("artifact_inventory.zig").requireScanGeneration(scratch.allocator(), &txn, command.namespace, producer.name, producer.generation);
+                            try @import("artifact_inventory.zig").requireScanGeneration(scratch.allocator(), txn, command.namespace, producer.name, producer.generation);
                             const binding: @import("artifact_publication.zig").LocalDagBinding = .{
                                 .table_identity = producer.table_identity,
                                 .edge_types = producer.edge_types,
                                 .fields = producer.fields,
                                 .authority_namespace = bindings.authority_namespace,
                             };
-                            try binding.stageRemoteSource(self.alloc, &txn, command.namespace, producer.name, producer.generation, command.fence);
+                            try binding.stageRemoteSource(self.alloc, txn, command.namespace, producer.name, producer.generation, command.fence);
                         }
-                        try command.stageRelease(&txn);
-                        try @import("artifact_inventory.zig").stageRemoteDagCatalog(scratch.allocator(), &txn, command.namespace, bindings.producers, entry.index);
+                        try command.stageRelease(txn);
+                        try @import("artifact_inventory.zig").stageRemoteDagCatalog(scratch.allocator(), txn, command.namespace, bindings.producers, apply_index);
                     }
-                } else try command.stageRelease(&txn);
+                } else try command.stageRelease(txn);
             },
-            .scan => try command.stageScan(self.alloc, &txn),
-            .activation_job => try command.activation_job.?.stage(self.alloc, &txn, command.fence),
+            .scan => try command.stageScan(self.alloc, txn),
+            .activation_job => try command.activation_job.?.stage(self.alloc, txn, command.fence),
         }
-        for (opts.extra_store_writes) |write| try txn.put(write.key, write.value);
-        for (opts.extra_store_deletes) |key| try txn.delete(key);
-        for (opts.outcome_marker_writes) |write| try txn.put(write.key, write.value);
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-        try txn.put(marker.key, marker.value);
-        try txn.commit();
     }
 
     /// Inside an ordered publication's commit, on every replica: promote the
@@ -177047,6 +177097,119 @@ test "privacy scoped readiness status isolates shared catch-up telemetry" {
     pending.projection_checkpoint_status = "rebuilding";
     try std.testing.expect(DB.denseCatchUpAffectsIndex(pending, progress));
     try std.testing.expect(!DB.denseCatchUpAffectsIndex(pending, .{}));
+}
+
+test "db standby DAG fence replays a durable ordered acquire and release" {
+    const a = std.testing.allocator;
+    const contract = @import("replication_contract.zig");
+    const outbox = @import("durable_outbox.zig");
+    const dag = @import("../../graph/dag_authority.zig");
+    const FakePublisher = struct {
+        standby: *DB,
+        blocked: bool = true,
+
+        fn next(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return (self.standby.replicationAppliedSequence() catch unreachable) + 1;
+        }
+        fn identity(_: *anyopaque) contract.Publisher.Identity {
+            return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
+        }
+        fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: doc_identity.Namespace) !u64 {
+            return error.UnexpectedPublish;
+        }
+        fn recover(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, pending: outbox.DurableReplicationOutbox, namespace: doc_identity.Namespace) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try std.testing.expectEqual(outbox.Kind.restore_batch, kind);
+            try std.testing.expect(namespace.eql(self.standby.core.identity_namespace));
+            if (self.blocked) return error.TestPublisherUnavailable;
+            const record: @import("replication_record.zig").RecordView = .{
+                .kind = .batch_mutation,
+                .payload_codec = .json,
+                .cluster_id = 1,
+                .shard_id = namespace.shard_id,
+                .table_id = namespace.table_id,
+                .timeline_id = 1,
+                .epoch = 1,
+                .lsn = pending.from_lsn,
+                .previous_lsn = pending.from_lsn - 1,
+                .payload = pending.payload,
+            };
+            try @import("replication_ingress.zig").applyRecord(self.standby, record);
+            try @import("replication_ingress.zig").applyRecord(self.standby, record);
+            return record.lsn;
+        }
+        fn admit(_: contract.AsyncEffectMirror, admission: contract.Publisher.RecordAdmission) !void {
+            try std.testing.expectEqual(outbox.Kind.restore_batch, admission.kind);
+            try std.testing.expectEqual(.json, admission.codec);
+        }
+        fn preflight(_: contract.AsyncEffectMirror, _: bool) !void {}
+        fn complete(_: contract.AsyncEffectMirror, _: u64) !void {}
+        fn bind(self: *@This()) contract.AsyncEffectMirror {
+            return .{ .publisher = .{ .ptr = self, .vtable = &.{
+                .next_lsn = next,
+                .identity = identity,
+                .publish = publish,
+                .recover = recover,
+                .admit_record = admit,
+                .preflight = preflight,
+                .complete = complete,
+            } } };
+        }
+    };
+    var primary_dir = try TestDirectory.init("dag-fence-journal-primary");
+    defer primary_dir.cleanup();
+    var standby_dir = try TestDirectory.init("dag-fence-journal-standby");
+    defer standby_dir.cleanup();
+    const namespace: doc_identity.Namespace = .{ .table_id = 4, .shard_id = 8, .range_id = 8 };
+    const options: OpenOptions = .{
+        .identity_namespace = namespace,
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+        .start_independent_maintenance = false,
+    };
+    var standby = try DB.open(a, standby_dir.path(), options);
+    defer standby.close();
+    var publisher: FakePublisher = .{ .standby = &standby };
+    var primary = try DB.open(a, primary_dir.path(), options);
+    defer primary.close();
+    primary.local_execution.replication_async_batch_mirror = publisher.bind();
+    defer primary.local_execution.replication_async_batch_mirror = null;
+
+    const fence: dag.SourceFence = .{ .activation = @splat(2), .snapshot = @splat(3) };
+    const acquire: types.BatchRequest = .{ .dag_source_fence = .{
+        .namespace = @import("online_source_contract.zig").namespaceBytes(namespace),
+        .action = .acquire,
+        .fence = fence,
+    } };
+    const acquired: OrderedApplyReceipt = .{ .term = 2, .index = 6 };
+    try std.testing.expectError(error.TestPublisherUnavailable, primary.applyOrderedCommittedMutation(acquire, acquired, false));
+    try std.testing.expectEqual(acquired, (try primary.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 0), try standby.replicationAppliedSequence());
+    {
+        var pending = try durable_outbox_store.readPending(a, primary.core.store);
+        defer pending.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), pending.entries.len);
+    }
+    publisher.blocked = false;
+    try primary.flushDurableReplicationOutboxes();
+    try std.testing.expectEqual(acquired, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 1), try standby.replicationAppliedSequence());
+    {
+        var view = try standby.core.store.beginReadTxn();
+        defer view.abort();
+        try std.testing.expectEqual(fence, (try dag.SourceFence.read(&view)).?);
+    }
+    const released: OrderedApplyReceipt = .{ .term = 2, .index = 9 };
+    var release = acquire;
+    release.dag_source_fence.?.action = .release;
+    try primary.applyOrderedCommittedMutation(release, released, false);
+    try std.testing.expectEqual(released, (try standby.orderedApplyReceipt()).?);
+    try std.testing.expectEqual(@as(u64, 2), try standby.replicationAppliedSequence());
+    var view = try standby.core.store.beginReadTxn();
+    defer view.abort();
+    try std.testing.expectEqual(null, try dag.SourceFence.read(&view));
+    try std.testing.expect(try release.dag_source_fence.?.alreadyReleased(&view));
 }
 
 test "db ordered DAG source fence persists with the apply receipt" {

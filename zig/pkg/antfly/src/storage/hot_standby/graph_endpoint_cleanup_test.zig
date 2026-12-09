@@ -27,6 +27,64 @@ const replication_effects_mod = ha_effects_mod;
 const ha_replication_record_mod = @import("antfly_local_sources").storage_db_replication_record;
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const publisher_adapter = @import("db_commit.zig");
+test "storage.hot_standby DAG fence serves only a qualified journal reader" {
+    const alloc = std.testing.allocator;
+    const api = @import("replication_api.zig");
+    var primary_dir = try TestDirectory.init("ha-dag-fence-primary");
+    defer primary_dir.cleanup();
+    var replica_dir = try TestDirectory.init("ha-dag-fence-replica");
+    defer replica_dir.cleanup();
+    var log_dir = try TestDirectory.init("ha-dag-fence-log");
+    defer log_dir.cleanup();
+    var slots_dir = try TestDirectory.init("ha-dag-fence-slots");
+    defer slots_dir.cleanup();
+    var stream = try ha_primary_mod.Primary.open(alloc, log_dir.path().ptr, slots_dir.path().ptr, .{
+        .cluster_id = 200,
+        .shard_id = 3,
+        .table_id = 9,
+        .timeline_id = 1,
+        .epoch = 1,
+    }, .{});
+    defer stream.close();
+    try stream.createSlot("standby-a", 0);
+
+    const options: OpenOptions = .{
+        .identity_namespace = .{ .table_id = 9, .shard_id = 3, .range_id = 3 },
+        .start_optional_runtimes = false,
+        .start_index_workers = false,
+        .start_independent_maintenance = false,
+    };
+    var primary = try DB.open(alloc, primary_dir.path(), options);
+    defer primary.close();
+    var replica = try DB.open(alloc, replica_dir.path(), options);
+    defer replica.close();
+    primary.local_execution.replication_async_batch_mirror = publisher_adapter.bindMirror(&stream, .{});
+    defer primary.local_execution.replication_async_batch_mirror = null;
+    const ns = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(options.identity_namespace.?);
+    const entry: @import("antfly_local_sources").storage_db_types.OrderedApplyReceipt = .{ .term = 2, .index = 7 };
+    try primary.applyOrderedCommittedMutation(.{ .dag_source_fence = .{
+        .namespace = ns,
+        .action = .acquire,
+        .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+    } }, entry, false);
+
+    var fetch: api.StartReplicationRequest = .{
+        .slot_name = "standby-a",
+        .from_lsn = 1,
+        .artifact_journal_format = api.artifact_upload_journal_reader,
+    };
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.artifact_journal_format;
+    var response = try api.startReplication(alloc, &stream, fetch);
+    defer response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), response.records.len);
+    const record = try ha_replication_record_mod.decode(response.records[0].encoded);
+    try replication_ingress.applyRecord(&replica, record);
+    try std.testing.expectEqual(entry.term, (try replica.orderedApplyReceipt()).?.term);
+    try std.testing.expectEqual(entry.index, (try replica.orderedApplyReceipt()).?.index);
+    try std.testing.expectEqual(record.lsn, try replica.replicationAppliedSequence());
+}
+
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |sync_mirror| {

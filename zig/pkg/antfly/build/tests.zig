@@ -8708,6 +8708,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db DAG staged publication",
         "db DAG catalog activation",
         "db ordered DAG source fence persists",
+        "db standby DAG fence replays",
+        "storage.hot_standby DAG fence journal",
         "DAG source packet retains and authenticates authority bindings",
         "db graph projected endpoint retirement",
         "graph replay node clears",
