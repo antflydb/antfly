@@ -94,7 +94,7 @@ def _exercise_source_pagination(call, secret, admin):
     acl = {
         "bool": {
             "filter": [
-                term("/source_id", "drive"),
+                {"terms": {"path": "/source_id", "values": ["drive", "calendar"]}},
                 {
                     "bool": {
                         "minimum_should_match": 1,
@@ -116,11 +116,30 @@ def _exercise_source_pagination(call, secret, admin):
         "execution": {
             "value_verification": {
                 "allow_scan": True,
-                "max_documents": 100,
+                "max_documents": len(records),
                 "max_bytes": 65536,
             }
         },
     }
+    limits = query["execution"]["value_verification"]
+    for limit_name in ("max_documents", "max_bytes"):
+        bounded = {
+            **query,
+            "execution": {
+                "value_verification": {**limits, limit_name: 1},
+            },
+        }
+        status, result = call("POST", path + "/query", bounded, token)
+        assert status == 422, result
+        assert json.loads(result)["code"] == "value_verification_limit_exceeded", result
+
+    without_scan = {
+        **query,
+        "execution": {"value_verification": {**limits, "allow_scan": False}},
+    }
+    status, result = call("POST", path + "/query", without_scan, token)
+    assert status == 422, result
+
     for expected in (["a"], ["c"], []):
         status, result = call(
             "POST", path + "/query", query, token, prefer="retained-snapshot"
@@ -132,6 +151,18 @@ def _exercise_source_pagination(call, secret, admin):
         if hits:
             query.setdefault("remote_snapshot", page["remote_snapshot"])
             query["search_after"] = hits[-1]["_sort"]
+        if expected == ["a"]:
+            # The continuation must see the same policy inputs as page one.
+            status, result = call(
+                "POST",
+                path + "/batch",
+                {
+                    "inserts": {"b": records["c"], "c": records["b"]},
+                    "sync_level": "full_index",
+                },
+                admin,
+            )
+            assert status in (200, 201), result
 
 
 def _exercise_lake_writer(call, secret, tmp_path, admin):

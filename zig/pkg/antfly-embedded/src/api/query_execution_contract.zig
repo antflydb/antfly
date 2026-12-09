@@ -3363,6 +3363,11 @@ pub fn parseStorageKernelDocumentArtifactManifestsResponse(alloc: std.mem.Alloca
     };
 }
 
+pub fn hasPrincipalScopedValueVerification(req: db_mod.types.SearchRequest) bool {
+    return req.value_search_execution.allow_scan and req.authorization_filter_query_json.len != 0 and
+        (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0);
+}
+
 pub fn encodeQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
     return try encodeQueryRequestWithOptions(alloc, req, false, false);
 }
@@ -3563,6 +3568,11 @@ pub fn encodeQueryRequestWithOptions(
     // Filters travel in their binary parsed form when the request carries
     // one for its current string, so shards never re-tokenize them.
     try appendFilterWireField(alloc, &out, &first, "_filter_predicate", "_filter_query_json", req.filter_query_json, req.parsed_filter, req.doc_filter_bindings.len > 0);
+    // Exact paging can verify a principal's stored predicate on the owner.
+    // Carry the policy separately so it can be evaluated before user filters.
+    if (hasPrincipalScopedValueVerification(req)) {
+        try appendJsonFieldString(alloc, &out, &first, "_authorization_filter_query_json", req.authorization_filter_query_json);
+    }
     try appendFilterWireField(alloc, &out, &first, "_exclusion_predicate", "_exclusion_query_json", req.exclusion_query_json, req.parsed_exclusion, req.doc_filter_bindings.len > 0);
     if (req.require_algebraic_filter_resolution) {
         try appendJsonFieldBool(alloc, &out, &first, "_require_algebraic_filter_resolution", true);
@@ -7347,6 +7357,32 @@ pub fn replaceOwnedCapabilityState(alloc: std.mem.Allocator, state: *[]const u8,
     const owned = try alloc.dupe(u8, replacement);
     alloc.free(state.*);
     state.* = owned;
+}
+
+test "local query contract principal-scoped verification policy survives private shard query encoding" {
+    const alloc = std.testing.allocator;
+    const policy =
+        \\{"term":{"path":"/tenant","value":"allowed"}}
+    ;
+    const filter =
+        \\{"conjuncts":[{"value":{"kind":"equals","field":"/source_id","text":"drive"}},{"term":{"path":"/tenant","value":"allowed"}}]}
+    ;
+    const req: db_mod.types.SearchRequest = .{
+        .authorization_filter_query_json = policy,
+        .filter_query_json = filter,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 4, .max_bytes = 4096 },
+    };
+    const encoded = try encodeQueryRequest(alloc, req);
+    defer alloc.free(encoded);
+    var remote = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+    defer remote.deinit(alloc);
+    try std.testing.expectEqualStrings(policy, remote.req.authorization_filter_query_json);
+    try std.testing.expectEqualDeep(req.value_search_execution, remote.req.value_search_execution);
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs", encoded));
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"\u005fauthorization_filter_query_json":"{}"}
+    ));
 }
 
 test "ancestors-only hierarchy survives the internal wire re-encode without a stray group_by (issue #930)" {

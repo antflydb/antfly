@@ -16449,6 +16449,7 @@ fn encodeQueryTextStatsRequest(alloc: std.mem.Allocator, req: db_mod.types.Searc
     stats_req.hierarchy_children = null;
     stats_req.hierarchy_grouped_matches = false;
     stats_req.hierarchy_group_level = .source;
+    stats_req.authorization_filter_query_json = "";
     const encoded_query = try encodeQueryRequest(alloc, stats_req);
     defer alloc.free(encoded_query);
     return try std.fmt.allocPrint(alloc, "{{\"query_request\":{s}}}", .{encoded_query});
@@ -17910,7 +17911,23 @@ fn queryResponseRemote(
     var result = if (vector_body != null)
         try client.fetchGroupVectorWorkerWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr)
     else
-        try client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr);
+        client.fetchGroupQueryWithControl(base_uri, group_id, table_name, body, timeout_ms, cancellation_ptr) catch |err| retry: {
+            if (err != error.InvalidQueryRequest or !local_query_contract.hasPrincipalScopedValueVerification(req)) return err;
+            // Older owners reject the private field. The combined predicate
+            // stays in place and those owners can still use their index plan.
+            var legacy = req;
+            legacy.authorization_filter_query_json = "";
+            const legacy_body = try encodeQueryRequest(alloc, legacy);
+            defer alloc.free(legacy_body);
+            break :retry try client.fetchGroupQueryWithControl(
+                base_uri,
+                group_id,
+                table_name,
+                legacy_body,
+                try queryRemainingTimeoutMs(req),
+                cancellation_ptr,
+            );
+        };
     defer result.deinit(alloc);
     const owner = result.owner_allocator orelse alloc;
     const json = if (owner.ptr == alloc.ptr and owner.vtable == alloc.vtable) blk: {
@@ -17922,6 +17939,40 @@ fn queryResponseRemote(
         .json = json,
         .identity_read_generation = result.identity_read_generation,
     };
+}
+
+test "remote group query retains combined policy when an older owner rejects private verification metadata" {
+    const a = std.testing.allocator;
+    const policy =
+        \\{"term":{"path":"/tenant","value":"allowed"}}
+    ;
+    const Remote = struct {
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            var forwarded = try query_contract.parseQueryRequest(alloc, null, "docs", request.body);
+            defer forwarded.deinit(alloc);
+            try std.testing.expectEqualStrings(policy, forwarded.req.filter_query_json);
+            try std.testing.expect(forwarded.req.value_search_execution.allow_scan);
+            if (self.calls == 1) {
+                try std.testing.expectEqualStrings(policy, forwarded.req.authorization_filter_query_json);
+                return .{ .status = 400, .body = try alloc.dupe(u8, "InvalidQueryRequest") };
+            }
+            try std.testing.expectEqualStrings("", forwarded.req.authorization_filter_query_json);
+            return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+        }
+    };
+    var remote: Remote = .{};
+    const transport: http_common.RequestExecutor = .{ .ptr = &remote, .vtable = &.{ .execute = Remote.execute } };
+    var result = try queryResponseRemote(transport, a, "http://native.test", 7, "docs", .{
+        .filter_query_json = policy,
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true },
+    });
+    defer result.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), remote.calls);
 }
 
 fn preflightRemote(
@@ -17945,6 +17996,8 @@ fn preflightRemote(
     const timeout_ms = try queryRemainingTimeoutMs(req);
     var cancellation = queryRequestCancellation(req);
     const cancellation_ptr = if (req.cancellation != null) &cancellation else null;
+    // Preflight estimates the combined predicate without executing verification.
+    req.authorization_filter_query_json = "";
     const body = try encodeQueryRequest(alloc, req);
     defer alloc.free(body);
     var summary = try client.fetchGroupQueryPreflightWithControl(base_uri, group_id, table_name, body, max_work, timeout_ms, cancellation_ptr);

@@ -58124,6 +58124,7 @@ pub const DB = struct {
         alloc: Allocator,
         generation: ?u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) anyerror!?db_query_search.PrimaryResidualPopulation {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         try control.check();
@@ -58135,13 +58136,18 @@ pub const DB = struct {
             if (self.core.identity_visibility.live_generation != at) break :cached null;
             const scope = if (self.core.identity_visibility.live_set) |*value| value else break :cached null;
             if (scope.* == .all) break :cached null;
+            if (duration == 0) if (max_population) |maximum| {
+                if (scope.estimatedCardinality()) |count| {
+                    if (count > maximum) return error.ValueSearchLimitExceeded;
+                }
+            };
             break :cached try doc_set.cloneAlloc(alloc, scope);
         };
         if (cached) |value| {
             var scope = value;
             if (duration == 0) return .{ .rows = scope };
             defer scope.deinit(alloc);
-            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control) };
+            return .{ .rows = try self.primaryResidualVisibleBatches(alloc, &scope, generation, duration, control, max_population) };
         }
 
         const Scan = struct {
@@ -58156,6 +58162,7 @@ pub const DB = struct {
             keys: [64][]const u8 = undefined,
             count: usize = 0,
             complete_forward: bool = true,
+            remaining: ?u64,
             rows: @import("../../encoding/roaring.zig").RoaringBitmap,
             legacy: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -58174,6 +58181,13 @@ pub const DB = struct {
                 return .@"continue";
             }
 
+            fn admit(state: *@This()) !void {
+                if (state.remaining) |*remaining| {
+                    if (remaining.* == 0) return error.ValueSearchLimitExceeded;
+                    remaining.* -= 1;
+                }
+            }
+
             fn flush(state: *@This()) !void {
                 if (state.count == 0) return;
                 try state.control.check();
@@ -58187,11 +58201,13 @@ pub const DB = struct {
                     const ordinal = forward orelse try doc_identity.lookupLiveOrdinalTxn(a, state.read, key);
                     if (ordinal) |id| if (try doc_identity.lookupStateTxn(state.read, id)) |identity| {
                         if (if (state.generation) |at| identity.isVisibleAt(at) else identity.isLive()) {
+                            if (state.remaining != null and !state.rows.contains(id)) try state.admit();
                             try state.rows.add(id);
                         } else state.complete_forward = false;
                         continue;
                     };
                     state.complete_forward = false;
+                    try state.admit();
                     const copy = try state.alloc.dupe(u8, key);
                     errdefer state.alloc.free(copy);
                     try state.legacy.append(state.alloc, copy);
@@ -58212,6 +58228,7 @@ pub const DB = struct {
             .duration = duration,
             .now = currentTimeNs(),
             .control = control,
+            .remaining = max_population,
             .batch = &batch_arena,
             .rows = .init(alloc),
         };
@@ -58247,6 +58264,7 @@ pub const DB = struct {
         generation: ?u64,
         duration: u64,
         control: db_query_search.QueryExecutionControl,
+        max_population: ?u64,
     ) !doc_set.ResolvedDocSet {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -58256,6 +58274,7 @@ pub const DB = struct {
         var visible = @import("../../encoding/roaring.zig").RoaringBitmap.init(alloc);
         errdefer visible.deinit();
         var iter = scope.ordinal_bitmap.iterator();
+        var remaining = max_population;
         while (true) {
             try control.check();
             _ = scratch.reset(.retain_capacity);
@@ -58269,6 +58288,10 @@ pub const DB = struct {
             const timestamps = try loadDocumentTimestampsMany(self, a, ids);
             for (ordinals[0..count], timestamps) |ordinal, ts| {
                 if (ts != null and ttl_mod.isExpired(ts.?, duration, now)) continue;
+                if (remaining) |*available| {
+                    if (available.* == 0) return error.ValueSearchLimitExceeded;
+                    available.* -= 1;
+                }
                 try visible.add(ordinal);
             }
         }
@@ -177833,7 +177856,7 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(identity_key);
         try txn.commit();
     }
-    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    var scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, null)).?;
     defer scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 2), scope.rows.estimatedCardinality());
     try std.testing.expect(scope.legacy == .none);
@@ -177845,7 +177868,8 @@ test "optional numeric range prefilters dense search without a text index" {
         try txn.delete(live_key);
         try txn.commit();
     }
-    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{})).?;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, DB.primaryResidualScopeCallback(&db, a, null, .{}, 1));
+    var legacy_scope = (try DB.primaryResidualScopeCallback(&db, a, null, .{}, 2)).?;
     defer legacy_scope.deinit(a);
     try std.testing.expectEqual(@as(?usize, 1), legacy_scope.rows.estimatedCardinality());
     try std.testing.expectEqualStrings("a", legacy_scope.legacy.doc_keys[0]);
@@ -177975,7 +177999,7 @@ test "optional numeric range cold relational scope and ordered cursor prefix han
     }
     const generation = try db.currentIdentityReadGeneration();
     for (0..2) |_| {
-        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{})).?;
+        var population = (try DB.primaryResidualScopeCallback(&db, a, generation, .{}, null)).?;
         defer population.deinit(a);
         try std.testing.expectEqual(@as(?usize, writes.len), population.rows.estimatedCardinality());
     }
