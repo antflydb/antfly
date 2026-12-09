@@ -11960,6 +11960,7 @@ fn collectPrimaryResidualKeys(
     req: types.SearchRequest,
     seed: *const doc_set.ResolvedDocSet,
     already_visible: bool,
+    charge_scan: bool,
     predicate: ?*const graph_exec.PreparedPatternFilter,
     policy: ?*const graph_exec.PreparedPatternFilter,
 ) !doc_set.ResolvedDocSet {
@@ -12022,12 +12023,14 @@ fn collectPrimaryResidualKeys(
         const visible = if (already_visible) requested else try executor.live_filter_doc_set.?(executor.ctx, a, &requested, executor.identity_read_generation);
         const ids = (try resolve(executor.ctx, a, &visible, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
         if (req.graph_work_budget) |budget| try budget.consumeAnchors(ids.len);
+        if (charge_scan) try value_query.Work.charge(&req.value_search_work.?.documents, ids.len, req.value_search_execution.max_documents);
         const stored = if (predicate != null or policy != null or !already_visible) try load(executor.ctx, a, ids) else null;
         if (stored) |values| if (values.len != ids.len) return error.InvalidData;
         for (ids, 0..) |id, index| {
             try identity.control.check();
             if (stored) |values| {
                 const value = values[index] orelse continue;
+                if (charge_scan) try value_query.Work.charge(&req.value_search_work.?.bytes, value.len, req.value_search_execution.max_bytes);
                 if (policy) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
                 if (predicate) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
             }
@@ -12061,7 +12064,12 @@ fn collectPrimaryResidualRange(
         else => return null,
     };
     defer predicate.deinit();
-    if (!predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues()) return null;
+    if (predicate.compiled.hasLogicalValues()) return null;
+    // A sorted page needs the entire eligible set before it can apply its cursor.
+    // Permit stored verification only under the caller's shared scan budget.
+    const charge_scan = !predicate.compiled.hasStandardRange();
+    if (charge_scan and (req.authorization_filter_query_json.len == 0 or
+        !requestHasSortPageOptions(req) or !req.value_search_execution.allow_scan or req.value_search_work == null)) return null;
 
     const policy_json = req.authorization_filter_query_json;
     var policy_parse = std.heap.ArenaAllocator.init(alloc);
@@ -12096,7 +12104,7 @@ fn collectPrimaryResidualRange(
         const open = executor.primary_residual_scope orelse return null;
         broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return null;
         if (broad.legacy != .none) {
-            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, user_predicate, policy_predicate);
+            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, charge_scan, user_predicate, policy_predicate);
             errdefer legacy.deinit(alloc);
             if (broad.rows == .none or broad.rows.estimatedCardinality() == 0) return legacy;
             var known_req = req;
@@ -12114,7 +12122,7 @@ fn collectPrimaryResidualRange(
         break :broad_seed &broad.rows;
     };
     var domain = ordinalResidualScope(identity, seed) catch |err| switch (err) {
-        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, user_predicate, policy_predicate),
+        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, charge_scan, user_predicate, policy_predicate),
         else => return err,
     };
     defer domain.deinit();
@@ -12155,11 +12163,13 @@ fn collectPrimaryResidualRange(
         const requested = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
         const keys = (try resolve(executor.ctx, row_alloc, &requested, executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
         if (keys.len != count) return error.InvalidData;
+        if (charge_scan) try value_query.Work.charge(&req.value_search_work.?.documents, count, req.value_search_execution.max_documents);
         const stored = try load(executor.ctx, row_alloc, keys);
         if (stored.len != count) return error.InvalidData;
         for (keys, ordinals[0..count], stored) |key, ordinal, maybe_value| {
             try identity.control.check();
             const value = maybe_value orelse continue;
+            if (charge_scan) try value_query.Work.charge(&req.value_search_work.?.bytes, value.len, req.value_search_execution.max_bytes);
             if (policy) |*prepared| if (!try prepared.matchesStored(row_alloc, key, value)) continue;
             if (try user_predicate.matchesStored(row_alloc, key, value)) try matches.add(ordinal);
         }
@@ -12434,7 +12444,7 @@ fn collectMixedStructuredFilterAlloc(
         if (ordinalResidualScope(identity, seed)) |ordinals| {
             break :domain ordinals;
         } else |err| if (err != error.UnsupportedQueryRequest) return err;
-        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null);
+        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, false, null, null);
         if (owned_keys == .none) return .none;
         var slots = roaring.RoaringBitmap.init(alloc);
         errdefer slots.deinit();

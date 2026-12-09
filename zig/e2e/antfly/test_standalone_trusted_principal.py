@@ -66,6 +66,74 @@ def _token(
     return (message + b"." + signature).decode()
 
 
+def _exercise_source_pagination(call, secret, admin):
+    table = "source_page"
+    path = "/tables/" + table
+    status, result = call("POST", path, {"num_shards": 1}, admin)
+    assert status == 200, result
+    records = {
+        key: {
+            "source_id": source,
+            "permissions": {"public": public, "readers": readers},
+        }
+        for key, source, public, readers in [
+            ("a", "drive", False, ["reader"]),
+            ("b", "drive", False, []),
+            ("c", "drive", True, []),
+            ("d", "calendar", True, []),
+        ]
+    }
+    status, result = call(
+        "POST", path + "/batch", {"inserts": records, "sync_level": "full_index"}, admin
+    )
+    assert status == 200, result
+
+    def term(path, value):
+        return {"term": {"path": path, "value": value}}
+
+    acl = {
+        "bool": {
+            "filter": [
+                term("/source_id", "drive"),
+                {
+                    "bool": {
+                        "minimum_should_match": 1,
+                        "should": [
+                            term("/permissions/public", True),
+                            term("/permissions/readers", "reader"),
+                        ],
+                    }
+                },
+            ]
+        }
+    }
+    token = _token(secret, tables=[table], row_filter={table: acl})
+    query = {
+        "query": {"match_all": {}},
+        "filter_query": {"equals": "drive", "field": "source_id"},
+        "order_by": [{"field": "_id"}],
+        "limit": 1,
+        "execution": {
+            "value_verification": {
+                "allow_scan": True,
+                "max_documents": 100,
+                "max_bytes": 65536,
+            }
+        },
+    }
+    for expected in (["a"], ["c"], []):
+        status, result = call(
+            "POST", path + "/query", query, token, prefer="retained-snapshot"
+        )
+        assert status == 200, result
+        page = result["responses"][0]
+        hits = page["hits"]["hits"]
+        assert [hit["_id"] for hit in hits] == expected, page
+        if hits:
+            query.setdefault("remote_snapshot", page["remote_snapshot"])
+            query["search_after"] = hits[-1]["_sort"]
+
+
 def _exercise_lake_writer(call, secret, tmp_path, admin):
     table = "lake_events"
     status, result = call(
@@ -246,8 +314,10 @@ def test_standalone_cli_loads_hosted_principal_without_local_password(tmp_path):
     process = None
     log = (tmp_path / "standalone.log").open("w")
 
-    def call(method, path, body=None, token=None):
+    def call(method, path, body=None, token=None, prefer=None):
         headers = {"Content-Type": "application/json"}
+        if prefer:
+            headers["Prefer"] = prefer
         if token:
             headers["X-Antfly-Trusted-Principal"] = token
         request = Request(
@@ -367,6 +437,7 @@ def test_standalone_cli_loads_hosted_principal_without_local_password(tmp_path):
         )
         assert status == 200, result
         assert len(result["responses"][0]["hits"]["hits"]) == 1, result
+        _exercise_source_pagination(call, secret, admin)
         deleted, delete_lsn = _exercise_lake_writer(call, secret, tmp_path, admin)
         stop()
         start()
