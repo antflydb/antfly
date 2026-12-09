@@ -108761,6 +108761,24 @@ fn checkReopenedDerivedEmbeddings(background: bool) !void {
         appended_sequence = try appendDerivedBatchRecord(&db, derived_batch);
     }
 
+    if (background) {
+        // Leave the journal untouched for this open. This exercises the
+        // primary lookup with provably outstanding dense work, independent
+        // of whether a scheduled worker wins a race against the test.
+        var primary = try DB.open(alloc, std.mem.span(path), .{
+            .start_index_workers = false,
+            .defer_derived_replay_on_open = true,
+        });
+        defer primary.close();
+        try std.testing.expect((try primary.core.loadAppliedSequence(alloc, "dv_v1")) < appended_sequence);
+        var document = (try primary.lookup(alloc, "doc:a", .{ .fields = &.{"title"} })) orelse return error.MissingDocument;
+        defer document.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, document.json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("alpha", parsed.value.object.get("title").?.string);
+        try std.testing.expect((try primary.core.loadAppliedSequence(alloc, "dv_v1")) < appended_sequence);
+    }
+
     var reopened = try DB.open(alloc, std.mem.span(path), .{ .background_derived_replay_on_open = background });
     defer reopened.close();
     if (background) try waitForDerivedReplayTarget(&reopened);
