@@ -104,14 +104,18 @@ const BatchCase = struct {
     }
 };
 
-fn verifyBatch(init: std.process.Init, session: anytype, tok: anytype, prompt: []const u8, config: G.GenerationConfig, lanes: usize) !void {
+fn verifyBatch(init: std.process.Init, session: anytype, tok: anytype, prompt: []const u8, config: G.GenerationConfig, lanes: usize, per_lane: bool) !void {
     if (lanes < 2 or lanes > Q.max_active_requests) return error.InvalidArguments;
     const temp = init.arena.allocator();
     var cases: [Q.max_active_requests]BatchCase = undefined;
     var initialized: usize = 0;
     defer for (cases[0..initialized]) |*row| row.pipe.deinit();
+    const trimmed = std.mem.trimEnd(u8, prompt, "\r\n");
+    // A fixture with one paragraph per lane can reproduce heterogeneous serving requests.
+    var paragraphs = std.mem.splitSequence(u8, trimmed, "\n\n");
+    if (per_lane and std.mem.count(u8, trimmed, "\n\n") != lanes - 1) return error.InvalidArguments;
     for (cases[0..lanes], 0..) |*row, i| {
-        const text = try std.fmt.allocPrint(temp, "{s} (Variant {d})", .{ std.mem.trimEnd(u8, prompt, "\r\n"), i });
+        const text = if (per_lane) paragraphs.next().? else try std.fmt.allocPrint(temp, "{s} (Variant {d})", .{ trimmed, i });
         const messages = [_]G.Message{.{ .role = "user", .content = text }};
         row.* = .{ .pipe = try Q.Pipeline.init(init.gpa, Q.Runtime.fromSession(session).?, session, tok, .{ .io = init.io }, &messages, config, null), .reference = &.{} };
         initialized += 1;
@@ -133,10 +137,12 @@ fn verifyBatch(init: std.process.Init, session: anytype, tok: anytype, prompt: [
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const paced = args.len == 8 and std.mem.eql(u8, args[1], "bench") and std.mem.eql(u8, args[7], "--paced-pair");
-    if ((args.len != 7 and !paced) or !(std.mem.eql(u8, args[1], "bench") or std.mem.eql(u8, args[1], "study") or std.mem.eql(u8, args[1], "cache") or std.mem.eql(u8, args[1], "batch"))) {
+    const per_lane = args.len == 9 and std.mem.eql(u8, args[8], "--per-lane");
+    const batch_dtype = (args.len == 8 or per_lane) and std.mem.eql(u8, args[1], "batch") and (std.mem.eql(u8, args[7], "f16") or std.mem.eql(u8, args[7], "fp8"));
+    if ((args.len != 7 and !paced and !batch_dtype) or !(std.mem.eql(u8, args[1], "bench") or std.mem.eql(u8, args[1], "study") or std.mem.eql(u8, args[1], "cache") or std.mem.eql(u8, args[1], "batch"))) {
         std.debug.print("usage: qualify-resident-decode bench|study qwen4|inkling2-mini MODEL_DIR PROMPT_FILE OUTPUT_TOKENS SAMPLES|TRACE_DIR [--paced-pair]\n", .{});
         std.debug.print("       qualify-resident-decode cache qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS f16|fp8\n", .{});
-        std.debug.print("       qualify-resident-decode batch qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS LANES\n", .{});
+        std.debug.print("       qualify-resident-decode batch qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS LANES [f16|fp8 [--per-lane]]\n", .{});
         return error.InvalidArguments;
     }
     if (std.mem.eql(u8, args[2], "qwen4")) try run(Q, init, args) else if (std.mem.eql(u8, args[2], "inkling2-mini")) try run(I, init, args) else return error.InvalidArguments;
@@ -146,7 +152,7 @@ fn run(comptime Model: type, init: std.process.Init, args: []const [:0]const u8)
     const temp = init.arena.allocator();
     var m = try M.loadFromDir(a, args[3]);
     defer m.deinit();
-    const tokenizer_file = try std.fs.path.join(temp, &.{ args[3], "tokenizer.json" });
+    const tokenizer_file = m.tokenizer_json_path orelse return error.MissingTokenizer;
     const hf = try HF.loadFromDir(a, std.Io.Dir.cwd(), init.io, tokenizer_file);
     const tok = hf.tokenizer();
     defer tok.vtable.deinit(tok.ptr);
@@ -164,9 +170,9 @@ fn run(comptime Model: type, init: std.process.Init, args: []const [:0]const u8)
     var config: G.GenerationConfig = .{ .max_tokens = try std.fmt.parseInt(i32, args[5], 10), .temperature = 0 };
     if (std.mem.eql(u8, args[1], "batch")) {
         if (Model != Q) return error.InvalidArguments;
-        config.cache_dtype = "fp8";
+        config.cache_dtype = if (args.len >= 8) args[7] else "fp8";
         config.reasoning_effort = .{ .string = "off" };
-        return verifyBatch(init, session, tok, prompt, config, try std.fmt.parseInt(usize, args[6], 10));
+        return verifyBatch(init, session, tok, prompt, config, try std.fmt.parseInt(usize, args[6], 10), args.len == 9);
     }
     if (std.mem.eql(u8, args[1], "cache")) {
         if (Model != Q) return error.InvalidArguments;

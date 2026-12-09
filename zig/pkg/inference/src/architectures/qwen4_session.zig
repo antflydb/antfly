@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resident text generation for the qualified Qwen4-35B-A3B GGUF.
+//! Resident CUDA text generation for the qualified Qwen4-35B-A3B checkpoints.
 const std = @import("std");
 const backends = @import("../backends/backends.zig");
 const Manifest = @import("../models/manifest.zig").ModelManifest;
@@ -101,7 +101,7 @@ pub const Runtime = struct {
         var initialized: usize = 0;
         errdefer for (self.devices[0..initialized]) |*device| device.deinit();
         for (&self.devices) |*device| {
-            try device.init(allocator);
+            try device.initWithNvfp4(allocator, !manifest.usesGgufWeights());
             initialized += 1;
             if (device.ctx.ctx != self.devices[0].ctx.ctx) return error.InvalidCudaState;
         }
@@ -114,7 +114,15 @@ pub const Runtime = struct {
         self.available = .init((1 << max_active_requests) - 1);
         var threaded = std.Io.Threaded.init(allocator, .{});
         defer threaded.deinit();
-        self.model = try core.Model.load(threaded.io(), allocator, self.arena.allocator(), manifest.gguf_path orelse return error.NoModelFileFound, &self.devices[0]);
+        self.model = if (manifest.usesGgufWeights())
+            try core.Model.load(threaded.io(), allocator, self.arena.allocator(), manifest.gguf_path.?, &self.devices[0])
+        else
+            .{ .modelopt = try core.nvfp4.load(allocator, self.arena.allocator(), manifest, &self.devices[0]) };
+        if (self.model == .modelopt and self.model.modelopt.needs_dense_staging) {
+            for (&self.devices) |*device| {
+                device.dense_staging = try device.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
+            }
+        }
         self.resident_bytes = 0;
         for (&self.devices) |*device| self.resident_bytes += device.ctx.device_allocations.snapshot().physical_live;
         std.log.info("loaded Qwen4 native CUDA graph on SM121 with {d} resident bytes and up to {d} FP8 context positions", .{ self.resident_bytes, core.fp8_max_ctx });
@@ -375,7 +383,30 @@ pub const Pipeline = struct {
         const output_limit = layout.capacity - self.ids.len + 1;
         const plan = self.match_plan;
         const session = self.session.withAdmissionControl(self.control);
-        var permit = try session.admitRetainedStateWithWorkspace((layout.capacity + 1) * 4, layout.state, layout.total() - layout.state + if (plan) |p| p.extraBytes() else 0);
+        const metadata = (layout.capacity + 1) * 4;
+        const separate_scratch = layout.fp8 and self.resident.model == .modelopt and self.ids.len > layout.rows;
+        // Queue before reserving prefill memory. Keep the FIFO turn through
+        // scratch release so the next request sees the returned capacity.
+        var turn: PrefillQueue.Waiter = .{};
+        if (self.ids.len > core.max_ctx)
+            try self.resident.long_prefills.selectReady(&turn, &self.resident.long_prefill_gate, self.control);
+        defer PrefillQueue.leave(&turn);
+        var permit = admit: {
+            if (separate_scratch) {
+                const wide = try Decode.Layout.initPacket(@intCast(self.ids.len), layout.capacity, true, core.grouped_fp8_chunk_rows);
+                const workspace = wide.total() - wide.state;
+                if (try session.fitsRetainedStateWithWorkspace(metadata, wide.state, workspace)) {
+                    const attempt = session.withAdmissionFailure(null);
+                    if (attempt.admitRetainedStateWithWorkspace(metadata, wide.state, workspace)) |p| {
+                        layout = wide;
+                        break :admit p;
+                    } else |err| {
+                        if (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded) return err;
+                    }
+                }
+            }
+            break :admit try session.admitRetainedStateWithWorkspace(metadata, layout.state, layout.total() - layout.state + if (plan) |p| p.extraBytes() else 0);
+        };
         defer permit.deinit();
         var cache: ?matching.Cache = if (plan) |p| try matching.Cache.init(&gpu.ctx, p) else null;
         defer if (cache) |*owner| owner.deinit();
@@ -388,10 +419,14 @@ pub const Pipeline = struct {
             layout.state = Decode.stateBytes(0);
         }
         defer if (bank != 0) gpu.free(bank);
-        const slab = try gpu.allocateWithPurpose(layout.total(), .command_workspace);
+        const inline_scratch = if (separate_scratch) 0 else layout.scratch;
+        const slab = try gpu.allocateWithPurpose(layout.total() - layout.scratch + inline_scratch, .command_workspace);
         defer gpu.free(slab);
-        var graph = layout.bind(gpu, &self.resident.model, slab, false);
+        var scratch = if (separate_scratch) try gpu.allocateWithPurpose(layout.scratch, .command_workspace) else slab;
+        defer if (separate_scratch and scratch != 0) gpu.free(scratch);
+        var graph = layout.bindWithState(gpu, &self.resident.model, scratch, slab + inline_scratch, false);
         graph.external_kv = bank;
+        graph.dense_staging = gpu.dense_staging;
         if (cache) |*owner| graph.history_hooks = .{ .context = owner, .after_rotary = afterRotary };
         defer gpu.sync() catch {};
         try gpu.clear(graph.states, layout.state);
@@ -401,10 +436,8 @@ pub const Pipeline = struct {
             // A sparse prompt alone saturates prefill. Let it reach first text
             // before admitting the next long prefill. Decode and short prompts
             // keep using their own streams throughout.
-            var turn: PrefillQueue.Waiter = .{};
             if (self.ids.len > core.max_ctx)
-                try self.resident.long_prefills.enter(&turn, &self.resident.long_prefill_gate, self.control);
-            defer PrefillQueue.leave(&turn);
+                try PrefillQueue.acquireSelected(&turn, self.control);
             var remaining: u32 = @intCast(self.ids.len);
             if (remaining > layout.rows) {
                 graph.prefill_continues = true;
@@ -418,10 +451,49 @@ pub const Pipeline = struct {
                 }
                 graph.prefill_continues = false;
             }
+            if (layout.fp8 and remaining > core.fp8_chunk_rows) {
+                // The large packet is available only for grouped ModelOpt
+                // prefill. Preserve the final 256-row boundary and tail.
+                const prefix = (remaining - 1) / core.fp8_chunk_rows * core.fp8_chunk_rows;
+                graph.prefill_continues = true;
+                try graph.forward(prefix);
+                graph.prefill_continues = false;
+                remaining -= prefix;
+            }
+            if (self.resident.model == .modelopt and self.ids.len < core.nvfp4_group_min_rows) {
+                // This short, request-specific graph would execute only once.
+                try graph.forward(remaining);
+                var token: i32 = undefined;
+                try gpu.readToken(graph.predictions + self.ids.len * 4, &token);
+                try gpu.sync();
+                break :blk token;
+            }
             const prefill = try graph.capture(remaining);
             defer gpu.ctx.destroyGraphExec(prefill);
             break :blk try gpu.token(prefill, graph.predictions + self.ids.len * 4);
         };
+        if (separate_scratch) {
+            // First-token readback synchronized the stream and prefill graph
+            // executables are destroyed. KV, recurrent state and IDs stay put.
+            gpu.free(scratch);
+            scratch = 0;
+            const small = try Decode.Layout.initCache(Decode.batch_scratch_rows, layout.capacity, true);
+            const retained_scratch = if (output_limit > 1) small.scratch else 0;
+            if (retained_scratch > 0) scratch = try gpu.allocateWithPurpose(retained_scratch, .command_workspace);
+            graph.slab = scratch;
+            graph.offsets = small.offsets;
+            if (permit.lease) |*lease| {
+                var kept = lease.amounts;
+                kept.backend_scratch_bytes -= layout.scratch - retained_scratch;
+                lease.retain(kept) catch |err| switch (err) {
+                    // An external quota owner can refuse a reduction. Its
+                    // original lease still covers decode and releases on exit.
+                    error.ResourceTemporarilyUnavailable, error.ResourceLimitExceeded => {},
+                    else => return err,
+                };
+            }
+        }
+        PrefillQueue.leave(&turn);
         if (cache) |*owner| {
             const n = owner.plan.planeBytes();
             for (0..10) |slot| {

@@ -15,6 +15,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "quantize_bf16_nvfp4.cuh"
 #include <math.h>
 #include <stdint.h>
 using u8 = unsigned char;
@@ -79,16 +80,35 @@ extern "C" __global__ void embed(const u8 *w, const int *tokens, const int *pos,
   for (int h = 0; h < 4; ++h)
     y[(r * 4 + h) * 2048 + i] = val;
 }
+extern "C" __global__ void embed_bf16(const __nv_bfloat16 *w, const int *tokens,
+                                      const int *pos, float *y) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+  const float value = __bfloat162float(w[size_t(tokens[*pos + r]) * 2048 + i]);
+  for (int h = 0; h < 4; ++h)
+    y[(r * 4 + h) * 2048 + i] = value;
+}
+__device__ inline uint64_t ngram_row(const int *ids, const int *pos,
+                                     const uint64_t *cfg) {
+  const int h = blockIdx.x, at = *pos + blockIdx.y;
+  const int p = at > 0 ? ids[at - 1] : 248044;
+  const int pp = at > 1 && p != 248044 ? ids[at - 2] : 248044;
+  uint64_t mix = uint64_t(ids[at]) * cfg[0] ^ (uint64_t(p) * cfg[1]);
+  if (h >= 8) mix ^= uint64_t(pp) * cfg[2];
+  return mix % cfg[19 + h] + cfg[3 + h];
+}
+extern "C" __global__ void ple_lookup_e4m3(const u8 *w, const int *ids,
+                                           const int *pos, const uint64_t *cfg,
+                                           float *y, const float *scale) {
+  const uint64_t row = ngram_row(ids, pos, cfg);
+  const int col = threadIdx.x;
+  y[(blockIdx.y * 16 + blockIdx.x) * 128 + col] =
+      antfly_nvfp4::e4m3(w[row * 128 + col]) * *scale;
+}
 extern "C" __global__ void ple_lookup(const u8 *w, const int *ids,
                                       const int *pos, const uint64_t *cfg,
                                       float *y) {
-  int h = blockIdx.x, r = blockIdx.y, col = threadIdx.x, at = *pos + r,
-      cur = ids[at], p = (at > 0 ? ids[at - 1] : 248044),
-      pp = (at > 1 && p != 248044 ? ids[at - 2] : 248044);
-  uint64_t mix = uint64_t(cur) * cfg[0] ^ (uint64_t(p) * cfg[1]);
-  if (h >= 8)
-    mix ^= uint64_t(pp) * cfg[2];
-  uint64_t row = mix % cfg[19 + h] + cfg[3 + h];
+  const int h = blockIdx.x, r = blockIdx.y, col = threadIdx.x;
+  const uint64_t row = ngram_row(ids, pos, cfg);
   auto b = w + (row * 4 + col / 32) * 22;
   int z = col % 32;
   unsigned hi = word2(b + 2);
@@ -231,13 +251,24 @@ extern "C" __global__ void swiglu_pack_q8(const float *g, const float *u,
   int i = blockIdx.y * 512 + blockIdx.x * blockDim.x + threadIdx.x;
   quantize_warp(prefill_swiglu(g[i], u[i]), i, y, scale, sums);
 }
-extern "C" __global__ void combine(const float *e, const float *w,
+extern "C" __global__ void swiglu_bf16(const __nv_bfloat16 *g, const __nv_bfloat16 *u, __nv_bfloat16 *y) {
+  const size_t i = size_t(blockIdx.y) * 512 + blockIdx.x * blockDim.x + threadIdx.x;
+  y[i] = __float2bfloat16_rn(prefill_swiglu(__bfloat162float(g[i]), __bfloat162float(u[i])));
+}
+template<typename T>
+__device__ void combine_rows(const T *e, const float *w,
                                    const float *g, float *y) {
   int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
   float sum = y[r * 2048 + i] * sigmoid(g[r]);
   for (int j = 0; j < 8; ++j)
-    sum += e[(r * 8 + j) * 2048 + i] * w[r * 8 + j];
+    sum += float(e[(r * 8 + j) * 2048 + i]) * w[r * 8 + j];
   y[r * 2048 + i] = sum;
+}
+extern "C" __global__ void combine(const float *e, const float *w, const float *g, float *y) {
+  combine_rows(e, w, g, y);
+}
+extern "C" __global__ void combine_routed_bf16(const __nv_bfloat16 *e, const float *w, const float *g, float *y) {
+  combine_rows(e, w, g, y);
 }
 extern "C" __global__ void ple_gate(const float *k, const float *q,
                                     const float *v, float *y) {
@@ -649,6 +680,7 @@ template <int Rows>
 __device__ void dense_bf16_decode_width(const __nv_bfloat16 *w, const float *x,
                                         float *y, int k, int n, int pitch, bool wide) {
   if (wide && k == 8192) dense_bf16_shared_rows<Rows, 8192, true>(w, x, y, n, pitch);
+  else if (wide && k == 4096) dense_bf16_shared_rows<Rows, 4096, true>(w, x, y, n, pitch);
   else if (wide && k == 2048) dense_bf16_shared_rows<Rows, 2048, true>(w, x, y, n, pitch);
   else dense_bf16_shared_rows<Rows, 256, false>(w, x, y, n, pitch);
 }

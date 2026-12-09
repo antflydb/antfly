@@ -319,6 +319,7 @@ def check_shared_bf16_projection(cuda, module, reference_module=None):
     rng = np.random.default_rng(457)
     for width, pitch, channels in (
         (8192, 8192, 260),
+        (4096, 4096, 203),
         (2048, 2048, 64),
         (256, 260, 259),
     ):

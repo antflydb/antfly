@@ -1,6 +1,6 @@
 # Native Qwen4 CUDA generation
 
-The production inference server and standalone qualification runner share the GGUF loader and decoder kernels for Qwen4-35B-A3B Q4_K_M on NVIDIA GB10 (SM121a). Zig loads GGUF tensors, captures the prefill and decode graphs, and returns greedy tokens. The graphs use Antfly's shipped stream-mixing and D256 attention PTX, CUDA C++ kernels for the remaining operations, and cuBLAS for dense projections.
+The production inference server and resident qualification runner share the Qwen4-35B-A3B CUDA graph on NVIDIA GB10 (SM121a). Zig loads either the Q4_K_M GGUF or the RadixArk ModelOpt NVFP4 text weights, captures prefill and decode, and returns greedy tokens. The graphs use Antfly's shipped stream-mixing and D256 attention PTX, CUDA C++ kernels for the remaining operations, and cuBLAS for dense projections.
 
 The default F16 path accepts up to 2,048 input and decode positions combined. The first prediction comes from prefill, so a 2,048-token prompt can produce one new token and a 2,000-token prompt can produce 49. This limit follows the released checkpoint's 2,048-cell attention selection budget. Every causal key is eligible within that budget. The optional retain-all FP8 path in chat and serving uses the checkpoint's indexer to select blocks through 32,768 positions. Each path accepts any positive output allowance that fits its combined position limit. Reasoning tokens count toward that allowance.
 
@@ -18,6 +18,61 @@ python3 "$runner/run.py" build
 python3 "$runner/run.py" generate --model "$MODEL" --tokenizer "$TOKENIZER" \
   --template "$TEMPLATE" --question "What is the capital of Japan?" --max-new-tokens 16
 ```
+
+## ModelOpt NVFP4 weights
+
+Pull the pinned RadixArk checkpoint into the models directory used by chat or the HTTP worker. The managed installation includes the 11 weight shards, their index, the configuration and the compatibility tokenizer at `tokenizer-compat/tokenizer.json`. [Checkpoint and precision details](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/b5e5f103d0413640b83981af5b9cb932fd0e6d53)
+
+```sh
+model=RadixArk/Qwen4-35B-A3B-NVFP4
+revision=b5e5f103d0413640b83981af5b9cb932fd0e6d53
+ref="$model:safetensors@$revision"
+MODEL_DIR="$MODELS_DIR/$model/safetensors@$revision"
+antfly inference pull "$ref" --models-dir "$MODELS_DIR"
+antfly inference chat "$ref" --models-dir "$MODELS_DIR" --backend cuda --temperature 0 --reasoning-effort off
+```
+
+The inference-only package accepts the same chat arguments via `zig/zig-out/bin/antfly-inference chat`. The first model load took about 96 seconds on the qualification GB10, including weight upload and expert tiling. Subsequent turns reuse the resident weights.
+
+For a running native HTTP worker, use the same model ID for either cache precision.
+
+```sh
+curl --fail-with-body http://127.0.0.1:8090/ai/v1/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"RadixArk/Qwen4-35B-A3B-NVFP4","backend":"cuda","cache_dtype":"fp8","messages":[{"role":"user","content":"What is the capital of Japan?"}],"max_tokens":16,"temperature":0,"reasoning_effort":"off"}'
+```
+
+The loader interleaves each bank of packed E2M1 expert weights and its E4M3 block scales for the Blackwell `m16n8k64` instruction. During prefill, Zig selects a histogram and scatter operation that groups up to eight routes to the same expert. Gate, up and down share that table. Each projection applies its own checkpoint calibration. Prefills shorter than 48 tokens use the single-route projection and submit directly on the request stream. Larger prefills and repeated decode steps use captured graphs. Independent decode lanes also use the single-route projection.
+
+Long NVFP4 requests using retain-all FP8 KV can group up to 2,048 prompt tokens per packet when the request scratch budget admits it. Under memory pressure the worker uses 256. Requests above 2,048 prompt tokens wait for their prefill turn before reserving scratch. After the first prediction, the worker releases the prefill allocation and keeps only the scratch required for batched decode. The dense cuBLAS projections retain their 256-row geometry in both schedules, including the original final-packet boundary.
+
+The dense trunk and shared experts use their BF16 weights. For the vocabulary head and selected 2,048-wide projections, the loader packs the BF16 exponent bits when that reduces storage. Each 256-weight tile can encode a local exponent range. Outlier tiles retain the original BF16 values. Decode consumes the packed representation directly for one to four rows. Prefill restores those weights in stream-local scratch for cuBLAS. For two to four independent requests the shared-expert projection reads each weight once and follows the serial GB10 cuBLAS accumulation order. PLE reads the FP8 n-gram table with its checkpoint scale. KV precision remains selectable per request.
+
+To reproduce the GPU projection checks with PyTorch and safetensors installed, run from the repository root. The Zig generator verifies the standalone CUDA catalog. The NVCC 13.0.88 check rebuilds the profile and compares its bytes with the checked-in PTX. The GPU check compares the published experts with an independent CPU reference.
+
+```sh
+(cd zig/pkg/inference && zig build tile-kernel-codegen -- --check)
+python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family routed_block_scaled_matvec_sm120
+python3 zig/pkg/inference/scripts/regen_cuda_standalone.py --family dense_bf16_matvec
+python3 zig/pkg/inference/scripts/qwen4/check_nvfp4.py --model "$MODEL_DIR"
+```
+
+To check serial and concurrent greedy decode on the running worker, use the four-request serving regression.
+
+```sh
+python3 zig/pkg/inference/scripts/qwen4/check_serving.py --decode-lanes --model RadixArk/Qwen4-35B-A3B-NVFP4
+```
+
+To replay the matched GB10 HTTP workloads, run each engine on the GPU separately. Serve the same model revision and compatibility tokenizer with the n-gram embeddings on-device, four decode lanes, FP8 KV, a 32,768-position limit and greedy sampling. Disable prefix caching and speculative decoding. The seed reproduces each short and long prompt on both engines. The benchmark records time to first visible text, 512-token single-stream decode, and four-client throughput including prefill.
+
+```sh
+bench=zig/pkg/inference/scripts/qwen4/benchmark_serving.py
+model=RadixArk/Qwen4-35B-A3B-NVFP4
+python3 "$bench" --engine native --model "$model" --runs 3 --prompt-seed qwen4-nvfp4-gb10
+python3 "$bench" --engine vllm --model "$model" --runs 3 --prompt-seed qwen4-nvfp4-gb10
+```
+
+To include four simultaneous 9K prompts, start the native worker with `--max-work-units 96` and add `--concurrent-long` to both benchmark commands. Both engines receive the same four seeded prompts. Each concurrent reply is checked against its serial replay.
 
 ## Reasoning effort
 
@@ -368,7 +423,7 @@ synccheck passed. Four short clients generating 512 tokens each measured
 The 512- and 1,024-row trials preserved the 24-token greedy output when the
 projections kept their 256-row reduction geometry. In a separate resident
 replay, 512 rows saved about 2% over 256 rows at roughly twice the packet
-scratch. Production retains the 256-row packet. Prepacking the routed Q8
+scratch. The Q4_K_M worker retains the 256-row packet. Prepacking the routed Q8
 activation fragments and fusing the residual update with RMS normalization
 also gave little or inconsistent benefit.
 

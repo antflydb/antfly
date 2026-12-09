@@ -25,6 +25,8 @@ const tiled_prefill = @import("../tile/cuda_standalone.zig").paged_causal_prefil
 pub const max_ctx = 2048;
 pub const fp8_max_ctx = 32768;
 pub const fp8_chunk_rows = 256;
+pub const grouped_fp8_chunk_rows = 2048;
+pub const nvfp4_group_min_rows = 48;
 pub const execution_streams = 4;
 const pool_width = 4;
 const packed_kv_head_bytes = 264;
@@ -50,7 +52,20 @@ fn divUp(x: u32, n: u32) u32 {
 }
 
 pub const Op = @import("../ops/cuda/hybrid_decode_ops.zig").Op;
-const Matrix = struct { p: DevicePtr, decode_weights: DevicePtr, expert_tiles: DevicePtr, prefill_bf16: DevicePtr, kind: WeightType, k: u32, n: u32, experts: u32 };
+pub const Matrix = struct {
+    p: DevicePtr,
+    decode_weights: DevicePtr = 0,
+    expert_tiles: DevicePtr = 0,
+    prefill_bf16: DevicePtr = 0,
+    packed_bf16: ?*const @import("../ops/cuda/dense_bf16_matvec.zig").PackedPointers = null,
+    block_scales: DevicePtr = 0,
+    weight_scales: DevicePtr = 0,
+    input_scales: DevicePtr = 0,
+    kind: WeightType,
+    k: u32,
+    n: u32 = 1,
+    experts: u32 = 1,
+};
 pub const header_bytes = 32 << 20;
 pub fn matchesRelease(size: u64, header: []const u8) bool {
     if (size != 36007915136 or header.len != header_bytes) return false;
@@ -93,7 +108,32 @@ pub fn storage(a: std.mem.Allocator, file: []const u8, workspace: usize) !Storag
     }
     return .{ .peak = peak, .resident = resident };
 }
-pub const Model = struct {
+pub const nvfp4 = @import("qwen4_nvfp4.zig");
+pub const Model = union(enum) {
+    gguf: GgufModel,
+    modelopt: nvfp4.Weights,
+
+    pub fn load(io: std.Io, scratch: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, gpu: anytype) !Model {
+        return .{ .gguf = try GgufModel.load(io, scratch, arena, path, gpu) };
+    }
+
+    fn get(m: *const Model, layer: ?usize, name: []const u8) !Matrix {
+        var buf: [128]u8 = undefined;
+        const key = if (layer) |l| try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ l, name }) else name;
+        return switch (m.*) {
+            .gguf => |*g| g.get(key),
+            .modelopt => |*w| w.matrices.get(key) orelse error.MissingTensor,
+        };
+    }
+
+    fn pleConfig(m: *const Model) u64 {
+        return switch (m.*) {
+            inline else => |*w| w.ple_cfg,
+        };
+    }
+};
+
+const GgufModel = struct {
     parsed: fmt.File,
     tensor_indices: std.StringHashMapUnmanaged(usize),
     decode_weights: []DevicePtr,
@@ -101,7 +141,7 @@ pub const Model = struct {
     prefill_bf16: []DevicePtr,
     raw: []DevicePtr,
     ple_cfg: DevicePtr,
-    pub fn load(io: std.Io, scratch: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, gpu: anytype) !Model {
+    pub fn load(io: std.Io, scratch: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, gpu: anytype) !GgufModel {
         const f = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer f.close(io);
         const size = try f.length(io);
@@ -189,9 +229,7 @@ pub const Model = struct {
         try gpu.sync();
         return .{ .decode_weights = decode_weights, .expert_tiles = expert_tiles, .prefill_bf16 = prefill_bf16, .parsed = parsed, .tensor_indices = tensor_indices, .raw = raw, .ple_cfg = cfg_ptr };
     }
-    fn get(m: *const Model, layer: ?usize, name: []const u8) !Matrix {
-        var buf: [128]u8 = undefined;
-        const key = if (layer) |l| try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ l, name }) else name;
+    fn get(m: *const GgufModel, key: []const u8) !Matrix {
         const i = m.tensor_indices.get(key) orelse return error.MissingTensor;
         const t = m.parsed.tensors[i];
         return .{
@@ -232,6 +270,7 @@ pub fn Graph(comptime Gpu: type) type {
         history_hooks: ?HistoryHooks = null,
         tokens: DevicePtr,
         reference: DevicePtr,
+        dense_staging: DevicePtr = 0,
         predictions: DevicePtr,
         teacher: bool,
         pos: DevicePtr,
@@ -248,7 +287,10 @@ pub fn Graph(comptime Gpu: type) type {
                 return initCache(rows, capacity, false);
             }
             pub fn initCache(prompt_rows: u32, capacity: u32, fp8: bool) !Layout {
-                const rows = if (fp8) @min(prompt_rows, fp8_chunk_rows) else prompt_rows;
+                return initPacket(prompt_rows, capacity, fp8, fp8_chunk_rows);
+            }
+            pub fn initPacket(prompt_rows: u32, capacity: u32, fp8: bool, packet_rows: u32) !Layout {
+                const rows = if (fp8) @min(prompt_rows, packet_rows) else prompt_rows;
                 if (rows == 0 or capacity < prompt_rows or capacity > (if (fp8) @as(u32, fp8_max_ctx) else max_ctx)) return error.InferenceInputTokensExceeded;
                 const id_bytes = (capacity + 1) * @sizeOf(u32);
                 var offsets = std.EnumArray(Slot, usize).initUndefined();
@@ -268,9 +310,11 @@ pub fn Graph(comptime Gpu: type) type {
                 return l.scratch + l.state + 3 * l.id_bytes + 4;
             }
             pub fn bind(l: Layout, gpu: *Gpu, model: *Model, slab: u64, teacher: bool) Decode {
-                const states = slab + l.scratch;
+                return l.bindWithState(gpu, model, slab, slab + l.scratch, teacher);
+            }
+            pub fn bindWithState(l: Layout, gpu: *Gpu, model: *Model, scratch: u64, states: u64, teacher: bool) Decode {
                 const tokens = states + l.state;
-                return .{ .gpu = gpu, .model = model, .fp8 = l.fp8, .r = l.rows, .slab = slab, .offsets = l.offsets, .capacity = l.capacity, .states = states, .tokens = tokens, .reference = tokens + l.id_bytes, .predictions = tokens + 2 * l.id_bytes, .pos = tokens + 3 * l.id_bytes, .teacher = teacher };
+                return .{ .gpu = gpu, .model = model, .fp8 = l.fp8, .r = l.rows, .slab = scratch, .offsets = l.offsets, .capacity = l.capacity, .states = states, .tokens = tokens, .reference = tokens + l.id_bytes, .predictions = tokens + 2 * l.id_bytes, .pos = tokens + 3 * l.id_bytes, .teacher = teacher };
             }
         };
         const recurrent_bytes = (32 * 128 * 128 + 4 * 8192) * @sizeOf(f32);
@@ -393,21 +437,49 @@ pub fn Graph(comptime Gpu: type) type {
         }
         // All consumers of this packed activation must run before its slot is reused.
         fn batchProj(d: *Decode, m: Matrix, out: DevicePtr, rows: u32) !void {
-            const w = if (m.kind == .BF16) m.p else m.prefill_bf16;
+            const w = if (m.packed_bf16) |p| blk: {
+                const vectors = m.k * m.n / 8;
+                if (d.dense_staging == 0 or @as(usize, vectors) * 16 > nvfp4.dense_staging_bytes) return error.InvalidDimensions;
+                try d.kernel(.unpack_bf16_exponent_tiles, divUp(vectors, 256), 1, 256, &.{ p.low, p.high, p.tiles, p.spill, d.dense_staging, vectors });
+                break :blk d.dense_staging;
+            } else if (m.kind == .BF16) m.p else m.prefill_bf16;
             if (w == 0) return error.UnsupportedMatrix;
             const k = m.k;
             const n = m.n;
-            try d.gpu.project(n, rows, k, w, d.buf(.extra), out, 14);
+            // cuBLAS may change its reduction schedule when the row count changes.
+            // Preserve the single-sequence math of the BF16 shared expert when
+            // independent NVFP4 requests join or leave a captured decode batch.
+            if (d.independent_rows) {
+                if (d.model.* == .modelopt and ((n == 512 and k == 2048) or (n == 2048 and k == 512))) {
+                    return d.kernel(.shared_expert_f32, n / 4, 1, 128, &.{ w, d.buf(.extra), out, n, k, rows });
+                }
+                for (0..rows) |row| try d.gpu.project(n, 1, k, w, d.buf(.extra) + row * k * @sizeOf(u16), out + row * n * @sizeOf(f32), 14);
+            } else try d.prefillProject(n, rows, k, w, d.buf(.extra), out, 14);
+        }
+        // Group more expert routes per packet while retaining the cuBLAS matrix
+        // dimensions and reduction order of the qualified FP8 prefill.
+        fn prefillProject(d: *Decode, n: u32, rows: u32, k: u32, w: DevicePtr, input: DevicePtr, out: DevicePtr, comptime kind: c_int) !void {
+            const step = if (d.fp8 and d.model.* == .modelopt) fp8_chunk_rows else rows;
+            var first: usize = 0;
+            while (first < rows) : (first += step) {
+                const count: u32 = @min(step, rows - @as(u32, @intCast(first)));
+                const elem = if (kind == 14) @sizeOf(u16) else @sizeOf(f32);
+                try d.gpu.project(n, count, k, w, input + first * k * elem, out + first * n * @sizeOf(f32), kind);
+            }
         }
         fn proj(d: *Decode, m: Matrix, input: DevicePtr, out: DevicePtr, stride: u32, rows: u32) !void {
             if (rows > 1 and !d.independent_rows and (m.kind == .BF16 or m.prefill_bf16 != 0)) {
                 try d.packBf16(input, m.k, stride, rows);
                 return d.batchProj(m, out, rows);
             }
+            if (m.packed_bf16) |p| {
+                if (stride != m.k or rows > execution_streams) return error.InvalidDimensions;
+                return d.kernel(.packed_bf16_f32_rows_2048, m.n, 1, 256, &.{ p.low, p.high, p.tiles, p.spill, input, out, m.n, rows });
+            }
             if (m.kind == .BF16 and m.k % 256 == 0 and (m.n % 8 == 0 or m.k >= 2048)) {
                 const wide = m.k >= 2048;
                 const tiles = if (wide) m.n else divUp(m.n, 8);
-                const shared = d.independent_rows and stride % 4 == 0 and (m.k == 8192 or m.k == 2048 or m.k == 256);
+                const shared = d.independent_rows and stride % 4 == 0 and (m.k == 8192 or m.k == 4096 or m.k == 2048 or m.k == 256);
                 return d.kernel(if (shared) .bf16_f32_shared_rows else .dense_vector, if (shared) divUp(tiles, rows) else tiles, rows, 256, &.{ m.p, input, out, m.k, m.n, stride, @intFromBool(wide) });
             }
             if (m.kind == .F32 or m.kind == .BF16) try d.kernel(.dense, divUp(m.n, 8), rows, 256, &.{ m.p, input, out, m.k, m.n, stride, @intFromBool(m.kind == .BF16) }) else {
@@ -460,7 +532,9 @@ pub fn Graph(comptime Gpu: type) type {
         }
         fn ple(d: *Decode, l: usize) !void {
             const r = d.r;
-            try d.kernel(.ple_lookup, 16, r, 128, &.{ try d.weight(null, "per_layer_token_embd.weight"), d.tokens, d.pos, d.model.ple_cfg, d.buf(.ple) });
+            if (d.model.* == .modelopt) {
+                try d.kernel(.ple_lookup_e4m3, 16, r, 128, &.{ d.model.modelopt.ple_table, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple), d.model.modelopt.ple_scale });
+            } else try d.kernel(.ple_lookup, 16, r, 128, &.{ try d.weight(null, "per_layer_token_embd.weight"), d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple) });
             try d.projectGroup(l, d.buf(.ple), 2048, &.{ .{ "ple_key.weight", .key }, .{ "ple_value.weight", .value } });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.key), try d.weight(l, "ple_norm_key.weight"), d.buf(.key), 2048, 4, 0 });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.res), try d.weight(l, "ple_norm_query.weight"), d.buf(.query), 2048, 4, 0 });
@@ -565,14 +639,67 @@ pub fn Graph(comptime Gpu: type) type {
             try d.gpu.call(op, count, if (grouped) 2 else 16, rows, 256, 0, &.{ d.buf(.query), k, v, selected, d.pos, d.buf(.attention_partials) }, &.{});
             try d.kernel(.retained_attention_finish, 16, rows, 256, &.{ d.buf(.attention_partials), d.buf(.qkv), d.pos, count, d.buf(.core) });
         }
+        // Top-eight routing selects distinct experts. One eight-row descriptor
+        // holds all destinations of an MMA tile. All three projections reuse it.
+        const RouteGroups = struct { table: DevicePtr, count: DevicePtr, capacity: u32 };
+        fn calibratedRouteGroups(d: *Decode) !?RouteGroups {
+            // Very short packets select too few repeated experts to amortize
+            // building the histogram and scattering its route descriptors.
+            if (d.r < nvfp4_group_min_rows or d.independent_rows) return null;
+            const routes = d.r * 8;
+            const experts = 256;
+            const capacity = @min(routes, experts + routes / 8);
+            const table = d.buf(.members);
+            const count = table + @as(usize, capacity) * 9 * @sizeOf(u32);
+            const prefixes = count + @sizeOf(u32);
+            const cursors = prefixes + (experts + 1) * @sizeOf(u32);
+            std.debug.assert(cursors + (experts + 1) * @sizeOf(u32) <= table + slotBytes(.members, d.r, d.capacity));
+            try d.kernel(.group_rows8_count, 1, 1, 256, &.{ table, count, prefixes, cursors, d.buf(.ids), routes, experts });
+            try d.kernel(.group_rows8_scatter, divUp(routes, 256), 1, 256, &.{ table, prefixes, cursors, d.buf(.ids), routes, experts });
+            return .{ .table = table, .count = count, .capacity = capacity };
+        }
+
+        fn projectNvfp4(d: *Decode, m: Matrix, out: Slot, repeat: u32, groups: ?RouteGroups) !void {
+            const routes = d.r * 8;
+            try d.kernel(.pack_calibrated_e2m1, divUp(m.k / 16, 128), routes, 128, &.{
+                d.buf(.extra), d.buf(.ids), m.input_scales, m.weight_scales, d.buf(.iq), d.buf(.isc), d.buf(.sums), m.k, repeat, m.experts,
+            });
+            if (groups) |g| return d.kernel(.nvfp4_routes8, m.n / 16, g.capacity, 128, &.{
+                d.buf(out), d.buf(.iq), d.buf(.isc), m.p, m.block_scales, g.table, d.buf(.sums), m.k, m.n, m.experts, g.count,
+            });
+            try d.kernel(.routed_nvfp4, m.n / 16, routes, 128, &.{
+                d.buf(out), d.buf(.iq), d.buf(.isc), m.p, m.block_scales, d.buf(.ids), d.buf(.sums), m.k, m.n, m.experts,
+            });
+        }
+
+        fn calibratedExperts(d: *Decode, l: usize) !void {
+            const r = d.r;
+            try d.packBf16(d.buf(.mixed), 2048, 2048, r);
+            const groups = try d.calibratedRouteGroups();
+            try d.projectNvfp4(try d.mat(l, "ffn_gate_exps.weight"), .eg, 8, groups);
+            try d.projectNvfp4(try d.mat(l, "ffn_up_exps.weight"), .eu, 8, groups);
+            try d.batchProj(try d.mat(l, "ffn_gate_shexp.weight"), d.buf(.sg), r);
+            try d.batchProj(try d.mat(l, "ffn_up_shexp.weight"), d.buf(.su), r);
+            try d.kernel(.swiglu_bf16, 2, 8 * r, 256, &.{ d.buf(.eg), d.buf(.eu), d.buf(.extra) });
+            try d.projectNvfp4(try d.mat(l, "ffn_down_exps.weight"), .ed, 1, groups);
+            try d.kernel(.swiglu_pack_bf16, 2, r, 256, &.{ d.buf(.sg), d.buf(.su), d.buf(.extra) });
+            try d.batchProj(try d.mat(l, "ffn_down_shexp.weight"), d.buf(.sd), r);
+            try d.kernel(.combine_routed_bf16, 8, r, 256, &.{ d.buf(.ed), d.buf(.weights), d.buf(.shared_gate), d.buf(.sd) });
+        }
+
+        fn moeOutput(d: *Decode) u64 {
+            if (d.model.* == .gguf and (d.r == 1 or d.independent_rows)) return d.buf(.ed) + @as(usize, d.r) * 16384 * 4;
+            return d.buf(.sd);
+        }
         fn moe(d: *Decode, l: usize) !void {
             const r = d.r;
             const m = d.buf(.mixed);
             if (r > 1 and !d.independent_rows) {
-                try d.gpu.project(256, r, 2048, try d.weight(l, "ffn_gate_inp.weight"), m, d.buf(.router), 0);
+                try d.prefillProject(256, r, 2048, try d.weight(l, "ffn_gate_inp.weight"), m, d.buf(.router), 0);
                 try d.proj(try d.mat(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.shared_gate), 2048, r);
             } else try d.kernel(.router_proj, 257, r, 128, &.{ try d.weight(l, "ffn_gate_inp.weight"), try d.weight(l, "ffn_gate_inp_shexp.weight"), m, d.buf(.router), d.buf(.shared_gate) });
             try d.kernel(.route, r, 1, 256, &.{ d.buf(.router), d.buf(.ids), d.buf(.weights) });
+            if (d.model.* == .modelopt) return d.calibratedExperts(l);
             // All eight routed experts and the shared expert consume one vector.
             if (r == 1 or d.independent_rows) {
                 const grouped = d.independent_rows;
@@ -611,8 +738,9 @@ pub fn Graph(comptime Gpu: type) type {
 
         // Five prefill rows cover the widest four-lane decode slot: nine
         // expert outputs per request versus eight per temporal prefill row.
+        pub const batch_scratch_rows = divUp(execution_streams * 9, 8);
         pub fn canBatch(layout: Layout) bool {
-            return layout.rows >= divUp(execution_streams * 9, 8);
+            return layout.rows >= batch_scratch_rows;
         }
 
         // The graph borrows packed activations from the first request's slab.
@@ -643,7 +771,7 @@ pub fn Graph(comptime Gpu: type) type {
             var capturing = true;
             errdefer if (capturing) batch.gpu.abortCapture();
             const embedding = try batch.weight(null, "token_embd.weight");
-            for (lanes) |*lane| try lane.kernel(.embed, 8, 1, 256, &.{ embedding, lane.tokens, lane.pos, lane.buf(.res) });
+            for (lanes) |*lane| try lane.kernel(if (lane.model.* == .modelopt) .embed_bf16 else .embed, 8, 1, 256, &.{ embedding, lane.tokens, lane.pos, lane.buf(.res) });
             for (0..40) |l| {
                 if (l == 1) {
                     // The PLE projections use wider keys than self-attention.
@@ -668,7 +796,7 @@ pub fn Graph(comptime Gpu: type) type {
                 try batch.add(batch.buf(.res), batch.buf(.update), batch.buf(.low), count);
                 try batch.mix(l, "hc_ffn", batch.buf(.res), count);
                 try batch.moe(l);
-                try batch.add(batch.buf(.res), batch.buf(.ed) + @as(usize, count) * 16384 * 4, batch.buf(.low), count);
+                try batch.add(batch.buf(.res), batch.moeOutput(), batch.buf(.low), count);
             }
             try batch.mix(null, "output_hc", batch.buf(.res), count);
             try batch.proj(try batch.mat(null, "output.weight"), batch.buf(.mixed), batch.buf(.logits), 2048, count);
@@ -677,11 +805,17 @@ pub fn Graph(comptime Gpu: type) type {
             return batch.gpu.endCapture();
         }
         pub fn capture(d: *Decode, rows: u32) !Handle {
-            d.r = rows;
             try d.gpu.beginCapture();
             var capturing = true;
             errdefer if (capturing) d.gpu.abortCapture();
-            try d.kernel(.embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
+            try d.forward(rows);
+            capturing = false;
+            return d.gpu.endCapture();
+        }
+
+        pub fn forward(d: *Decode, rows: u32) !void {
+            d.r = rows;
+            try d.kernel(if (d.model.* == .modelopt) .embed_bf16 else .embed, 8, rows, 256, &.{ try d.weight(null, "token_embd.weight"), d.tokens, d.pos, d.buf(.res) });
             for (0..40) |l| {
                 if (l == 1) try d.ple(l);
                 try d.mix(l, "hc_attn", d.buf(.res), rows);
@@ -692,8 +826,7 @@ pub fn Graph(comptime Gpu: type) type {
                     try d.projectGroup(l, d.buf(.mixed), 2048, &.{ .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
                     try d.retainedAttention(l, true);
                     try d.kernel(.advance_position, 1, 1, 1, &.{ d.pos, rows });
-                    capturing = false;
-                    return d.gpu.endCapture();
+                    return;
                 }
                 try d.projectAttentionInputs(l);
                 if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
@@ -705,13 +838,11 @@ pub fn Graph(comptime Gpu: type) type {
                 try d.add(res, d.buf(.update) + skip * 2048 * 4, d.buf(.low) + skip * 260 * 4, d.r);
                 try d.mix(l, "hc_ffn", res, d.r);
                 try d.moe(l);
-                try d.add(res, if (d.r == 1) d.buf(.ed) + 16384 * 4 else d.buf(.sd), d.buf(.low), d.r);
+                try d.add(res, d.moeOutput(), d.buf(.low), d.r);
             }
             try d.mix(null, "output_hc", d.buf(.res) + @as(DevicePtr, rows - 1) * 8192 * 4, 1);
             try d.proj(try d.mat(null, "output.weight"), d.buf(.mixed), d.buf(.logits), 2048, 1);
             try d.selectLogits(d.gpu, d.buf(.logits), rows);
-            capturing = false;
-            return d.gpu.endCapture();
         }
     };
 }

@@ -2,6 +2,71 @@
 
 The official checkpoint accepts text, image and video inputs and generates text. Its 35B model activates 3B parameters per token. File sizing also needs to account for the 20B-parameter n-gram embedding table and the optional 2B MTP head. [Pinned Qwen model card](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README.md)
 
+## ModelOpt NVFP4 on GB10
+
+The native resident decoder loaded the original 11 RadixArk safetensors shards at revision `b5e5f103d0413640b83981af5b9cb932fd0e6d53`. Each shard matched its published LFS SHA-256. Before the lossless BF16 packing change, device allocations for text weights and four 32 MiB cuBLAS workspaces totaled 44,430,496,540 bytes (41.38 GiB). The Q4_K_M run used 59,432,805,144 bytes (55.35 GiB) for the same allocations. NVFP4 saved 13.97 GiB, or 25.2%. Request cache and graph scratch are separate. [Model artifact](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4/tree/b5e5f103d0413640b83981af5b9cb932fd0e6d53)
+
+| Check | Result |
+| --- | --- |
+| Managed pull of the pinned release | Re-pulling an installation missing its tokenizer verified all 11 cached shards and fetched `tokenizer-compat/tokenizer.json`. The published receipt and release tokenizer matched SHA-256 `acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e`. The packaged CLI returned `Tokyo` in a local CUDA chat using the pinned selector. |
+| First-layer release experts 0 and 1, gate/up/down, 16 routed rows per projection | Packed activation bytes and E4M3 scales matched the CPU encoder. All 49,152 BF16 outputs matched the CPU dequantization and FP64 dot-product reference after BF16 rounding. |
+| Synthetic activation boundaries, saturation, zero blocks and masked route | CUDA memcheck reported zero errors. |
+| F16 KV, greedy text | Returned `Tokyo` with token IDs 51076 and 15560. The existing Q4_K_M release returned the same IDs. A separate local chat turn through the packaged `antfly-inference` executable also returned `Tokyo`. |
+| Retain-all FP8 KV with sparse index, 2,690-token prompt | Retrieved `CERULEAN ORCHID SEVEN` verbatim from the start of the prompt. |
+| Four independent decode lanes, 24 tokens each | All 96 F16 token IDs matched the serial runs for four different prompts. Four FP8 prompt variants also matched all 96 serial IDs. |
+| Production HTTP worker, `/ai/v1/generate` | Model discovery and automatic memory admission succeeded. Across four rounds of four simultaneous 24-token requests, all 16 responses matched serial text and token counts (384 output tokens). The worker also retrieved the phrase above with the FP8 index. |
+
+On the shared GB10, one 38-token F16 request produced its first token in 437 ms with NVFP4 and 535 ms with Q4_K_M. The runs include graph setup. They are single observations without a steady-state throughput estimate.
+
+During qualification, the shared BF16 expert produced different FP32 reductions when cuBLAS switched from one to four input rows. One greedy HTTP response changed punctuation. The original worker preserved its serial arithmetic by issuing a separate cuBLAS call for each row. The current shared-expert kernel reproduces both serial GEMV reductions across two to four requests in one launch. The independent GPU check compares every FP32 output at both matrix shapes with serial cuBLAS.
+
+The CUDA-enabled inference unit target passed all 31 build steps with three tests skipped. Zig’s standalone catalog binds the calibrated packer, grouped projection and lossless BF16 operations. Regeneration with NVCC 13.0.88 reproduced both checked-in PTX images byte for byte. The hybrid decode cubin adds 4,096-wide shared BF16 decode. The existing GGUF runner reproduced its saved capital-city and arithmetic token sequences. [Reproduction commands](README.md#modelopt-nvfp4-weights)
+
+On the tuned worker, CUDA reported 44,020,424,988 resident bytes (41.00 GiB), 391 MiB below the original NVFP4 worker. This includes the four stream-local cuBLAS workspaces and the prefill buffers used to restore compact BF16 weights. Request KV and scratch are additional. The real vocabulary projection and first recurrent input projection matched every original FP32 output at one and four rows. The synthetic checks cover all four row counts, tiles with a local exponent range, and raw outlier tiles. CUDA memcheck and synccheck reported zero errors. Racecheck reported zero hazards or warnings for the native kernels.
+
+### Matched HTTP serving on GB10
+
+The NVFP4 loader uploads mapped tensors in 32 MiB chunks and releases each consumed range after the transfer completes. It also drops mapped shard pages after copying each expert bank because reading scalar scales can bring neighboring pages back into the process. With all 11 shards already in the filesystem cache, the resident qualifier peaked at 68.3 MiB of mapped shard RSS and reproduced the saved Tokyo token IDs. During the first HTTP request against the managed install, mapped shard RSS fell from 3,282.1 MiB before the per-bank release to 66.3 MiB afterward. The peak of mapped shards plus the increase in private anonymous memory was 629.3 MiB. The cold host reservation is 1,626 MiB and includes the source working set, an expert bank and reader metadata.
+
+Each worker served a 9K prompt with 192 output tokens, then four simultaneous seeded 9K prompts with `--max-work-units 96`. The table records request scratch from the admission ledger and the memory released at the prefill-to-decode transition from the CUDA allocation counter.
+
+| Worker scratch budget | Single prefill | Single decode | CUDA workspace released | Four-client peak scratch |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,600 MiB | 1,514.8 MiB | 8.0 MiB | 1,506.8 MiB | 1,522.8 MiB |
+| 384 MiB | 192.8 MiB | 8.0 MiB | 184.8 MiB | 200.8 MiB |
+
+At both budgets, each concurrent reply matched its serial replay in prompt count, output count and text hash. All nine saved boundary replies from 255 to 4,097 prompt tokens also matched. After each wave, request KV and scratch reservations returned to zero and CUDA command workspace returned to its 320 MiB resident baseline.
+
+Both engines ran separately on the same GB10 using the RadixArk revision above, identical rendered prompt IDs, resident n-gram embeddings, FP8 KV, greedy sampling, reasoning off and no speculation. vLLM `0.35.0rc1.dev564+g04e567bad` selected FlashInfer for all 40 NVFP4 expert layers. It used `--max-model-len 32768 --max-num-seqs 4 --kv-cache-dtype fp8 --kv-cache-memory-bytes 2147483648 --no-enable-prefix-caching`. The worker warmed the model before timing. Each cell is the median of three trials. Long prompts used distinct prefixes. Solo decode measures tokens after first text. Four-client throughput divides 2,048 output tokens by the elapsed time of the whole wave, including prefill.
+
+The December 9 run used the final worker with a 1,600 MiB scratch budget and 96 work units. All 23 distinct inputs had identical token IDs across engines. No other GPU compute process appeared during either run.
+
+| Warm HTTP workload | Native CUDA | vLLM |
+| --- | ---: | ---: |
+| Single stream, 512 output tokens, decode after first text | 43.36 tok/s | 40.66 tok/s |
+| Same reply, request start to last visible text | 12.23 s | 12.66 s |
+| Four clients, 512 output tokens each, aggregate throughput | 113.13 tok/s | 123.39 tok/s |
+| Short prompt, 41–42 tokens, first visible text | 437 ms | 88 ms |
+| Fresh prompt, 9,022–9,024 tokens, first visible text | 4.41 s | 1.47 s |
+| Four simultaneous fresh 9K prompts, time until all finish | 19.05 s | 6.95 s |
+
+Native decoded one stream 6.7% faster and finished the 512-token reply 0.43 s sooner. vLLM led on four-client throughput and first-text latency. The four simultaneous 9K requests each allowed up to 32 output tokens. Native generated 122, 120 and 125 tokens across the three waves, and vLLM generated 128 each time. All 12 native 512-token concurrent replies matched their serial text. [December 9 serving trials](gb10-nvfp4-serving-20261209.csv)
+
+### Earlier tuning trials
+
+The following measurements predate the loader memory and scratch lifetime changes. They compare schedules on the original and tuned native workers.
+
+| Workload | Original native | Tuned native | vLLM | vLLM repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Single stream, 62 prompt tokens and 512 output tokens | 37.67 tok/s | 43.00 tok/s | 40.33 tok/s | 39.97 tok/s |
+| Four clients, 67 prompt tokens and 512 output tokens each | 92.84 tok/s | 102.33 tok/s | 124.38 tok/s | 123.76 tok/s |
+| Short prompt, 41–42 tokens, first visible text | 403 ms | 403 ms | 85 ms | 86 ms |
+| Fresh prompt, 9,022–9,024 tokens, first visible text | 9.222 s | 4.322 s | 1.493 s | 1.485 s |
+
+All 21 timed native replies matched the original worker’s text hashes and token counts. Nine additional prompts at 255–4,097 tokens covered packet boundaries and also matched. The retained FP8 index recovered `CERULEAN ORCHID SEVEN` from a 2,690-token prompt. A trial that widened the dense GEMMs as well as the routed packets changed all three long replies. The production schedule keeps the original cuBLAS row counts. The original worker also repeated the short-prompt control at 438 ms. [Individual serving trials](gb10-nvfp4-serving.csv) · [Benchmark commands](README.md#modelopt-nvfp4-weights)
+
+All 12 native four-client essay replies matched the corresponding serial 512-token replies. On the vLLM repeat, 0 of 12 matched its serial text. All timed essays reached 512 output tokens on both engines. Repeating the direct and captured prefill controls in reverse order changed their four-client ranking. Their medians across the two orders ranged from 103.2 to 111.8 aggregate tokens/s.
+
 ## Operator evidence
 
 Antfly main merged the residual-stream mixer and pooled-key sparse-index CUDA operators in commit `9fefd3debab97bbccc94cc6208772642d051d0ff`. Running the merged PTX and `check_cuda_qwen4.py` on Glowworm independently passed all 121 numerical and buffer checks on SM121. The PR measured 92 µs for parallel selection versus 978 µs for the single-block kernel at 65,536 pools and top-128. At 4,096 pools the single-block kernel took 45 µs versus 57 µs parallel. Both comparisons time one Antfly mask operation. Checkpoint loading, decoder integration, text generation and image/video projection still require native qualification. [Merged PR and timings](https://github.com/antflydb/antfly/pull/1966)
@@ -38,7 +103,7 @@ The pinned CUDA llama-bench loaded the custom file with GPU offload and flash at
 
 ## End-to-end performance
 
-All native Qwen4 performance cells are open. Compare the same decoder file and, for visual inputs, the same projector on both engines. Record greedy output correctness, identical expanded prompt IDs, frame count and timestamps alongside timing. Run text prefill at 29, 870 and 3,750 input tokens and generation at 16, 128 and 512 output tokens. Include invoice and chart questions and forward/reverse video clips. Record prefill, first visible text, sustained decode, total latency and peak memory separately for Glowworm CUDA, each admitted Metal placement and Tailscale multi-Mac. Disable speculative MTP on both engines for the initial comparison. Report memory admission failures as placement results.
+The Q4_0 multimodal comparison still needs native measurements. Compare the same decoder file and, for visual inputs, the same projector on both engines. Record greedy output correctness, identical expanded prompt IDs, frame count and timestamps alongside timing. Run text prefill at 29, 870 and 3,750 input tokens and generation at 16, 128 and 512 output tokens. Include invoice and chart questions and forward/reverse video clips. Record prefill, first visible text, sustained decode, total latency and peak memory separately for Glowworm CUDA, each admitted Metal placement and Tailscale multi-Mac. Disable speculative MTP on both engines for the initial comparison. Report memory admission failures as placement results.
 
 A native CUDA CLI text request against the custom Q4_0 failed in memory admission before decoder execution. Default preflight imposed a 14 GiB backend limit. With explicit host, backend and combined budgets the generic loader requested 34,525,932,960 host bytes and 77,683,349,160 backend bytes. The resolved unified limit was 104,891,170,816 bytes. These figures are reservations. Peak memory for a native Qwen4 implementation, including lazy n-gram reads, remains unmeasured.
 

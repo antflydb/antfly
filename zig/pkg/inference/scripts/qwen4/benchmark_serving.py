@@ -22,18 +22,18 @@ FILLER = (
 )
 
 
-def stream(url, model, prompt, limit):
+def stream(url, model, prompt, limit, engine="native"):
     body = {
         "model": model,
-        "backend": "cuda",
-        "cache_dtype": "fp8",
         "temperature": 0,
-        "reasoning_effort": "off",
+        "reasoning_effort": "none" if engine == "vllm" else "off",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": limit,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if engine == "native":
+        body.update(backend="cuda", cache_dtype="fp8")
     first = last = usage = None
     digest = hashlib.sha256()
     done = False
@@ -69,10 +69,10 @@ def stream(url, model, prompt, limit):
     }
 
 
-def long_prompt(url, model, nonce=None):
+def long_prompt(url, model, nonce=None, engine="native"):
     nonce = nonce or uuid.uuid4().hex
     prompt = f"[{nonce}] {FILLER}\nSummarize the text above in one line."
-    result = stream(url, model, prompt, 32)
+    result = stream(url, model, prompt, 32, engine)
     if not 9000 <= result["prompt_tokens"] < 9100:
         raise RuntimeError(
             f"Expected a 9K Qwen4 prompt, received {result['prompt_tokens']} tokens"
@@ -80,14 +80,21 @@ def long_prompt(url, model, nonce=None):
     return {"nonce": nonce, **result}
 
 
-def concurrent_long(url, model):
+def prompt_nonce(seed, key):
+    if seed is None:
+        return uuid.uuid4().hex
+    return hashlib.sha256(f"{seed}-{key}".encode()).hexdigest()[:32]
+
+
+def concurrent_long(url, model, engine="native", prompt_seed=None):
+    nonces = [prompt_nonce(prompt_seed, f"concurrent-long-{lane}") for lane in range(4)]
     with ThreadPoolExecutor(max_workers=4) as workers:
         start = perf_counter()
-        requests = [workers.submit(long_prompt, url, model) for _ in range(4)]
+        requests = [workers.submit(long_prompt, url, model, nonce, engine) for nonce in nonces]
         replies = [request.result() for request in requests]
         elapsed = perf_counter() - start
     for reply in replies:
-        serial = long_prompt(url, model, reply["nonce"])
+        serial = long_prompt(url, model, reply["nonce"], engine)
         if any(
             reply[key] != serial[key]
             for key in ("text_sha256", "prompt_tokens", "completion_tokens")
@@ -98,13 +105,18 @@ def concurrent_long(url, model):
     return {"requests": replies, "wall_s": elapsed}
 
 
-def benchmark(url, model, runs, essay_tokens=512):
-    stream(url, model, "Say hi.", 16)
-    essays = [stream(url, model, ESSAY, essay_tokens) for _ in range(runs)]
+def benchmark(url, model, runs, essay_tokens=512, engine="native", prompt_seed=None):
+    stream(url, model, "Say hi.", 16, engine)
+    nonces = [prompt_nonce(prompt_seed, i) for i in range(runs)]
+    short = [
+        stream(url, model, f"[{nonce[:8]}] In one sentence, what is unified memory?", 64, engine)
+        for nonce in nonces
+    ] if prompt_seed is not None else []
+    essays = [stream(url, model, ESSAY, essay_tokens, engine) for _ in range(runs)]
     variants = [f"{ESSAY} (Variant {i})" for i in range(4)]
 
     def variant(prompt):
-        return stream(url, model, prompt, essay_tokens)
+        return stream(url, model, prompt, essay_tokens, engine)
 
     serial = [variant(prompt) for prompt in variants]
     if any(row["completion_tokens"] != essay_tokens for row in essays + serial):
@@ -116,11 +128,14 @@ def benchmark(url, model, runs, essay_tokens=512):
             concurrent = list(workers.map(variant, variants))
             elapsed = perf_counter() - start
             for index, (row, reference) in enumerate(zip(concurrent, serial)):
-                for key in ("prompt_tokens", "completion_tokens", "text_sha256"):
+                for key in ("prompt_tokens", "completion_tokens"):
                     if row[key] != reference[key]:
                         raise RuntimeError(
                             f"Concurrent essay {index} differs from serial in {key}"
                         )
+                row["matches_serial_text"] = row["text_sha256"] == reference["text_sha256"]
+                if engine == "native" and not row["matches_serial_text"]:
+                    raise RuntimeError(f"Concurrent essay {index} differs from serial in text_sha256")
             waves.append(
                 {
                     "requests": concurrent,
@@ -132,11 +147,15 @@ def benchmark(url, model, runs, essay_tokens=512):
                 }
             )
 
-    long = [long_prompt(url, model) for _ in range(runs)]
+    long = [long_prompt(url, model, nonce, engine) for nonce in nonces]
     return {
+        "engine": engine,
         "model": model,
         "essay_tokens": essay_tokens,
         "single_decode_tok_s": mean(row["decode_tok_s"] for row in essays),
+        "single_median_decode_tok_s": median(row["decode_tok_s"] for row in essays),
+        "short": short,
+        "short_ttft_median_s": median(row["ttft_s"] for row in short) if short else None,
         "four_aggregate_tok_s": waves[0]["aggregate_tok_s"],
         "four_median_aggregate_tok_s": median(
             wave["aggregate_tok_s"] for wave in waves
@@ -152,8 +171,10 @@ def benchmark(url, model, runs, essay_tokens=512):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
+    parser.add_argument("--url", help="override the engine's local generation endpoint")
     parser.add_argument("--model", default="qwen/Qwen4-35B-A3B-Q4_K_M")
+    parser.add_argument("--engine", choices=("native", "vllm"), default="native")
+    parser.add_argument("--prompt-seed", help="replay identical short and 9K prefixes across runs or engines")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
         "--essay-tokens",
@@ -171,7 +192,9 @@ if __name__ == "__main__":
         parser.error("--runs must be positive")
     if args.essay_tokens < 2:
         parser.error("--essay-tokens must be at least two to measure decode rate")
-    result = benchmark(args.url, args.model, args.runs, args.essay_tokens)
+    url = args.url or ("http://127.0.0.1:8000/v1/chat/completions" if args.engine == "vllm"
+                       else "http://127.0.0.1:8090/ai/v1/generate")
+    result = benchmark(url, args.model, args.runs, args.essay_tokens, args.engine, args.prompt_seed)
     if args.concurrent_long:
-        result["four_long"] = concurrent_long(args.url, args.model)
+        result["four_long"] = concurrent_long(url, args.model, args.engine, args.prompt_seed)
     print(json.dumps(result, indent=2))

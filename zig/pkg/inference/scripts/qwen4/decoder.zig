@@ -72,7 +72,7 @@ fn alloc(n: usize) !DevicePtr {
 const Gpu = struct {
     blas: Handle = null,
     stream: Handle = null,
-    fun: [std.enums.values(Op).len]Handle = undefined,
+    fun: [std.enums.values(Op).len]Handle = @splat(null),
     fn init() !Gpu {
         var g: Gpu = .{};
         var ctx: Handle = null;
@@ -90,6 +90,12 @@ const Gpu = struct {
         var tiled: Handle = null;
         try ok(cuModuleLoadData(&tiled, @import("gguf").attention_ptx));
         inline for (std.enums.values(Op)) |op| {
+            // This runner loads only GGUF weights. The ModelOpt operations
+            // belong to standalone CUDA modules loaded by the resident worker.
+            switch (op) {
+                .pack_calibrated_e2m1, .pack_nvfp4_tiles, .routed_nvfp4, .group_rows8_count, .group_rows8_scatter, .nvfp4_routes8, .packed_bf16_f32_rows_2048, .unpack_bf16_exponent_tiles, .shared_expert_f32 => continue,
+                else => {},
+            }
             const name = switch (op) {
                 .tiled_attention => tiled_prefill.entry,
                 .mean => programs.stream_gates_entries.mean,
