@@ -20,6 +20,26 @@ const std = @import("std");
 const platform = @import("antfly_platform");
 var enabled_cache = std.atomic.Value(u8).init(0);
 threadlocal var current: ?u64 = null;
+threadlocal var activity: []const u8 = "storage";
+var sequence = platform.atomic.Value(u64).init(1);
+
+pub fn nextId() u64 {
+    return sequence.fetchAdd(1, .monotonic);
+}
+
+pub fn currentBatch() ?u64 {
+    return current;
+}
+
+pub fn currentActivity() []const u8 {
+    return if (current != null) "batch" else activity;
+}
+
+pub fn enterActivity(name: []const u8) []const u8 {
+    const previous = activity;
+    activity = name;
+    return previous;
+}
 
 pub fn enabled() bool {
     var cached = enabled_cache.load(.monotonic);

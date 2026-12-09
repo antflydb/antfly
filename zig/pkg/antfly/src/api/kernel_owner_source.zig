@@ -5163,20 +5163,29 @@ pub const ProvisionedKernelOwnerSource = struct {
         consistency: read_gate.ReadConsistency,
         raw_search_result: bool,
     ) !client.QueryResponse {
+        const trace = db_types.write_stall_trace;
+        const query_id = if ((req.dense != null or req.dense_queries.len > 0) and trace.enabled()) trace.nextId() else null;
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=read_gate at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
+        errdefer if (query_id) |id| {
+            std.log.info("antfly_stall_dense query={d} group={d} phase=error at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
+        };
         try table_reads.checkQueryDeadline(req);
         // Routed exact-ID hydration reaches this physical boundary before
         // encoding private document authority. A coordinator may leave the
         // owner unspecified, but an already scoped request cannot change it.
         const scoped = try table_reads.bindDocumentAuthorityToGroup(req, group_id);
         try self.prepareQueryRead(group_id, scoped, consistency);
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=encode at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
         const request_json = try @import("antfly_local_sources").api_local_query_contract.encodeStorageKernelQueryRequestForExecution(alloc, scoped, raw_search_result);
         defer alloc.free(request_json);
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_admission at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
         var lease = try self.acquireWithControls(group_id, table_name, .forQuery(scoped));
         defer lease.deinit();
         try table_reads.checkQueryDeadline(req);
         var cancellation = req.cancellation;
         var execution = @import("antfly_local_sources").storage_local_query_controls.executionOptions(scoped);
         execution.raw_search_result = @intFromBool(raw_search_result);
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=kernel_query at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
         var response = try lease.owner().queryJsonWithOptions(table_name, request_json, .{
             .execution_deadline_ns = req.execution_deadline_ns,
             .cancellation_ctx = if (cancellation != null) @ptrCast(&cancellation.?) else null,
@@ -5185,6 +5194,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         });
         errdefer response.deinit();
         try table_reads.checkQueryDeadline(req);
+        if (query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=returned at_ns={d}", .{ id, group_id, platform_time.monotonicNs() });
         return response;
     }
 
