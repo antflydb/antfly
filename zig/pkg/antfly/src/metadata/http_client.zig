@@ -5777,7 +5777,7 @@ test "system catalog schema validation client binds exact identity projection fr
     try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, @splat(0), 25, null));
     try std.testing.expectError(error.Timeout, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 0, null));
     try std.testing.expectEqual(before_invalid, executor.calls);
-    inline for (.{ error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.InvalidSchemaValidationJob, error.MetadataReplicationPending, error.MetadataIncarnationMismatch, error.TableTopologyProtocolUpgradeRequired }) |err| {
+    inline for (.{ error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.InvalidSchemaValidationJob, error.MetadataReplicationPending, error.MetadataIncarnationMismatch, error.TableTopologyProtocolUpgradeRequired, error.UnsupportedOperation }) |err| {
         executor.body = @errorName(err);
         executor.status = system_catalog.httpStatus(err);
         const calls = executor.calls;
