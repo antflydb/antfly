@@ -931,7 +931,13 @@ pub fn prepareWithOptions(
         return error.A4bCudaKernelUnavailable;
     }
     cuda_compute.a4b_inference = a4b_inference;
-    cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_inference != null and
+    const dense_q16 = dense_gemma4 and blk: {
+        const cfg = host_weights_owner.architecture.gpt;
+        break :blk cfg.num_attention_heads == 16 and cfg.num_key_value_heads == 8 and
+            cfg.attention_head_dim == 256 and cfg.num_global_key_value_heads == 1 and
+            cfg.global_head_dim == 512 and cfg.sliding_window == 1024;
+    };
+    cuda_compute.kernels.f16_gqa16_warp_split_enabled = (a4b_inference != null or dense_q16) and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;

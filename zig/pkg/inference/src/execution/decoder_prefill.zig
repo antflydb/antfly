@@ -808,6 +808,45 @@ pub const PromptPlan = struct {
     }
 };
 
+fn frameGroupsFit(mask: ?[]const u8, rows: usize, limit: usize) !bool {
+    const visibility = mask orelse return true;
+    if (visibility.len != try std.math.mul(usize, rows, rows)) return error.InvalidPreparedPrompt;
+    if (rows <= 1) return rows <= limit;
+    var consecutive: usize = 1;
+    for (1..rows) |row| {
+        consecutive = if (visibility[(row - 1) * rows + row] != 0) consecutive + 1 else 1;
+        if (consecutive > limit) return false;
+    }
+    return true;
+}
+
+/// Keep a frame's mutually visible patch rows in one forward pass. The
+/// published KV prefix contains every future peer that this chunk can read.
+fn nextEmbeddingWindow(window: *FixedWindow, limit: usize, frame_mask: ?[]const u8) !?FixedWindow.Chunk {
+    window.limit = limit;
+    if (frame_mask) |mask| {
+        const n = window.query_rows;
+        const end = window.processed + @min(limit, n - window.processed);
+        if (end < n) {
+            var cut = end;
+            while (cut > window.processed and mask[(cut - 1) * n + end] != 0) cut -= 1;
+            if (cut == window.processed) return error.InvalidPreparedPrompt;
+            window.limit = cut - window.processed;
+        }
+    }
+    return window.next();
+}
+
+test "frame prefill windows retain future peers at the query boundary" {
+    const mask = [_]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect(try frameGroupsFit(&mask, 5, 3));
+    try std.testing.expect(!try frameGroupsFit(&mask, 5, 2));
+    var window = try FixedWindow.init(5, 0, 3);
+    try std.testing.expectEqual(@as(usize, 1), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
+    try std.testing.expectEqual(@as(usize, 4), (try nextEmbeddingWindow(&window, 3, &mask)).?.end);
+    try std.testing.expect((try nextEmbeddingWindow(&window, 3, &mask)).?.final);
+}
+
 pub const CompiledPromptPlan = struct { chunk_rows: usize, bounded_swa: bool };
 
 /// Fixed physical windows for compiled tokens and prepared embedding rows.
@@ -1428,12 +1467,13 @@ pub const Runtime = struct {
             defer cb.free(embeddings);
             return self.runEmbeddingChunks(embeddings, request, rows);
         }
-        if (request.route == .prepared_last_row and !request.plan.output_intent.capturesHidden() and request.attention_mask == null and
+        const frame_mask = cb.kind() == .cuda and self.forward.context.gpt_config.usesGemma4Channels() and request.attention_mask != null;
+        if (request.route == .prepared_last_row and !request.plan.output_intent.capturesHidden() and (request.attention_mask == null or frame_mask) and
             request.positions == null and request.visual_mask == null and request.deepstack_embeddings == null and
             self.state.isPaged())
         {
             const rows = nativeChunkRows(cb, self.forward.context.gpt_config.*, request.sequence_length, request.plan.chunk_rows);
-            if (rows) |bounded_rows| if (request.sequence_length > bounded_rows) {
+            if (rows) |bounded_rows| if (request.sequence_length > bounded_rows and try frameGroupsFit(request.attention_mask, request.sequence_length, bounded_rows)) {
                 owned = false;
                 defer cb.free(embeddings);
                 return self.runEmbeddingChunks(embeddings, request, bounded_rows);
@@ -1469,7 +1509,11 @@ pub const Runtime = struct {
         // physical row bound or the retained full-prompt input reservation.
         const prune_suffix = cb.kind() != .metal or platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true);
         var window = try FixedWindow.init(request.sequence_length, 0, rows);
-        while (window.next()) |chunk| {
+        if (request.attention_mask) |mask| {
+            if (mask.len != try std.math.mul(usize, request.sequence_length, request.sequence_length))
+                return error.InvalidPreparedPrompt;
+        }
+        while (try nextEmbeddingWindow(&window, rows, request.attention_mask)) |chunk| {
             if (cb.execution_control) |active| try active.check();
             const count = chunk.rows();
             const end = chunk.total_end;
@@ -1490,6 +1534,25 @@ pub const Runtime = struct {
             var decode = state.makeDecodeContext(end, count);
             if (decode.kv_position_offset != 0 or decode.attention_mode == .full_recompute) return error.UnsupportedShape;
             decode.kv_sequence_len = end;
+            var prefix_mask: ?[]u8 = null;
+            defer if (prefix_mask) |mask| a.free(mask);
+            if (request.attention_mask) |mask| {
+                // Only query rows in this chunk can read the mask. Skip the
+                // upload entirely for chunks containing only causal tokens.
+                const stride = request.sequence_length;
+                if (std.mem.indexOfScalar(u8, mask[chunk.start * stride .. chunk.end * stride], 1) != null) {
+                    if (end == stride) {
+                        decode.attn_or_mask = mask;
+                    } else {
+                        const prefix = try a.alloc(u8, try std.math.mul(usize, end, end));
+                        prefix_mask = prefix;
+                        @memset(prefix[0 .. chunk.start * end], 0);
+                        for (chunk.start..end) |q| @memcpy(prefix[q * end ..][0..end], mask[q * stride ..][0..end]);
+                        decode.attn_or_mask = prefix;
+                    }
+                }
+            }
+
             try self.forward.context.bindDecoderCleanup(&decode);
             if (chunk.final) {
                 var numerical = Forward{ .forward = self.forward };
@@ -1505,7 +1568,8 @@ pub const Runtime = struct {
             const ple = try gpt_arch.computePleVectors(cb, a, config, ids, part, count);
             defer if (ple) |value| cb.free(value);
             owns_part = false;
-            const result = try gpt_arch.forwardFinalHiddenWithSharedKvOutput(cb, a, config, part, .{}, 1, end, &decode, ple, null, null, if (count > 1 and prune_suffix) .kv_only else .all);
+            const can_prune = count > 1 and prune_suffix and gpt_arch.sharedKvPrefillBoundaryForBackend(cb, config, decode) != null;
+            const result = try gpt_arch.forwardFinalHiddenWithSharedKvOutput(cb, a, config, part, .{}, 1, end, &decode, ple, null, null, if (can_prune) .kv_only else .all);
             cb.free(result.hidden);
         }
         return error.InvalidPreparedPrompt;

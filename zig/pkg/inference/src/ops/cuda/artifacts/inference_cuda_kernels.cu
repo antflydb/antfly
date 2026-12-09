@@ -5947,7 +5947,7 @@ static __device__ bool validate_launch(
             bool supported_heads = num_kv_heads == kKvHeads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
             // On GB10 the 64-row schedule accepts either physical KV stride.
-            if constexpr (Flash && kHeads == 8u && kKvHeads == 2u) {
+            if constexpr (Flash && kKvHeads == 2u && (kHeads == 8u || (kHeads == 16u && HeadDim == 512 && SlidingWindow == 0))) {
                 supported_heads |= num_kv_heads == 1u;
             }
 #endif
@@ -5974,7 +5974,9 @@ static __device__ bool validate_launch(
             }
             if (error == kStatusOk && sliding_window != static_cast<unsigned>(SlidingWindow)) {
                 error = kStatusUnsupportedPolicy;
-            } else if (error == kStatusOk && (mask_len != 0u || bias_mode != 0u || format != 2u ||
+            } else if (error == kStatusOk && ((mask_len != 0u &&
+                !(Flash && kHeads == 16u && kKvHeads == 8u && HeadDim == 256 && SlidingWindow == 1024 &&
+                  static_cast<unsigned long long>(total_sequence_len) * total_sequence_len == mask_len)) || bias_mode != 0u || format != 2u ||
                 value_format != 2u || decode_scalars != nullptr)) {
                 error = kStatusUnsupportedPolicy;
             } else if (error == kStatusOk && (key_row_bytes != num_kv_heads * static_cast<unsigned>(HeadDim) * sizeof(half) ||
@@ -6055,6 +6057,7 @@ static __device__ __forceinline__ void accumulate_half_product(const unsigned (&
 
 template <int HeadDim, int SlidingWindow>
 static __device__ void flash_prefill_body(
+    const unsigned char* visibility,
     float* dst,
     const float* q,
     const unsigned char* k,
@@ -6127,7 +6130,9 @@ static __device__ void flash_prefill_body(
         __syncthreads();
         const unsigned first_pos = query_position_offset + tile_begin;
         const unsigned begin = SlidingWindow && first_pos + 1u > SlidingWindow ? first_pos + 1u - SlidingWindow : 0u;
-        const unsigned end = min(kv_seq_len, first_pos + valid_rows);
+        constexpr bool supports_visibility = kHeads == 16u && kKvHeads == 8u && HeadDim == 256 && SlidingWindow == 1024;
+        const bool masked = supports_visibility && mask_len != 0u && visibility != nullptr;
+        const unsigned end = masked ? kv_seq_len : min(kv_seq_len, first_pos + valid_rows);
         for (unsigned key_begin = begin / 16u * 16u; key_begin < end; key_begin += 16u) {
             if (tid < 16u) physical[tid] = key_begin + tid < kv_seq_len ? physical_token(key_begin + tid, block_table, block_count, page_size_tokens, physical_token_capacity) : kInvalidToken;
             __syncthreads();
@@ -6185,9 +6190,11 @@ static __device__ void flash_prefill_body(
                     for (unsigned c = 0; c < 4u; ++c) {
                         const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
                         const unsigned token = key_begin + column;
-                        visible[c] = row < valid_rows && token <= pos && token < kv_seq_len &&
-                            (kHeads != 16u || physical[column] != kInvalidToken) &&
-                            (!SlidingWindow || pos - token < SlidingWindow);
+                        const bool causal = token <= pos && (!SlidingWindow || pos - token < SlidingWindow);
+                        const bool in_bounds = row < valid_rows && token < kv_seq_len &&
+                            (kHeads != 16u || physical[column] != kInvalidToken);
+                        visible[c] = in_bounds && (causal || (masked && token > pos &&
+                            visibility[static_cast<size_t>(pos) * total_sequence_len + token] != 0u));
                         value[c] = scores[c / 2u][r * 2u + c % 2u] * rsqrtf(float(HeadDim));
                         maximum = fmaxf(maximum, visible[c] ? value[c] : kNegativeInfinity);
                     }
@@ -6823,12 +6830,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -6991,12 +6997,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7160,12 +7165,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7329,12 +7333,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7497,12 +7500,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -7666,12 +7668,11 @@ extern "C" __global__ void
 ANTFLY_FLASH_KERNEL(
     ANTFLY_FLASH_ARGUMENTS
 ) {
-    (void)attn_or_mask;
     (void)bias;
     extern __shared__ __align__(16) unsigned char storage[];
     ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
         ANTFLY_FLASH_HEAD_DIM,
-        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+        ANTFLY_FLASH_SLIDING_WINDOW>(attn_or_mask, ANTFLY_FORWARD_ARGUMENTS, storage);
 }
 
 #endif
@@ -9156,7 +9157,7 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     extern __shared__ float parallel_scores[];
     unsigned int parallel_score_bytes;
     asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(parallel_score_bytes));
-    if (parallel_score_bytes != 0u) {
+    if (parallel_score_bytes != 0u && mask_len == 0u) {
         unsigned int key_start = 0u, key_end = 0u;
     if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
         ANTFLY_CAUSAL_KEY_WINDOW(unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
@@ -9227,6 +9228,10 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
 
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
+        if (key_pos > query_pos && attn_or_mask != nullptr) {
+            const unsigned long long index = static_cast<unsigned long long>(query_pos) * total_sequence_len + key_pos;
+            valid = index < mask_len && attn_or_mask[index] != 0u;
+        }
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;
@@ -9270,6 +9275,10 @@ extern "C" __global__ void termite_gqa_attention_decode_turboquant_f32(ANTFLY_CU
     float acc = 0.0f;
     for (unsigned int ki = 0u; ki < kv_seq_len; ++ki) {
         unsigned int key_pos = kv_position_offset + ki;        bool valid = key_pos <= query_pos && (sliding_window == 0u || (query_pos - key_pos) < sliding_window);
+        if (key_pos > query_pos && attn_or_mask != nullptr) {
+            const unsigned long long index = static_cast<unsigned long long>(query_pos) * total_sequence_len + key_pos;
+            valid = index < mask_len && attn_or_mask[index] != 0u;
+        }
         unsigned int physical_token = termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
         if (physical_token == 0xffffffffu) valid = false;
         const unsigned char* k_row = valid ? k + tq_row_offset(physical_token, key_row_bytes) : k;

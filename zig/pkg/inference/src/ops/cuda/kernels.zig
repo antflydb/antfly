@@ -1614,6 +1614,8 @@ const GqaFlashPrefillRequest = struct {
 const Q16FlashPrefill = enum {
     off,
     hd256,
+    hd256_all_lengths,
+    dense_q16,
     hd512,
     both,
 
@@ -1627,14 +1629,22 @@ const Q16FlashPrefill = enum {
         const base = request.base;
         // The public short-text and two-frame video fixtures changed greedy
         // continuations with fused attention. Keep their existing prefill path.
-        if (base.q_seq_len < 512) return null;
+        if (base.q_seq_len < 512 and self != .hd256_all_lengths and self != .dense_q16) return null;
         const kind: cuda_kernel_renderer.FlashPrefillKernelKind = switch (base.head_dim) {
             256 => if (self != .hd512) .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 else return null,
-            512 => if (self != .hd256) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
+            512 => if (self == .hd512 or self == .both or self == .dense_q16) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
             else => return null,
         };
         const plan = cuda_kernel_renderer.flashPrefillPlanFor(kind).lowering;
-        if (gqaF16PrefillEligibilityForHeads(base, plan.query_heads, plan.kv_heads) != .eligible or
+        // The GB10 global 64-row kernel uses the physical row stride and
+        // addresses head zero for a single KV head.
+        const kv_heads: usize = if (self == .dense_q16 and base.head_dim == 512) 1 else plan.kv_heads;
+        var layout = base;
+        if (self == .dense_q16 and base.head_dim == 256 and layout.mask_len != 0) {
+            if (layout.mask_len != std.math.mul(usize, request.total_sequence_len, request.total_sequence_len) catch return null) return null;
+            layout.mask_len = 0;
+        }
+        if (gqaF16PrefillEligibilityForHeads(layout, plan.query_heads, kv_heads) != .eligible or
             base.page_size_tokens != plan.page_size_tokens or base.physical_token_capacity < base.kv_seq_len or
             !plan.query_length_policy.accepts(base.q_seq_len, request.query_position_offset) or
             request.kv_position_offset != 0 or base.kv_seq_len != request.query_position_offset + base.q_seq_len or
@@ -11206,7 +11216,7 @@ pub const KernelModule = struct {
                 else => false,
             },
             16 => self.f16_gqa16_warp_split_enabled and
-                ((num_kv_heads == 8 and head_dim == 256) or (num_kv_heads == 2 and head_dim == 512)),
+                ((num_kv_heads == 8 and head_dim == 256) or ((num_kv_heads == 1 or num_kv_heads == 2) and head_dim == 512)),
             else => false,
         };
         return enabled and self.gqa_attention_decode_f16_warp_stage1_f32 != null and
@@ -22049,6 +22059,12 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.off.select(request));
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.hd512.select(request));
     try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.hd256.select(request).?);
+    var masked = request;
+    masked.base.mask_len = masked.total_sequence_len * masked.total_sequence_len;
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(masked) != null);
+    try std.testing.expect(Q16FlashPrefill.both.select(masked) == null);
+    masked.base.mask_len -= 1;
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(masked) == null);
     for ([_]usize{ 29, 163, 511, 512 }) |rows| {
         var chunk = request;
         chunk.base.q_seq_len = rows;
@@ -22056,6 +22072,7 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
         chunk.base.block_count = std.math.divCeil(usize, rows, 16) catch unreachable;
         chunk.total_sequence_len = rows;
         try std.testing.expectEqual(rows >= 512, Q16FlashPrefill.both.select(chunk) != null);
+        try std.testing.expect(Q16FlashPrefill.hd256_all_lengths.select(chunk) != null);
     }
     request.base.q_seq_len = 1702;
     request.base.kv_seq_len = 3750;
@@ -22071,6 +22088,15 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
     request.sliding_window = 0;
     try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.hd512.select(request).?);
     try std.testing.expect(Q16FlashPrefill.hd256.select(request) == null);
+    try std.testing.expect(Q16FlashPrefill.hd256_all_lengths.select(request) == null);
+    try std.testing.expect(Q16FlashPrefill.dense_q16.select(request) == null);
+    var single = request;
+    single.base.num_kv_heads = 1;
+    single.base.key_row_bytes = 1024;
+    single.base.base_key_row_bytes = 1024;
+    single.base.value_row_bytes = 1024;
+    try std.testing.expect(Q16FlashPrefill.both.select(single) == null);
+    try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.dense_q16.select(single).?);
     request.base.block_table_present = false;
     try std.testing.expect(Q16FlashPrefill.both.select(request) == null);
     request.base.block_count = 0;
@@ -24388,6 +24414,8 @@ test "F16 warp split decode admits only independently enabled head groups" {
     module.f16_gqa16_warp_split_enabled = true;
     try std.testing.expect(module.f16WarpSplitSelected(16, 8, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(16, 2, 512, 2, 2));
+    try std.testing.expect(module.f16WarpSplitSelected(16, 1, 512, 2, 2));
+    try std.testing.expect(!module.f16WarpSplitSelected(16, 1, 256, 2, 2));
     try std.testing.expect(!module.f16WarpSplitSelected(16, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 256, 2, 2));
     try std.testing.expect(module.f16WarpSplitSelected(8, 2, 512, 2, 2));
