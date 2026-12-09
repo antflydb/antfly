@@ -102,6 +102,7 @@ const fk_initial_retirement_auth = @import("../fk_initial_retirement_auth.zig");
 const fk_initial_retirement_contract = @import("../fk_initial_retirement_contract.zig");
 const fk_initial_retirement_wire = @import("../fk_initial_retirement_wire.zig");
 const store_root_enrollment = @import("../store_root_enrollment.zig");
+const StoreRootSigning = @import("antfly_local_sources").storage_db_root_signing_identity;
 const managed_file = @import("../managed_table_file.zig");
 const managed_birth = @import("../managed_table_birth.zig");
 const managed_cohort = @import("../managed_replica_cohort.zig");
@@ -5658,6 +5659,102 @@ const MetadataSnapshotInstallCut = struct {
         return value;
     }
 };
+test "store root PQ migration pins authority across snapshot restore and refuses downgrade" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pq-source", .{tmp.sub_path}) });
+    defer source.deinit();
+    var target = try RaftApplyStore.init(alloc, .{ .root_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pq-target", .{tmp.sub_path}) });
+    defer target.deinit();
+    const group = group_ids.main_metadata_group_id;
+    const cluster = "11111111111111111111111111111111".*;
+    try source.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const http = @import("../../api/store_root_enrollment_http.zig");
+    const seed: [32]u8 = @splat(31);
+    const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const root: keys.State = .{ .seed = seed, .public_key = ed.public_key.toBytes(), .root_incarnation = 7 };
+    const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = root.public_key };
+    try source.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = root.public_key, .role = "data" } });
+    const public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+    const pq: keys.PqIdentity = .{ .seed = @splat(14), .root_incarnation = 7, .key_id = keys.pqKeyId(&public) };
+    const envelope = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+    const upgrade = try envelope.toDomain();
+    const legacy = try store_root_enrollment.Request.sign(identity, seed);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
+    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, legacy, .{}) });
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade }));
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity }));
+    const peer_seed: [32]u8 = @splat(32);
+    const peer_ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(peer_seed);
+    const peer_root: keys.State = .{ .seed = peer_seed, .public_key = peer_ed.public_key.toBytes(), .root_incarnation = 8 };
+    const peer: store_root_enrollment.Identity = .{ .metadata_incarnation = cluster, .node_id = 5, .store_id = 6, .root_incarnation = 8, .public_key = peer_root.public_key };
+    try source.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = peer.store_id, .node_id = peer.node_id, .reporter_incarnation = 1, .replica_root_incarnation = peer.root_incarnation, .replica_root_public_key = peer.public_key, .role = "data" } });
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, source.resolveStoreRootPqPins(group, .{ identity, peer }));
+    const peer_legacy = try store_root_enrollment.Request.sign(peer, peer_seed);
+    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, peer_legacy, .{}) });
+    try std.testing.expectEqual([2]?store_root_enrollment.PqPin{ null, null }, try source.resolveStoreRootPqPins(group, .{ identity, peer }));
+    const legacy_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 1, legacy_snapshot));
+    _ = try target.storeRootControlJson(a, group, .{ .enrollment_status = identity });
+    const floor = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{ .version = topology_protocol.pq_store_root_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+    try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = floor });
+    const bytes = try std.json.Stringify.valueAlloc(a, upgrade, .{});
+    const transition = try encodeTransitionCommand(a, .{ .apply_store_root_enrollment = bytes });
+    const decoded = (try decodeTransitionCommand(a, transition)).?;
+    try std.testing.expectEqualStrings(bytes, decoded.apply_store_root_enrollment);
+    try source.applyStandaloneCommand(group, decoded);
+    _ = try source.storeRootControlJson(a, group, .{ .preflight_enrollment = upgrade });
+    const other = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(15))).public_key.toBytes();
+    const other_root: keys.PqIdentity = .{ .seed = @splat(15), .root_incarnation = 7, .key_id = keys.pqKeyId(&other) };
+    const replacement = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, other_root), .{});
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, source.storeRootControlJson(a, group, .{ .preflight_enrollment = try replacement.toDomain() }));
+    const partially_ready = try source.resolveStoreRootPqPins(group, .{ identity, peer });
+    try std.testing.expectEqual(pq.key_id, partially_ready[0].?.key_id);
+    try std.testing.expect(partially_ready[1] == null);
+    const peer_public = (try keys.MLDSA87.KeyPair.generateDeterministic(@splat(16))).public_key.toBytes();
+    const peer_pq: keys.PqIdentity = .{ .seed = @splat(16), .root_incarnation = peer.root_incarnation, .key_id = keys.pqKeyId(&peer_public) };
+    const peer_envelope = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, peer, peer_root, peer_pq), .{});
+    try source.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(a, try peer_envelope.toDomain(), .{}) });
+    const upgraded_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
+    try std.testing.expect(try target.snapshotBuilder().installSnapshot(a, group, 2, upgraded_snapshot));
+    _ = try target.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity });
+    const restored_pins = try target.resolveStoreRootPqPins(group, .{ identity, peer });
+    try std.testing.expectEqual(public, restored_pins[0].?.public_key);
+    try std.testing.expectEqual(peer_public, restored_pins[1].?.public_key);
+    const encoded_pins = try target.storeRootControlJson(a, group, .{ .pq_pins = .{ identity, peer } });
+    const response_pins = try std.json.parseFromSliceLeaky([2]?store_root_enrollment.PqPinWire, a, encoded_pins, .{ .max_value_len = 8192 });
+    try std.testing.expectEqual(restored_pins[0].?, try response_pins[0].?.toDomain());
+    try std.testing.expectEqual(restored_pins[1].?, try response_pins[1].?.toDomain());
+    var mixed_pin = response_pins[0].?;
+    mixed_pin.public_key = response_pins[1].?.public_key;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, mixed_pin.toDomain());
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, target.resolveStoreRootPqPins(group, .{ identity, identity }));
+    var wrong_peer = peer;
+    wrong_peer.root_incarnation += 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, target.resolveStoreRootPqPins(group, .{ identity, wrong_peer }));
+    // An existing managed file uses the originally signed classical identity.
+    const confirmed = try target.storeRootControlJson(a, group, .{ .enrollment_status = identity });
+    try identity.requireEnrolled(a, confirmed);
+    const hybrid_status = try target.storeRootControlJson(a, group, .{ .enrollment_status = upgrade.identity });
+    try identity.requireEnrolled(a, hybrid_status);
+    try std.testing.expectEqual(try identity.digest(), try upgrade.identity.legacy().digest());
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, target.storeRootControlJson(a, group, .{ .preflight_enrollment = legacy }));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, target.snapshotBuilder().installSnapshot(a, group, 3, legacy_snapshot));
+    var key_buf: [256]u8 = undefined;
+    {
+        var write = try source.store.beginWriteTxn();
+        errdefer write.abort();
+        try write.delete(try store_root_enrollment.pqKey(&key_buf, group, 3, 7));
+        try write.commit();
+    }
+    try std.testing.expectError(error.InvalidMetadataSnapshot, source.snapshotBuilder().buildSnapshot(a, group));
+}
+
 fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encoded_len]u8 {
     var bytes: [checkpoint_encoded_len]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], value.commit_index, .little);
@@ -13928,7 +14025,8 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .publish_managed_table => |publish| try publish.validate(),
         .seal_managed_table => |ready| try ready.validate(),
         .advance_managed_table_grants => |update| try update.validate(),
-        .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
+        .apply_store_root_enrollment => |bytes| if (bytes.len == 0 or bytes.len > store_root_enrollment.max_command_bytes) return error.InvalidStoreRootEnrollment,
+        .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
         .upsert_store, .upsert_store_heartbeat, .register_store => |record| {
             if (!metadata_table_manager.reporterFenceValid(
                 record.reporter_incarnation,
@@ -23771,6 +23869,7 @@ pub const RaftApplyStore = struct {
                     .disposition = if (disposition == .newly_acked) .newly_acked else .already_acked,
                 }, .{});
             },
+            .pq_pins => |identities| return store_root_enrollment.encodePqPins(alloc, try self.resolveStoreRootPqPins(group_id, identities)),
             .enrollment_status, .authorized_page => {
                 const identity = if (control == .enrollment_status) control.enrollment_status else control.authorized_page.identity;
                 var txn = try self.store.beginReadTxn();
@@ -23778,7 +23877,10 @@ pub const RaftApplyStore = struct {
                 if (control == .enrollment_status) {
                     // An unresolved proposal may not be visible yet. Absence
                     // is not proof of a conflicting immutable enrollment.
-                    if (!try self.storeRootEnrollmentPresentTxn(&txn, group_id, identity)) return error.MetadataMutationOutcomeUnknown;
+                    const enrolled = (try self.storeRootEnrollmentTxn(&txn, group_id, identity.legacy())) orelse return error.MetadataMutationOutcomeUnknown;
+                    if (identity.pq_key_id != null and enrolled.pq_key_id == null) return error.MetadataMutationOutcomeUnknown;
+                    if (!enrolled.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
+                    _ = try self.storeRootPqKeyTxn(&txn, group_id, enrolled);
                     return std.json.Stringify.valueAlloc(alloc, identity, .{});
                 }
                 try self.requireStoreRootEnrollmentTxn(&txn, group_id, identity);
@@ -23800,13 +23902,62 @@ pub const RaftApplyStore = struct {
     }
 
     fn storeRootEnrollmentPresentTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, identity: store_root_enrollment.Identity) !bool {
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, identity)) orelse return false;
+        _ = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
+        return true;
+    }
+
+    fn storeRootEnrollmentTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, identity: store_root_enrollment.Identity) !?store_root_enrollment.Identity {
         try identity.validate();
         var key_buf: [256]u8 = undefined;
-        const bytes = (try stagingGet(txn, try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation))) orelse return false;
+        const bytes = (try stagingGet(txn, try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation))) orelse return null;
         var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, bytes, .{});
         defer parsed.deinit();
-        if (!std.meta.eql(parsed.value, identity)) return error.StoreRootEnrollmentChanged;
-        return true;
+        if (!parsed.value.matchesClaim(identity)) return error.StoreRootEnrollmentChanged;
+        return parsed.value;
+    }
+
+    fn storeRootPqKeyTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, enrolled: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+        var buf: [256]u8 = undefined;
+        const raw = try stagingGet(txn, try store_root_enrollment.pqKey(&buf, group, enrolled.store_id, enrolled.root_incarnation));
+        const id = enrolled.pq_key_id orelse {
+            if (raw != null) return error.StoreRootEnrollmentChanged;
+            return null;
+        };
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
+        const key_bytes = raw orelse return error.StoreRootEnrollmentChanged;
+        const key_len = @sizeOf(StoreRootSigning.PqPublicKey);
+        if (key_bytes.len != key_len or !std.crypto.timing_safe.eql([32]u8, id, StoreRootSigning.pqKeyId(key_bytes[0..key_len])))
+            return error.StoreRootEnrollmentChanged;
+        return key_bytes[0..key_len];
+    }
+
+    /// Resolve both live physical roots from one local metadata cut. The
+    /// caller supplies the identities from its authorized cohort and is
+    /// responsible for obtaining a linearizable metadata read before use.
+    /// Only a current, enrolled legacy root can produce an absent pin.
+    pub fn resolveStoreRootPqPins(self: *RaftApplyStore, group: u64, identities: [2]store_root_enrollment.Identity) ![2]?store_root_enrollment.PqPin {
+        if (identities[0].node_id == identities[1].node_id or identities[0].store_id == identities[1].store_id)
+            return error.StoreRootEnrollmentChanged;
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var key_buf: [256]u8 = undefined;
+        const raw_incarnation = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&key_buf, group))) orelse return error.StoreRootEnrollmentChanged;
+        const cluster = (try decodeMetadataIncarnationRecord(raw_incarnation)).incarnation;
+        var result: [2]?store_root_enrollment.PqPin = undefined;
+        for (identities, &result) |identity, *pin| {
+            if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster)) return error.StoreRootEnrollmentChanged;
+            const current = (try self.loadStoreHeaderTxn(&txn, group, identity.store_id)) orelse return error.StoreRootEnrollmentChanged;
+            defer metadata_table_manager.freeStore(self.alloc, current);
+            if (!current.live or current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
+                !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
+            const enrolled = (try self.storeRootEnrollmentTxn(&txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+            pin.* = if (try self.storeRootPqKeyTxn(&txn, group, enrolled)) |public|
+                .{ .key_id = enrolled.pq_key_id.?, .public_key = public.* }
+            else
+                null;
+        }
+        return result;
     }
 
     fn requireNativeTablePlacementTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, record: metadata.TableRecord) !void {
@@ -26189,11 +26340,25 @@ pub const RaftApplyStore = struct {
         if (current.node_id != identity.node_id or current.replica_root_incarnation != identity.root_incarnation or
             !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key)) return error.StoreRootEnrollmentChanged;
         const enrollment_key = try store_root_enrollment.key(&key_buf, group_id, identity.store_id, identity.root_incarnation);
-        if (try stagingGet(txn, enrollment_key)) |prior| {
-            var old = try std.json.parseFromSlice(store_root_enrollment.Identity, self.alloc, prior, .{});
-            defer old.deinit();
-            if (!std.meta.eql(old.value, identity)) return error.StoreRootEnrollmentChanged;
-            return;
+        // An explicit admin enrollment may promote a legacy root once. The two
+        // records commit and snapshot together. Never replace or drop a pin.
+        const existing = try self.storeRootEnrollmentTxn(txn, group_id, identity.legacy());
+        if (request.mldsa87 != null and existing == null) return error.StoreRootEnrollmentChanged;
+        if (existing) |old| {
+            const pinned = try self.storeRootPqKeyTxn(txn, group_id, old);
+            if (pinned) |key| {
+                const binding = request.mldsa87 orelse return error.StoreRootEnrollmentChanged;
+                if (!std.meta.eql(key.*, try binding.publicBytes())) return error.StoreRootEnrollmentChanged;
+                return;
+            }
+            if (request.mldsa87 == null) return;
+        }
+        var pq_buf: [256]u8 = undefined;
+        const pq_key = try store_root_enrollment.pqKey(&pq_buf, group_id, identity.store_id, identity.root_incarnation);
+        if (try stagingGet(txn, pq_key) != null) return error.StoreRootEnrollmentChanged;
+        if (request.mldsa87) |binding| {
+            _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.pq_store_root_version);
+            try txn.put(pq_key, &(try binding.publicBytes()));
         }
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, identity, .{});
         defer self.alloc.free(encoded);
@@ -39668,6 +39833,7 @@ pub const RaftApplyStore = struct {
             break :blk try self.collectMetadataSnapshotRowsTxn(alloc, &read_txn, group_id, null, false);
         };
         defer freeMetadataSnapshotRows(alloc, existing);
+        try requireSnapshotRetainsPqEnrollments(alloc, group_id, existing, rows);
         const derived_existing = blk: {
             var read_txn = try self.store.beginReadTxn();
             defer read_txn.abort();
@@ -42676,7 +42842,7 @@ pub const RaftApplyStore = struct {
                 else => return err,
             },
             .apply_store_root_enrollment => |bytes| self.applyStoreRootEnrollmentTxn(txn, group_id, bytes) catch |err| switch (err) {
-                error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged, error.UnknownStore => {},
+                error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged, error.UnknownStore, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .ack_initial_fk_retirement => |bytes| self.applyInitialFkRetirementAckTxn(txn, group_id, bytes) catch |err| switch (err) {
@@ -62941,6 +63107,63 @@ fn freeMetadataSnapshotRows(alloc: std.mem.Allocator, rows: []const docstore.Own
     alloc.free(rows);
 }
 
+fn validateSnapshotRootEnrollment(alloc: std.mem.Allocator, group: u64, row: docstore.OwnedKVPair, values: *const std.StringHashMapUnmanaged([]const u8)) !void {
+    const suffix = ":mldsa87";
+    if (std.mem.endsWith(u8, row.key, suffix)) {
+        const parent = row.key[0 .. row.key.len - suffix.len];
+        if (std.mem.endsWith(u8, parent, suffix) or !values.contains(parent)) return error.InvalidMetadataSnapshot;
+        return;
+    }
+    var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, row.value, .{});
+    defer parsed.deinit();
+    const id = parsed.value;
+    try id.validate();
+    var buf: [256]u8 = undefined;
+    if (!std.mem.eql(u8, row.key, try store_root_enrollment.key(&buf, group, id.store_id, id.root_incarnation))) return error.InvalidMetadataSnapshot;
+    const raw = values.get(try store_root_enrollment.pqKey(&buf, group, id.store_id, id.root_incarnation));
+    const pq_id = id.pq_key_id orelse {
+        if (raw != null) return error.InvalidMetadataSnapshot;
+        return;
+    };
+    const public = raw orelse return error.InvalidMetadataSnapshot;
+    const len = @sizeOf(StoreRootSigning.PqPublicKey);
+    if (public.len != len or !std.crypto.timing_safe.eql([32]u8, pq_id, StoreRootSigning.pqKeyId(public[0..len]))) return error.InvalidMetadataSnapshot;
+    const cluster_raw = values.get(try metadataIncarnationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
+    if (!std.meta.eql((try decodeMetadataIncarnationRecord(cluster_raw)).incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
+    const floor = values.get(try RaftApplyStore.topologyActivationKeyForGroup(&buf, group)) orelse return error.InvalidMetadataSnapshot;
+    var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, floor, .{});
+    defer activation.deinit();
+    if (activation.value.version < topology_protocol.pq_store_root_version or activation.value.version > topology_protocol.current_version or
+        activation.value.member_count == 0 or std.mem.allEqual(u8, &activation.value.membership_fingerprint, 0) or
+        !std.meta.eql(activation.value.incarnation, id.metadata_incarnation)) return error.InvalidMetadataSnapshot;
+}
+
+/// An already enrolled recipient cannot install a later Raft snapshot that
+/// rewinds its PQ policy to a legacy state, even if that snapshot is internally
+/// consistent. Existing roots and verifier bytes are immutable for their scope.
+fn requireSnapshotRetainsPqEnrollments(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: []const docstore.OwnedKVPair) !void {
+    var buf: [256]u8 = undefined;
+    const prefix = try store_root_enrollment.prefix(&buf, group);
+    var pins = std.StringHashMapUnmanaged([]const u8).empty;
+    defer pins.deinit(alloc);
+    for (existing) |row| {
+        if (!std.mem.startsWith(u8, row.key, prefix)) continue;
+        if (!std.mem.endsWith(u8, row.key, ":mldsa87")) {
+            var parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, alloc, row.value, .{});
+            defer parsed.deinit();
+            if (parsed.value.pq_key_id == null) continue;
+        }
+        try pins.put(alloc, row.key, row.value);
+    }
+    if (pins.count() == 0) return;
+    for (incoming) |row| {
+        if (pins.fetchRemove(row.key)) |prior| {
+            if (!std.mem.eql(u8, prior.value, row.value)) return error.InvalidMetadataSnapshot;
+        }
+    }
+    if (pins.count() != 0) return error.InvalidMetadataSnapshot;
+}
+
 fn validateMetadataSnapshotRows(
     alloc: std.mem.Allocator,
     group_id: u64,
@@ -62960,6 +63183,16 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         const result = try seen.getOrPut(alloc, row.key);
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
+    }
+    var root_enrollment_buf: [96]u8 = undefined;
+    const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);
+    for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (!std.mem.startsWith(u8, row.key, root_enrollment_prefix)) continue;
+        validateSnapshotRootEnrollment(alloc, group_id, row, &seen) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
     }
     validateSchemaReaderSnapshotCut(alloc, group_id, rows, &seen, cancelled) catch |err| switch (err) {
         error.OutOfMemory, error.SnapshotBuildCancelled => return err,

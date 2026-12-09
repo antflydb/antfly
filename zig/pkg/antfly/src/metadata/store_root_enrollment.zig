@@ -20,12 +20,100 @@ const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const Ed25519 = std.crypto.sign.Ed25519;
 const key_policy = @import("antfly_local_sources").common_config.primary_key_policy;
 
+const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+const MLDSA87 = root_keys.MLDSA87;
+pub const max_command_bytes = 32 * 1024;
+pub const pq_context = "antfly/store-root-enrollment/v2/ml-dsa-87";
+
+pub fn decodeHex(comptime n: usize, input: []const u8) ![n]u8 {
+    if (input.len != n * 2) return error.InvalidStoreRootEnrollment;
+    for (input) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidStoreRootEnrollment;
+    var bytes: [n]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, input);
+    return bytes;
+}
+
+/// A copy of the verifier read from authenticated metadata. It is tied to the
+/// currently registered physical root, rather than a key sent by a peer.
+pub const PqPin = struct {
+    key_id: [32]u8,
+    public_key: root_keys.PqPublicKey,
+};
+
+pub const PqPinWire = struct {
+    key_id: []const u8,
+    public_key: []const u8,
+
+    pub fn toDomain(self: PqPinWire) !PqPin {
+        const public = try decodeHex(@sizeOf(root_keys.PqPublicKey), self.public_key);
+        const key_id = try decodeHex(32, self.key_id);
+        if (!std.crypto.timing_safe.eql([32]u8, key_id, root_keys.pqKeyId(&public)))
+            return error.InvalidStoreRootEnrollment;
+        return .{ .key_id = key_id, .public_key = public };
+    }
+};
+
+pub fn encodePqPins(alloc: std.mem.Allocator, pins: [2]?PqPin) ![]u8 {
+    var keys: [2][2 * @sizeOf(root_keys.PqPublicKey)]u8 = undefined;
+    var ids: [2][64]u8 = undefined;
+    var result: [2]?PqPinWire = @splat(null);
+    for (pins, &keys, &ids, &result) |optional, *public_hex, *id, *wire| {
+        const pin = optional orelse continue;
+        public_hex.* = std.fmt.bytesToHex(pin.public_key, .lower);
+        id.* = std.fmt.bytesToHex(pin.key_id, .lower);
+        wire.* = .{ .key_id = id, .public_key = public_hex };
+    }
+    return std.json.Stringify.valueAlloc(alloc, result, .{});
+}
+
+pub const PqBinding = struct {
+    public_key: []const u8,
+    signature: []const u8,
+
+    pub fn publicBytes(self: @This()) ![MLDSA87.PublicKey.encoded_length]u8 {
+        return decodeHex(MLDSA87.PublicKey.encoded_length, self.public_key);
+    }
+};
+
+pub fn writeFields(value: anytype, writer: anytype) @TypeOf(writer.*).Error!void {
+    try writer.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |field| {
+        if (!value.nativeJsonSkipField(field)) {
+            try writer.objectField(field);
+            try writer.write(@field(value, field));
+        }
+    }
+    try writer.endObject();
+}
+
 pub const Identity = struct {
     metadata_incarnation: incarnation.MetadataClusterIncarnation,
     node_id: u64,
     store_id: u64,
     root_incarnation: u128,
     public_key: [32]u8,
+    pq_key_id: ?[32]u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "pq_key_id") and self.pq_key_id == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try writeFields(self, writer);
+    }
+
+    pub fn legacy(self: @This()) @This() {
+        var result = self;
+        result.pq_key_id = null;
+        return result;
+    }
+
+    /// Older attestation domains bind the Ed25519 identity. A caller presenting
+    /// a PQ identifier must always match the enrolled identifier as well.
+    pub fn matchesClaim(self: @This(), claim: @This()) bool {
+        return std.meta.eql(self.legacy(), claim.legacy()) and
+            (claim.pq_key_id == null or std.meta.eql(self.pq_key_id, claim.pq_key_id));
+    }
 
     pub fn validate(self: @This()) !void {
         if (!incarnation.isValid(self.metadata_incarnation) or self.node_id == 0 or
@@ -41,7 +129,7 @@ pub const Identity = struct {
         const confirmed = std.json.parseFromSlice(Identity, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = 4096 }) catch |err|
             return if (err == error.OutOfMemory) err else error.StoreRootEnrollmentChanged;
         defer confirmed.deinit();
-        if (!std.meta.eql(confirmed.value, self)) return error.StoreRootEnrollmentChanged;
+        if (!confirmed.value.matchesClaim(self)) return error.StoreRootEnrollmentChanged;
     }
 
     /// Construct a range owner only after confirming the exact current store
@@ -50,7 +138,7 @@ pub const Identity = struct {
         try self.requireEnrolled(a, observed);
         try group.validate();
         if (!std.mem.eql(u8, &self.metadata_incarnation, &group.metadata_incarnation)) return error.StoreRootEnrollmentChanged;
-        return .{ .group = group, .store_enrollment = try self.digest() };
+        return .{ .group = group, .store_enrollment = try self.legacy().digest() };
     }
 
     /// Verify the storage acknowledgment against the catalog's reserved file,
@@ -65,7 +153,10 @@ pub const Identity = struct {
     pub fn digest(self: @This()) ![32]u8 {
         try self.validate();
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/store-root-enrollment/v1");
+        if (self.pq_key_id) |id| {
+            hash.update(pq_context);
+            hash.update(&id);
+        } else hash.update("antfly/store-root-enrollment/v1");
         hash.update(&self.metadata_incarnation);
         var numbers: [32]u8 = undefined;
         std.mem.writeInt(u64, numbers[0..8], self.node_id, .little);
@@ -84,11 +175,27 @@ pub const Request = struct {
     /// Proof of possession is in addition to the administrator's body-bound
     /// grant. Neither possession nor the service credential grants enrollment.
     signature: [64]u8,
+    mldsa87: ?PqBinding = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try writeFields(self, writer);
+    }
 
     pub fn validate(self: @This()) !void {
         const digest = try self.identity.digest();
         const verifier = Ed25519.PublicKey.fromBytes(self.identity.public_key) catch return error.InvalidStoreRootEnrollment;
         Ed25519.Signature.fromBytes(self.signature).verify(&digest, verifier) catch return error.InvalidStoreRootEnrollment;
+        if (self.identity.pq_key_id) |expected| {
+            const proof = self.mldsa87 orelse return error.InvalidStoreRootEnrollment;
+            const public = try proof.publicBytes();
+            if (!std.mem.eql(u8, &expected, &root_keys.pqKeyId(&public))) return error.InvalidStoreRootEnrollment;
+            const sig = try decodeHex(MLDSA87.Signature.encoded_length, proof.signature);
+            root_keys.verifyPq(&public, &digest, pq_context, &sig) catch return error.InvalidStoreRootEnrollment;
+        } else if (self.mldsa87 != null) return error.InvalidStoreRootEnrollment;
     }
 
     pub fn sign(identity: Identity, seed: [32]u8) !@This() {
@@ -98,6 +205,10 @@ pub const Request = struct {
         return .{ .identity = identity, .signature = (try pair.sign(&digest, null)).toBytes() };
     }
 };
+
+pub fn pqKey(buf: []u8, group_id: u64, store_id: u64, root: u128) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:{x:0>16}:{x:0>32}:mldsa87", .{ group_id, store_id, root });
+}
 
 pub fn prefix(buf: []u8, group_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:store-root-enrollment:", .{group_id});
@@ -153,4 +264,30 @@ test "store root enrollment proof binds cluster node store root and verifier" {
     forged = request;
     forged.identity.metadata_incarnation = "ffffffffffffffffffffffffffffffff".*;
     try std.testing.expectError(error.InvalidStoreRootEnrollment, forged.validate());
+}
+
+test "store root enrollment authenticates its ML-DSA verifier and proof" {
+    const seed: [32]u8 = @splat(7);
+    const pair = try Ed25519.KeyPair.generateDeterministic(seed);
+    const pq_seed: [32]u8 = @splat(13);
+    const public = (try MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const root: root_keys.PqIdentity = .{ .root_incarnation = 7, .seed = pq_seed, .key_id = root_keys.pqKeyId(&public) };
+    const identity: Identity = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .node_id = 3,
+        .store_id = 5,
+        .root_incarnation = root.root_incarnation,
+        .public_key = pair.public_key.toBytes(),
+        .pq_key_id = root.key_id,
+    };
+    var request = try Request.sign(identity, seed);
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, request.validate());
+    const encoded_public = std.fmt.bytesToHex(public, .lower);
+    const digest = try identity.digest();
+    const signature = std.fmt.bytesToHex(try root.sign(&digest, pq_context), .lower);
+    request.mldsa87 = .{ .public_key = &encoded_public, .signature = &signature };
+    try request.validate();
+    const wrong_public = std.fmt.bytesToHex((try MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes(), .lower);
+    request.mldsa87.?.public_key = &wrong_public;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, request.validate());
 }

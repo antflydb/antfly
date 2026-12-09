@@ -908,7 +908,8 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (enroll and !context.setting_admin) return error.Forbidden;
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.store_root_enrollment_version);
+    const pq = enroll and input.store_root_enroll.mldsa87 != null;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -921,7 +922,8 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     alloc.free(checked);
     const bytes = if (enroll) try std.json.Stringify.valueAlloc(alloc, input.store_root_enroll, .{}) else try std.json.Stringify.valueAlloc(alloc, input.fk_initial_retirement_ack, .{});
     defer alloc.free(bytes);
-    if (bytes.len > 8192) return error.CatalogCommandTooLarge;
+    const max_bytes: usize = if (enroll) @import("../metadata/store_root_enrollment.zig").max_command_bytes else 8192;
+    if (bytes.len > max_bytes) return error.CatalogCommandTooLarge;
     const command: storage.TransitionCommand = if (enroll) .{ .apply_store_root_enrollment = bytes } else .{ .ack_initial_fk_retirement = bytes };
     const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, command);
     svc.unlockCatalogMutation();
@@ -946,6 +948,15 @@ pub fn storeRootEnrollmentStatus(svc: anytype, alloc: std.mem.Allocator, context
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .enrollment_status = identity });
+}
+
+fn storeRootPqPins(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, identities: [2]@import("../metadata/store_root_enrollment.zig").Identity) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    for (identities) |identity| try identity.validate();
+    try context.ensureActive();
+    try svc.ensureLinearizableReadWithContext(context);
+    const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+    return store.storeRootControlJson(alloc, svc.metadata_group_id, .{ .pq_pins = identities });
 }
 
 // Own the validated ingress representation across the catalog barrier. JSON
@@ -3092,6 +3103,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .admit_managed_replica_cohort => |request| @import("../metadata/service.zig").admitManagedReplicaCohort(svc, alloc, context, request),
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
+        .store_root_pq_pins => |identities| storeRootPqPins(svc, alloc, context, identities),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
         .write_validation_revision => blk: {

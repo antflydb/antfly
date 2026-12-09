@@ -19,7 +19,7 @@
 const std = @import("std");
 const enrollment = @import("../metadata/store_root_enrollment.zig");
 
-pub const max_body_bytes: usize = 8192;
+pub const max_body_bytes = enrollment.max_command_bytes;
 
 pub const Identity = struct {
     metadata_incarnation: [32]u8,
@@ -27,6 +27,7 @@ pub const Identity = struct {
     store_id: u64,
     root_incarnation: []const u8,
     public_key: []const u8,
+    pq_key_id: ?[]const u8 = null,
 
     pub fn toDomain(self: @This()) !enrollment.Identity {
         if (self.node_id > std.math.maxInt(i64) or self.store_id > std.math.maxInt(i64) or
@@ -46,6 +47,7 @@ pub const Identity = struct {
             .store_id = self.store_id,
             .root_incarnation = root,
             .public_key = public_key,
+            .pq_key_id = if (self.pq_key_id) |id| try enrollment.decodeHex(32, id) else null,
         };
         try identity.validate();
         return identity;
@@ -55,6 +57,7 @@ pub const Identity = struct {
 pub const Request = struct {
     identity: Identity,
     signature: []const u8,
+    mldsa87: ?enrollment.PqBinding = null,
 
     pub fn toDomain(self: @This()) !enrollment.Request {
         if (self.signature.len != 128 or !canonicalLowerHex(self.signature))
@@ -64,11 +67,33 @@ pub const Request = struct {
         const request: enrollment.Request = .{
             .identity = try self.identity.toDomain(),
             .signature = signature,
+            .mldsa87 = self.mldsa87,
         };
         try request.validate();
         return request;
     }
 };
+
+const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const MLDSA87 = root_signing.MLDSA87;
+
+pub fn encodePqEnrollmentAlloc(alloc: std.mem.Allocator, identity: enrollment.Identity, legacy: root_signing.State, pq: root_signing.PqIdentity) ![]u8 {
+    if (identity.root_incarnation != pq.root_incarnation or legacy.root_incarnation != pq.root_incarnation or
+        !std.mem.eql(u8, &identity.public_key, &legacy.public_key)) return error.InvalidStoreRootEnrollment;
+    var pair = try MLDSA87.KeyPair.generateDeterministic(pq.seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const public = pair.public_key.toBytes();
+    if (!std.mem.eql(u8, &root_signing.pqKeyId(&public), &pq.key_id)) return error.InvalidStoreRootEnrollment;
+    var target = identity;
+    target.pq_key_id = pq.key_id;
+    const digest = try target.digest();
+    const next_signature = try pair.signWithContext(&digest, null, enrollment.pq_context);
+    return encodeAlloc(alloc, .{
+        .identity = target,
+        .signature = try legacy.sign(&digest),
+        .mldsa87 = .{ .public_key = &std.fmt.bytesToHex(public, .lower), .signature = &std.fmt.bytesToHex(next_signature.toBytes(), .lower) },
+    });
+}
 
 pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 {
     try request.validate();
@@ -76,6 +101,7 @@ pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 
     defer alloc.free(root);
     const key = std.fmt.bytesToHex(request.identity.public_key, .lower);
     const sig = std.fmt.bytesToHex(request.signature, .lower);
+    const pq_id = if (request.identity.pq_key_id) |id| std.fmt.bytesToHex(id, .lower) else null;
     return std.json.Stringify.valueAlloc(alloc, Request{
         .identity = .{
             .metadata_incarnation = request.identity.metadata_incarnation,
@@ -83,9 +109,11 @@ pub fn encodeAlloc(alloc: std.mem.Allocator, request: enrollment.Request) ![]u8 
             .store_id = request.identity.store_id,
             .root_incarnation = root,
             .public_key = &key,
+            .pq_key_id = if (pq_id) |*id| id else null,
         },
         .signature = &sig,
-    }, .{});
+        .mldsa87 = request.mldsa87,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 pub fn encodeIdentityAlloc(alloc: std.mem.Allocator, identity: enrollment.Identity) ![]u8 {
@@ -93,13 +121,15 @@ pub fn encodeIdentityAlloc(alloc: std.mem.Allocator, identity: enrollment.Identi
     const root = try std.fmt.allocPrint(alloc, "{d}", .{identity.root_incarnation});
     defer alloc.free(root);
     const key = std.fmt.bytesToHex(identity.public_key, .lower);
+    const pq_id = if (identity.pq_key_id) |id| std.fmt.bytesToHex(id, .lower) else null;
     return std.json.Stringify.valueAlloc(alloc, Identity{
         .metadata_incarnation = identity.metadata_incarnation,
         .node_id = identity.node_id,
         .store_id = identity.store_id,
         .root_incarnation = root,
         .public_key = &key,
-    }, .{});
+        .pq_key_id = if (pq_id) |*id| id else null,
+    }, .{ .emit_null_optional_fields = false });
 }
 
 fn canonicalLowerHex(raw: []const u8) bool {
@@ -138,4 +168,34 @@ test "public enrollment encoding preserves a signed u128 root without JSON round
     invalid = parsed.value;
     invalid.identity.node_id = std.math.maxInt(u64);
     try std.testing.expectError(error.InvalidStoreRootEnrollment, invalid.toDomain());
+}
+
+test "PQ enrollment verifies both signers and binds the target cluster and key" {
+    const alloc = std.testing.allocator;
+    const old_seed: [32]u8 = @splat(7);
+    const old = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(old_seed);
+    const pq_seed: [32]u8 = @splat(41);
+    const pq = try MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    const id: enrollment.Identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 3, .store_id = 4, .root_incarnation = 5, .public_key = old.public_key.toBytes() };
+    const bytes = try encodePqEnrollmentAlloc(alloc, id, .{ .root_incarnation = 5, .seed = old_seed, .public_key = id.public_key }, .{ .root_incarnation = 5, .seed = pq_seed, .key_id = root_signing.pqKeyId(&pq.public_key.toBytes()) });
+    defer alloc.free(bytes);
+    try std.testing.expect(bytes.len <= max_body_bytes);
+    var parsed = try std.json.parseFromSlice(Request, alloc, bytes, .{});
+    defer parsed.deinit();
+    _ = try parsed.value.toDomain();
+    var wrong = parsed.value;
+    wrong.identity.store_id += 1;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, wrong.toDomain());
+    wrong = parsed.value;
+    wrong.identity.pq_key_id = parsed.value.identity.public_key;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, wrong.toDomain());
+    wrong = parsed.value;
+    wrong.mldsa87 = null;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, wrong.toDomain());
+    wrong = parsed.value;
+    const altered = try alloc.dupe(u8, wrong.mldsa87.?.signature);
+    defer alloc.free(altered);
+    altered[0] = if (altered[0] == '0') '1' else '0';
+    wrong.mldsa87.?.signature = altered;
+    try std.testing.expectError(error.InvalidStoreRootEnrollment, wrong.toDomain());
 }

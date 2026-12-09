@@ -437,7 +437,9 @@ pub const managed_field_roles_version: u16 = 281;
 pub const restore_audience_bindings_version: u16 = 282;
 /// Generated DAG cohorts persist the journal choice for recovery.
 pub const graph_publication_journal_version: u16 = 283;
-pub const current_version: u16 = graph_publication_journal_version;
+/// Store-root enrollment can retain a verifier for post-quantum proofs.
+pub const pq_store_root_version: u16 = 284;
+pub const current_version: u16 = pq_store_root_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -6150,6 +6150,22 @@ test "managed table file reservations require exact administrative HTTP authorit
     try std.testing.expect(!bootstrap.isMutation() and !bootstrap.requiresAdministrativeGrant());
 }
 
+test "store-root PQ pin lookup requires exact administrative HTTP authority" {
+    const Identity = @import("store_root_enrollment.zig").Identity;
+    const first: Identity = .{
+        .metadata_incarnation = "11111111111111111111111111111111".*,
+        .node_id = 2,
+        .store_id = 3,
+        .root_incarnation = 7,
+        .public_key = @splat(1),
+    };
+    var second = first;
+    second.node_id = 4;
+    second.store_id = 5;
+    second.root_incarnation = 8;
+    try expectCatalogAdministrativeGrants(&.{.{ .store_root_pq_pins = .{ first, second } }});
+}
+
 test "SQL scope retirement population preparation requires exact administrative HTTP authority" {
     const Call = @import("../system_catalog/server_call.zig").Call;
     const request: Call = .{ .query_population_prepare = .{ .namespace_id = 2, .logical_name = "projection", .materialized_view = true, .physical_name = "table:11111111111111111111111111111111", .candidate = .{ .table_id = 0, .name = "", .schema_json = "{}" } } };
