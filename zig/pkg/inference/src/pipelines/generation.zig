@@ -296,10 +296,12 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         };
     }
     var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationImageTokenAllowance(messages, config) };
+    const work = control.imageWorkControl();
+    const audio_control: @import("inference_audio").work_control.Control = .{ .context = work.context, .check_fn = work.check_fn };
     if (projector_file) |file| if (messagesHaveAudio(messages)) {
         const inputs = try collectAudioInPromptOrder(allocator, messages);
         defer allocator.free(inputs);
-        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(file, inputs));
+        admission.token_allowance = try std.math.add(usize, admission.token_allowance, try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, inputs, audio_control));
     };
     // CUDA decodes on the device. Portable decoding runs in host memory, and
     // CUDA's fallback to it admits that memory only when the fallback happens.
@@ -312,7 +314,7 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         };
         if (projector_file) |file| if (try gemma4_video.soundtrack(bytes, file, control)) |track| {
             admission.host_scratch_bytes = @import("inference_audio").default_decode_working_bytes;
-            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(file, &.{track});
+            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(allocator, file, &.{track}, audio_control);
             admission.token_allowance = try std.math.add(usize, admission.token_allowance, extra);
         };
         if (backend != .cuda) {

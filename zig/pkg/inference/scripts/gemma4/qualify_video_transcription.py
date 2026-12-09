@@ -10,10 +10,20 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from qualify_transcription import decoded_pcm, file_sha, post, save, score, video_bytes
+from qualify_transcription import (
+    decoded_pcm,
+    file_sha,
+    post,
+    save,
+    score,
+    video_bytes,
+    wav_bytes,
+)
 
 
-def verify_corrupt_webm(base, valid_body):
+def verify_corrupt_webm(base, valid_body, soundtrack_only):
+    mime = "audio/webm" if soundtrack_only else "video/webm"
+    expected_error = "INVALID_AUDIO" if soundtrack_only else "INVALID_VIDEO"
     broken = {
         **valid_body,
         "messages": [
@@ -23,7 +33,7 @@ def verify_corrupt_webm(base, valid_body):
                     {"type": "text", "text": "Transcribe the spoken words exactly."},
                     {
                         "type": "media",
-                        "mime_type": "video/webm",
+                        "mime_type": mime,
                         "data": base64.b64encode(bytes.fromhex("1a45dfa3")).decode(
                             "ascii"
                         ),
@@ -39,11 +49,11 @@ def verify_corrupt_webm(base, valid_body):
     )
     try:
         with urllib.request.urlopen(request, timeout=600) as response:
-            raise ValueError(f"Corrupt video was accepted with HTTP {response.status}")
+            raise ValueError(f"Corrupt {mime} was accepted with HTTP {response.status}")
     except urllib.error.HTTPError as exc:
         with exc:
-            if exc.code != 400 or json.load(exc).get("error") != "INVALID_VIDEO":
-                raise ValueError("Expected HTTP 400 INVALID_VIDEO") from exc
+            if exc.code != 400 or json.load(exc).get("error") != expected_error:
+                raise ValueError(f"Expected HTTP 400 {expected_error}") from exc
     batch, _, _ = post(
         base,
         "/ai/v1/generate/batch",
@@ -57,16 +67,22 @@ def verify_corrupt_webm(base, valid_body):
     items = {item["custom_id"]: item for item in batch["data"]}
     if (
         len(batch["data"]) != 2
-        or items["broken"]["error"]["code"] != "INVALID_VIDEO"
+        or items["broken"]["error"]["code"] != expected_error
         or not items["valid"]["response"]["choices"][0]["message"]["content"]
     ):
         raise ValueError(
-            "Expected an invalid-video item and a valid transcription in the same batch"
+            f"Expected {expected_error} and a valid transcription in the same batch"
         )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--soundtrack-only",
+        action="store_true",
+        help="Send the same encoded containers as audio/mp4 and audio/webm to transcribe without frame processing",
+    )
+    parser.add_argument("--prompt", default="Transcribe the spoken words exactly.")
     parser.add_argument("--base-url", default="http://127.0.0.1:11433")
     parser.add_argument("--model", required=True)
     parser.add_argument(
@@ -78,6 +94,11 @@ def main():
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--include-wav",
+        action="store_true",
+        help="Also score the original audio without video frames or lossy encoding",
+    )
     parser.add_argument(
         "--check-errors",
         action="store_true",
@@ -101,20 +122,33 @@ def main():
         "model": args.model,
         "corpus_sha256": digest,
         "offset": args.offset,
+        "prompt": args.prompt,
+        "soundtrack_only": args.soundtrack_only,
         "expected_utterances": args.limit,
         "samples": [],
         "totals": {},
     }
     base = args.base_url.rstrip("/")
+    modality = "audio" if args.soundtrack_only else "video"
+    formats = [
+        ("mp4", f"{modality}/mp4", "libx264"),
+        ("webm", f"{modality}/webm", "libvpx"),
+    ]
+    if args.include_wav:
+        formats.insert(0, ("wav", "audio/wav", None))
     for row in rows:
         samples = decoded_pcm(row["audio"]["bytes"])
-        for container, codec in (("mp4", "libx264"), ("webm", "libvpx")):
-            data = video_bytes(samples, container, video_codec=codec)
+        for container, mime, codec in formats:
+            data = (
+                wav_bytes(samples)
+                if codec is None
+                else video_bytes(samples, container, video_codec=codec)
+            )
             parts = [
-                {"type": "text", "text": "Transcribe the spoken words exactly."},
+                {"type": "text", "text": args.prompt},
                 {
                     "type": "media",
-                    "mime_type": f"video/{container}",
+                    "mime_type": mime,
                     "data": base64.b64encode(data).decode("ascii"),
                 },
             ]
@@ -153,8 +187,13 @@ def main():
             totals["wer"] = totals["errors"] / totals["reference_words"]
             save(args.output, report)
     if args.check_errors:
-        verify_corrupt_webm(base, body)
-        report["corrupt_video_and_mixed_batch_passed"] = True
+        verify_corrupt_webm(base, body, args.soundtrack_only)
+        key = (
+            "corrupt_audio_and_mixed_batch_passed"
+            if args.soundtrack_only
+            else "corrupt_video_and_mixed_batch_passed"
+        )
+        report[key] = True
         save(args.output, report)
 
 

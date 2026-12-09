@@ -98,6 +98,23 @@ pub const DecodedInterleaved = struct {
     }
 };
 
+/// Upper bound before decoding, including gaps on the presentation timeline.
+pub fn sampleUpperBound(track: DemuxedAudio, control: @import("work_control.zig").Control) !?struct { samples: usize, rate: u32 } {
+    if (track.codec == .flac) return null;
+    const header = if (track.codec == .vorbis)
+        try vorbis.parseIdentificationHeader((try splitXiphLacedTriple(track.codec_private))[0])
+    else
+        null;
+    const rate: u32 = if (header) |h| h.sample_rate else 48_000;
+    var cursor: usize = 0;
+    for (track.access_units, track.access_unit_times_ns, 0..) |packet, ns, index| {
+        if (index % 128 == 0) try control.check();
+        const frames: usize = if (header) |h| h.blocksize_large else try opus.packetSamples(packet, rate);
+        cursor = @max(cursor, container.sampleCount(ns, rate)) +| frames;
+    }
+    return .{ .samples = cursor, .rate = rate };
+}
+
 /// Demuxes and decodes a Matroska/WebM file's first audio track to
 /// interleaved PCM in one call.
 pub fn decodeInterleaved(allocator: std.mem.Allocator, audio_bytes: []const u8) !DecodedInterleaved {
