@@ -216,3 +216,47 @@ func TestPreviewReusesExtractionAcrossParentAndAttachments(t *testing.T) {
 	}
 	require.Equal(t, 1, extractions, "preview reads must not download and OCR the same attachment again")
 }
+
+func TestDirectGmailHydrationResumesWithMetadataOnly(t *testing.T) {
+	pages := t.TempDir()
+	reads := 0
+	body := "private fixture message"
+	client := fixtureClient(t, func(r *http.Request) (int, any) {
+		switch r.URL.Path {
+		case "/profile":
+			return 200, map[string]any{"emailAddress": "fixture@example.test"}
+		case "/messages/id":
+			reads++
+			return 200, map[string]any{"id": "id", "labelIds": []string{"STARRED"}, "payload": map[string]any{"mimeType": "text/plain", "body": map[string]any{"data": base64.RawURLEncoding.EncodeToString([]byte(body))}}}
+		}
+		t.Fatalf("unexpected URL %s", r.URL.Path)
+		return 500, nil
+	})
+	adapter := func() *CollaborationConnector {
+		return &CollaborationConnector{ProviderName: ProviderGoogleWorkspace, GmailBase: "https://fixture.test", Services: []string{"gmail"}, HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}}
+	}
+	req := Request{Mode: ImportModeSource, SourceNamespace: "job/test", Config: SourceConfig(`{"resource":"gmail","label_ids":["STARRED"]}`)}
+	cfg := CollaborationConfig{Resource: "gmail", LabelIDs: []string{"STARRED"}}
+	ref := collaborationRef{Resource: "gmail", Container: "fixture@example.test", ID: "id"}
+	first, err := adapter().hydrate(t.Context(), req, cfg, ref, nil)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Contains(t, string(first[0].Bytes), body)
+	resumed := adapter()
+	in, err := resumed.hydrate(t.Context(), req, cfg, ref, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, reads)
+	require.Empty(t, in[0].Bytes)
+	require.Empty(t, in[0].ContentRef)
+	files, err := os.ReadDir(pages)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	data, err := os.ReadFile(filepath.Join(pages, files[0].Name()))
+	require.NoError(t, err)
+	require.NotContains(t, string(data), body)
+	require.NotContains(t, string(data), base64.StdEncoding.EncodeToString(first[0].Bytes))
+	body = "changed private fixture"
+	_, err = resumed.Read(t.Context(), req, in[0].Item)
+	require.ErrorAs(t, err, new(*RevisionChangedError))
+	require.Equal(t, 2, reads)
+}

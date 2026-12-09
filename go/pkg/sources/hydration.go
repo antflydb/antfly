@@ -129,12 +129,18 @@ func (c *CollaborationConnector) hydrationKey(r Request, ref collaborationRef) s
 }
 func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config CollaborationConfig, ref collaborationRef, message *slackMessage) ([]Input, error) {
 	key := c.hydrationKey(r, ref)
+	// Enumeration may resume from item metadata. Read always reopens Gmail
+	// with a fresh adapter and verifies the content revision before delivery.
+	direct := !r.Preview && config.Resource == "gmail" && c.ProviderName == ProviderGoogleWorkspace && c.ContentStore == nil && c.Cache != nil && (c.Extractor == nil || c.ExtractorVersion != "")
+	if direct {
+		key = "direct/" + key
+	}
 	if (!r.Preview && c.ContentStore != nil) || (r.Preview && c.previewSelection == c.hydrationSelection(r)) {
 		if items, ok := c.hydratedItems[key]; ok {
 			return checkpointInputs(items), nil
 		}
 	}
-	if !r.Preview && c.ContentStore != nil && c.Cache != nil {
+	if !r.Preview && (direct || c.ContentStore != nil) && c.Cache != nil {
 		raw, found, err := c.Cache.Load(ctx, key)
 		if err != nil {
 			return nil, err
@@ -146,12 +152,18 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 			}
 			out := make([]Input, 0, len(checkpoint.Items))
 			for _, item := range checkpoint.Items {
-				if !ownedID(item.ID, r.SourceNamespace) || (!ValidContentRef(item.ContentRef) && !(c.NativeAttachments && UsesNativeResource(Source{}, item) && item.ContentRef == "")) || item.Revision == "" || item.Size < 0 || item.Size > maxImportSourceObjectBytes {
+				validRef := ValidContentRef(item.ContentRef) || (c.NativeAttachments && UsesNativeResource(Source{}, item) && item.ContentRef == "")
+				if direct {
+					validRef = item.ContentRef == ""
+				}
+				if !ownedID(item.ID, r.SourceNamespace) || !validRef || item.Revision == "" || item.Size < 0 || item.Size > maxImportSourceObjectBytes {
 					return nil, ErrInvalidInput
 				}
 				out = append(out, Input{Item: item})
 			}
-			c.rememberHydration(key, checkpoint.Items)
+			if !direct {
+				c.rememberHydration(key, checkpoint.Items)
+			}
 			return out, nil
 		}
 	}
@@ -185,6 +197,19 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 		}
 		c.rememberHydration(key, items)
 		return inputs, nil
+	}
+	if direct {
+		checkpoint := hydrationCheckpoint{Version: 1, Selection: c.hydrationSelection(r)}
+		for _, input := range inputs {
+			checkpoint.Items = append(checkpoint.Items, input.Item)
+		}
+		data, err := json.Marshal(checkpoint)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.Cache.Save(ctx, key, data); err != nil {
+			return nil, err
+		}
 	}
 	if c.ContentStore == nil {
 		return inputs, nil
