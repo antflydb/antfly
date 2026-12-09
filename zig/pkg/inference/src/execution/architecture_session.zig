@@ -4666,6 +4666,7 @@ fn makeComputeBackend(
         .native => try @import("../backends/compute_factory.zig").createNative(allocator, &self.backend_data.native, run_budget, self.io, .{
             .observe_allocations = self.diagnostics.enabled.load(.acquire),
             .quantized_activations = if (self.arch_config == .gliner_boundary or self.arch_config == .bert) .strict_f32 else .automatic,
+            .bf16_decoder_prefill = self.arch_config == .gpt and self.arch_config.gpt.family == .qwen3_5,
             .borrow_bf16_linear_weights = self.arch_config == .gpt and (self.arch_config.gpt.family == .qwen3 or self.arch_config.gpt.family == .qwen3_5),
             .decoder_weight_prefix = if (self.arch_config == .gpt) self.arch_config.gpt.weight_prefix else "model",
             .cache_bf16_weight_mirrors = self.arch_config == .embedding_gemma2,
@@ -11088,17 +11089,42 @@ test "qwen3 gguf weights normalize onto hf names" {
     );
 }
 
-test "qwen3_5 gguf weights are not claimed as mappable" {
-    // qwen3_5 carries ssm_*/attn_qkv/attn_gate tensors with no mapping to the
-    // linear-attention runtime. Claiming support would fail late with a wall of
-    // missing tensors instead of a clear unsupported-architecture error.
+test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contracts" {
+    const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
+    // The full tokenizer metadata has hundreds of thousands of strings.
+    const a = std.heap.smp_allocator;
+    var manifest = try manifest_mod.loadFromDir(a, dir);
+    defer manifest.deinit();
+    const decoder = try tensor_store_mod.GgufStore.initAbsolute(a, manifest.gguf_path.?);
+    defer decoder.tensorStore().deinit();
+    const config = (try model_definition.detectArchitectureWithGgufFile(a, dir, manifest, &decoder.parsed)).gpt;
+    try std.testing.expectEqual(@as(f32, 0), config.norm_weight_offset);
+    try std.testing.expect(shouldKeepResidentGptEmbeddingQuantizedOnly(config, .{ .known = .Q6_K }));
+    try std.testing.expect(shouldKeepResidentGptWeightQuantizedOnly(config, "model.layers.0.linear_attn.in_proj_qkv.weight", .{ .known = .Q4_K }));
+    for (decoder.parsed.tensors) |*tensor| {
+        if (!std.mem.eql(u8, tensor.name, "token_embd.weight")) continue;
+        const original = tensor.dimensions;
+        var wrong = [_]u64{ config.hidden_size, config.vocab_size + 1 };
+        tensor.dimensions = &wrong;
+        defer tensor.dimensions = original;
+        try std.testing.expectError(error.InvalidTensorShape, model_definition.detectArchitectureWithGgufFile(a, dir, manifest, &decoder.parsed));
+        break;
+    } else return error.MissingWeight;
+    const projector = try tensor_store_mod.GgufStore.initAbsolute(a, manifest.gguf_projector_path.?);
+    defer projector.tensorStore().deinit();
+    const format = @import("../architectures/projector_format.zig");
+    const contract = try format.inspectQwen35ClipContract(&projector.parsed);
+    try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
+    try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
+}
+
+test "Qwen3.5 GGUF separate recurrent parameters map to native decoder names" {
     var buf: [256]u8 = undefined;
-    try std.testing.expect(!gpt_mod.ggufWeightMappingSupported(.qwen3_5));
-    try std.testing.expect(normalizeGgufGptWeightKey(
-        .{ .family = .qwen3_5 },
-        "blk.0.attn_q.weight",
-        &buf,
-    ) == null);
+    const cfg = gpt_mod.Config{ .family = .qwen3_5 };
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.in_proj_qkv.weight", normalizeGgufGptWeightKey(cfg, "blk.0.attn_qkv.weight", &buf).?);
+    try std.testing.expectEqualStrings("model.layers.0.linear_attn.A_log", normalizeGgufGptWeightKey(cfg, "blk.0.ssm_a", &buf).?);
+    try std.testing.expectEqualStrings("model.layers.3.self_attn.q_proj.weight", normalizeGgufGptWeightKey(cfg, "blk.3.attn_q.weight", &buf).?);
+    try std.testing.expect(normalizeGgufGptWeightKey(cfg, "blk.0.ssm_beta_alpha.weight", &buf) == null);
 }
 
 test "mistral gguf ffn norm maps to post-attention layernorm" {

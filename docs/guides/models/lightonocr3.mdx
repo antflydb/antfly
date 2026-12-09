@@ -117,6 +117,44 @@ pages wait for capacity while active pages advance. A reader response with
 `MODEL_RESOURCE_BUSY` includes `Retry-After`; use `X-Request-ID` to look up
 the matching server event.
 
+## Run the 0.8B Q4_K_M model on CPU
+
+The native CPU reader accepts the 0.8B Q4_K_M decoder with its F16 vision
+projector. Install the pinned 0.8B safetensors checkpoint above to obtain the
+matching reader manifest, processor, and tokenizer. Set `BF16` to that model
+directory and `Q4` to a new directory for the quantized bundle.
+
+```sh
+mkdir -p "$Q4"
+cp "$BF16"/*.json "$BF16"/*.jinja "$BF16"/merges.txt "$Q4/"
+revision=5901dcc106d24a337ec0762a072cd58b2c330fa6
+base="https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/resolve/$revision"
+curl -fL "$base/LightOnOCR-3-0.8B-Q4_K_M.gguf" -o "$Q4/model.gguf"
+curl -fL "$base/mmproj-LightOnOCR-3-0.8B-F16.gguf" -o "$Q4/mmproj.gguf"
+antfly inference read "$Q4" page.png --backend native
+```
+
+The decoder and projector together occupy 734 MB. From the repository root,
+compare Q4_K_M and BF16 on the same OCR pages with the qualification runner.
+It verifies the weights and tokenizer, then writes per-page quality and timing
+measurements to the specified directory.
+
+```sh
+python3 zig/pkg/inference/scripts/lightonocr3/qualify_cpu.py \
+  --reader "$READER" --bf16 "$BF16" --q4-k-m "$Q4" \
+  --output-dir .benchmark-results/lightonocr-cpu
+```
+
+Set `READER` to the path of the `antfly-inference-dev` executable.
+
+On ARM Linux, the native reader automatically uses BF16 matrix instructions
+for eligible long-prefill shapes when the CPU supports them. To reproduce the
+optional int8 run on a CPU with i8mm, set
+`ANTFLY_INFERENCE_INT8_VISION_PROJECTIONS=1`,
+`ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS=1`, and
+`ANTFLY_INFERENCE_INT8_VISION_SCORES=1`. These switches affect runtime
+arithmetic and use the same checkpoint files.
+
 ## Run quantized models with llama.cpp
 
 Run a recent `llama-server` on the GPU host. Use the GGUF decoder and matching

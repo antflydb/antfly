@@ -935,7 +935,7 @@ pub fn encodeProjectedImages(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false, false);
 }
 
 pub fn encodeProjectedImagesForQualification(
@@ -945,21 +945,22 @@ pub fn encodeProjectedImagesForQualification(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true, false);
 }
 
-fn encodeProjectedImagesQualified(
+pub fn encodeProjectedImagesQualified(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     projector_path: []const u8,
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35: bool,
 ) !ProjectedImages {
     try cb.checkExecutionControl();
     var store = try tensor_store_mod.GgufStore.initAbsolute(allocator, projector_path);
     defer store.tensorStore().deinit();
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence, qwen35);
 }
 
 pub fn encodeProjectedImagesFromStore(
@@ -969,7 +970,7 @@ pub fn encodeProjectedImagesFromStore(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false, false);
 }
 
 fn encodeProjectedImagesFromStoreQualified(
@@ -979,8 +980,9 @@ fn encodeProjectedImagesFromStoreQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35: bool,
 ) !ProjectedImages {
-    const cfg = try parseConfig(&store.parsed);
+    const cfg = try parseClipConfig(&store.parsed, qwen35);
     var weights = WeightCache.initGguf(allocator, cb, store);
     defer weights.deinit();
     return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, cfg, images, limits, collect_preprocess_evidence);
@@ -2536,17 +2538,19 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc1";
-    const fc1 = (linearNamed(cb, allocator, weights, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
+    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    defer cb.free(fc1);
+    defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
     failed_stage = "gelu";
-    const activated = (visionBlockActivation(cb, cfg, fc1) catch |zig017_err| {
+    const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
+    const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
+    if (consumed == fc1 and consumed != null) fc1 = null;
     defer cb.free(activated);
     const activation_ns = profileLap(profile, &stage_started_at);
     const fc2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}) catch |zig017_err| {
@@ -2554,7 +2558,7 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
+    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -2626,7 +2630,7 @@ fn visionAttention(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
+    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -2671,6 +2675,10 @@ fn visionAttention(
         defer cb.free(planes.second);
         defer cb.free(planes.third);
         split_rope_ns = profileLap(profile, &stage_started_at);
+        if (cfg.is_qwen35 and cb.kind() == .native) {
+            const native = @import("../ops/native_compute.zig");
+            if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
+        }
         break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
     };
     defer cb.free(attended);
@@ -2687,7 +2695,7 @@ fn visionAttention(
                 }
             }
         }
-        break :output try cb.linear(attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
     };
     if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
         layer,
@@ -2725,11 +2733,11 @@ fn mergeProjected(
     defer cb.free(merged);
     const normed = try layerNormNamed(cb, allocator, weights, merged, norm, cfg.mergedHidden(), cfg.layer_norm_eps);
     defer cb.free(normed);
-    const first = try linearNamed(cb, allocator, weights, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
+    const first = try linearNamed(cb, allocator, weights, false, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(first);
     const activated = try cb.geluExact(first) orelse try cb.gelu(first);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn mergeProjectedNamed(
@@ -2768,11 +2776,11 @@ fn mergeProjectedRows(
         cfg.mergedHidden(),
     );
     defer cb.free(merged);
-    const fc1 = try linearNamed(cb, allocator, weights, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
+    const fc1 = try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(fc1);
     const activated = try cb.geluExact(fc1) orelse try cb.gelu(fc1);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn layerNormNamed(
@@ -2797,10 +2805,18 @@ fn layerNormNamed(
     return cb.layerNorm(input, weight, bias, dim, eps);
 }
 
+fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
+    if (allow_reduced and cb.kind() == .native) {
+        if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
+    }
+    return cb.linear(input, weight, bias, rows, depth, columns);
+}
+
 fn linearNamed(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     weights: *WeightCache,
+    allow_reduced: bool,
     input: CT,
     prefix: []const u8,
     rows: usize,
@@ -2834,7 +2850,7 @@ fn linearNamed(
         return zig017_err;
     });
     failed_stage = "linear";
-    return cb.linear(input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
+    return visionLinear(cb, allow_reduced, input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
@@ -3134,10 +3150,16 @@ fn ceilScaledToFactor(value: f64, factor: usize) usize {
 }
 
 fn parseConfig(file: *const gguf_format.File) !Config {
-    const contract = try projector_format.inspectFileContract(file);
+    return parseClipConfig(file, false);
+}
+
+fn parseClipConfig(file: *const gguf_format.File, qwen35: bool) !Config {
+    const contract = if (qwen35) try projector_format.inspectQwen35ClipContract(file) else try projector_format.inspectFileContract(file);
     if (contract.kind != .clip_qwen3vl_image) return error.InvalidGgufProjector;
     const view = gguf_metadata.View.init(file);
     var cfg = Config{
+        .is_qwen35 = qwen35,
+        .block_gelu_tanh = qwen35,
         .text_hidden = @intCast(view.getU64("clip.vision.projection_dim") orelse return error.InvalidGgufProjector),
         .vision_hidden = @intCast(view.getU64("clip.vision.embedding_length") orelse return error.InvalidGgufProjector),
         .intermediate = @intCast(view.getU64("clip.vision.feed_forward_length") orelse return error.InvalidGgufProjector),
@@ -3166,7 +3188,7 @@ fn parseConfig(file: *const gguf_format.File) !Config {
             cfg.deepstack_len += 1;
         }
     }
-    if (cfg.deepstack_len == 0 or cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
+    if (cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
     return cfg;
 }
 

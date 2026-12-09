@@ -3277,30 +3277,25 @@ pub const NativeGenerationPipeline = struct {
                     );
                 } else if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
-                    if (self.gpt_config.family != .qwen3_vl or !decode_state.isPaged()) return error.InvalidModelForGeneration;
+                    if ((self.gpt_config.family != .qwen3_vl and !self.gpt_config.hasQwen35VisionArchitectureContract()) or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-                    const per_image_budget = expanded_prompt_token_limit / images.len;
-                    // The pinned Qwen smart-resize contract has a 64-token
-                    // minimum (65,536 pixels). Reject before media work when
-                    // the text budget cannot hold that geometry.
-                    if (per_image_budget < 64) return error.InputTokenLimitExceeded;
-                    const per_image_limit = @min(@as(usize, 576), per_image_budget);
-                    var projected = if (config.qwen3vl_parity_json_path != null)
-                        try qwen3vl_projector.encodeProjectedImagesForQualification(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        )
-                    else
-                        try qwen3vl_projector.encodeProjectedImages(
-                            &self.cb,
-                            allocator,
-                            projector_path,
-                            images,
-                            .{ .max_images = 8, .max_merged_tokens = per_image_limit },
-                        );
+                    const vision_limits = if (self.gpt_config.isQwen35()) limits: {
+                        const base = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, self.model_dir orelse return error.MissingModelDirForMultimodal, self.gpt_config);
+                        break :limits try base.forPrompt(expanded_prompt_token_limit, images.len);
+                    } else limits: {
+                        const per_image_budget = expanded_prompt_token_limit / images.len;
+                        if (per_image_budget < 64) return error.InputTokenLimitExceeded;
+                        break :limits qwen3vl_projector.Limits{ .max_images = 8, .max_merged_tokens = @min(@as(usize, 576), per_image_budget) };
+                    };
+                    var projected = try qwen3vl_projector.encodeProjectedImagesQualified(
+                        &self.cb,
+                        allocator,
+                        projector_path,
+                        images,
+                        vision_limits,
+                        config.qwen3vl_parity_json_path != null,
+                        self.gpt_config.isQwen35(),
+                    );
                     defer projected.deinit();
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,

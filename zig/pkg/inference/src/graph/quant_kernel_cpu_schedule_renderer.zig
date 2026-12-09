@@ -476,8 +476,14 @@ const schedules = [_]Schedule{
     .{
         .name = "linearNoBiasQ6KPreparedQ8KActivationParallel",
         .parameters = &.{ .io, .q_input, .prepared_blocks_required, .panel_blocks, .panel8_blocks, .panel16_blocks_optional, .output, .rows, .in_dim, .out_dim },
-        .initial = setup_q8k_multiline,
+        .initial =
+        \\if (rows == 1 and !singleRowPackedKColumns(.Q6_K, in_dim, out_dim)) return false;
+        \\const values_per_block: usize = 256;
+        \\const q8_block_size: usize = 292;
+        \\const row_blocks = in_dim / values_per_block;
+        ,
         .column_plan = .ordinary_multiline,
+        .column_chunks = "chunkPreparedKColumns(rows, out_dim, col_plan, &chunks)",
         .column_debug = .{ .label = "q6_k_prepared_q8_k_activation_parallel_cols" },
         .row_plan_multiline = true,
         .context = "Q6KPreparedQ8KActivationWorkerCtx",
@@ -501,13 +507,14 @@ const schedules = [_]Schedule{
         .name = "linearNoBiasQ4Q5KPreparedQ8KActivationParallel",
         .parameters = &.{ .io, .q_input, .prepared_blocks_required, .panel_blocks, .panel8_blocks, .panel16_blocks_optional, .bias, .output, .rows, .in_dim, .out_dim, .known_required },
         .initial =
-        \\if (rows == 1) return false;
+        \\if (rows == 1 and !singleRowPackedKColumns(known, in_dim, out_dim)) return false;
         \\const values_per_block: usize = 256;
         \\const q8_block_size: usize = 292;
         \\const row_blocks = in_dim / values_per_block;
         \\const dispatch_available = quantParallelDispatchAvailable(io);
         ,
         .column_plan = .q4q5_single,
+        .column_chunks = "chunkPreparedKColumns(rows, out_dim, col_plan, &chunks)",
         .column_debug = .{ .label = "q4_q5_k_prepared_q8_k_activation_parallel_cols" },
         .row_setup =
         \\const use_panel16_direct = useQ4Q5Panel16DirectForShape(rows, out_dim, row_blocks, panel16_blocks != null);
@@ -546,14 +553,16 @@ const schedules = [_]Schedule{
         .name = "linearKPreparedQ8KActivationPairParallel",
         .parameters = &.{ .q6, .io, .q_input, .prepared_blocks_a_required, .panel_blocks_a, .panel8_blocks_a, .panel16_blocks_a, .output_a, .prepared_blocks_b_required, .panel_blocks_b, .panel8_blocks_b, .panel16_blocks_b, .output_b, .rows, .in_dim, .out_dim, .known_optional },
         .initial =
-        \\if (rows == 1) return false;
+        \\if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
         \\const values_per_block: usize = 256;
         \\const q8_block_size: usize = 292;
         \\const row_blocks = in_dim / values_per_block;
         \\const dispatch_available = quantParallelDispatchAvailable(io);
         \\const panel16_available = panel16_blocks_a != null and panel16_blocks_b != null;
+        \\const column_work_blocks = if (rows == 1) row_blocks * 2 else row_blocks;
         ,
         .column_plan = .q4q5_grouped,
+        .column_chunks = "chunkPreparedKColumns(rows, out_dim, col_plan, &chunks)",
         .column_debug = .{ .label = "k_prepared_q8_k_activation_pair_parallel_cols", .flag = "q6", .multiline = false },
         .row_setup =
         \\const use_panel16_direct = !q6 and useQ4Q5Panel16DirectForShape(rows, out_dim, row_blocks, panel16_blocks_a != null and panel16_blocks_b != null);
@@ -592,7 +601,7 @@ const schedules = [_]Schedule{
         .name = "linearKPreparedQ8KActivationTripleParallel",
         .parameters = &.{ .q6, .io, .q_input, .prepared_blocks_a_required, .panel_blocks_a, .panel8_blocks_a, .panel16_blocks_a, .bias_a, .output_a, .prepared_blocks_b_required, .panel_blocks_b, .panel8_blocks_b, .panel16_blocks_b, .bias_b, .output_b, .prepared_blocks_c_required, .panel_blocks_c, .panel8_blocks_c, .panel16_blocks_c, .packed_qkv_panel16_blocks, .packed_qkv_panel16_mr2, .bias_c, .output_c, .rows, .in_dim, .out_dim, .known_optional },
         .initial =
-        \\if (rows == 1) return false;
+        \\if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
         \\const values_per_block: usize = 256;
         \\const q8_block_size: usize = 292;
         \\const row_blocks = in_dim / values_per_block;
@@ -601,11 +610,14 @@ const schedules = [_]Schedule{
         \\const use_panel16_direct = !q6 and useQ4Q5Panel16DirectForShape(rows, out_dim, row_blocks, panel16_available);
         \\const use_panel16_mr8 = use_panel16_direct and if (known) |value| useQ4Q5Panel16MR8DirectForShape(rows, out_dim, row_blocks, value, panel16_available) and row_blocks <= q8_k_prepared_sum_stack_max_row_blocks else false;
         \\const use_packed_qkv_panel16_mr8 = use_panel16_mr8 and packed_qkv_panel16_blocks != null;
+        \\const column_work_blocks = if (rows == 1) row_blocks * 3 else row_blocks;
         ,
         .column_plan = .q4q5_grouped,
         .column_debug = .{ .label = "k_prepared_q8_k_activation_triple_parallel_cols", .flag = "q6", .multiline = false },
         .column_chunks =
-        \\if (use_panel16_direct)
+        \\if (rows == 1)
+        \\chunkPreparedKColumns(rows, out_dim, col_plan, &chunks)
+        \\else if (use_panel16_direct)
         \\chunkColsForWorkersAligned(out_dim, col_plan, prepared_k_panel16_nr, &chunks)
         \\else
         \\chunkColsForWorkers(out_dim, col_plan, &chunks)
@@ -1065,7 +1077,7 @@ const ColumnPlan = enum {
             \\quantParallelEnabled(),
             \\rows,
             \\out_dim,
-            \\row_blocks,
+            \\column_work_blocks,
             \\quantParallelMaxWorkers(),
             \\q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, !q6 and panel16_available),
             \\)

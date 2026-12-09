@@ -3129,6 +3129,10 @@ fn q4q5Panel16DirectOverrideForBench() ?bool {
 
 fn chooseQ4Q5Panel16DirectShape(rows: usize, out_dim: usize, row_blocks: usize) bool {
     if (out_dim % prepared_k_panel16_nr != 0) return false;
+    if (comptime builtin.os.tag == .linux and native_aarch64_dotprod) {
+        if (rows >= 512 and rows <= 4096 and ((row_blocks == 4 and out_dim == 3584) or
+            (row_blocks == 14 and out_dim == 1024))) return true;
+    }
     // GGML routes K-quants through Q8_K activations and shape-specific
     // packed kernels. For CLIP/CLAP-sized native direct calls, the prepared
     // panel16 route is the only direct path that behaves like a tiled matmul.
@@ -3590,6 +3594,19 @@ fn shouldUseQ4_Q5_KQ8KActivationQuant(rows: usize, out_dim: usize, row_blocks: u
     return shouldUseQ4Q5KQ8KActivationShape(rows, out_dim, row_blocks);
 }
 
+fn usePreparedKBlockQ8KActivation(kind: gguf_tensor_types.KnownTensorType, rows: usize, out_dim: usize, row_blocks: usize) bool {
+    // ARM decoder projections amortize a Q8_K input conversion across
+    // hundreds of output channels, including full-page prefill batches.
+    const wide_projection = switch (row_blocks) {
+        4 => out_dim == 512 or out_dim == 2048 or out_dim == 3584 or out_dim == 4096 or out_dim == 6144,
+        8, 14 => out_dim == 1024,
+        else => false,
+    };
+    if (builtin.cpu.arch == .aarch64 and kind == .Q4_K and wide_projection and
+        (rows == 1 or (rows >= 64 and rows <= 4096))) return q4_q5_kQ8KActivationQuantEnabled();
+    return shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks);
+}
+
 fn shouldUseQ8_KQ8KActivationQuant(rows: usize, out_dim: usize, row_blocks: usize) bool {
     if (!q8_kQ8KActivationQuantEnabled()) return false;
     return shouldUseKFamilyQ8KActivationShape(rows, out_dim, row_blocks);
@@ -3852,6 +3869,26 @@ fn linearNoBiasSourceTensorWithWorkspace(
     var scan = self.firstMappedWeightScan(tensor.mmap_source_bytes, tensor.data);
     defer scan.deinit();
 
+    if (comptime linalg.bf16_gemm.compiled) {
+        if (prepared == null and tensor.dtype == .bf16 and self.bf16_decoder_prefill and
+            self.quantized_activation_policy != .strict_f32 and isDecoderPrefillProjection(rows, in_dim, out_dim) and
+            linalg.bf16_gemm.supported() and
+            !kernel_geometry.byteRangesOverlap(@intFromPtr(tensor.data.ptr), weight_bytes, @intFromPtr(output.ptr), std.mem.sliceAsBytes(output).len))
+        {
+            const estimate = NativeCompute.scratchEstimate(try linalg.bf16_gemm.scratchBytes(rows, in_dim, out_dim, self.io != null));
+            projection: {
+                if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch break :projection;
+                defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+                const source = linalg.bf16_gemm.Bf16WeightRows{ .words = std.mem.bytesAsSlice(u16, tensor.data) };
+                linalg.bf16_gemm.transposed(self.allocator, self.io, source, input, output, rows, in_dim, out_dim) catch |err| switch (err) {
+                    error.OutOfMemory => break :projection,
+                    else => return err,
+                };
+                return;
+            }
+        }
+    }
+
     // Fast path: f16 weights, naturally aligned, can be consumed directly by
     // sgemmTransBF16Weights without materializing an f32 copy.  This halves
     // the weight bandwidth -- the dominant cost for transformer linear ops.
@@ -4088,6 +4125,7 @@ pub const NativeCompute = struct {
     /// Opt in only for qualified model families whose projection consumers
     /// accept typed weights. Other native/PJRT callers keep their load policy.
     borrow_bf16_linear_weights: bool = false,
+    bf16_decoder_prefill: bool = false,
     /// Borrowed from the model configuration. Safetensors multimodal decoders
     /// can retain this namespace while ordinary/stripped backbones do not.
     decoder_weight_prefix: []const u8 = "",
@@ -8025,6 +8063,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
         },
 
         .vision = .{
+            .splitRotaryQkv = &splitRotaryQkvOp,
             .unmaskedRetrieval = &embeddingGemma2VisionAttentionOp,
         },
         .relative_encoder = .{
@@ -9623,6 +9662,7 @@ fn dispatchQuantizedLinear(request: QuantLinearRequest) !bool {
         stores[index] = if (buf.whole_named_weight and weightOrigin(buf) != null) weightData(self, buf) else null;
     };
     if (self.quantized_activation_policy == .strict_f32) return dispatchQuantizedLinearStrictF32(request);
+    if (try tryBf16QuantizedPrefill(request)) return true;
     switch (request.kind) {
         .single_no_bias => {
             if (shouldUseLayaDequantSgemm(request.name_a)) {
@@ -10856,7 +10896,14 @@ fn applyGeluForSession(self: *NativeCompute, values: []f32) std.Io.Cancelable!vo
 fn unaryConsumeOp(ctx: *anyopaque, op: ops.UnaryConsumeOp, input: CT) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const buf = uniqueOwnedDenseBuf(input) orelse return null;
-    if (op == .gelu) try applyGeluForSession(self, buf.data) else applyUnaryConsume(op, buf.data);
+    const wide_vision_mlp = if (buf.logical_shape) |shape| shape.len == 2 and shape[0] >= 512 and shape[1] == 3072 else false;
+    if (op == .gelu and wide_vision_mlp and self.io != null and !self.cache_embeddinggemma2_bf16_weights) {
+        try activations_mod.geluParallelIo(self.io.?, buf.data);
+    } else if (op == .gelu) {
+        try applyGeluForSession(self, buf.data);
+    } else {
+        applyUnaryConsume(op, buf.data);
+    }
     return input;
 }
 
@@ -11275,6 +11322,37 @@ const DenseVisionTiles = struct {
     }
 };
 var dense_vision_tiles = DenseVisionTiles{};
+
+pub fn tryBf16UnmaskedAttention(cb: *const ComputeBackend, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) anyerror!?CT {
+    if (comptime !linalg.attention_bf16.compiled) return null;
+    if (cb.vtable != &vtable_impl or batch != 1 or sequence < 512 or heads != 12 or dim != 64 or !linalg.attention_bf16.supported()) return null;
+    const self: *NativeCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.quantized_activation_policy == .strict_f32) return null;
+    try cb.checkExecutionControl();
+    const shape = [_]i64{ std.math.cast(i64, sequence) orelse return error.InvalidAttentionShape, 12 * 64 };
+    for ([_]CT{ q, k, v }) |tensor| {
+        const stored = tensorStoredShape(tensor) orelse return null;
+        if (!std.mem.eql(i64, stored, &shape)) return null;
+    }
+    const estimate = NativeCompute.scratchEstimate(try linalg.attention_bf16.scratchBytes(64, sequence, self.io != null));
+    if (self.run_budget) |budget| try budget.reserveEstimate(estimate);
+    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+    const queries = try getDataChecked(q);
+    const keys = try getDataChecked(k);
+    const values = try getDataChecked(v);
+    const output = output: {
+        if (platform.env.getenvBool("ANTFLY_INFERENCE_INT8_VISION_SCORES") and linalg.bf16_gemm.supportsInt8()) {
+            if (linalg.attention_bf16.unmaskedWithScores(.symmetric_i8, self.allocator, self.io, queries, keys, values, sequence, heads)) |result| break :output result else |err| switch (err) {
+                error.UnrepresentableInt8Scale => {},
+                else => return err,
+            }
+        }
+        break :output try linalg.attention_bf16.unmasked(self.allocator, self.io, queries, keys, values, sequence, heads);
+    };
+    const tensor = try self.makeOwnedBuf(output);
+    errdefer freeTensor(self, tensor);
+    return try self.withLogicalShape(tensor, &shape);
+}
 
 fn embeddingGemma2VisionAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
@@ -12756,6 +12834,103 @@ fn linearNoBiasQuantizedWithPolicy(
     return linearNoBiasQuantizedWithWorkspace(policy, io, storage, input, output, rows, in_dim, out_dim, null);
 }
 
+const DenseBf16RowSource = struct {
+    data: []const f32,
+
+    pub fn readRows(self: @This(), first: usize, depth: usize, dest: []f32) !void {
+        @memcpy(dest, self.data[first * depth ..][0..dest.len]);
+    }
+};
+
+/// The caller authorizes BF16 operands for a dense projection with F32 bias.
+pub fn tryBf16DenseProjection(cb: *const ComputeBackend, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !?CT {
+    if (comptime !linalg.bf16_gemm.compiled) return null;
+    if (cb.vtable != &vtable_impl or rows < 512 or !((depth == 768 and (columns == 768 or columns == 2304 or columns == 3072)) or
+        (depth == 3072 and columns == 768)) or !linalg.bf16_gemm.supported()) return null;
+    const self: *NativeCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.quantized_activation_policy == .strict_f32) return null;
+    try cb.checkExecutionControl();
+    const x = try getDataChecked(input);
+    const w = try getDataChecked(weight);
+    const b = try getDataChecked(bias);
+    if (x.len != try std.math.mul(usize, rows, depth) or w.len != depth * columns or b.len != columns) return null;
+    const estimate = NativeCompute.scratchEstimate(try linalg.bf16_gemm.scratchBytes(rows, depth, columns, self.io != null));
+    if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch return null;
+    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+    var output = try OwnedDenseOutput.alloc(self, try std.math.mul(usize, rows, columns));
+    defer output.deinit();
+    const source = DenseBf16RowSource{ .data = w };
+    const int8 = platform.env.getenvBool("ANTFLY_INFERENCE_INT8_VISION_PROJECTIONS");
+    try projectionWithOptionalInt8(int8, self, source, x, output.storage.?, rows, depth, columns, b);
+    return try output.intoShape(&.{ @intCast(rows), @intCast(columns) });
+}
+
+fn projectionWithOptionalInt8(enabled: bool, self: *NativeCompute, source: anytype, input: []const f32, output: []f32, rows: usize, depth: usize, columns: usize, bias: ?[]const f32) !void {
+    if (enabled and linalg.bf16_gemm.supportsInt8()) {
+        if (linalg.bf16_gemm.transposedProjection(.symmetric_i8, self.allocator, self.io, source, input, output, rows, depth, columns, bias)) |_| return else |err| switch (err) {
+            error.UnrepresentableInt8Scale => {},
+            else => return err,
+        }
+    }
+    try linalg.bf16_gemm.transposedProjection(.bf16, self.allocator, self.io, source, input, output, rows, depth, columns, bias);
+}
+
+const QuantizedBf16RowSource = struct {
+    storage: *const QuantizedStorage,
+
+    pub fn readRows(self: @This(), first: usize, depth: usize, dest: []f32) !void {
+        for (0..8) |row| try quant_codec.dequantizeRow(self.storage.tensor_type, self.storage.raw_bytes, depth, first + row, dest[row * depth ..][0..depth]);
+    }
+};
+
+fn isDecoderPrefillProjection(rows: usize, depth: usize, columns: usize) bool {
+    if (rows < 512 or rows > 4096) return false;
+    return (depth == 1024 and (columns == 512 or columns == 1024 or columns == 2048 or columns == 3584 or columns == 4096 or columns == 6144)) or
+        ((depth == 2048 or depth == 3584) and columns == 1024);
+}
+
+fn useBf16QuantizedPrefill(storage: *const QuantizedStorage, rows: usize, depth: usize, columns: usize) bool {
+    if (comptime !linalg.bf16_gemm.compiled) return false;
+    if (!isDecoderPrefillProjection(rows, depth, columns) or storage.packed_expert != null or storage.shape.len != 2 or storage.shape[0] != columns or storage.shape[1] != depth) return false;
+    if (!storage.tensor_type.eql(.{ .known = .Q4_K }) and !storage.tensor_type.eql(.{ .known = .Q6_K })) return false;
+    // The 4096-column GGUF query projection gained from int8. Its BF16
+    // trial changed table spacing, so default GGUF keeps its prior schedule.
+    if (columns == 4096 and !(linalg.bf16_gemm.supportsInt8() and platform.env.getenvBool("ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS"))) return false;
+    const bytes = gguf_tensor_types.bytesPerBlock(storage.tensor_type) orelse return false;
+    return storage.raw_bytes.len == columns * (depth / 256) * bytes and linalg.bf16_gemm.supported();
+}
+
+fn tryBf16QuantizedPrefill(request: QuantLinearRequest) !bool {
+    if (comptime !linalg.bf16_gemm.compiled) return false;
+    if (request.activation_workspace != null or request.matrix_scratch != null or request.dense_prepared or request.group_prepared or
+        !useBf16QuantizedPrefill(request.storage_a, request.rows, request.in_dim, request.out_dim)) return false;
+    if ((request.kind == .single_bias or request.kind == .pair_bias) and request.bias_a == null) return false;
+    if (request.kind == .pair_bias and request.bias_b == null) return false;
+    const count: usize = switch (request.kind) {
+        .single_no_bias, .single_bias => 1,
+        .pair_no_bias, .pair_bias => 2,
+        .triple_bias => 3,
+    };
+    const stores = [_]?*const QuantizedStorage{ request.storage_a, request.storage_b, request.storage_c };
+    const outputs = [_]?[]f32{ request.output_a, request.output_b, request.output_c };
+    const biases = [_]?[]const f32{ request.bias_a, request.bias_b, request.bias_c };
+    const count_out = request.rows * request.out_dim;
+    for (0..count) |i| {
+        const storage = stores[i] orelse return false;
+        if (i != 0 and (!storage.tensor_type.eql(request.storage_a.tensor_type) or !useBf16QuantizedPrefill(storage, request.rows, request.in_dim, request.out_dim))) return false;
+        if (outputs[i] == null or outputs[i].?.len != count_out or (biases[i] != null and biases[i].?.len < request.out_dim)) return error.InvalidQuantizedLinearShape;
+    }
+    const self = request.compute;
+    const estimate = NativeCompute.scratchEstimate(try linalg.bf16_gemm.scratchBytes(request.rows, request.in_dim, request.out_dim, self.io != null));
+    if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch return false;
+    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+    for (0..count) |i| {
+        const output = outputs[i].?;
+        try projectionWithOptionalInt8(platform.env.getenvBool("ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS"), self, QuantizedBf16RowSource{ .storage = stores[i].? }, request.input, output, request.rows, request.in_dim, request.out_dim, biases[i]);
+    }
+    return true;
+}
+
 fn linearNoBiasQuantizedWithWorkspace(
     policy: QuantizedActivationPolicy,
     io: ?std.Io,
@@ -12794,7 +12969,7 @@ fn linearNoBiasQuantizedWithWorkspace(
             if (storage.shape.len == 2 and
                 storage.shape[0] == out_dim and
                 storage.shape[1] == in_dim and
-                (policy == .automatic and shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks)) and
+                (policy == .automatic and usePreparedKBlockQ8KActivation(storage.tensor_type.known, rows, out_dim, row_blocks)) and
                 storage.preparedBytes(.row_major_blocks) != null)
             {
                 try linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(storage.allocator, io, input, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4), storage.preparedBytes(.panel8), storage.preparedBytes(.panel16), null, output, rows, in_dim, out_dim, switch (storage.tensor_type) {
@@ -13147,7 +13322,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
             const values_per_block = gguf_tensor_types.valuesPerBlock(storage_a.tensor_type).?;
             if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
             const row_blocks = in_dim / values_per_block;
-            if (shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks)) {
+            if (usePreparedKBlockQ8KActivation(storage_a.tensor_type.known, rows, out_dim, row_blocks)) {
                 const known = switch (storage_a.tensor_type) {
                     .known => |value| value,
                     else => unreachable,
@@ -13483,7 +13658,7 @@ fn linearQ4Q5KPreparedQ8KActivationWithBias(
     if (in_dim % values_per_block != 0) return error.InvalidQuantizedLinearShape;
     const row_blocks = in_dim / values_per_block;
     if (storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return false;
-    if (!shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks)) return false;
+    if (!usePreparedKBlockQ8KActivation(storage.tensor_type.known, rows, out_dim, row_blocks)) return false;
     const prepared_blocks = storage.preparedBytes(.row_major_blocks) orelse return false;
     try linearNoBiasQ4Q5KPreparedQ8KActivation(storage.allocator, io, input, prepared_blocks, storage.preparedBytes(.panel4), storage.preparedBytes(.panel8), storage.preparedBytes(.panel16), bias, output, rows, in_dim, out_dim, switch (storage.tensor_type) {
         .known => |known| known,
@@ -13584,7 +13759,7 @@ fn linearQuantizedTripleWithCleanup(
                 if (!groupEpochsMatch(cache, groupSourceEpochs(storage_a, storage_b, storage_c)) or cache.format != .panel16_projection_group or cache.projection_count != prepared_k_qkv_panel16_proj or cache.panel_cols != prepared_k_panel16_nr or cache.row_blocks != row_blocks or cache.packed_bytes.len != preparedKQKVPanel16ByteSize(out_dim, row_blocks)) break :selected_bytes null;
                 break :selected_bytes cache.packed_bytes;
             } else null;
-            if (shouldUseQ4_Q5_KQ8KActivationQuant(rows, out_dim, row_blocks) or (use_packed_qkv_panel16 and packed_qkv_blocks != null)) {
+            if (usePreparedKBlockQ8KActivation(storage_a.tensor_type.known, rows, out_dim, row_blocks) or (use_packed_qkv_panel16 and packed_qkv_blocks != null)) {
                 const q8_block_size: usize = 292;
                 const q_input_len = rows * row_blocks * q8_block_size;
                 // quant-kernel-codegen:begin CPU activation linearQuantizedTriple pipeline 1
@@ -14249,6 +14424,10 @@ fn prepareNativeQuantizedStorageInPlace(storage: *QuantizedStorage) !void {
         const prepared = try storage.allocator.alloc(u8, block_count * prepared_block_size);
         errdefer storage.allocator.free(prepared);
 
+        // GGUF mappings normally favor sparse access. Preparing every block
+        // is a sequential scan of this tensor, including for a tied LM head.
+        var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(storage.raw_mmap_source_bytes, storage.raw_bytes);
+        defer scan.deinit();
         for (0..block_count) |block_idx| {
             const block = storage.raw_bytes[block_idx * block_size ..][0..block_size];
             const prepared_block = prepared[block_idx * prepared_block_size ..][0..prepared_block_size];
@@ -15959,6 +16138,20 @@ fn chooseQuantLinearParallelPlan(
     };
 }
 
+// A single decoder row can still contain millions of independent weights.
+// The ordinary work threshold and worker budget decide whether to split it.
+fn singleRowPackedKColumns(known: ?gguf_tensor_types.KnownTensorType, in_dim: usize, out_dim: usize) bool {
+    return builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and
+        (known == .Q4_K or known == .Q6_K) and in_dim >= 1024 and out_dim >= 1024;
+}
+
+fn chunkPreparedKColumns(rows: usize, out_dim: usize, plan: QuantLinearParallelPlan, chunks: *[max_q4_k_parallel_workers]QuantColChunk) usize {
+    // Keep all interior single-row workers on the same panel as the serial path.
+    if (rows != 1) return chunkColsForWorkers(out_dim, plan, chunks);
+    const bounded: QuantLinearParallelPlan = .{ .worker_count = @min(plan.worker_count, linalg.pool.cachedCpuCount()) };
+    return chunkColsForWorkersAligned(out_dim, bounded, prepared_k_panel16_nr, chunks);
+}
+
 fn chooseQuantLinearColumnParallelPlan(
     requested: bool,
     dispatch_available: bool,
@@ -15993,7 +16186,13 @@ fn chooseQuantLinearColumnParallelPlanWithMaxRows(
     // Preserve the live threshold, but avoid the OS query when checked
     // geometry already proves the original result is serial. Overflow is
     // unknown, not permission to decline; original CPU<=1/error order stays.
-    const min_work_units_per_worker = quantParallelMinWorkUnitsPerWorker();
+    const decoder_projection = native_aarch64_dotprod and rows == 1 and
+        ((out_dim == 1024 and (row_blocks == 8 or row_blocks == 14)) or
+            (row_blocks == 4 and (out_dim == 2048 or out_dim == 3584)));
+    const min_work_units_per_worker = if (decoder_projection)
+        parseEnvUsize("TERMITE_QUANT_PARALLEL_MIN_WORK") orelse 8192
+    else
+        quantParallelMinWorkUnitsPerWorker();
     if (quantWorkProvablyBelow(rows, out_dim, row_blocks, min_work_units_per_worker)) return .disabled();
     const cpu_count = std.Thread.getCpuCount() catch 1;
     const capped_cpu_count = @max(@as(usize, 1), @min(cpu_count, max_workers));
@@ -17968,6 +18167,21 @@ inline fn aarch64Sdot16(acc_in: I32x4, raw_x: U8x16, raw_w: U8x16) I32x4 {
     return acc;
 }
 
+// Pairwise additions keep four independent horizontal sums in SIMD registers.
+inline fn pairwiseAddI32(a: I32x4, b: I32x4) I32x4 {
+    return asm ("addp %[out].4s, %[a].4s, %[b].4s"
+        : [out] "=w" (-> I32x4),
+        : [a] "w" (a),
+          [b] "w" (b),
+    );
+}
+
+inline fn reduceEightDotColumns(acc: [8]I32x4) I32x8 {
+    const lo = pairwiseAddI32(pairwiseAddI32(acc[0], acc[1]), pairwiseAddI32(acc[2], acc[3]));
+    const hi = pairwiseAddI32(pairwiseAddI32(acc[4], acc[5]), pairwiseAddI32(acc[6], acc[7]));
+    return @shuffle(i32, lo, hi, [8]i32{ 0, 1, 2, 3, -1, -2, -3, -4 });
+}
+
 /// Row/column geometry and integer instruction policy specialize before LLVM.
 /// One-row SDOT consumes weight loads directly; wider rows share weight views.
 inline fn integerDotTile(comptime Result: type, comptime mr: usize, comptime nc: usize, comptime bytes: usize, comptime use_sdot: bool, inputs: [mr]*const [bytes]u8, weights: [nc]*const [bytes]u8) Result {
@@ -17995,6 +18209,9 @@ inline fn integerDotTile(comptime Result: type, comptime mr: usize, comptime nc:
                 acc[row][col] + x[row] * w[col];
             if (comptime early_reduce) integerDotPublish(Result, &output, nc, row, col, @reduce(.Add, next)) else acc[row][col] = next;
         };
+    }
+    if (comptime builtin.os.tag == .linux and use_sdot and mr == 1 and nc == 8) {
+        return reduceEightDotColumns(acc[0]);
     }
     if (comptime !early_reduce) inline for (0..mr) |row| inline for (0..nc) |col| {
         integerDotPublish(Result, &output, nc, row, col, @reduce(.Add, acc[row][col]));
@@ -18223,36 +18440,7 @@ fn dotI8I8Block8(
     q_weight7: *const [32]u8,
 ) [8]i32 {
     if (comptime native_aarch64_dotprod) {
-        var acc0: I32x4 = @splat(0);
-        var acc1: I32x4 = @splat(0);
-        var acc2: I32x4 = @splat(0);
-        var acc3: I32x4 = @splat(0);
-        var acc4: I32x4 = @splat(0);
-        var acc5: I32x4 = @splat(0);
-        var acc6: I32x4 = @splat(0);
-        var acc7: I32x4 = @splat(0);
-        comptime var i: usize = 0;
-        inline while (i < 32) : (i += 16) {
-            const raw_x: U8x16 = q_input[i..][0..16].*;
-            acc0 = aarch64Sdot16(acc0, raw_x, q_weight0[i..][0..16].*);
-            acc1 = aarch64Sdot16(acc1, raw_x, q_weight1[i..][0..16].*);
-            acc2 = aarch64Sdot16(acc2, raw_x, q_weight2[i..][0..16].*);
-            acc3 = aarch64Sdot16(acc3, raw_x, q_weight3[i..][0..16].*);
-            acc4 = aarch64Sdot16(acc4, raw_x, q_weight4[i..][0..16].*);
-            acc5 = aarch64Sdot16(acc5, raw_x, q_weight5[i..][0..16].*);
-            acc6 = aarch64Sdot16(acc6, raw_x, q_weight6[i..][0..16].*);
-            acc7 = aarch64Sdot16(acc7, raw_x, q_weight7[i..][0..16].*);
-        }
-        return .{
-            @reduce(.Add, acc0),
-            @reduce(.Add, acc1),
-            @reduce(.Add, acc2),
-            @reduce(.Add, acc3),
-            @reduce(.Add, acc4),
-            @reduce(.Add, acc5),
-            @reduce(.Add, acc6),
-            @reduce(.Add, acc7),
-        };
+        return integerDotTile([8]i32, 1, 8, 32, true, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
     }
 
     const lo = dotI8I8Block4(q_input, q_weight0, q_weight1, q_weight2, q_weight3);
@@ -25732,7 +25920,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     in_dim: usize,
     out_dim: usize,
 ) !bool {
-    if (rows == 1) return false;
+    if (rows == 1 and !singleRowPackedKColumns(.Q6_K, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
@@ -25753,7 +25941,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationParallel(
         }
 
         var chunks: [max_q4_k_parallel_workers]QuantColChunk = undefined;
-        const num_chunks = chunkColsForWorkers(out_dim, col_plan, &chunks);
+        const num_chunks = chunkPreparedKColumns(rows, out_dim, col_plan, &chunks);
         var contexts: [max_q4_k_parallel_workers]Q6KPreparedQ8KActivationWorkerCtx = undefined;
         var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
         for (chunks[0..num_chunks], 0..) |chunk, i| {
@@ -25827,7 +26015,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     out_dim: usize,
     known: gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1) return false;
+    if (rows == 1 and !singleRowPackedKColumns(known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
@@ -25849,7 +26037,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
         }
 
         var chunks: [max_q4_k_parallel_workers]QuantColChunk = undefined;
-        const num_chunks = chunkColsForWorkers(out_dim, col_plan, &chunks);
+        const num_chunks = chunkPreparedKColumns(rows, out_dim, col_plan, &chunks);
         var contexts: [max_q4_k_parallel_workers]Q4Q5KPreparedQ8KActivationWorkerCtx = undefined;
         var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
         for (chunks[0..num_chunks], 0..) |chunk, i| {
@@ -26439,17 +26627,18 @@ fn linearKPreparedQ8KActivationPairParallel(
     out_dim: usize,
     known: ?gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1) return false;
+    if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
     const dispatch_available = quantParallelDispatchAvailable(io);
     const panel16_available = panel16_blocks_a != null and panel16_blocks_b != null;
+    const column_work_blocks = if (rows == 1) row_blocks * 2 else row_blocks;
     const col_plan = chooseQuantLinearColumnParallelPlanWithMaxRows(
         quantParallelEnabled(),
         rows,
         out_dim,
-        row_blocks,
+        column_work_blocks,
         quantParallelMaxWorkers(),
         q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, !q6 and panel16_available),
     );
@@ -26459,7 +26648,7 @@ fn linearKPreparedQ8KActivationPairParallel(
         }
 
         var chunks: [max_q4_k_parallel_workers]QuantColChunk = undefined;
-        const num_chunks = chunkColsForWorkers(out_dim, col_plan, &chunks);
+        const num_chunks = chunkPreparedKColumns(rows, out_dim, col_plan, &chunks);
         var contexts: [max_q4_k_parallel_workers]KPreparedQ8KActivationPairWorkerCtx = undefined;
         var jobs: [max_q4_k_parallel_workers]linalg.pool.Job = undefined;
         for (chunks[0..num_chunks], 0..) |chunk, i| {
@@ -26603,7 +26792,7 @@ fn linearKPreparedQ8KActivationTripleParallel(
     out_dim: usize,
     known: ?gguf_tensor_types.KnownTensorType,
 ) !bool {
-    if (rows == 1) return false;
+    if (rows == 1 and !singleRowPackedKColumns(if (q6) .Q6_K else known, in_dim, out_dim)) return false;
     const values_per_block: usize = 256;
     const q8_block_size: usize = 292;
     const row_blocks = in_dim / values_per_block;
@@ -26612,11 +26801,12 @@ fn linearKPreparedQ8KActivationTripleParallel(
     const use_panel16_direct = !q6 and useQ4Q5Panel16DirectForShape(rows, out_dim, row_blocks, panel16_available);
     const use_panel16_mr8 = use_panel16_direct and if (known) |value| useQ4Q5Panel16MR8DirectForShape(rows, out_dim, row_blocks, value, panel16_available) and row_blocks <= q8_k_prepared_sum_stack_max_row_blocks else false;
     const use_packed_qkv_panel16_mr8 = use_panel16_mr8 and packed_qkv_panel16_blocks != null;
+    const column_work_blocks = if (rows == 1) row_blocks * 3 else row_blocks;
     const col_plan = chooseQuantLinearColumnParallelPlanWithMaxRows(
         quantParallelEnabled(),
         rows,
         out_dim,
-        row_blocks,
+        column_work_blocks,
         quantParallelMaxWorkers(),
         q4q5PreparedQ8KColumnParallelMaxRowsForShape(dispatch_available, known, !q6 and panel16_available),
     );
@@ -26626,7 +26816,9 @@ fn linearKPreparedQ8KActivationTripleParallel(
         }
 
         var chunks: [max_q4_k_parallel_workers]QuantColChunk = undefined;
-        const num_chunks = if (use_panel16_direct)
+        const num_chunks = if (rows == 1)
+            chunkPreparedKColumns(rows, out_dim, col_plan, &chunks)
+        else if (use_panel16_direct)
             chunkColsForWorkersAligned(out_dim, col_plan, prepared_k_panel16_nr, &chunks)
         else
             chunkColsForWorkers(out_dim, col_plan, &chunks);
@@ -36478,6 +36670,120 @@ pub fn visionRopeCore(
         axisRopeCore(true, false, output, input, token_count, head_dim, theta, 1, positions, .{ 0, 0, 0 });
 }
 
+const PackedRotaryRows = struct {
+    io: ?std.Io,
+    input: []const f32,
+    q: []f32,
+    k: []f32,
+    v: []f32,
+    positions: []const u32,
+    frequency: *const [16]f32,
+    first: usize,
+    end: usize,
+    cancelled: bool = false,
+
+    fn run(raw: *anyopaque) void {
+        const work: *@This() = @ptrCast(@alignCast(raw));
+        const hidden = 768;
+        const rows = work.positions.len / 2;
+        for (work.first..work.end) |r| {
+            if (work.io) |io| if ((r - work.first) % 64 == 0) io.checkCancel() catch {
+                work.cancelled = true;
+                return;
+            };
+            var cosine: [32]f32 = undefined;
+            var sine: [32]f32 = undefined;
+            for (0..32) |i| {
+                const angle = @as(f32, @floatFromInt(work.positions[i / 16 * rows + r])) * work.frequency[i % 16];
+                cosine[i] = @cos(angle);
+                sine[i] = @sin(angle);
+            }
+            const row = work.input[r * 3 * hidden ..][0 .. 3 * hidden];
+            for ([2][]f32{ work.q, work.k }, 0..) |dest, plane| {
+                for (0..12) |h| {
+                    const x = row[plane * hidden + h * 64 ..][0..64];
+                    const y = dest[r * hidden + h * 64 ..][0..64];
+                    for (0..8) |g| {
+                        const i = g * 4;
+                        const l: @Vector(4, f32) = x[i..][0..4].*;
+                        const right: @Vector(4, f32) = x[32 + i ..][0..4].*;
+                        const c: @Vector(4, f32) = cosine[i..][0..4].*;
+                        const sn: @Vector(4, f32) = sine[i..][0..4].*;
+                        y[i..][0..4].* = l * c - right * sn;
+                        y[32 + i ..][0..4].* = l * sn + right * c;
+                    }
+                }
+            }
+            @memcpy(work.v[r * hidden ..][0..hidden], row[2 * hidden ..]);
+        }
+    }
+};
+
+// Read the packed token once. Q and K share both axis phases for all heads.
+fn splitRotaryQkvOp(ctx: *anyopaque, input: CT, rows: usize, hidden: usize, head_dim: usize, theta: f32, positions: []const u32) anyerror!?ops.SplitLastDim3Result {
+    if (rows < 512 or hidden != 768 or head_dim != 64) return null;
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const count = try std.math.mul(usize, rows, hidden);
+    const data = try getDataChecked(input);
+    if (data.len != try std.math.mul(usize, count, 3) or positions.len != 2 * rows or !(theta > 0)) return error.InvalidRoPEInput;
+    const shape = [2]i64{ @intCast(rows), @intCast(hidden) };
+    var q = try OwnedDenseOutput.alloc(self, count);
+    defer q.deinit();
+    var k = try OwnedDenseOutput.alloc(self, count);
+    defer k.deinit();
+    var v = try OwnedDenseOutput.alloc(self, count);
+    defer v.deinit();
+    var frequency: [16]f32 = undefined;
+    for (&frequency, 0..) |*f, i| f.* = 1.0 / std.math.pow(f32, theta, @as(f32, @floatFromInt(2 * i)) / 32.0);
+    // Split whole token rows so each worker writes disjoint spans of all three planes.
+    const workers = if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64 and self.io != null) @min(linalg.pool.cachedCpuCount(), linalg.pool.max_workers, rows / 256) else 1;
+    var ranges: [linalg.pool.max_workers]PackedRotaryRows = undefined;
+    var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+    for (0..workers) |i| {
+        ranges[i] = .{ .io = self.io, .input = data, .q = q.storage.?, .k = k.storage.?, .v = v.storage.?, .positions = positions, .frequency = &frequency, .first = i * rows / workers, .end = (i + 1) * rows / workers };
+        jobs[i] = .{ .ctx = &ranges[i], .fn_ptr = PackedRotaryRows.run };
+    }
+    if (workers == 1) PackedRotaryRows.run(&ranges[0]) else try linalg.pool.dispatchJobsIo(self.io.?, jobs[0..workers]);
+    for (ranges[0..workers]) |range| if (range.cancelled) return error.Canceled;
+    const query = try q.intoShape(&shape);
+    errdefer freeTensor(self, query);
+    const key = try k.intoShape(&shape);
+    errdefer freeTensor(self, key);
+    return .{ .first = query, .second = key, .third = try v.intoShape(&shape) };
+}
+
+test "Native packed rotary QKV preserves split planes and scalar two-axis rotation" {
+    const a = std.testing.allocator;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    compute.io = std.testing.io;
+    const rows = 513;
+    const width = 768;
+    const data = try a.alloc(f32, rows * width * 3);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(614);
+    for (data) |*value| value.* = rng.random().float(f32) * 2 - 1;
+    var positions: [2 * rows]u32 = undefined;
+    for (&positions, 0..) |*value, i| value.* = @intCast(i % 107);
+    const input = try compute.makeBuf(data, false);
+    defer freeTensor(&compute, input);
+    const cb = compute.computeBackend();
+    try std.testing.expect(try cb.splitRotaryQkv(input, rows, width, 32, 10000, &positions) == null);
+    try std.testing.expectError(error.InvalidRoPEInput, cb.splitRotaryQkv(input, rows, width, 64, 10000, positions[1..]));
+    const result = (try cb.splitRotaryQkv(input, rows, width, 64, 10000, &positions)).?;
+    defer cb.free(result.first);
+    defer cb.free(result.second);
+    defer cb.free(result.third);
+    const plane = try a.alloc(f32, rows * width);
+    defer a.free(plane);
+    for ([_]CT{ result.first, result.second, result.third }, 0..) |output, index| {
+        for (0..rows) |r| @memcpy(plane[r * width ..][0..width], data[(r * 3 + index) * width ..][0..width]);
+        if (index != 2) try visionRopeCore(plane, plane, rows, 64, 10000, &positions);
+        try std.testing.expectEqualSlices(f32, plane, try getDataChecked(output));
+    }
+}
+
 fn visionNormRopeOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const data = getData(input);
@@ -37029,9 +37335,18 @@ fn gqaPagedAttentionDirect(
     const prefer_tiled = if (platform.env.getenv("ANTFLY_INFERENCE_NATIVE_TILED_PAGED_PREFILL")) |value|
         platform.env.truthy(value)
     else
-        self.data.prefer_tiled_paged_prefill;
+        self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
+    if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
+        native_aarch64_dotprod and bias == null and sink_scores == null and attention.attn_or_mask == null and
+        num_heads == 8 and num_kv_heads == 2 and head_dim == 256 and (pool.config.dtype == .f16 or pool.config.dtype == .f32) and
+        pool.config.num_kv_heads == num_kv_heads and pool.config.head_dim == head_dim and
+        pool.config.usesDefaultValueWidths() and pool.hasCanonicalHostBlockOwnership())
+    {
+        try gqaPagedDecodeHeads(self.io.?, pool.hostPool().?, block_ids, layer_index, Q, attention, output);
+        return self.makeBuf(output, true);
+    }
     if (!tiled) try gqaPagedAttentionDirectInto(pool, block_ids, layer_index, Q, bias, attention, num_heads, num_kv_heads, head_dim, sink_scores, output);
     return self.makeBuf(output, true);
 }
@@ -37067,14 +37382,30 @@ fn tryGqaTiledPagedPrefill(
     const max_scratch = 16 * 1024 * 1024;
     if (packed_elements > max_scratch / @sizeOf(f32)) return false;
     const workspace_offset = std.mem.alignForward(usize, packed_elements, 64 / @sizeOf(f32));
-    const tiles = try linalg.FlashCausalWorkspace.init(queries, keys, head_dim);
-    const elements = try std.math.add(usize, workspace_offset, tiles.floats);
-    if (elements > max_scratch / @sizeOf(f32)) return false;
-
-    const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
-    if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch return false;
-    defer if (self.run_budget) |budget| budget.releaseEstimate(estimate);
-    const scratch = self.allocator.alignedAlloc(f32, .@"64", elements) catch return false;
+    // The BF16 schedule admits only the full causal prefix. Offsets,
+    // visibility overrides and clipped windows retain their F32 semantics.
+    const bf16_elements = if (queries >= 512 and heads == 8 and kv_heads == 2 and head_dim == 256 and
+        queries == keys and query_offset == 0 and key_offset == 0 and attention.attn_or_mask == null and
+        (attention.sliding_window == 0 or attention.sliding_window >= keys) and
+        self.quantized_activation_policy != .strict_f32 and linalg.attention_bf16.supported())
+        (try linalg.attention_bf16.scratchBytes(256, keys, self.io != null)) / @sizeOf(f32)
+    else
+        0;
+    const f32_elements = (try linalg.FlashCausalWorkspace.init(queries, keys, head_dim)).floats;
+    var use_bf16 = false;
+    const scratch = for ([_]usize{ bf16_elements, f32_elements }, 0..) |workspace, index| {
+        if (workspace == 0 or workspace > max_scratch / @sizeOf(f32) - workspace_offset) continue;
+        const elements = workspace_offset + workspace;
+        const estimate = NativeCompute.scratchEstimate(elements * @sizeOf(f32));
+        if (self.run_budget) |budget| budget.reserveEstimate(estimate) catch continue;
+        const memory = self.allocator.alignedAlloc(f32, .@"64", elements) catch {
+            if (self.run_budget) |budget| budget.releaseEstimate(estimate);
+            continue;
+        };
+        use_bf16 = index == 0;
+        break memory;
+    } else return false;
+    defer if (self.run_budget) |budget| budget.releaseEstimate(NativeCompute.scratchEstimate(scratch.len * @sizeOf(f32)));
     defer self.allocator.free(scratch);
     const k = scratch[0..key_values];
     const v = scratch[key_values..][0..key_values];
@@ -37091,6 +37422,11 @@ fn tryGqaTiledPagedPrefill(
         @memcpy(v[index * width ..][0..width], row.v[0..width]);
     }
 
+    if (use_bf16) {
+        var storage = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(scratch[workspace_offset..]));
+        try linalg.attention_bf16.causalGrouped256(storage.allocator(), self.io, query, k, v, keys, heads, kv_heads, output);
+        return true;
+    }
     try linalg.flashCausalAttentionHostIntoWithGemm(native.SegmentAttentionGemm, query, k, v, null, attention.attn_or_mask, attention.sliding_window, 1, queries, keys, query_offset, key_offset, heads, kv_heads, head_dim, output, @alignCast(scratch[workspace_offset..]));
     return true;
 }
@@ -37183,6 +37519,88 @@ const PagedAttentionAccumulator = struct {
     }
 };
 
+// One worker owns each query head across the entire cache. Each head visits
+// keys in token order, just as in the serial online softmax. Encoded host
+// pages are read-only. F32 rows can be consumed directly, and F16 rows
+// widen in worker-local storage.
+const PagedDecodeHeadWork = struct {
+    io: std.Io,
+    pool: *const runtime.kv.pool.KvPool,
+    blocks: []const runtime.kv.block.KvBlockId,
+    layer: usize,
+    first_token: usize,
+    end_token: usize,
+    query: []const f32,
+    output: []f32,
+    first_head: usize,
+    end_head: usize,
+    failure: ?anyerror = null,
+
+    fn run(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const result = if (self.pool.config.dtype == .f32) self.compute(f32) else self.compute(f16);
+        result catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn compute(self: *@This(), comptime Element: type) !void {
+        const dim = 256;
+        for (self.first_head..self.end_head) |h| {
+            const q = self.query[h * dim ..][0..dim];
+            const out = self.output[h * dim ..][0..dim];
+            @memset(out, 0);
+            var accumulator: PagedAttentionAccumulator = .{};
+            var token = self.first_token;
+            while (token < self.end_token) {
+                try self.io.checkCancel();
+                const page_size = self.pool.config.page_size_tokens;
+                const page = token / page_size;
+                if (page >= self.blocks.len) return error.InvalidPagedKvState;
+                const offset = token % page_size;
+                const count = @min(page_size - offset, self.end_token - token);
+                const span = try self.pool.readEncodedTokens(self.blocks[page], self.layer, offset, count);
+                // The host pool allocates both byte planes with four-byte alignment.
+                const keys = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.k_bytes)));
+                const values = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) const u8, @alignCast(span.v_bytes)));
+                for (0..count) |row| {
+                    const start = (row * 2 + h / 4) * dim;
+                    if (Element == f32) {
+                        accumulator.add(linalg.dot(q, keys[start..][0..dim]) * (1.0 / 16.0), values[start..][0..dim], out);
+                        continue;
+                    }
+                    var key: [dim]f32 = undefined;
+                    var value: [dim]f32 = undefined;
+                    for (0..dim / 8) |g| {
+                        key[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), keys[start + 8 * g ..][0..8].*)));
+                        value[8 * g ..][0..8].* = @as(@Vector(8, f32), @floatCast(@as(@Vector(8, f16), values[start + 8 * g ..][0..8].*)));
+                    }
+                    accumulator.add(linalg.dot(q, &key) * (1.0 / 16.0), &value, out);
+                }
+                token += count;
+            }
+            accumulator.normalize(out);
+        }
+    }
+};
+
+fn gqaPagedDecodeHeads(io: std.Io, pool: *const runtime.kv.pool.KvPool, blocks: []const runtime.kv.block.KvBlockId, layer: usize, query: []const f32, attention: AttentionContext, output: []f32) !void {
+    const heads = 8;
+    if (query.len != heads * 256 or output.len != query.len or attention.total_sequence_len == 0) return error.InvalidAttentionShape;
+    const pos = attention.total_sequence_len - 1;
+    const first = if (attention.sliding_window == 0) 0 else (pos -| (attention.sliding_window - 1)) -| attention.kv_position_offset;
+    const end = @min(attention.kv_sequence_len, attention.total_sequence_len -| attention.kv_position_offset);
+    const workers = @min(heads, linalg.pool.cachedCpuCount(), linalg.pool.max_workers);
+    var work: [heads]PagedDecodeHeadWork = undefined;
+    var jobs: [heads]linalg.pool.Job = undefined;
+    for (0..workers) |i| {
+        work[i] = .{ .io = io, .pool = pool, .blocks = blocks, .layer = layer, .first_token = first, .end_token = end, .query = query, .output = output, .first_head = heads * i / workers, .end_head = heads * (i + 1) / workers };
+        jobs[i] = .{ .fn_ptr = PagedDecodeHeadWork.run, .ctx = &work[i] };
+    }
+    try linalg.pool.dispatchJobsIo(io, jobs[0..workers]);
+    for (work[0..workers]) |item| if (item.failure) |err| return err;
+}
+
 const grouped_decode_max_heads = 64;
 
 /// Convert each cache row once while preserving every query head's softmax order.
@@ -37228,6 +37646,45 @@ fn gqaPagedDecodeReuseRows(
         }
     }
     for (accumulators[0..num_heads], 0..) |accumulator, head| accumulator.normalize(output[head * head_dim ..][0..head_dim]);
+}
+
+test "Native F16 and F32 paged decode head workers preserve serial softmax across partial pages" {
+    for ([_]runtime.kv.pool.KvDType{ .f16, .f32 }) |dtype| try checkPagedDecodeHeads(dtype);
+}
+
+fn checkPagedDecodeHeads(dtype: runtime.kv.pool.KvDType) !void {
+    const a = std.testing.allocator;
+    const keys = 273;
+    const heads = 8;
+    const groups = 2;
+    const dim = 256;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = dtype, .page_size_tokens = 16, .num_layers_packed = 2, .num_kv_heads = groups, .head_dim = dim });
+    const sequence = try manager.attachSequence(pool_id);
+    try manager.appendTokens(sequence, keys);
+    const k = try a.alloc(f32, keys * groups * dim);
+    defer a.free(k);
+    const v = try a.alloc(f32, k.len);
+    defer a.free(v);
+    var query: [heads * dim]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(811);
+    for ([_][]f32{ k, v, &query }) |values| for (values) |*x| {
+        x.* = rng.random().float(f32) * 2 - 1;
+    };
+    try manager.writeFullLayerKv(sequence, 1, keys, k, v);
+    const pool = manager.getPoolMut(pool_id).?;
+    const ids = manager.blockTable(sequence).?.blocks.items;
+    var serial: [query.len]f32 = undefined;
+    var parallel: [query.len]f32 = undefined;
+    for ([_]usize{ 0, 2, 65, 300 }) |window| {
+        const attention: AttentionContext = .{ .mode = .paged_decode, .total_sequence_len = keys + 7, .query_sequence_len = 1, .kv_sequence_len = keys, .kv_position_offset = 7, .sliding_window = window, .layer_index = 1 };
+        @memset(&serial, 0);
+        try gqaPagedDecodeReuseRows(pool, ids, 1, &query, attention, heads, groups, dim, 1.0 / 16.0, &serial);
+        try gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids, 1, &query, attention, &parallel);
+        try std.testing.expectEqualSlices(f32, &serial, &parallel);
+        try std.testing.expectError(error.InvalidPagedKvState, gqaPagedDecodeHeads(std.testing.io, pool.hostPool().?, ids[0 .. ids.len - 1], 1, &query, attention, &parallel));
+    }
 }
 
 test "Native tiled paged prefill preserves grouped F16 rows and mask positions" {
@@ -37288,6 +37745,50 @@ test "Native tiled paged prefill preserves grouped F16 rows and mask positions" 
     try gqaPagedAttentionDirectInto(pool, block_ids, 0, query[0..width], null, single_query, heads, 1, head_dim, &invisible_sink, want[0..width]);
     try gqaPagedAttentionDirectInto(pool, block_ids, 0, query[0..width], null, single_query, heads, 1, head_dim, null, got[0..width]);
     try std.testing.expectEqualSlices(f32, want[0..width], got[0..width]);
+}
+
+test "Native tiled paged prefill selects strict F32 or a smaller workspace when required" {
+    if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    // At this prefix length the packed K/V panels exceed the F32 workspace
+    // even with one worker, so the budget exercises the fallback.
+    const n = 1024;
+    const heads = 8;
+    const kv_heads = 2;
+    const dim = 256;
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const pool_id = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 16, .num_layers_packed = 1, .num_kv_heads = kv_heads, .head_dim = dim });
+    const seq = try manager.attachSequence(pool_id);
+    try manager.appendTokens(seq, n);
+    const q = try a.alloc(f32, n * heads * dim);
+    defer a.free(q);
+    @memset(q, 0);
+    const v = try a.alloc(f32, n * kv_heads * dim);
+    defer a.free(v);
+    @memset(v, 0.32132);
+    try manager.writeFullLayerKv(seq, 0, n, q[0..v.len], v);
+    const output = try a.alloc(f32, q.len);
+    defer a.free(output);
+    const pool = manager.getPoolMut(pool_id).?;
+    const blocks = manager.blockTable(seq).?.blocks.items;
+    const ctx = AttentionContext{ .mode = .paged_prefill, .total_sequence_len = n, .query_sequence_len = n, .kv_sequence_len = n };
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const bytes = @sizeOf(f32) * (2 * v.len + (try linalg.FlashCausalWorkspace.init(n, n, dim)).floats);
+    try std.testing.expect(try linalg.attention_bf16.scratchBytes(dim, n, false) > bytes - @sizeOf(f32) * 2 * v.len);
+    var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes });
+    for (0..3) |i| {
+        compute.run_budget = if (i == 2) &budget else null;
+        compute.quantized_activation_policy = if (i == 1) .strict_f32 else .automatic;
+        try std.testing.expect(try tryGqaTiledPagedPrefill(&compute, pool, blocks, 0, q, ctx, heads, kv_heads, dim, output));
+        // The first causal row has exactly one value, so its rounding identifies
+        // the selected schedule independently of the softmax implementation.
+        const expected = if (i == 0) @import("antfly_tile").fexpr.roundBf16Value(v[0]) else v[0];
+        try std.testing.expectEqual(expected, output[0]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), budget.host_scratch_bytes);
 }
 
 fn gqaPagedAttentionDirectTurboQuant(
@@ -44170,6 +44671,248 @@ test "q4_q5_k prepared panel f32 path matches row-major prepared path" {
         var panel: [rows * out_dim]f32 = @as([(rows * out_dim)]f32, @splat(0.0));
         try linearNoBiasQ4Q5KPreparedPanel(&input, storage.preparedBytes(.row_major_blocks).?, storage.preparedBytes(.panel4).?, &panel, rows, in_dim, out_dim);
         for (panel, row_major) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-5);
+    }
+}
+
+test "single-token packed column workers preserve Q6 output and panel tails" {
+    const allocator = std.testing.allocator;
+    const k = 1024;
+    const n = 4115;
+    const weights = try allocator.alloc(f32, k * n);
+    defer allocator.free(weights);
+    var prng = std.Random.DefaultPrng.init(11);
+    for (weights) |*v| v.* = prng.random().float(f32) - 0.5;
+    var input: [k]f32 = undefined;
+    for (&input) |*v| v.* = prng.random().float(f32) - 0.5;
+    var storage = QuantizedStorage{
+        .allocator = allocator,
+        .tensor_type = .{ .known = .Q6_K },
+        .shape = try allocator.dupe(i64, &.{ n, k }),
+        .raw_bytes = try quant_codec.quantizeQ6_KFromF32(allocator, weights),
+        .raw_owned = true,
+    };
+    defer storage.deinit();
+    try prepareNativeQuantizedStorage(&storage);
+    const q = try quant_codec.quantizeQ8_KFromF32(allocator, &input);
+    defer allocator.free(q);
+    const blocks = storage.preparedBytes(.row_major_blocks).?;
+    const p4 = storage.preparedBytes(.panel4);
+    const p8 = storage.preparedBytes(.panel8);
+    const p16 = storage.preparedBytes(.panel16);
+    var serial: [n]f32 = undefined;
+    var partitioned: [n]f32 = @splat(std.math.nan(f32));
+    linearQ6KPreparedQ8KActivationRange(q, blocks, p4, p8, p16, &serial, 1, k, n, 0, n);
+    var chunks: [max_q4_k_parallel_workers]QuantColChunk = undefined;
+    const count = chunkPreparedKColumns(1, n, .{ .worker_count = 3 }, &chunks);
+    try std.testing.expect(count <= linalg.pool.cachedCpuCount());
+    for (chunks[0..count]) |c| {
+        try std.testing.expectEqual(@as(usize, 0), c.start % prepared_k_panel16_nr);
+        linearQ6KPreparedQ8KActivationRange(q, blocks, p4, p8, p16, &partitioned, 1, k, n, c.start, c.end);
+    }
+    try std.testing.expectEqualSlices(f32, &serial, &partitioned);
+    @memset(&partitioned, std.math.nan(f32));
+    if (try linearNoBiasQ6KPreparedQ8KActivationParallel(std.testing.io, q, blocks, p4, p8, p16, &partitioned, 1, k, n)) {
+        try std.testing.expectEqualSlices(f32, &serial, &partitioned);
+    }
+}
+
+test "Native BF16 unmasked attention requires projector opt-in and available scratch" {
+    if (!linalg.attention_bf16.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const rows = 512;
+    const heads = 12;
+    const dim = 64;
+    const shape = [_]i64{ rows, heads * dim };
+    const zero = try compute.makeOwnedBuf(try a.alloc(f32, rows * heads * dim));
+    defer cb.free(zero);
+    _ = try compute.withLogicalShape(zero, &shape);
+    @memset(getData(zero), 0);
+    const v = try compute.makeOwnedBuf(try a.alloc(f32, rows * heads * dim));
+    defer cb.free(v);
+    _ = try compute.withLogicalShape(v, &shape);
+    @memset(getData(v), 1.003);
+
+    // Uniform probabilities are exact at this sequence length. Only the
+    // explicitly admitted projector may round the constant V plane to BF16.
+    const ordinary = try cb.scaledDotProductAttentionQwen3VlVision(zero, zero, v, 1, rows, heads, dim);
+    defer cb.free(ordinary);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.003), getData(ordinary)[0], 0.0001);
+
+    const bytes = try linalg.attention_bf16.scratchBytes(dim, rows, false);
+    var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes - 1 });
+    compute.run_budget = &budget;
+    compute.quantized_activation_policy = .strict_f32;
+    try std.testing.expect(try tryBf16UnmaskedAttention(&cb, zero, zero, v, 1, rows, heads, dim) == null);
+    compute.quantized_activation_policy = .automatic;
+    try std.testing.expectError(error.MemoryBudgetExceeded, tryBf16UnmaskedAttention(&cb, zero, zero, v, 1, rows, heads, dim));
+    try std.testing.expectEqual(0, budget.currentAmounts().host_scratch_bytes);
+
+    budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes });
+    const reduced = (try tryBf16UnmaskedAttention(&cb, zero, zero, v, 1, rows, heads, dim)).?;
+    defer cb.free(reduced);
+    try std.testing.expectEqualSlices(i64, &shape, tensorStoredShape(reduced).?);
+    try std.testing.expectEqual(@as(f32, 1), getData(reduced)[0]);
+    try std.testing.expectEqual(0, budget.currentAmounts().host_scratch_bytes);
+}
+
+test "Native BF16 decoder prefill uses stored weights and respects strict activation precision" {
+    if (!linalg.bf16_gemm.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const rows = 513;
+    const depth = 1024;
+    const columns = 512;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const weights = try a.alloc(u16, columns * depth);
+    defer a.free(weights);
+    @memset(weights, 0);
+    for (0..columns) |c| weights[c * depth + c] = 0x3f80;
+    const tensor = tensor_mod.Tensor{ .dtype = .bf16, .shape = &.{ columns, depth }, .data = std.mem.sliceAsBytes(weights), .allocator = a, .name = "", .owns_data = false, .owns_shape = false };
+    const x = try a.alloc(f32, rows * depth);
+    defer a.free(x);
+    @memset(x, 1.001);
+    const y = try a.alloc(f32, rows * columns);
+    defer a.free(y);
+    compute.bf16_decoder_prefill = true;
+    var denied = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 8 });
+    compute.run_budget = &denied;
+    try std.testing.expectError(error.MemoryBudgetExceeded, linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns));
+    try std.testing.expectEqual(@as(usize, 0), denied.host_scratch_bytes);
+    compute.run_budget = null;
+    try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
+    for (y) |value| try std.testing.expectEqual(@as(f32, 1), value);
+    compute.quantized_activation_policy = .strict_f32;
+    try linearNoBiasSourceTensorChunked(&compute, x, &tensor, y, rows, depth, columns);
+    for (y) |value| try std.testing.expectEqual(x[0], value);
+    compute.quantized_activation_policy = .automatic;
+    try linearNoBiasSourceTensorChunked(&compute, x[0..depth], &tensor, y[0..columns], 1, depth, columns);
+    for (y[0..columns]) |value| try std.testing.expectEqual(x[0], value);
+}
+
+test "Native BF16 dense projection observes the scratch budget and publishes F32 bias" {
+    if (!linalg.bf16_gemm.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    compute.io = std.testing.io;
+    const cb = compute.computeBackend();
+    const rows = 513;
+    const width = 768;
+    const x = try compute.makeOwnedBuf(try a.alloc(f32, rows * width));
+    defer freeTensor(&compute, x);
+    const w = try compute.makeOwnedBuf(try a.alloc(f32, width * width));
+    defer freeTensor(&compute, w);
+    const b = try compute.makeOwnedBuf(try a.alloc(f32, width));
+    defer freeTensor(&compute, b);
+    for (getData(x), 0..) |*value, i| value.* = @as(f32, @floatFromInt(i % 17)) / 8;
+    @memset(getData(w), 0);
+    for (getData(b), 0..) |*value, c| {
+        getData(w)[c * width + c] = -0.5;
+        value.* = @as(f32, @floatFromInt(c % 13)) / 103;
+    }
+    var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 8 });
+    compute.run_budget = &budget;
+    try std.testing.expect(try tryBf16DenseProjection(&cb, x, w, b, rows, width, width) == null);
+    compute.run_budget = null;
+    compute.quantized_activation_policy = .strict_f32;
+    try std.testing.expect(try tryBf16DenseProjection(&cb, x, w, b, rows, width, width) == null);
+    compute.quantized_activation_policy = .automatic;
+    const result = (try tryBf16DenseProjection(&cb, x, w, b, rows, width, width)).?;
+    defer freeTensor(&compute, result);
+    try std.testing.expectEqualSlices(i64, &.{ rows, width }, tensorStoredShape(result).?);
+    for (getData(result), getData(x), 0..) |actual, input, i| try std.testing.expectEqual(-0.5 * input + getData(b)[i % width], actual);
+}
+
+test "Native quantized BF16 prefill agrees with independently rounded GGUF rows" {
+    if (!linalg.bf16_gemm.supported()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const rows = 513;
+    const k = 1024;
+    const n = 512;
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    var rng = std.Random.DefaultPrng.init(6621);
+    const x = try a.alloc(f32, rows * k);
+    defer a.free(x);
+    const w = try a.alloc(f32, k * n);
+    defer a.free(w);
+    const decoded = try a.alloc(f32, w.len);
+    defer a.free(decoded);
+    const y = try a.alloc(f32, rows * n);
+    defer a.free(y);
+    for (x) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (w) |*v| v.* = (rng.random().float(f32) - 0.5) / 16;
+    inline for (.{ gguf_tensor_types.KnownTensorType.Q4_K, gguf_tensor_types.KnownTensorType.Q6_K }) |kind| {
+        const raw = if (kind == .Q4_K) try quant_codec.quantizeQ4_KFromF32(a, w) else try quant_codec.quantizeQ6_KFromF32(a, w);
+        defer a.free(raw);
+        var shape = [_]i64{ n, k };
+        const storage = QuantizedStorage{ .allocator = a, .tensor_type = .{ .known = kind }, .raw_bytes = raw, .raw_owned = false, .shape = &shape };
+        try std.testing.expect(useBf16QuantizedPrefill(&storage, rows, k, n));
+        try std.testing.expect(!useBf16QuantizedPrefill(&storage, 1, k, n));
+        var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+        var compute = NativeCompute.init(a, &weights, null);
+        defer compute.deinit();
+        compute.io = std.testing.io;
+        const request = QuantLinearRequest{ .compute = &compute, .kind = .single_no_bias, .storage_a = &storage, .input = x, .output_a = y, .rows = rows, .in_dim = k, .out_dim = n };
+        var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = 16 });
+        compute.run_budget = &budget;
+        try std.testing.expect(!try tryBf16QuantizedPrefill(request));
+        compute.run_budget = null;
+        try std.testing.expect(try dispatchQuantizedLinear(request));
+        try quant_codec.dequantizeToFloat32(storage.tensor_type, raw, decoded);
+        for ([_]usize{ 0, 8, rows - 1 }) |r| for (0..n) |c| {
+            var expected: f64 = 0;
+            for (0..k) |j| expected += @as(f64, round(x[r * k + j])) * round(decoded[c * k + j]);
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), y[r * n + c], 1e-5);
+        };
+    }
+}
+
+test "ARM Q4_K decoder activation route matches dequantized SGEMM" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x41d707);
+    const random = prng.random();
+    for ([_][2]usize{ .{ 1024, 512 }, .{ 1024, 2048 }, .{ 1024, 3584 }, .{ 1024, 4096 }, .{ 1024, 6144 }, .{ 2048, 1024 }, .{ 3584, 1024 } }) |shape| {
+        const k, const n = shape;
+        const blocks = k / 256;
+        try std.testing.expectEqual(shouldUseQ4_Q5_KQ8KActivationQuant(64, n, blocks), usePreparedKBlockQ8KActivation(.Q5_K, 64, n, blocks));
+        try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, 1680, n, blocks));
+        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 4097, n, blocks));
+        try std.testing.expect(!usePreparedKBlockQ8KActivation(.Q4_K, 63, n, blocks));
+        const weights = try a.alloc(f32, k * n);
+        defer a.free(weights);
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(k)));
+        for (weights) |*v| v.* = (random.float(f32) * 2 - 1) * scale;
+        const raw = try quant_codec.quantizeQ4_KFromF32(a, weights);
+        defer a.free(raw);
+        const tt: gguf_tensor_types.TensorType = .{ .known = .Q4_K };
+        var storage = QuantizedStorage{ .allocator = a, .raw_bytes = raw, .raw_owned = false, .tensor_type = tt, .shape = try a.dupe(i64, &.{ @intCast(n), @intCast(k) }) };
+        defer storage.deinit();
+        try prepareNativeQuantizedStorage(&storage);
+        try quant_codec.dequantizeToFloat32(tt, raw, weights);
+        for ([_]usize{ 1, 65 }) |m| {
+            try std.testing.expect(usePreparedKBlockQ8KActivation(.Q4_K, m, n, blocks));
+            const input = try a.alloc(f32, m * k);
+            defer a.free(input);
+            for (input) |*v| v.* = random.float(f32) * 2 - 1;
+            const reference = try a.alloc(f32, m * n);
+            defer a.free(reference);
+            linalg.sgemmTransBSync(m, n, k, 1.0, input, weights, 0.0, reference);
+            const output = try a.alloc(f32, m * n);
+            defer a.free(output);
+            for ([_]QuantizedActivationPolicy{ .strict_f32, .automatic }) |policy| {
+                try std.testing.expect(try linearNoBiasQuantizedWithPolicy(policy, null, &storage, input, output, m, k, n));
+                for (output, reference) |actual, expected| {
+                    try std.testing.expectApproxEqAbs(expected, actual, if (policy == .strict_f32) @as(f32, 5e-5) else @as(f32, 0.01));
+                }
+            }
+        }
     }
 }
 
@@ -55061,6 +55804,30 @@ test "Q6 panel8 row families independent oracle and benchmark" {
     }
 }
 
+test "eight signed dot columns match independent scalar reductions" {
+    var prng = std.Random.DefaultPrng.init(93);
+    var input: [32]u8 = undefined;
+    var weights: [8][32]u8 = undefined;
+    for (0..32) |trial| {
+        prng.random().bytes(&input);
+        for (&weights) |*w| prng.random().bytes(w);
+        if (trial == 0) {
+            @memset(&input, 128);
+            for (&weights, 0..) |*w, col| @memset(w, @intCast(124 + col));
+        }
+        const short: [8]i32 = dotI8I8Block8_16Vec(input[0..16], weights[0][0..16], weights[1][0..16], weights[2][0..16], weights[3][0..16], weights[4][0..16], weights[5][0..16], weights[6][0..16], weights[7][0..16]);
+        const long = dotI8I8Block8(&input, &weights[0], &weights[1], &weights[2], &weights[3], &weights[4], &weights[5], &weights[6], &weights[7]);
+        for (weights, 0..) |column, col| {
+            var sum: i32 = 0;
+            for (input, column, 0..) |x, y, i| {
+                sum += @as(i32, @as(i8, @bitCast(x))) * @as(i32, @as(i8, @bitCast(y)));
+                if (i == 15) try std.testing.expectEqual(sum, short[col]);
+            }
+            try std.testing.expectEqual(sum, long[col]);
+        }
+    }
+}
+
 test "integer tile owners independent oracle and benchmark" {
     @setEvalBranchQuota(500_000);
     const profiles = .{
@@ -56915,7 +57682,7 @@ fn quantizedSingleRecipeForGeometry(self: *NativeCompute, tensor: CT, descriptor
     // Authored spans own exactly the original activation representation. The
     // original raw API keeps its stack/heap choice and worker schedules.
     if (!q8 and kind != .Q6_K and try std.math.mul(usize, blocks, 292) > q8_k_activation_stack_max_bytes) return null;
-    const quantized_activation = if (q8) shouldUseQ8_0ActivationQuant(1, linear.out_dim, blocks) else if (kind == .Q6_K) shouldUseQ6_KQ8KActivationQuant(1, linear.out_dim, blocks) else shouldUseQ4_Q5_KQ8KActivationQuant(1, linear.out_dim, blocks);
+    const quantized_activation = if (q8) shouldUseQ8_0ActivationQuant(1, linear.out_dim, blocks) else if (kind == .Q6_K) shouldUseQ6_KQ8KActivationQuant(1, linear.out_dim, blocks) else usePreparedKBlockQ8KActivation(kind, 1, linear.out_dim, blocks);
     if (kind == .Q6_K and originalQ6SingleNeedsTasks(self.io, linear.rows, linear.in_dim, linear.out_dim, quantized_activation)) return null;
     const activation_bytes = if (!quantized_activation) 0 else if (q8) try std.math.add(usize, linear.in_dim, try std.math.mul(usize, blocks, @sizeOf(f32))) else try std.math.mul(usize, blocks, 292);
     // Cold selection happens only without a frozen route plan. Invocation

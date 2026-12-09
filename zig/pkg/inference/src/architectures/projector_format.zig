@@ -109,7 +109,7 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
 pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
         .antfly_gemma3 => inspectAntflyGemma3Contract(file),
-        .clip_qwen3vl_image => inspectQwen3VlClipContract(file),
+        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, true),
         .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
         .clip_gemma4_audio => inspectGemma4ClipContract(file, false, true),
@@ -154,7 +154,12 @@ fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool
     return true;
 }
 
-fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
+pub fn inspectQwen35ClipContract(file: *const gguf_format.File) !Contract {
+    if (detectFile(file) != .clip_qwen3vl_image) return error.InvalidProjectorContract;
+    return inspectQwen3VlClipContract(file, false);
+}
+
+fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: bool) !Contract {
     const view = gguf_metadata.View.init(file);
     if (!(view.getBool("clip.has_vision_encoder") orelse false) or
         !(view.getBool("clip.use_gelu") orelse false))
@@ -186,6 +191,7 @@ fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
         grid,
         spatial_merge,
     );
+    if ((deepstack_count > 0) != has_deepstack) return error.InvalidProjectorContract;
     return .{
         .kind = .clip_qwen3vl_image,
         .text_hidden_size = projection_dim,
@@ -264,7 +270,6 @@ fn validateQwen3VlTensorShapes(
         try validator.requireMatrix(try qwen3VlDeepstackName(&buf, layer, "fc2.weight"), merged_hidden, projection_dim);
         try validator.requireVector(try qwen3VlDeepstackName(&buf, layer, "fc2.bias"), projection_dim);
     }
-    if (deepstack_count == 0) return error.InvalidProjectorContract;
     return deepstack_count;
 }
 

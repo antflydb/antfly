@@ -623,27 +623,33 @@ pub fn collectMissingRequiredGptWeights(
         if (config.family == .phi or config.family == .gptj or config.family == .gpt_neox) {
             try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.input_layernorm.bias", .{layer});
         }
-        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer});
-        if (config.family == .qwen3 or config.family == .qwen3_vl) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer});
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer});
-        }
-        if (config.family == .qwen2 or config.family == .phi) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.bias", .{layer});
-        }
-        if (!config.layerSharesKv(layer)) {
-            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.weight", .{layer});
-            if (config.family == .qwen2 or config.family == .phi) {
-                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.bias", .{layer});
+        if (config.isQwen35() and config.layerUsesQwen35LinearAttention(layer)) {
+            inline for (qwen35_recurrent_weights) |weight| {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.linear_attn." ++ weight[1], .{layer});
             }
-            if (!config.layerOmitsVProj(layer)) {
-                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.weight", .{layer});
+        } else {
+            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer});
+            if (config.family == .qwen3 or config.family == .qwen3_vl or config.isQwen35()) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer});
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer});
+            }
+            if (config.family == .qwen2 or config.family == .phi) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.q_proj.bias", .{layer});
+            }
+            if (!config.layerSharesKv(layer)) {
+                try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.weight", .{layer});
                 if (config.family == .qwen2 or config.family == .phi) {
-                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.bias", .{layer});
+                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.k_proj.bias", .{layer});
+                }
+                if (!config.layerOmitsVProj(layer)) {
+                    try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.weight", .{layer});
+                    if (config.family == .qwen2 or config.family == .phi) {
+                        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.v_proj.bias", .{layer});
+                    }
                 }
             }
+            try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.o_proj.weight", .{layer});
         }
-        try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.self_attn.o_proj.weight", .{layer});
         try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.post_attention_layernorm.weight", .{layer});
         if (config.family == .phi or config.family == .gptj or config.family == .gpt_neox) {
             try appendMissingFmt(allocator, names, missing, &buf, "model.layers.{d}.post_attention_layernorm.bias", .{layer});
@@ -1028,6 +1034,18 @@ fn leadingTensorDim(
     return @intCast(loaded.tensor.shape[0]);
 }
 
+const qwen35_recurrent_weights = .{
+    .{ "attn_qkv.weight", "in_proj_qkv.weight" },
+    .{ "attn_gate.weight", "in_proj_z.weight" },
+    .{ "ssm_beta.weight", "in_proj_b.weight" },
+    .{ "ssm_alpha.weight", "in_proj_a.weight" },
+    .{ "ssm_out.weight", "out_proj.weight" },
+    .{ "ssm_norm.weight", "norm.weight" },
+    .{ "ssm_conv1d.weight", "conv1d.weight" },
+    .{ "ssm_dt.bias", "dt_bias" },
+    .{ "ssm_a", "A_log" },
+};
+
 pub fn normalizeGgufGptWeightKey(config: gpt_mod.Config, key: []const u8, buf: *[256]u8) ?[]const u8 {
     if (!gpt_mod.ggufWeightMappingSupported(config.family)) return null;
 
@@ -1063,6 +1081,11 @@ pub fn normalizeGgufGptWeightKey(config: gpt_mod.Config, key: []const u8, buf: *
         return deepseek_v4_arch.normalizeGgufWeightKey(layer, suffix, buf);
     }
 
+    if (config.family == .qwen3_5) {
+        inline for (qwen35_recurrent_weights) |weight| {
+            if (std.mem.eql(u8, suffix, weight[0])) return std.fmt.bufPrint(buf, "model.layers.{d}.linear_attn." ++ weight[1], .{layer}) catch null;
+        }
+    }
     if (std.mem.eql(u8, suffix, "attn_norm.weight")) {
         return std.fmt.bufPrint(buf, "model.layers.{d}.input_layernorm.weight", .{layer}) catch null;
     }
@@ -1483,6 +1506,7 @@ pub fn shouldKeepResidentGptEmbeddingQuantizedOnly(
 ) bool {
     return switch (config.family) {
         .gemma => isCudaResidentEmbeddingQuantType(tensor_type),
+        .qwen3_5 => config.hasQwen35VisionArchitectureContract() and tensor_type.eql(.{ .known = .Q6_K }),
         .llama, .mistral, .qwen2, .qwen3, .bitnet => std.meta.eql(tensor_type, gguf_mod.tensor_types.TensorType{ .known = .Q8_0 }),
         else => false,
     };
@@ -1500,6 +1524,13 @@ pub fn shouldKeepResidentGptWeightQuantizedOnly(
     key: []const u8,
     tensor_type: ?gguf_mod.tensor_types.TensorType,
 ) bool {
+    if (config.hasQwen35VisionArchitectureContract()) {
+        const tt = tensor_type orelse return false;
+        // The admitted GGUF has packed decoder matrices and F32 recurrent
+        // coefficients. Linear kernels read the packed storage directly.
+        return (tt.eql(.{ .known = .Q4_K }) or tt.eql(.{ .known = .Q6_K })) and
+            std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, ".weight");
+    }
     // Qwen3's resident CPU/GPU paths can consume these Q8 matrices directly.
     // Keep other formats and auxiliary tensors on their existing load policy
     // until their quantized-only execution paths have been qualified.
@@ -2080,6 +2111,23 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
             continue;
         };
         errdefer weight.deinit();
+        if (store.kind() == .gguf and arch_config == .gpt and arch_config.gpt.isQwen35() and std.mem.endsWith(u8, full_name, ".ssm_a")) {
+            // Canonical GGUF stores -exp(A_log). The recurrent kernel consumes A_log.
+            if (weight.tensor.dtype != .f32 or weight.tensor.shape.len != 1 or
+                weight.tensor.shape[0] != arch_config.gpt.qwen35_linear_num_value_heads) return error.InvalidTensorShape;
+            if (!weight.tensor.owns_data) {
+                const owned = try allocator.alignedAlloc(u8, .of(f32), weight.tensor.data.len);
+                @memcpy(owned, weight.tensor.data);
+                weight.tensor.data = owned;
+                weight.tensor.data_alignment = .of(f32);
+                weight.tensor.owns_data = true;
+                weight.tensor.mmap_source_bytes = null;
+            }
+            for (weight.tensor.asFloat32Mut()) |*value| {
+                if (!std.math.isFinite(value.*) or value.* >= 0) return error.InvalidTensorShape;
+                value.* = @log(-value.*);
+            }
+        }
         if (!direct_quant_enabled) {
             if (weight.quantized_storage) |*storage| {
                 storage.deinit();

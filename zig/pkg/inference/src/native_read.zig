@@ -48,6 +48,7 @@ const Options = struct {
     pjrt: @import("execution/pjrt_options.zig").Options = .{},
     prompt: ?[]const u8 = null,
     max_tokens: ?usize = null,
+    allow_incomplete: bool = false,
     cache_dtype: ?[]const u8 = null,
     warmup_iters: usize = 1,
     measure_iters: ?usize = null,
@@ -70,6 +71,7 @@ const ReadBenchmarkResult = struct {
     timing: Timing,
     image_bytes: usize,
     last_text: []const u8,
+    completion: @import("antfly_readers").Completion,
     telemetry: reading_pipeline.ReadTelemetry,
     metal_generated_quant: metal_generated_quant_stats.Stats = .{},
 };
@@ -128,7 +130,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     });
     if (debug_cuda_session) std.log.info("read: inference done model={s}", .{opts.model_dir});
     defer result.deinit();
-    try writeResultJson(allocator, io, opts.model_dir, result);
+    try writeResultJson(allocator, io, opts.model_dir, result, false);
 }
 
 /// Adapt the common encoded-read executor to the CLI's existing output and
@@ -138,12 +140,14 @@ const GenerativeReader = struct {
     node: *@import("server/server.zig").Node,
     allocator: std.mem.Allocator,
     model_dir: []const u8,
+    allow_incomplete: bool,
 
     fn read(self: *@This(), bytes: []const u8, options: readers_mod.ReadOptions) !readers_mod.Result {
         reading_pipeline.resetLastReadTelemetry();
         var batch = try self.node.readEncodedImagesReportedDirect(self.allocator, self.model_dir, .{
             .images = &.{.{ .bytes = bytes, .mime_type = try encodedImageMime(bytes) }},
             .prompt = options.prompt,
+            .allow_incomplete = self.allow_incomplete,
             .max_tokens = if (options.max_tokens) |count| std.math.cast(i64, count) orelse return error.InvalidMaxTokens else null,
         });
         defer batch.deinit(self.allocator);
@@ -214,7 +218,7 @@ fn runGenerativeReader(allocator: std.mem.Allocator, io: std.Io, opts: Options, 
     };
     try node.warmModel(allocator, .{ .name = model_dir, .kind = .reader, .backend = backend });
     const load_ns = nowNs() - load_start_ns;
-    var reader = GenerativeReader{ .node = &node, .allocator = allocator, .model_dir = model_dir };
+    var reader = GenerativeReader{ .node = &node, .allocator = allocator, .model_dir = model_dir, .allow_incomplete = opts.allow_incomplete };
     if (opts.measure_iters != null) {
         var bench = try runWarmBenchmark(allocator, &reader, image_data, opts, load_ns);
         defer allocator.free(bench.last_text);
@@ -223,7 +227,7 @@ fn runGenerativeReader(allocator: std.mem.Allocator, io: std.Io, opts: Options, 
     }
     var result = try reader.read(image_data, .{ .prompt = opts.prompt, .max_tokens = opts.max_tokens });
     defer result.deinit();
-    try writeResultJson(allocator, io, opts.model_dir, result);
+    try writeResultJson(allocator, io, opts.model_dir, result, opts.allow_incomplete);
 }
 
 fn parseArgs(args: []const []const u8) !Options {
@@ -257,6 +261,8 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokensValue;
             opts.max_tokens = try std.fmt.parseInt(usize, args[i], 10);
             if (opts.max_tokens.? == 0) return error.InvalidMaxTokens;
+        } else if (std.mem.eql(u8, arg, "--allow-incomplete")) {
+            opts.allow_incomplete = true;
         } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
             i += 1;
             if (i >= args.len) return error.MissingCacheDtype;
@@ -309,6 +315,7 @@ fn runWarmBenchmark(
 
     var last_text: []const u8 = "";
     var telemetry: reading_pipeline.ReadTelemetry = undefined;
+    var completion: @import("antfly_readers").Completion = .unresolved;
     var have_baseline = false;
     errdefer if (have_baseline) allocator.free(last_text);
     for (samples) |*sample| {
@@ -316,12 +323,14 @@ fn runWarmBenchmark(
         var result = try reader.read(image_data, read_opts);
         defer result.deinit();
         sample.* = nowNs() - start;
-        const current_telemetry = reading_pipeline.lastReadTelemetry();
+        var current_telemetry = reading_pipeline.lastReadTelemetry();
+        if (result.completion_tokens) |count| current_telemetry.generated_tokens = count;
         if (!have_baseline) {
             last_text = try allocator.dupe(u8, result.text);
             telemetry = current_telemetry;
+            completion = result.completion;
             have_baseline = true;
-        } else if (!std.mem.eql(u8, last_text, result.text)) {
+        } else if (completion != result.completion or !std.mem.eql(u8, last_text, result.text)) {
             return error.BenchmarkOutputDrift;
         } else if (!readTelemetryEql(telemetry, current_telemetry)) {
             return error.BenchmarkTelemetryDrift;
@@ -334,6 +343,7 @@ fn runWarmBenchmark(
         .timing = try timingFromSamples(allocator, samples),
         .image_bytes = image_data.len,
         .last_text = last_text,
+        .completion = completion,
         .telemetry = telemetry,
         .metal_generated_quant = metal_generated_quant_stats.Stats.diff(before_metal_generated, after_metal_generated),
     };
@@ -437,7 +447,7 @@ fn parseJsonFloatArray(data: []const u8, key: []const u8) ?[3]f32 {
     return result;
 }
 
-fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const u8, result: readers_mod.Result) !void {
+fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const u8, result: readers_mod.Result, include_completion: bool) !void {
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
@@ -445,6 +455,10 @@ fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const
     try jsonEncodeString(&buf, allocator, model_name);
     try buf.appendSlice(allocator, ",\"text\":");
     try jsonEncodeString(&buf, allocator, result.text);
+    if (include_completion) {
+        try buf.appendSlice(allocator, ",\"completion\":");
+        try jsonEncodeString(&buf, allocator, @tagName(result.completion));
+    }
     if (result.fields.len > 0) {
         try buf.appendSlice(allocator, ",\"fields\":{");
         for (result.fields, 0..) |field, i| {
@@ -543,6 +557,8 @@ fn writeBenchmarkJson(allocator: std.mem.Allocator, io: std.Io, model_name: []co
     try appendFloatJson(&buf, allocator, nsToMs(result.timing.max_ns));
     try buf.appendSlice(allocator, ",\"total_ms\":");
     try appendFloatJson(&buf, allocator, nsToMs(result.timing.total_ns));
+    try buf.appendSlice(allocator, ",\"completion\":");
+    try jsonEncodeString(&buf, allocator, @tagName(result.completion));
     try buf.appendSlice(allocator, ",\"generated_tokens\":");
     if (result.telemetry.generated_tokens) |generated_tokens| {
         try appendIntJson(&buf, allocator, generated_tokens);
@@ -710,8 +726,9 @@ fn ensureRequestedBackendAvailable(choice: BackendChoice) !void {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference read <model-dir> <image-path> [--backend auto|native|metal|cuda|xla] [--prompt <prompt>] [--max-tokens <n>] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--warmup-iters <n>] [--measure-iters <n>] [--json-timing <path>]
+        \\usage: antfly inference read <model-dir> <image-path> [--backend auto|native|metal|cuda|xla] [--prompt <prompt>] [--max-tokens <n>] [--allow-incomplete] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--warmup-iters <n>] [--measure-iters <n>] [--json-timing <path>]
         \\  Runs local document/image reading and prints a JSON response to stdout.
+        \\  --allow-incomplete returns length-limited text and includes the completion status for generation readers.
         \\  With --measure-iters, keeps the model loaded and prints warm request latency JSON. --json-timing also writes that JSON to a file.
         \\
     , .{});
@@ -730,6 +747,7 @@ test "parseArgs accepts backend, prompt, and max tokens" {
         "128",
         "--cache-dtype",
         "turbo3",
+        "--allow-incomplete",
         "--warmup-iters",
         "2",
         "--measure-iters",
@@ -742,6 +760,7 @@ test "parseArgs accepts backend, prompt, and max tokens" {
     try std.testing.expectEqualStrings("/tmp/image.jpg", opts.image_path);
     try std.testing.expectEqual(BackendChoice.metal, opts.backend);
     try std.testing.expectEqualStrings("<CAPTION>", opts.prompt.?);
+    try std.testing.expect(opts.allow_incomplete);
     try std.testing.expectEqual(@as(?usize, 128), opts.max_tokens);
     try std.testing.expectEqualStrings("turbo3", opts.cache_dtype.?);
     try std.testing.expectEqual(@as(usize, 2), opts.warmup_iters);
