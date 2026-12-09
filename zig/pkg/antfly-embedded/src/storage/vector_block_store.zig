@@ -2778,7 +2778,7 @@ pub const Opened = struct {
             // The next shard cannot reference these immutable input pages.
             // Drop only residency, not the mmap lease, so compaction does not
             // accumulate a corpus-sized RSS high-water.
-            self.discardShardResidentPages(shard, true);
+            self.discardShardResidentPages(shard, .all);
         }
         return .{
             .alloc = self.store.alloc,
@@ -2977,7 +2977,7 @@ pub const Opened = struct {
                     try spool.append(latest);
                 }
             }
-            self.discardShardResidentPages(source_shard, true);
+            self.discardShardResidentPages(source_shard, .all);
         }
         for (0..destination_count) |shard| {
             try cancellation.check();
@@ -3133,13 +3133,14 @@ pub const Opened = struct {
         var scratch = std.ArrayListUnmanaged(f32).empty;
         defer scratch.deinit(self.store.alloc);
 
+        // Tier selection always includes every non-base segment from the
+        // first selected generation through the newest one. Keep the exact
+        // segment receipts for publication, and use their cutoff for readers.
+        const input_selection: CompactionMerge.Selection = if (selected) |segments|
+            .{ .suffix_start = segments[0].generation }
+        else if (compact_existing) .deltas else .none;
         for (0..shard_count) |shard| {
-            var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, if (selected) |segments|
-                .{ .selected = segments }
-            else if (compact_existing)
-                .deltas
-            else
-                .none);
+            var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, input_selection);
             defer merge.deinit();
             if (merge.heap.count() == 0) continue;
 
@@ -3160,7 +3161,7 @@ pub const Opened = struct {
             }
             try staged.ensureUnusedCapacity(self.store.alloc, 1);
             staged.appendAssumeCapacity(try output.finish());
-            if (compact_existing) self.discardShardResidentPages(shard, false);
+            if (compact_existing) self.discardShardResidentPages(shard, input_selection);
         }
         if (staged.items.len == 0) return error.EmptyVectorBlockGeneration;
         const root = try self.store.alloc.dupe(u8, self.store.root_dir);
@@ -3235,12 +3236,12 @@ pub const Opened = struct {
         return try selected.toOwnedSlice(self.store.alloc);
     }
 
-    fn discardShardResidentPages(self: *const Opened, shard: usize, include_base: bool) void {
+    fn discardShardResidentPages(self: *const Opened, shard: usize, selection: CompactionMerge.Selection) void {
         const manifest = self.store.manifest orelse return;
         const start = self.shard_offsets[shard];
         const end = self.shard_offsets[shard + 1];
         for (self.reader_order[start..end]) |reader_index| {
-            if (!include_base and self.readers[reader_index].generation == manifest.base_generation) continue;
+            if (!selection.includes(self.readers[reader_index], manifest.base_generation)) continue;
             self.blocks[reader_index].discardResidentPages();
         }
     }
@@ -4446,19 +4447,14 @@ const CompactionMerge = struct {
         all,
         none,
         deltas,
-        selected: []const vector_manifest.Segment,
+        suffix_start: u64,
 
         fn includes(self: Selection, reader: vector_block.Reader, base: u64) bool {
             return switch (self) {
                 .all => true,
                 .none => false,
                 .deltas => reader.generation != base,
-                .selected => |segments| blk: {
-                    for (segments) |segment| {
-                        if (segment.generation == reader.generation and segment.shard_id == reader.shard_id) break :blk true;
-                    }
-                    break :blk false;
-                },
+                .suffix_start => |start| reader.generation != base and reader.generation >= start,
             };
         }
     };
