@@ -534,6 +534,20 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
             interval_s=0.1,
         ), api.debug_logs()[-16000:]
         assert "claim-a-beta" not in graph_nodes()
+        if not raft:
+            with lock:
+                before_retirement_restart = list(calls)
+            api.restart_server()
+            assert wait_until(
+                lambda: "claim-c" in graph_nodes("other"),
+                timeout_s=60,
+                interval_s=0.1,
+            ), api.debug_logs()[-16000:]
+            assert not (
+                graph_nodes() & {"claim-a-v2", "claim-a-beta", "claim-b", "claim-c"}
+            )
+            with lock:
+                assert calls == before_retirement_restart, calls
         assert not errors, errors
     finally:
         server.shutdown()

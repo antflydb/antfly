@@ -12754,10 +12754,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     continue;
                 };
 
-                const raw = store.get(alloc, artifact_key) catch |err| switch (err) {
+                const raw = if (try graphSourceHasLiveGroupUnit(alloc, store, artifact_ref.document_id)) store.get(alloc, artifact_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
-                };
+                } else null;
                 defer if (raw) |value| alloc.free(value);
 
                 var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
@@ -12940,10 +12940,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(parsed_key.doc_key);
             defer alloc.free(parsed_key.artifact_name);
 
-            const raw_resolution = store.get(alloc, resolution_key) catch |err| switch (err) {
+            const raw_resolution = if (try graphSourceHasLiveGroupUnit(alloc, store, parsed_key.doc_key)) store.get(alloc, resolution_key) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
-            };
+            } else null;
             defer if (raw_resolution) |raw| alloc.free(raw);
             if (raw_resolution) |raw| {
                 if (raw.len > options.max_input_bytes) {
@@ -14986,6 +14986,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             };
             alloc.free(existing);
             return true;
+        }
+
+        /// Older local owners can leave artifacts behind after retiring a
+        /// virtual source. Use the source row to decide whether to project
+        /// those artifacts, even if the retirement cursor already advanced.
+        pub fn graphSourceHasLiveGroupUnit(alloc: Allocator, store: *docstore_mod.DocStore, doc_key: []const u8) !bool {
+            if (!@import("group_source_identity.zig").isAnchor(doc_key)) return true;
+            const key = try internal_keys.documentKeyAlloc(alloc, doc_key);
+            defer alloc.free(key);
+            var read = try store.beginProbeTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            return try read.contains(key);
         }
 
         pub fn storeDocumentValueForGraphSource(

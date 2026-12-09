@@ -19852,7 +19852,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         // A null source is intentional no-output: settle graph/full_text
         // consumer coverage as skipped instead of leaving it pending.
@@ -19895,7 +19895,7 @@ fn processAsset(
             defer runtime.alloc.free(state_key);
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-            try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+            try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
             try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
             return;
         }
@@ -19923,7 +19923,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
         return;
@@ -38476,28 +38476,49 @@ fn appendInlineFullTextDocumentToWindow(
 }
 
 fn appendFullTextDeleteDocumentToWindow(
-    runtime: *EnrichmentRuntime,
     window: *GeneratedReplayWindow,
     key: []const u8,
     text_indexes: []const []const u8,
 ) !void {
     if (text_indexes.len == 0) return;
-    const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    const alloc = window.alloc;
+    const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    var initialized: usize = 0;
     errdefer {
-        for (targets) |target| runtime.alloc.free(@constCast(target.index_name));
-        runtime.alloc.free(targets);
+        for (targets[0..initialized]) |target| alloc.free(target.index_name);
+        alloc.free(targets);
     }
-    for (text_indexes, 0..) |index_name, i| {
-        targets[i] = .{
+    for (targets, text_indexes) |*target, index_name| {
+        target.* = .{
             .kind = .full_text,
-            .index_name = try runtime.alloc.dupe(u8, index_name),
+            .index_name = try alloc.dupe(u8, index_name),
         };
+        initialized += 1;
     }
-    try window.documents.append(runtime.alloc, .{
-        .key = try runtime.alloc.dupe(u8, key),
+    const owned_key = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned_key);
+    try window.documents.append(alloc, .{
+        .key = owned_key,
         .action = .delete,
         .targets = targets,
     });
+}
+
+test "storage.db.db.test.grouped retirement full text deletion owns partial allocations transactionally" {
+    const Test = struct {
+        fn run(alloc: Allocator) !void {
+            var window = GeneratedReplayWindow{ .alloc = alloc };
+            defer window.deinit();
+            appendFullTextDeleteDocumentToWindow(&window, "artifact", &.{ "body", "title" }) catch |err| {
+                try std.testing.expectEqual(@as(usize, 0), window.documents.items.len);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 1), window.documents.items.len);
+            try std.testing.expectEqual(.delete, window.documents.items[0].action);
+            try std.testing.expectEqual(@as(usize, 2), window.documents.items[0].targets.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Test.run, .{});
 }
 
 const pdf_page_embedding_identity_version = "antfly-pdf-page-embedding-v4";
@@ -39421,7 +39442,7 @@ fn processChunkText(
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         // The chunk producer owns text and graph cleanup. Embedding consumers
         // retire their own stale artifacts only after replacements succeed.
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
     }
     const seed_records = @import("../artifact_seed_chunks.zig");
     const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
@@ -46483,7 +46504,7 @@ fn retireAbsentLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment
     }
     retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
     try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-    try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+    try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
     try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
     try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
 }
