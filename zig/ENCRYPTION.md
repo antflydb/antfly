@@ -479,10 +479,20 @@ A separate six-process test provisions a managed document table with the
 strict profile on both Raft and the internal metadata and data APIs. Each
 data node accepts cohort attestation, file provisioning and authenticated
 cohort traffic on its TLS proxies. The test exercises field access with
-and without decryption grants and checks all three replica roots for the
-plaintext field value. The production fixed-cohort owner currently rejects
-incoming snapshots and requires its local log to replay managed rows.
+and without decryption grants, cold-starts all three data voters, and
+verifies the same row version and revoked grant. After a new grant, it
+recovers the original private value at that version. It checks all three
+replica roots for the plaintext field value. The production fixed-cohort
+owner currently rejects incoming snapshots and requires its local log to
+replay managed rows.
 [Managed enrollment tests](e2e/antfly/test_managed_enrollment.py)
+
+On startup, a managed document or relational replica checks its Lite apply
+receipt against the matching Raft WAL entry. If the apply projection has
+reached that entry, recovery also verifies its redacted command digest at
+the exact term and index, including the outcome of a conditional write.
+A Lite receipt ahead of the projection is reconciled by Raft replay.
+[Managed replica recovery](pkg/antfly/src/data/managed_replica.zig)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group with both the hybrid-only and strict

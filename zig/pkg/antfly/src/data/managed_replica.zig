@@ -1125,13 +1125,11 @@ pub const Replica = struct {
         if (self.wal.store.compactedIndex() != 0) return error.InvalidManagedApplyIdentity;
         const retained_entries = self.wal.store.entries_state.items;
         const primary = if (self.row_owner) |owner| try owner.appliedReceipt() else null;
-        try requirePrimaryCut(retained_entries, projected_index, primary);
-        if (primary) |receipt| {
-            if (receipt.proof) |proof| {
-                if (receipt.index <= projected_index and
-                    try self.verifyCommittedRow(a, receipt.term, receipt.index, proof.digest, true) != proof.outcome)
-                    return error.InvalidManagedApplyIdentity;
-            }
+        if (try requirePrimaryCut(retained_entries, projected_index, primary)) |digest| {
+            const receipt = primary.?;
+            const outcome = try self.verifyCommittedRow(a, receipt.term, receipt.index, digest, receipt.proof != null);
+            if (outcome != (if (receipt.proof) |proof| proof.outcome else .applied))
+                return error.InvalidManagedApplyIdentity;
         }
         if (scope.kind == .document) return;
         const applied_entries = retained_entries[0..@intCast(projected_index)];
@@ -1229,8 +1227,12 @@ pub const Replica = struct {
         }
     }
 
-    fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedReceipt) !void {
+    /// Return the WAL command digest when the published projection includes
+    /// the Lite receipt. A receipt ahead of that cut is checked against the
+    /// WAL, and the normal apply path publishes its projection on replay.
+    fn requirePrimaryCut(entries: []const raft.Entry, projected: u64, primary: ?AppliedReceipt) !?[32]u8 {
         if (projected > entries.len) return error.InvalidManagedApplyIdentity;
+        var covered_digest: ?[32]u8 = null;
         const applied = if (primary) |position| entry: {
             if (position.index == 0 or position.index > entries.len or position.term == 0)
                 return error.InvalidManagedApplyIdentity;
@@ -1239,18 +1241,23 @@ pub const Replica = struct {
                 !row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
             if (row_log.hasConditions(entry.data) != (position.proof != null))
                 return error.InvalidManagedApplyIdentity;
-            if (position.proof) |proof| {
+            if (position.proof != null or position.index <= projected) {
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.Blake3.hash(entry.data, &digest, .{});
-                if (!std.crypto.timing_safe.eql([32]u8, digest, proof.digest))
-                    return error.InvalidManagedApplyIdentity;
+                if (position.proof) |proof| {
+                    if (!std.crypto.timing_safe.eql([32]u8, digest, proof.digest))
+                        return error.InvalidManagedApplyIdentity;
+                }
+                if (position.index <= projected) covered_digest = digest;
             }
             break :entry position.index;
         } else 0;
-        if (applied >= projected) return;
-        for (entries[@intCast(applied)..@intCast(projected)]) |entry| {
-            if (row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
+        if (applied < projected) {
+            for (entries[@intCast(applied)..@intCast(projected)]) |entry| {
+                if (row_log.looksLike(entry.data)) return error.InvalidManagedApplyIdentity;
+            }
         }
+        return covered_digest;
     }
 
     pub fn verifyCommittedRow(self: *Replica, a: std.mem.Allocator, term: u64, index: u64, digest: [32]u8, conditional: bool) !row_log.Outcome {
@@ -1893,9 +1900,11 @@ test "managed row recovery reconciles the primary receipt with the encrypted WAL
         .{ .index = 3, .term = 2 },
         .{ .index = 4, .term = 2, .data = command },
     };
-    try Replica.requirePrimaryCut(&entries, 1, null);
-    try Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 2 });
-    try Replica.requirePrimaryCut(&entries, 3, .{ .term = 2, .index = 4 });
+    var document_digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(command, &document_digest, .{});
+    try std.testing.expectEqual(null, try Replica.requirePrimaryCut(&entries, 1, null));
+    try std.testing.expectEqual(document_digest, (try Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 2 })).?);
+    try std.testing.expectEqual(null, try Replica.requirePrimaryCut(&entries, 3, .{ .term = 2, .index = 4 }));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 2, null));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 4, .{ .term = 1, .index = 2 }));
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&entries, 3, .{ .term = 1, .index = 4 }));
@@ -1908,8 +1917,8 @@ test "managed row recovery reconciles the primary receipt with the encrypted WAL
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(conditional, &digest, .{});
     const matched: AppliedReceipt = .{ .term = 2, .index = 5, .proof = .{ .digest = digest, .outcome = .duplicate_key } };
-    try Replica.requirePrimaryCut(&conditional_entries, 5, matched);
-    try Replica.requirePrimaryCut(&conditional_entries, 4, matched);
+    try std.testing.expectEqual(digest, (try Replica.requirePrimaryCut(&conditional_entries, 5, matched)).?);
+    try std.testing.expectEqual(null, try Replica.requirePrimaryCut(&conditional_entries, 4, matched));
     var wrong_digest = matched;
     wrong_digest.proof.?.digest[0] ^= 1;
     try std.testing.expectError(error.InvalidManagedApplyIdentity, Replica.requirePrimaryCut(&conditional_entries, 5, wrong_digest));
