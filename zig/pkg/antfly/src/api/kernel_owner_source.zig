@@ -70,6 +70,7 @@ test "cold serving document lookups join recovery without enlisting maintenance"
     try std.testing.expectEqual(@as(?u64, 123), foreground.execution_deadline_ns);
     try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .relational_topology_json = "{\"mode\":\"generation_gc\"}" }).recovery);
     try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .seed_plan_json = "{}" }).recovery);
 }
 
 test "query joins cold owner recovery while a warm shard serves and releases" {
@@ -3584,7 +3585,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             // Internal probes can themselves be part of opening or publishing
             // the owner. Never make such a probe wait on its own recovery.
             if (!@import("antfly_local_sources").api_local_query_contract.integrityLookupMode(opts) and
-                opts.restore_staging_scope == null and !opts.cypher_prepare)
+                opts.restore_staging_scope == null and !opts.cypher_prepare and opts.seed_plan_json.len == 0 and
+                !opts.fk_generation_source_control and !opts.fk_generation_source_read_index_certified and
+                !opts.sql_lock_read_index_certified and !opts.generation_handoff_install_read_index_certified)
                 controls.recovery = .join;
             return controls;
         }
