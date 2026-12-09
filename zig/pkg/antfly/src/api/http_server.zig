@@ -24801,6 +24801,10 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         try request.validate(captured.range.group_id);
         const namespace = try capturedFkNamespace(captured, request.parent_table_id, request.parent_group_id);
+        if (context.retirement_work_token != null) {
+            if (captured.table.sql_persistence != null) return error.GenerationAdmissionPending;
+            return (self.cfg.fk_generation_parent orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
+        }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationParent(alloc, captured.table.name, captured.range.group_id, request, context);
         var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_parent != null, context);
         defer delivery.deinit(alloc);
@@ -24823,6 +24827,10 @@ pub const ApiHttpServer = struct {
         try request.validate(captured.range.group_id);
         const namespace = try capturedFkNamespace(captured, request.child_table_id, request.child_group_id);
         if (!std.mem.eql(u8, request.child_table_name, captured.table.name)) return error.InvalidGenerationPublication;
+        if (context.retirement_work_token != null) {
+            if (captured.table.sql_persistence != null) return error.GenerationAdmissionPending;
+            return (self.cfg.fk_generation_source orelse return error.GenerationAdmissionPending).execute(alloc, captured.table.name, captured.range.group_id, request, context);
+        }
         const descriptor = captured.table.sql_persistence orelse return self.executeFkGenerationSource(alloc, captured.table.name, captured.range.group_id, request, context);
         var delivery = try self.capturedNativeFkDelivery(alloc, captured, self.cfg.fk_generation_source != null, context);
         defer delivery.deinit(alloc);

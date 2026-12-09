@@ -380,6 +380,7 @@ def catalog_call(cluster, voter, query, *, retryable=False):
             "sql_sequence_counter_mutate",
             "sql_sequence_counter_outcome",
             "table_retirement_queue",
+            "table_retirement_owner_work",
         )
     ):
         purpose = "admin"
@@ -859,26 +860,51 @@ def assert_public_sql_recovery(
         read_child(survivor, [])
         return
     if sql_drop:
-        status, body = json_request(
-            api, "POST", {"statement": f"DROP TABLE {name}"}, timeout=25
-        )
+        statement = f"DROP TABLE {name}"
+        if sql_drop == "cascade":
+            statement += " CASCADE"
+        status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
         reply = json.loads(body)
         assert status in (200, 202), (status, reply)
         assert reply["mutation_outcome"] in ("committed", "committed_pending"), reply
-        receipt = reply["ddl_receipt"]
-        assert int(receipt["table_id"]) == table_id, receipt
-        if status == 202:
-            assert receipt["fk_generation_publication_id"], receipt
+        if sql_drop == "cascade":
+            receipt = reply["catalog_receipt"]
+            assert receipt["kind"] == "table" and receipt["recovery_token"], receipt
+        else:
+            receipt = reply["ddl_receipt"]
+            assert int(receipt["table_id"]) == table_id, receipt
+            if status == 202:
+                assert receipt["fk_generation_publication_id"], receipt
 
         deadline = time.monotonic() + 40
         while True:
             remaining = (resolve(2), resolve(3))
             if remaining == (None, None):
                 break
-            assert time.monotonic() < deadline, remaining
+            if time.monotonic() >= deadline:
+                queue = catalog_call(cluster, 2, {"table_retirement_queue": 0})
+                work = None
+                if queue["lookup"]:
+                    work = catalog_call(
+                        cluster, 2, {"table_retirement_owner_work": queue["lookup"]}
+                    )["head"]
+                raise AssertionError((remaining, queue, work))
             time.sleep(0.5)
         restart_catalog_majority(cluster)
         assert resolve(2) is None and resolve(3) is None
+        if sql_drop == "cascade":
+            status, body = json_request(
+                survivor + "/operations/status",
+                "POST",
+                {"recovery_token": receipt["recovery_token"]},
+                timeout=25,
+            )
+            recovered = json.loads(body)
+            assert status == 200 and recovered["state"] == "committed", (
+                status,
+                recovered,
+            )
+            assert recovered["recovery_token"] == receipt["recovery_token"], recovered
         return
 
     write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
@@ -1537,7 +1563,7 @@ def exercise(
                 node,
                 "provision",
                 catalog=True,
-                initial_placement=sql_drop or sql_fk or sql_sequence,
+                initial_placement=bool(sql_drop or sql_fk or sql_sequence),
                 placement_backend="quepaxa"
                 if sql_drop or sql_fk or sql_sequence
                 else "raft",
@@ -1806,8 +1832,16 @@ if __name__ == "__main__":
     )
     qualification.add_argument(
         "--sql-drop",
-        action="store_true",
+        action="store_const",
+        const="restrict",
         help="Verify SQL table retirement across cold metadata restarts",
+    )
+    qualification.add_argument(
+        "--sql-drop-cascade",
+        dest="sql_drop",
+        action="store_const",
+        const="cascade",
+        help="Verify queued SQL CASCADE retirement across cold metadata restarts",
     )
     qualification.add_argument(
         "--sql-fk",
@@ -1861,8 +1895,9 @@ if __name__ == "__main__":
         )
         raise SystemExit(0)
     if args.sql_drop:
+        operation = "DROP TABLE CASCADE" if args.sql_drop == "cascade" else "DROP TABLE"
         print(
-            "Public SQL DROP TABLE retired the populated table and the deletion "
+            f"Public SQL {operation} retired the populated table and the deletion "
             "survived a cold metadata majority restart."
         )
         raise SystemExit(0)

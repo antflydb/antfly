@@ -466,6 +466,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             .apply = &apply,
             .projection = &projection,
         };
+        options.peer.decoder_version = mounted.decoder_version;
         const private_replica = private_mount: {
             const hidden_group = 80;
             try dir.dir.createDirPath(std.testing.io, "group-80");
@@ -1231,6 +1232,43 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 try receiving.await(worker_io);
             }
             try std.testing.expectError(error.ConfigurationSealed, returning_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
+
+            // Apply a source-only document retirement after the migration
+            // checks. This sibling will no longer accept ordinary writes.
+            const sources = @import("antfly_local_sources");
+            const topology = sources.storage_db_relational_integrity_topology_contract;
+            const FkRead = app.public_api.ProvisionedKernelOwnerSource.NativeFkRead;
+            var identity_row = (try bound.owner.readSource().lookupGroupLocal(a, second_cfg.group, "docs", "", FkRead.identity.options(.{}), .read_index)) orelse return error.MissingDocument;
+            defer identity_row.deinit(a);
+            var identity = try std.json.parseFromSlice(topology.Identity, a, identity_row.json, .{});
+            defer identity.deinit();
+            var schema_digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(tables[0].schema_json, &schema_digest, .{});
+            const physical_fence: topology.Fence = .{
+                .transition_id = 17,
+                .attempt = 1,
+                .admission_epoch = identity.value.next_epoch,
+                .role = .document_retirement_source,
+                .owner_group_id = second_cfg.group,
+                .peer_group_id = second_cfg.group,
+                .namespace = identity.value.namespace,
+                .catalog_digest = identity.value.catalog_digest,
+            };
+            const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
+                .action = .begin,
+                .sql_drop_control = true,
+                .document_schema_digest = schema_digest,
+                .fence = physical_fence,
+            } };
+            var retiring = try worker_io.concurrent(Publisher.run, .{ second_replica, a, right_fence, retirement, replacement });
+            try retiring.await(worker_io);
+            try std.testing.expectEqual(mounted.decoder_version, try projection.raftBatchProtocolVersionForRequest(second_cfg.group));
+            var receipt_row = (try bound.owner.readSource().lookupGroupLocal(a, second_cfg.group, "docs", "", FkRead.publication.options(.{}), .read_index)) orelse return error.MissingDocument;
+            defer receipt_row.deinit(a);
+            var status = try std.json.parseFromSlice(sources.storage_db_relational_integrity_generation_admission.OwnerStatus, a, receipt_row.json, .{});
+            defer status.deinit();
+            try std.testing.expect(physical_fence.eql(status.value.fence.?));
+            try std.testing.expect(status.value.source_fence_receipt != null);
         }
     }
 }
@@ -1592,6 +1630,29 @@ const QuePaxaWorkHandoff = struct {
         network.isolated.store(0, .release);
         try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, suspended));
         try std.testing.expectEqualDeep(replacement, try successor.acquireWork(group, .none));
+
+        const retirement: app.db.types.BatchRequest = .{ .relational_topology = .{
+            .action = .begin,
+            .sql_drop_control = true,
+            .document_schema_digest = @splat(7),
+            .fence = .{
+                .transition_id = 77,
+                .attempt = 1,
+                .role = .document_retirement_source,
+                .owner_group_id = group,
+                .peer_group_id = group,
+                .namespace = .{
+                    .table_id = binding.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.range_id,
+                },
+                .catalog_digest = @splat(8),
+            },
+        } };
+        const before_retirement = try voters[1].replica.appliedIndex();
+        try std.testing.expectError(error.ShardWorkChanged, successor.retireSqlDrop(a, fence, binding.table, retirement, .none));
+        try std.testing.expectError(error.ShardWorkChanged, original.batchOwned(a, fence, binding.table, retirement, .none, suspended));
+        try std.testing.expectEqual(before_retirement, try voters[1].replica.appliedIndex());
 
         const before_artifact = try voters[1].replica.appliedIndex();
         try std.testing.expectError(error.UnsupportedTableCommand, successor.batcher().batchGroupRoutedWithCancellation(a, fence, binding.table, admit, .none));

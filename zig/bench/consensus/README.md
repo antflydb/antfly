@@ -90,6 +90,8 @@ update and delete.
 Use `--sql-drop` with `--quepaxa-data` to retire a populated SQL table with
 no foreign-key parents. Both metadata voters must report the relation absent
 and still report it absent after a cold restart.
+Use `--sql-drop-cascade` to exercise the queued retirement worker for the same
+table and recover its committed operation receipt after the restart.
 
 ### Mixed reads and writes through the public API
 

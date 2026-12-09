@@ -221,6 +221,9 @@ pub const RequestContext = struct {
     relational_recovery: enum { none, repair, retry, retire } = .none,
     relational_retirement_target: ?[]const u8 = null,
     relational_retirement_drop: bool = false,
+    /// Borrowed authority for a locally scheduled shard retirement step.
+    /// Receivers never reconstruct this from an HTTP request.
+    retirement_work_token: ?[]const u8 = null,
     cancellation: CancellationToken = .none,
     /// Absolute monotonic deadline. This deliberately does not use a wall
     /// clock or a transport timeout duration.

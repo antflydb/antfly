@@ -49,6 +49,7 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
+pub const decoder_version = protocol.batch_document_retirement_protocol_version;
 
 /// Provision this binding independently on each voter, including on restart.
 /// The manifest and authenticated peer frames use its application ID. Slot one
@@ -873,6 +874,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else if (req.relational_topology) |control| {
                 if (self.binding.native_first) return error.UnsupportedTableCommand;
                 if (!parent_generation) try validateRetirementControl(req);
+                if (control.fence.role == .document_retirement_source and work_token == null) return error.ShardWorkChanged;
                 if (control.fence.owner_group_id != group or !control.fence.namespace.eql(.{
                     .table_id = fence.table_id,
                     .shard_id = fence.route.identity_namespace.shard_id,
@@ -1038,7 +1040,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         if (activation != 1) return error.WrongTableApplication;
                     }
                     const active = try projection.raftBatchProtocolVersionForRequest(group);
-                    if (active < row_protocol or active > retirement_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+                    if (active < row_protocol or active > decoder_version) return error.UnsupportedRaftBatchProtocolVersion;
                     const required = writeProtocol(req);
                     if (active < required) {
                         try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
@@ -1496,8 +1498,7 @@ fn validateParentGeneration(command: TopologyCommand) !void {
 
 fn validateRetirementControl(req: types.BatchRequest) !void {
     const control = req.relational_topology orelse return error.InvalidBatchRequest;
-    if (control.fence.role == .document_retirement_source or req.sync_level != .write)
-        return error.UnsupportedTableCommand;
+    if (req.sync_level != .write) return error.UnsupportedTableCommand;
     if ((control.child_generation_reference_coverage_required and control.action != .activate_child_generation) or
         (control.child_reference_coverage_ready and control.action != .acknowledge_child_generation))
         return error.InvalidBatchRequest;
@@ -1505,6 +1506,7 @@ fn validateRetirementControl(req: types.BatchRequest) !void {
 }
 
 fn writeProtocol(req: types.BatchRequest) u16 {
+    if (forwarding.retirementControlProtocol(req)) |floor| return floor;
     if (req.relational_topology != null) return retirement_protocol;
     if (req.transaction != null) return transaction_protocol;
     return row_protocol;

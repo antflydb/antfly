@@ -9735,10 +9735,10 @@ pub const DataServer = struct {
             .unavailable => return error.NotLeader,
             .mounted => |value| value,
         };
-        return (try self.availableArtifactWork(mounted, group_id)).encode();
+        return (try self.availableShardWork(mounted, group_id)).encode();
     }
 
-    fn availableArtifactWork(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64) !@import("quepaxa_table.zig").WorkToken {
+    fn availableShardWork(self: *DataServer, mounted: *@import("quepaxa_table.zig").TableHost, group: u64) !@import("quepaxa_table.zig").WorkToken {
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
         return mounted.acquireAvailableWork(group, cancellation.token()) catch |err| switch (err) {
             error.ShardWorkChanged,
@@ -9808,7 +9808,7 @@ pub const DataServer = struct {
                     }
                     if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
                 }
-                break :work try self.availableArtifactWork(host, group_id);
+                break :work try self.availableShardWork(host, group_id);
             },
         };
         const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;
@@ -14774,6 +14774,13 @@ pub const DataServer = struct {
     }
 
     fn applyFkGenerationControl(self: *DataServer, a: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest, target: FkGenerationControlTarget, context: antfly.public_api.operation.RequestContext) !void {
+        const WorkToken = @import("quepaxa_table.zig").WorkToken;
+        const token = if (context.retirement_work_token) |bytes| decoded: {
+            if (target != .quepaxa or bytes.len != @sizeOf(WorkToken.Encoded)) return error.GenerationAdmissionPending;
+            const authority = WorkToken.decode(bytes[0..@sizeOf(WorkToken.Encoded)].*);
+            if (authority.group != group) return error.GenerationAdmissionPending;
+            break :decoded authority;
+        } else null;
         switch (target) {
             .raft => |term| return self.proposeRaftBatchGroup(a, group, table, req, .{ .discovery = .cached, .required_local_term = term }),
             .native => return (self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable).applyFkGenerationNative(a, group, table, req),
@@ -14791,7 +14798,14 @@ pub const DataServer = struct {
                 fence.admission_deadline_io = budget.io;
                 fence.admission_cancellation = context.cancellation;
                 const command = req.relational_topology orelse return error.InvalidBatchRequest;
-                if (command.sql_drop_control) return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
+                if (command.sql_drop_control) {
+                    if (token) |authority| return mounted.batchOwned(a, fence, table, req, context.cancellation, authority) catch |err| switch (err) {
+                        error.ShardWorkChanged, error.TableNotMounted => error.GenerationAdmissionPending,
+                        else => err,
+                    };
+                    return mounted.retireSqlDrop(a, fence, table, req, context.cancellation);
+                }
+                if (token != null) return error.GenerationAdmissionPending;
                 return mounted.applyParentGeneration(a, fence, table, command, context.cancellation);
             },
         }
@@ -16694,6 +16708,7 @@ pub const DataServer = struct {
         return .{
             .ptr = self,
             .vtable = &.{
+                .replicated_retirement = acquireReplicatedRetirement,
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
                         const server: *DataServer = @ptrCast(@alignCast(ptr));
@@ -16716,6 +16731,23 @@ pub const DataServer = struct {
                 }.owns,
             },
         };
+    }
+
+    fn acquireReplicatedRetirement(ptr: *anyopaque, group: u64, context: antfly.public_api.operation.RequestContext) !@import("../api/group_work_ownership.zig").ReplicatedRetirement {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const host = self.quepaxa_shards orelse return .fallback;
+        try context.ensureActive();
+        const mounted = switch (host.route(group)) {
+            .raft => return .fallback,
+            .unavailable => return .unavailable,
+            .mounted => |value| value,
+        };
+        const authority = self.availableShardWork(mounted, group) catch |err| switch (err) {
+            error.NotLeader => return .unavailable,
+            else => return err,
+        };
+        try context.ensureActive();
+        return .{ .owned = authority.encode() };
     }
 
     fn promotionLeadershipSource(self: *DataServer) ?antfly.public_api.table_writes.PromotionLeadershipSource {
@@ -28284,7 +28316,7 @@ pub const DataServer = struct {
                     .fk_reservation = admission.genesis.fk_reservation,
                 },
                 .executor = host.executor.executor(),
-                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").retirement_protocol },
+                .peer = .{ .key = host.key, .peer_resolver = host.endpoints.resolver(), .max_frame_bytes = 16 * 1024 * 1024, .request_timeout_ms = 1000, .decoder_version = @import("quepaxa_table.zig").decoder_version },
                 .apply = apply,
                 .projection = projection,
             });
