@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check whether a wrapping key is still required by any copy in a retention inventory."""
+"""Check whether a retiring wrapping key is still required by any copy in a retention inventory."""
 
 import argparse
 import hashlib
@@ -157,7 +157,7 @@ def verify(copy, args):
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
     return {
-        "status": "requires_key" if key == args.retiring_key else "verified_other_key",
+        "status": "requires_key" if key in args.retiring_keys else "verified_other_key",
         "wrapping_key_id": key,
         "object_id": object_id,
     }
@@ -169,7 +169,11 @@ def main(argv=None):
         "inventory", type=Path, help="JSON inventory of immutable retained copies"
     )
     parser.add_argument(
-        "--retiring-key", required=True, help="exact wrapping key ID or KMS key ARN"
+        "--retiring-key",
+        dest="retiring_keys",
+        action="append",
+        required=True,
+        help="exact wrapping key ID or KMS key ARN (repeat for each retiring ID)",
     )
     parser.add_argument("--archive-keyring", help="authorized AFE recovery keyring")
     parser.add_argument(
@@ -195,8 +199,10 @@ def main(argv=None):
         for limit in (args.max_input_bytes, args.max_expanded_bytes)
     ):
         parser.error("byte limits must be positive")
-    if not args.retiring_key.strip() or args.timeout <= 0:
-        parser.error("supply a nonempty key ID and a positive timeout")
+    if any(not key.strip() for key in args.retiring_keys) or args.timeout <= 0:
+        parser.error("supply nonempty key IDs and a positive timeout")
+    retiring_keys = list(dict.fromkeys(args.retiring_keys))
+    args.retiring_keys = frozenset(retiring_keys)
     try:
         raw = args.inventory.read_bytes()
         copies = inventory(raw)
@@ -213,16 +219,12 @@ def main(argv=None):
         for c in copies
     ]
     statuses = {r["status"] for r in results}
-    print(
-        json.dumps(
-            {
-                "inventory_sha256": hashlib.sha256(raw).hexdigest(),
-                "retiring_key": args.retiring_key,
-                "copies": results,
-            },
-            sort_keys=True,
-        )
-    )
+    report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
+    if len(retiring_keys) == 1:
+        report["retiring_key"] = retiring_keys[0]
+    else:
+        report["retiring_keys"] = retiring_keys
+    print(json.dumps(report, sort_keys=True))
     if "unverified" in statuses:
         return 2
     return int("requires_key" in statuses)

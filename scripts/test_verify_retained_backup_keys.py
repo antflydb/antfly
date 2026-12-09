@@ -60,7 +60,7 @@ def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt
     monkeypatch.setattr(retention.subprocess, "run", native_scan)
     args = SimpleNamespace(
         inventory=tmp_path / "inventory.json",
-        retiring_key="old-key",
+        retiring_keys={"old-key"},
         antfly="antfly",
         file_keyring="file",
         archive_keyring="archive",
@@ -81,3 +81,68 @@ def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt
         "reason": "source_changed",
     }
     assert retention.verify(copy, args)["status"] == "verified_other_key"
+
+
+def test_multiple_retiring_ids_are_checked_against_one_inventory(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "copy.afe"
+    source.write_bytes(b"retained data")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "retention.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "copy:1",
+                        "format": "afe",
+                        "path": source.name,
+                        "sha256": digest,
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def native_scan(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "format": "afe",
+                    "sha256": digest,
+                    "stream_id": "ab" * 16,
+                    "wrapping_key_id": "alias-used-by-copy",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    common = [str(manifest), "--archive-keyring", "recovery.json"]
+    assert retention.main([*common, "--retiring-key", "primary-id"]) == 0
+    single = json.loads(capsys.readouterr().out)
+    assert single["retiring_key"] == "primary-id"
+    assert "retiring_keys" not in single
+
+    assert (
+        retention.main(
+            [
+                *common,
+                "--retiring-key",
+                "primary-id",
+                "--retiring-key",
+                "alias-used-by-copy",
+            ]
+        )
+        == 1
+    )
+    multiple = json.loads(capsys.readouterr().out)
+    assert multiple["inventory_sha256"] == single["inventory_sha256"]
+    assert multiple["retiring_keys"] == ["primary-id", "alias-used-by-copy"]
+    assert multiple["copies"][0]["status"] == "requires_key"
+    assert len(calls) == 2

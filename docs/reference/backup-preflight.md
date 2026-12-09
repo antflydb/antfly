@@ -138,14 +138,18 @@ python3 scripts/verify_retained_backup_keys.py retention.json \
 
 Run the check under the recovery identity while historical keys are still
 available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
-copies that exceed the default limits. It invokes the native verifier or inspector once per listed copy
-and binds the report to the SHA-256 of the inventory. Exit 0 means every
-listed digest matched and each listed envelope authenticated under a different wrapping key.
-Exit 1 means at least one verified copy still needs the named key. Exit 2
-means the inventory is invalid or at least one copy could not be verified.
+copies that exceed the default limits. The check invokes the native verifier
+or inspector once per listed copy and binds the report to the inventory's
+SHA-256 digest. Exit 0 means each digest matched and all copies authenticated
+under key IDs outside the retirement list. Exit 1 means at least one verified
+copy still needs a listed retiring key. Exit 2 means the inventory is invalid
+or at least one copy could not be verified.
 The per-copy results preserve known dependencies even when another copy
-fails. The comparison uses the exact key ID. For offline keys, maintain a
-distinct ID for each wrapping key and account for aliases in older keyrings.
+fails. Repeat `--retiring-key` to check multiple key IDs or known aliases
+in a single inventory scan. A single-ID report contains `retiring_key`.
+A report for multiple distinct IDs contains `retiring_keys`. Each ID is
+compared exactly. Use a distinct ID for each offline wrapping key and
+include any aliases still referenced by older copies.
 
 An AFE entry checks the archive wrapper, an AFLite entry checks the file
 wrapper, and a directory entry checks the store key envelope. Values inside
