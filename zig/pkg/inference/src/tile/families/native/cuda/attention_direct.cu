@@ -2071,6 +2071,11 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, cons
                                                              unsigned first_query, unsigned rows) {
     sdpa_f32_hd72_scores<1>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q32k32(float *scores, const float *query, const float *key,
+                                                                unsigned sequence, unsigned heads, unsigned head_dim,
+                                                                unsigned first_query, unsigned rows) {
+    sdpa_f32_hd72_scores<4>(scores, query, key, sequence, heads, head_dim, first_query, rows);
+}
 extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, const float *query, const float *key,
                                                              unsigned sequence, unsigned heads, unsigned head_dim,
                                                              unsigned first_query, unsigned rows) {

@@ -82,7 +82,7 @@ def main():
         ),
         between(
             source,
-            '           "template<uint Mode, bool Routed = false> inline void antfly_q4_0_matrix_aligned_impl',
+            '           "template<uint Mode, bool Routed = false, bool PackedF16 = false> inline void antfly_q4_0_matrix_aligned_impl',
             "           // tile-codegen:begin quant_metal.q4_0_mm_sg.1",
         ),
         between(
@@ -115,18 +115,21 @@ def main():
         # The isolated down projection uses a route-indexed GEGLU fixture.
         # The serving down projection instead consumes the grouped gate output.
         program = program.replace(
-            "route_rows = nullptr)", "route_rows = nullptr, uint fanout = 8u)"
+            "packed_input = nullptr)", "packed_input = nullptr, uint fanout = 8u)"
         ).replace("] / 8u : uint(r1 + lr1)", "] / fanout : uint(r1 + lr1)")
         grouped = grouped.replace(
-            "uint3 group) {", "uint3 group, uint fanout = 8u) {"
-        ).replace("position, route_rows);", "position, route_rows, fanout);")
+            "packed_input = nullptr)", "packed_input = nullptr, uint fanout = 8u)"
+        ).replace(
+            "position, route_rows, packed_input);",
+            "position, route_rows, packed_input, fanout);",
+        )
         grouped = grouped.replace(
             "device const uint *route_rows [[buffer(6)]],",
             "device const uint *route_rows [[buffer(6)]], constant uint &fanout [[buffer(7)]],",
             1,
         ).replace(
             "route_rows, scratch, thread_id, simd_group, group);",
-            "route_rows, scratch, thread_id, simd_group, group, fanout);",
+            "route_rows, scratch, thread_id, simd_group, group, nullptr, fanout);",
         )
     args.output.write_text(
         program

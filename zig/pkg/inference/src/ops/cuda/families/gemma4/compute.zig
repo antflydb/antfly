@@ -101,6 +101,7 @@ pub const State = struct {
     ple_host: buffer_mod.MappedHostBuffer = .{},
     request_replay_capacity: ?usize = null,
     request_replay_disabled: bool = false,
+    request_short_a4b_replay: bool = false,
     dense_qualified: bool = false,
     e4b_sm89_qualified: bool = false,
     chunked_upload: bool = false,
@@ -451,6 +452,7 @@ pub const CudaA4bRuntime = struct {
     packed_gate_up_min_rows: usize = 0,
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
+    source_backing: buffer_mod.DeviceBuffer = .{},
     /// Owns the GPU-readable backing after the model loader releases its store.
     mapped_experts: ?MappedA4bExperts = null,
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
@@ -482,6 +484,7 @@ pub const CudaA4bRuntime = struct {
             compute.allocator.free(source.name);
         }
         self.sources.deinit(compute.allocator);
+        self.source_backing.free(&compute.ctx);
         if (self.mapped_experts) |mapping| {
             mapping.close(&compute.ctx.device_allocations, &@import("../../allocation_budget.zig").process_device_allocations);
         }
@@ -704,6 +707,30 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     });
 }
 
+fn shortA4bReplayShape(prompt: usize, output: usize) bool {
+    return output == 512 and gemma4RequestReplayCapacity(prompt, output) == 544;
+}
+
+fn shortA4bReplayEligible(self: *const CudaCompute, prompt: usize, output: usize) bool {
+    if (!shortA4bReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
+        self.ctx.info.compute_minor != 1) return false;
+    const runtime = if (self.gemma4.a4b_runtime) |*resident| resident else return false;
+    const budget: u64 = 16 * 1024 * 1024 * 1024;
+    return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes == budget and
+        runtime.config.kv_budget_bytes >= backend_contracts.A4bInferenceConfig.kvBudgetBytesForBudget(budget) and
+        self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
+}
+
+test "short A4B request replay only admits the qualified 544-position page envelope" {
+    try std.testing.expect(shortA4bReplayShape(17, 512));
+    try std.testing.expect(shortA4bReplayShape(29, 512));
+    try std.testing.expect(shortA4bReplayShape(32, 512));
+    try std.testing.expect(!shortA4bReplayShape(16, 512));
+    try std.testing.expect(!shortA4bReplayShape(33, 512));
+    try std.testing.expect(!shortA4bReplayShape(29, 16));
+    try std.testing.expect(!shortA4bReplayShape(3750, 512));
+}
+
 /// Only the serialized, request-owned generation path calls this after
 /// rendering the full multimodal prompt. Explicit diagnostic capacity wins.
 /// The same bound is installed in NativeDecodeState before any KV write.
@@ -716,8 +743,9 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
     // share the same bounded paged-KV contract. Default promotion still
     // requires pure greedy generation and every capture/storage safety gate.
     const planned_replay = self.gemma4.dense_qualified and self.gemma4.native_plan != null and (explicit_mode or automaticNativeDecodeReplayQualified(self));
+    const short_a4b = allow_default and shortA4bReplayEligible(self, prompt, output);
     const dense_q16_replay = explicit_mode and self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled;
-    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay and !dense_q16_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
+    if ((!self.gemma4.e4b_sm89_qualified and !planned_replay and !short_a4b and !dense_q16_replay) or (explicit_mode and !cudaDecodeGraphReplayEnabled()) or
         (!explicit_mode and (!allow_default or
             !cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor) or
             !self.capture_gates.persistent_replay or !self.capture_gates.device_scalars or
@@ -738,6 +766,7 @@ pub fn configureGemma4RequestReplayCapacity(cb: *const ops.ComputeBackend, promp
         return null;
     };
     self.gemma4.request_replay_capacity = capacity;
+    self.gemma4.request_short_a4b_replay = short_a4b;
     return capacity;
 }
 
@@ -973,6 +1002,7 @@ pub fn loadA4bResidentSourcesLegacy(
 pub fn prepareA4bResidentSourceDestinations(
     self: *CudaCompute,
     plan: *const CudaA4bSourceLoadPlan,
+    backing: buffer_mod.DeviceBuffer,
 ) !std.ArrayListUnmanaged(CudaA4bSource) {
     var sources = std.ArrayListUnmanaged(CudaA4bSource).empty;
     errdefer {
@@ -983,11 +1013,16 @@ pub fn prepareA4bResidentSourceDestinations(
         sources.deinit(self.allocator);
     }
     try sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
+    var offset: usize = 0;
     for (plan.sources.items) |source| {
-        var device = try allocRetainedDeviceBuffer(self, source.raw_bytes.len);
+        var device = if (backing.ptr == 0)
+            try allocRetainedDeviceBuffer(self, source.raw_bytes.len)
+        else
+            try backing.borrowRange(offset, source.raw_bytes.len);
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         const owned_name = try self.allocator.dupe(u8, source.name);
         sources.appendAssumeCapacity(.{ .name = owned_name, .buffer = device });
+        offset += source.raw_bytes.len;
     }
     return sources;
 }
@@ -1082,17 +1117,26 @@ pub fn loadA4bResidentSourcesPipeline(
         slots_initialized += 1;
     }
 
-    var sources = try self.prepareA4bResidentSourceDestinations(plan);
-    var sources_committed = false;
-    defer {
-        if (!sources_committed) {
-            for (sources.items) |*source| {
-                source.buffer.free(&self.ctx);
-                self.allocator.free(source.name);
-            }
+    const shared_source_bank = shared: {
+        if (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_A4B_PIPELINE_SOURCE_BANK")) break :shared false;
+        // Natural alignment avoids padding the admitted source budget.
+        for (plan.sources.items) |source| {
+            if (source.raw_bytes.len % buffer_mod.DeviceBuffer.allocation_alignment != 0) break :shared false;
         }
-        sources.deinit(self.allocator);
-    }
+        break :shared true;
+    };
+    var backing = if (shared_source_bank)
+        try allocRetainedDeviceBuffer(self, plan.total_bytes)
+    else
+        buffer_mod.DeviceBuffer{};
+    defer backing.free(&self.ctx);
+
+    var sources = try self.prepareA4bResidentSourceDestinations(plan, backing);
+    defer sources.deinit(self.allocator);
+    errdefer for (sources.items) |*source| {
+        source.buffer.free(&self.ctx);
+        self.allocator.free(source.name);
+    };
 
     try self.ctx.makeCurrent();
     var upload_stream: driver_mod.CUstream = null;
@@ -1177,9 +1221,14 @@ pub fn loadA4bResidentSourcesPipeline(
     self.stats.a4b_load_staging_bytes = staging_bytes;
     self.stats.a4b_load_chunks = chunks.items.len;
 
+    const loaded_source_bytes = try checkedAdd(runtime.loaded_source_bytes, plan.total_bytes);
     try runtime.sources.appendSlice(self.allocator, sources.items);
-    sources_committed = true;
-    runtime.loaded_source_bytes = try checkedAdd(runtime.loaded_source_bytes, plan.total_bytes);
+    runtime.loaded_source_bytes = loaded_source_bytes;
+    if (backing.ptr != 0) {
+        runtime.source_backing = backing;
+        backing = .{};
+        std.log.info("cuda_a4b: contiguous expert upload backing bytes={d} sources={d}", .{ plan.total_bytes, sources.items.len });
+    }
 }
 
 pub fn loadA4bResidentSources(
@@ -1256,7 +1305,20 @@ pub fn loadA4bResidentFromHostStore(
     const auxiliary_bytes = try checkedAdd(workspace_bytes, plane_bytes);
     const projected_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(source_bytes, auxiliary_bytes));
     const weight_limit: usize = @intCast(config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes);
-    if (projected_weight_bytes > weight_limit) return error.A4bCudaResidentBudgetExceeded;
+    if (projected_weight_bytes > weight_limit) {
+        std.log.err("cuda_a4b: resident budget exceeded weights_bytes={d} weight_limit_bytes={d} dense_bytes={d} expert_source_bytes={d} routed_plane_bytes={d} workspace_bytes={d} kv_reserve_bytes={d} safety_reserve_bytes={d} memory_budget_bytes={d}", .{
+            projected_weight_bytes,
+            weight_limit,
+            self.stats.resident_weight_bytes,
+            source_bytes,
+            plane_bytes,
+            workspace_bytes,
+            config.kv_budget_bytes,
+            config.safety_reserve_bytes,
+            config.memory_budget_bytes,
+        });
+        return error.A4bCudaResidentBudgetExceeded;
+    }
 
     const packed_gate_up_min_rows = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS")) |value| rows: {
         if (plane_scope != .both) return error.InvalidRoutedPlaneScope;
@@ -1735,6 +1797,12 @@ pub fn gemma4MtpVerifyCommitDeviceResult(
     };
 }
 
+pub fn residentA4bHd72VisionDefaults(self: *const CudaCompute) bool {
+    if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1) return false;
+    const runtime = self.gemma4.a4b_runtime orelse return false;
+    return runtime.config.residency_mode == .resident;
+}
+
 pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
@@ -1743,7 +1811,10 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
     const supported = switch (params.head_dim) {
         64 => params.hidden == 768 and (self.gemma4.e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
         72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
-            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72"),
+            platform.env.getenvBoolDefault(
+                "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
+                params.rows == 4 * 567 and @as(u64, params.grid_x) * params.grid_y == 567 and residentA4bHd72VisionDefaults(self),
+            ),
         else => false,
     };
     if (!supported or params.rows == 0 or params.rows > 4 * 3136 or

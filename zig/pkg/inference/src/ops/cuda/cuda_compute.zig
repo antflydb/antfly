@@ -8820,6 +8820,113 @@ pub const CudaCompute = struct {
         };
     }
 
+    pub const MappedQ4MirrorUpload = struct {
+        key: []const u8,
+        storage: weight_source_mod.QuantizedStorage,
+    };
+
+    /// This allocation retains the raw layout and BF16 mirror only. Leave
+    /// the ordinary loader in charge when tensor-core Q4 also needs its own
+    /// independently packed representation.
+    pub fn canPackMappedQ4MirrorUploads(self: *const CudaCompute) bool {
+        return self.gemma4.a4b_inference != null and self.capability_profile == .gemma4 and
+            !self.strict_f32_weights and !self.gemma4.ple_host_enabled and
+            !self.tuned_route_gates.q4_0_tc_hmma_prefill and !cudaDequantizeQuantWeightsOnUpload() and
+            cudaDeviceMirrorDequantEnabled() and self.kernels.dequant_q4_0_bf16 != null;
+    }
+
+    pub fn canPackMappedQ4Mirror(self: *const CudaCompute, upload: MappedQ4MirrorUpload) bool {
+        const storage = upload.storage;
+        if (!storage.raw_mmap_backed or storage.packed_expert != null or
+            !cudaShouldAttachBf16MirrorToQ4Weight(self, upload.key, storage)) return false;
+        const mapping = storage.raw_mmap_source_bytes orelse return false;
+        return c_file.mappedSliceOffset(mapping, storage.raw_bytes) != null;
+    }
+
+    /// Publish borrowed Q4 and BF16 views after one fence. The session owns
+    /// every source mapping through this call and retains the device backing.
+    pub fn tryUploadPackedMappedQ4Mirrors(self: *CudaCompute, uploads: []const MappedQ4MirrorUpload) !bool {
+        if (uploads.len == 0 or !self.canPackMappedQ4MirrorUploads()) return false;
+        if (self.resident_weights.count() != 0 or self.packed_dense_weight_storage.ptr != 0) return error.InvalidCudaState;
+        const Layout = struct { raw: usize, mirror: usize, count: usize };
+        const layout = try self.allocator.alloc(Layout, uploads.len);
+        defer self.allocator.free(layout);
+
+        const alignment = buffer_mod.DeviceBuffer.allocation_alignment;
+        var total: usize = 0;
+        var mirror_bytes: usize = 0;
+        for (uploads, layout) |upload, *part| {
+            if (!self.canPackMappedQ4Mirror(upload)) return false;
+            const count = try elementCountFromShape(upload.storage.shape);
+            const bytes = upload.storage.raw_bytes.len;
+            if (count == 0 or count % 32 != 0 or bytes != count / 32 * 18) return error.InvalidShape;
+            const raw = std.mem.alignBackward(usize, try checkedAdd(total, alignment - 1), alignment);
+            const mirror = std.mem.alignBackward(usize, try checkedAdd(try checkedAdd(raw, bytes), alignment - 1), alignment);
+            const mirror_len = try checkedMul(count, @sizeOf(u16));
+            part.* = .{ .raw = raw, .mirror = mirror, .count = count };
+            total = try checkedAdd(mirror, mirror_len);
+            mirror_bytes = try checkedAdd(mirror_bytes, mirror_len);
+        }
+
+        var backing = allocRetainedDeviceBuffer(self, total) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => return false,
+            else => return err,
+        };
+        errdefer backing.free(&self.ctx);
+        var entries: @TypeOf(self.resident_weights) = .empty;
+        errdefer {
+            var it = entries.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.shape);
+            }
+            entries.deinit(self.allocator);
+        }
+        try entries.ensureTotalCapacity(self.allocator, @intCast(uploads.len));
+        for (uploads, layout) |upload, part| {
+            if (entries.contains(upload.key)) return error.DuplicateWeight;
+            const raw = try backing.borrowRange(part.raw, upload.storage.raw_bytes.len);
+            const mirror = try backing.borrowRange(part.mirror, part.count * @sizeOf(u16));
+            const key = try self.allocator.dupe(u8, upload.key);
+            errdefer self.allocator.free(key);
+            const shape = try self.allocator.dupe(i64, upload.storage.shape);
+            entries.putAssumeCapacityNoClobber(key, .{
+                .buffer = raw,
+                .bf16_mirror = mirror,
+                .dtype = .u8,
+                .shape = shape,
+                .elem_count = part.count,
+                .quant_type = upload.storage.tensor_type,
+                .owns_buffer = false,
+                .owns_bf16_mirror = false,
+                .owned_by_tensor = false,
+            });
+        }
+
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        for (uploads) |upload| {
+            const bytes = upload.storage.raw_bytes;
+            c_file.MmapRegion.adviseBytesSequential(bytes);
+            if (bytes.len >= 64 * 1024) (c_file.MmapRegion.SequentialRead{ .bytes = bytes }).populateForRead();
+            const entry = entries.get(upload.key).?;
+            try copyMappedWeightFromHostTracked(self, entry.buffer, bytes, upload.storage.raw_mmap_source_bytes);
+        }
+        for (uploads) |upload| {
+            const entry = entries.get(upload.key).?;
+            try self.kernels.launchDequantQ4_0Bf16(&self.ctx, entry.bf16_mirror, entry.buffer, entry.elem_count / 32);
+        }
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        self.invalidateLightOnNormCatalog();
+        self.resident_weights.deinit(self.allocator);
+        self.resident_weights = entries;
+        self.packed_dense_weight_storage = backing;
+        self.stats.resident_weight_bytes += backing.len;
+        self.stats.bf16_mirror_weight_count += uploads.len;
+        self.stats.bf16_mirror_weight_bytes += mirror_bytes;
+        self.gliner.relative_generation +%= 1;
+        return true;
+    }
+
     pub const Bf16WeightUpload = struct {
         key: []const u8,
         tensor: *const tensor_mod.Tensor,
@@ -11649,6 +11756,7 @@ fn beginRequestUsing(ctx: *anyopaque, current: CacheCleanup) anyerror!void {
     try retireDecoderReplayScratch(self);
     self.gemma4.request_replay_capacity = null;
     self.gemma4.request_replay_disabled = false;
+    self.gemma4.request_short_a4b_replay = false;
     if (self.temp_slot_config.autoplan_enabled or
         platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SERVER_REQUEST_GRAPH_RESET", false))
     {
@@ -14794,6 +14902,24 @@ fn f32VendorRowsEligible(self: *const CudaCompute, rows: usize, in_dim: usize, o
         @import("../dense_projection_policy.zig").f32VendorRows(rows, in_dim, out_dim, short_rows);
 }
 
+threadlocal var video_ffn_projection_layer: ?usize = null;
+
+/// The projector calls its FFN projections synchronously on this thread.
+pub fn setVideoFfnProjectionLayer(layer: ?usize) ?usize {
+    const previous = video_ffn_projection_layer;
+    video_ffn_projection_layer = layer;
+    return previous;
+}
+
+fn videoFfnTf32Enabled() bool {
+    const env = platform.env;
+    if (!env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_FFN_TF32")) return false;
+    const raw = env.getenv("ANTFLY_INFERENCE_CUDA_VIDEO_FFN_TF32_LAYER_MASK") orelse return true;
+    const index = std.math.cast(u6, video_ffn_projection_layer orelse return false) orelse return false;
+    const mask = std.fmt.parseUnsigned(u64, raw, 0) catch return false;
+    return mask & (@as(u64, 1) << index) != 0;
+}
+
 fn tryCublasLtF32Linear(
     self: *CudaCompute,
     dst: buffer_mod.DeviceBuffer,
@@ -14814,7 +14940,7 @@ fn tryCublasLtF32Linear(
     // Four 567-patch frames use these two feed-forward contractions.
     const vision_ffn = rows == 2268 and ((in_dim == 1152 and out_dim == 4304) or (in_dim == 4304 and out_dim == 1152));
     const allow_tf32 = vision_ffn and self.gemma4.a4b_runtime != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_FFN_TF32");
+        videoFfnTf32Enabled();
     var plan = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f32, .rows = rows, .in_dim = in_dim, .out_dim = out_dim, .tuning = .{ .allow_tf32 = allow_tf32 } }, .{ .dst = dst, .input = input, .weight = weight, .workspace = workspace }) catch |err| switch (err) {
         error.CublasLtUnsupported => {
             // Preserve warmed physical capture and explicit-policy authority:
@@ -14986,7 +15112,7 @@ pub fn cudaRequestDecodeGraphReplayMode(self: *const CudaCompute) CudaDecodeGrap
     if (self.gemma4.request_replay_disabled) return .off;
     if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null)
         return cudaDecodeGraphReplayMode();
-    return if ((self.gemma4.e4b_sm89_qualified or automaticNativeDecodeReplayQualified(self)) and self.gemma4.request_replay_capacity != null) .auto else .off;
+    return if ((self.gemma4.e4b_sm89_qualified or self.gemma4.request_short_a4b_replay or automaticNativeDecodeReplayQualified(self)) and self.gemma4.request_replay_capacity != null) .auto else .off;
 }
 
 const max_temp_pinned_slots = 16_384;
@@ -22362,21 +22488,20 @@ pub fn rotaryTableProducts(cb: *const ops.ComputeBackend, input_ct: CT, cos_ct: 
 
 /// Gather expert-sorted rows, weight by router rank, then publish the BF16
 /// sum using the same four pair reductions as the decomposed CUDA path.
-pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, order: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
+pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, inverse: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.gather_weighted_pairs8_bf16_f32 == null) return null;
     const count = try checkedMul(rows, width);
     const slots = try checkedMul(rows, 8);
-    if (count == 0 or slots > std.math.maxInt(u32) or order.len != slots or weights.len != slots) return error.InvalidShape;
+    if (count == 0 or slots > std.math.maxInt(u32) or inverse.len != slots or weights.len != slots) return error.InvalidShape;
     const grouped = tensorFromCt(grouped_ct);
     try ensureF32(grouped);
     if (grouped.shape.len != 2 or grouped.shape[0] != slots or grouped.shape[1] != width) return error.InvalidShape;
     const pairs = try self.allocator.alloc([2]u32, slots);
     defer self.allocator.free(pairs);
-    // order is the permutation produced by the stable expert bucket sort.
-    for (order, 0..) |route, slot| {
-        if (route >= slots) return error.InvalidShape;
-        pairs[route] = .{ @intCast(slot), @bitCast(weights[route]) };
+    for (pairs, inverse, weights) |*pair, slot, weight| {
+        if (slot >= slots) return error.InvalidShape;
+        pair.* = .{ @intCast(slot), @bitCast(weight) };
     }
     const bytes = std.mem.sliceAsBytes(pairs);
     var metadata = try allocOperationScratch(self, bytes.len);
@@ -30083,6 +30208,11 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
     const blas = &self.cublaslt.?;
+    const exact_video_tiles = dim == 72 and batch == 4 and
+        platform.env.getenvBoolDefault(
+            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES",
+            sequence == 567 and heads == 16 and gemma4_family.residentA4bHd72VisionDefaults(self),
+        );
     // Any SDK failure after commitment propagates; the nullable refusal above
     // never permits replaying this partially submitted phase through fallback.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -30098,7 +30228,7 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
             if (dim == 72) {
                 const item_query = buffer_mod.DeviceBuffer{ .ptr = q.buffer.ptr + base, .len = q.buffer.len - base };
                 const item_output = buffer_mod.DeviceBuffer{ .ptr = output.buffer.ptr + base, .len = output.buffer.len - base };
-                try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows, video_batch_after_first);
+                try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows, video_batch_after_first, exact_video_tiles);
                 self.stats.launch_attention += 2;
                 continue;
             }

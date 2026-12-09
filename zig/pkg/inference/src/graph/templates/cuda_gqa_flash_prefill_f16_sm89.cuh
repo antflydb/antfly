@@ -601,26 +601,18 @@ static __device__ void flash_prefill_body(
     }
     __syncthreads();
 
-    unsigned union_begin = kv_seq_len;
-    unsigned union_end = 0u;
-    if (tid == 0u) {
-        for (unsigned row = 0u; row < valid_rows; ++row) {
-            if (row_begin[row] < row_end[row]) {
-                if (row_begin[row] < union_begin) union_begin = row_begin[row];
-                if (row_end[row] > union_end) union_end = row_end[row];
-            }
-        }
-        if (union_end == 0u) union_begin = 0u;
-        row_alpha[0] = static_cast<float>(union_begin);
-        row_beta[0] = static_cast<float>(union_end);
-    }
-    __syncthreads();
-    // Both values are <= UINT32_MAX and exact in F32 for the supported model
-    // context.  Reuse two metadata slots only until the first score tile.
-    union_begin = static_cast<unsigned>(row_alpha[0]);
-    union_end = static_cast<unsigned>(row_beta[0]);
-    const unsigned first_key_tile = (union_begin / kKeyTile) * kKeyTile;
-    const unsigned final_key_tile = ceil_div_u32(union_end, kKeyTile) * kKeyTile;
+    // Contiguous queries have monotone window bounds. Select the first query
+    // at or after the key offset, since preceding rows have no causal keys.
+    const unsigned first_query = query_position_offset + tile_query_begin;
+    const unsigned last_query = first_query + valid_rows - 1u;
+    const unsigned first_visible_query = first_query < kv_position_offset ? kv_position_offset : first_query;
+    const VisibleRange first = visible_range(
+        first_visible_query, kv_seq_len, kv_position_offset, SlidingWindow);
+    const VisibleRange last = visible_range(
+        last_query, kv_seq_len, kv_position_offset, SlidingWindow);
+    const bool empty = first_visible_query > last_query || first.begin == first.end;
+    const unsigned first_key_tile = (first.begin / kKeyTile) * kKeyTile;
+    const unsigned final_key_tile = empty ? first_key_tile : ceil_div_u32(last.end, kKeyTile) * kKeyTile;
 
     constexpr unsigned kOutputTiles = HeadDim / 16u;
     constexpr unsigned kFragmentsPerWarp = kOutputTiles / kWarps;

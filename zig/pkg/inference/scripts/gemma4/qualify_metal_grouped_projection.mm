@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
                                 indexedShort = nil, indexedRouted = nil, matrixRouted = nil;
     id<MTLBuffer> gpuIds = nil, ranks = nil, counts = nil, runs = nil,
                   scheduleTiles = nil, forward = nil, inverse = nil,
-                  gpuPlanes = nil, gpuTiles = nil, grid = nil,
+                  gpuPlanes = nil, gpuTiles = nil, grid = nil, downPlanes = nil, downGrid = nil,
                   sourceInput = nil, gpuInput = nil, zeroIds = nil,
                   shortRows = nil;
     const size_t blocks = (routes + 127u) / 128u;
@@ -169,6 +169,8 @@ int main(int argc, char **argv) {
       gpuPlanes = buf(sizeof(params));
       gpuTiles = buf(tileCapacity * sizeof(Tile));
       grid = buf(6 * sizeof(uint32_t));
+      downPlanes = buf(sizeof(params));
+      downGrid = buf(6 * sizeof(uint32_t));
       shortRows = buf(experts * 8 * sizeof(Tile));
       zeroIds = buf(8 * sizeof(uint32_t));
       memset(zeroIds.contents, 0, zeroIds.length);
@@ -187,13 +189,16 @@ int main(int argc, char **argv) {
                                id<MTLBuffer> selected, bool gather_inputs) {
       auto encode = [&](id<MTLComputePipelineState> state,
                         std::initializer_list<id<MTLBuffer>> buffers,
-                        const uint32_t *shape, size_t groups) {
+                        const uint32_t *shape, size_t groups,
+                        std::initializer_list<id<MTLBuffer>> outputs = {}) {
         auto e = [cb computeCommandEncoder];
         [e setComputePipelineState:state];
         unsigned slot = 0;
         for (auto b : buffers)
           [e setBuffer:b offset:0 atIndex:slot++];
-        [e setBytes:shape length:16 atIndex:slot];
+        [e setBytes:shape length:16 atIndex:slot++];
+        for (auto b : outputs)
+          [e setBuffer:b offset:0 atIndex:slot++];
         [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [e endEncoding];
@@ -203,7 +208,7 @@ int main(int argc, char **argv) {
       encode(scatter, {selected, ranks, counts, runs, forward, inverse},
              routeShape, blocks);
       encode(publish, {runs, gpuPlanes, gpuTiles, grid, shortRows},
-             projectionShape, 1);
+             projectionShape, 1, {downPlanes, downGrid});
       if (gather_inputs) encode(gather, {forward, sourceInput, gpuInput}, projectionShape,
              (routes * size_t(in) / 4 + 127) / 128);
     };
@@ -426,6 +431,10 @@ int main(int argc, char **argv) {
                                          out / 8u,  routes - used,          1};
         require(!memcmp(grid.contents, expectedGrid, sizeof(expectedGrid)),
                 "GPU indirect grid");
+        const uint32_t expectedDownGrid[] = {in / 64u, uint32_t(tiles.size()), 1,
+                                             in / 8u, routes - used, 1};
+        require(!memcmp(downGrid.contents, expectedDownGrid, sizeof(expectedDownGrid)),
+                "GPU down projection grid");
       }
       require(!memcmp(ref.contents, result.contents, outputBytes),
               "projection bytes differ");
