@@ -26320,21 +26320,20 @@ pub fn rotaryTableProducts(cb: *const ops.ComputeBackend, input_ct: CT, cos_ct: 
 
 /// Gather expert-sorted rows, weight by router rank, then publish the BF16
 /// sum using the same four pair reductions as the decomposed CUDA path.
-pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, order: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
+pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, inverse: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (self.kernels.gather_weighted_pairs8_bf16_f32 == null) return null;
     const count = try checkedMul(rows, width);
     const slots = try checkedMul(rows, 8);
-    if (count == 0 or slots > std.math.maxInt(u32) or order.len != slots or weights.len != slots) return error.InvalidShape;
+    if (count == 0 or slots > std.math.maxInt(u32) or inverse.len != slots or weights.len != slots) return error.InvalidShape;
     const grouped = tensorFromCt(grouped_ct);
     try ensureF32(grouped);
     if (grouped.shape.len != 2 or grouped.shape[0] != slots or grouped.shape[1] != width) return error.InvalidShape;
     const pairs = try self.allocator.alloc([2]u32, slots);
     defer self.allocator.free(pairs);
-    // order is the permutation produced by the stable expert bucket sort.
-    for (order, 0..) |route, slot| {
-        if (route >= slots) return error.InvalidShape;
-        pairs[route] = .{ @intCast(slot), @bitCast(weights[route]) };
+    for (pairs, inverse, weights) |*pair, slot, weight| {
+        if (slot >= slots) return error.InvalidShape;
+        pair.* = .{ @intCast(slot), @bitCast(weight) };
     }
     const bytes = std.mem.sliceAsBytes(pairs);
     var metadata = try allocOperationScratch(self, bytes.len);

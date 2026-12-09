@@ -8954,6 +8954,15 @@ static NSString *termite_metal_shader_source(void) {
            "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *route_table [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = p.zero_base ? 0.0f : base[gid];\n"
            "    device const uint *routes = route_table + p.base_rows + 1u;\n"
+           "#if defined(ANTFLY_FIXED_EIGHT_ROUTE_SCATTER)\n"
+           "    const uint first = route_table[row], last = route_table[row + 1u];\n"
+           "    if (last - first == 8u) {\n"
+           "        TERMITE_FOR_UNROLL (uint rank = 0u; rank < 8u; ++rank) {\n"
+           "            const uint route = routes[first + rank];\n"
+           "            value += route_weights[route] * updates[route * p.dim + col];\n"
+           "        }\n"
+           "    } else\n"
+           "#endif\n"
            "    for (uint i = route_table[row]; i < route_table[row + 1u]; ++i) { uint route = routes[i]; value += route_weights[route] * updates[route * p.dim + col]; }\n"
            "    output[gid] = value;\n"
            "}\n"
@@ -11075,7 +11084,12 @@ static NSString *termite_metal_shader_source(void) {
            "        histogram[ix] = count;\n"
            "        count += n;\n"
            "    }\n"
-           "    const uint nt = count > 8 ? (count + s.tile_rows - 1) / s.tile_rows : 0;\n"
+           "#if defined(ANTFLY_TILED_SHORT_EXPERT_RUNS)\n"
+           "    constexpr uint short_limit = 0;\n"
+           "#else\n"
+           "    constexpr uint short_limit = 8;\n"
+           "#endif\n"
+           "    const uint nt = count > short_limit ? (count + s.tile_rows - 1) / s.tile_rows : 0;\n"
            "    threadgroup uint3 contributions[128];\n"
            "    contributions[expert] = uint3(first, count, nt);\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -11135,20 +11149,21 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint i = 0; i < run.tiles; ++i)\n"
            "        projection_tiles[run.tile_start + i] = uint2(expert, i);\n"
            "    const bool last = run.count && run.start + run.count == shape.z;\n"
+           "    const bool use_short = run.count && run.tiles == 0;\n"
            "    uint short_start = 0;\n"
-           "    if (last || (run.count && run.count <= 8)) {\n"
+           "    if (last || use_short) {\n"
            "        for (uint i = 0; i < 128; ++i) {\n"
            "            const ExpertRun other = runs[i];\n"
-           "            if (other.count <= 8 && other.start < run.start) short_start += other.count;\n"
+           "            if (other.tiles == 0 && other.start < run.start) short_start += other.count;\n"
            "        }\n"
-           "        if (run.count <= 8) {\n"
+           "        if (use_short) {\n"
            "            for (uint row = 0; row < run.count; ++row)\n"
            "                short_rows[short_start + row] = uint2(run.start + row, expert);\n"
            "        }\n"
            "    }\n"
            "    if (last) {\n"
            "        grid[3] = shape.y / 8u;\n"
-           "        grid[4] = short_start + (run.count <= 8 ? run.count : 0);\n"
+           "        grid[4] = short_start + (use_short ? run.count : 0);\n"
            "        grid[5] = 1;\n"
            "        grid[0] = shape.y / 64u;\n"
            "        grid[1] = run.tile_start + run.tiles;\n"
@@ -26613,19 +26628,23 @@ static id<MTLLibrary> termite_metal_make_library(id<MTLDevice> device, BOOL prec
         options.mathMode = MTLMathModeSafe;
         if (options.mathMode != MTLMathModeSafe) return nil;
     }
+    NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
     if (precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES"))) {
-        options.preprocessorMacros = @{ @"ANTFLY_PAGED_PREFILL_FOUR_VALUES": @1 };
+        macros[@"ANTFLY_PAGED_PREFILL_FOUR_VALUES"] = @1;
     }
-    if (!precise_math) {
-        NSMutableDictionary<NSString *, NSObject *> *macros = [NSMutableDictionary dictionary];
-        if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
-            macros[@"ANTFLY_PACKED_ROW_RMS"] = @1;
-        }
-        if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SINGLE_ROW_PACKED_RMS"))) {
-            macros[@"ANTFLY_PACKED_SINGLE_ROW_RMS"] = @1;
-        }
-        if (macros.count != 0) options.preprocessorMacros = macros;
+    if (!precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
+        macros[@"ANTFLY_PACKED_ROW_RMS"] = @1;
     }
+    if (!precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SINGLE_ROW_PACKED_RMS"))) {
+        macros[@"ANTFLY_PACKED_SINGLE_ROW_RMS"] = @1;
+    }
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_TILED_SHORT_EXPERT_RUNS"))) {
+        macros[@"ANTFLY_TILED_SHORT_EXPERT_RUNS"] = @1;
+    }
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_FIXED_EIGHT_ROUTE_SCATTER"))) {
+        macros[@"ANTFLY_FIXED_EIGHT_ROUTE_SCATTER"] = @1;
+    }
+    if (macros.count != 0) options.preprocessorMacros = macros;
     id<MTLLibrary> library = [device newLibraryWithSource:termite_metal_shader_source() options:options error:&error];
     if (library == nil && error != nil) {
         fprintf(stderr, "metal-make-library precise=%d error=%s\n", precise_math ? 1 : 0, error.localizedDescription.UTF8String);

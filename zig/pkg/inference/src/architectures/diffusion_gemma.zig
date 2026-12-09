@@ -370,28 +370,14 @@ pub fn cudaReferenceExpertMixEnabled() bool {
     return (arithmetic.cudaEnabled() or @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_EXPERT_MIX"));
 }
 
+const expert_projection = @import("antfly_tile").native_projection;
+
 fn sumCudaExpertRanks(contributions: []const f32, result: []f32, rows: usize, width: usize) void {
-    @setFloatMode(.strict);
-    const round = @import("antfly_tile").fexpr.roundBf16Value;
     for (0..rows) |row| {
         const lanes = contributions[row * 8 * width ..][0 .. 8 * width];
-        for (result[row * width ..][0..width], 0..) |*dest, col| {
-            // CUDA reduces the strided top-eight dimension in four partials.
-            var sum = lanes[col] + lanes[4 * width + col];
-            inline for (1..4) |rank| sum += lanes[rank * width + col] + lanes[(rank + 4) * width + col];
-            dest.* = round(sum);
-        }
+        for (result[row * width ..][0..width], 0..) |*dest, col|
+            dest.* = expert_projection.sumWeightedRankPairs8(lanes, width, col);
     }
-}
-
-test "DiffusionGemma CUDA grouped expert ranks preserve BF16 midpoint" {
-    // Actual FP32 products, decoder layer zero, canvas row zero, column 1144.
-    const words = [_]i32{ -1130580059, 1012734266, -1163454987, -1133709336, 1007521762, 1011638806, -1140140274, 1007618084 };
-    var values: [8]f32 = undefined;
-    for (words, 0..) |word, i| values[i] = @bitCast(word);
-    var result: [1]f32 = undefined;
-    sumCudaExpertRanks(&values, &result, 1, 1);
-    try std.testing.expectEqual(@as(u32, 46683) << 16, @as(u32, @bitCast(result[0])));
 }
 
 test "DiffusionGemma CUDA grouped expert sums against the reference capture" {
@@ -626,18 +612,18 @@ pub const RoutedExperts = struct {
         return cb.multiply(rounded, expanded);
     }
 
-    fn mixGroupedRanks(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, indices: []const usize) !CT {
+    fn mixGroupedRanks(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, inverse: []const usize) !CT {
         if (@import("build_options").enable_cuda and cb.kind() == .cuda and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_EXPERT_MIX", arithmetic.qualifiedGroupedSource(cb))) {
-            if (try @import("../ops/cuda/cuda_compute.zig").gatherWeightedPairs8(cb, grouped, indices, routes.route_weights, routes.rows, self.down.rows)) |mixed| {
+            if (try @import("../ops/cuda/cuda_compute.zig").gatherWeightedPairs8(cb, grouped, inverse, routes.route_weights, routes.rows, self.down.rows)) |mixed| {
                 defer cb.free(mixed);
                 return self.normalizeMix(cb, mixed);
             }
         }
         if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
             std.log.info("diffusion_broadcast caller=weighted_rank rows={d} width={d} calls={d}", .{ routes.rows, self.down.rows, routes.top_k });
-        const positions = try allocator.alloc(i64, indices.len);
+        const positions = try allocator.alloc(i64, inverse.len);
         defer allocator.free(positions);
-        for (indices, 0..) |route, slot| positions[(route % 8) * routes.rows + route / 8] = @intCast(slot);
+        for (inverse, 0..) |slot, route| positions[(route % 8) * routes.rows + route / 8] = @intCast(slot);
         var sum: ?CT = null;
         defer if (sum) |tensor| cb.free(tensor);
         // Preserve sumCudaExpertRanks' four two-lane sums and left-to-right accumulation.
@@ -668,27 +654,13 @@ pub const RoutedExperts = struct {
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         const count = try std.math.mul(usize, routes.rows, routes.top_k);
         if (routes.rows == 0 or routes.top_k == 0 or shape[0] != routes.rows or shape[1] != width or routes.expert_ids.len != count or routes.route_weights.len != count) return error.InvalidShape;
-        // Bucket route indices in their original order. Each projection and rank
-        // reduction then sees the same batch ordering as the router produced.
-        const ends = try allocator.alloc(usize, self.experts);
-        defer allocator.free(ends);
-        @memset(ends, 0);
-        for (routes.expert_ids) |expert| {
-            if (expert >= self.experts) return error.InvalidMoeConfig;
-            ends[expert] += 1;
-        }
-        var offset: usize = 0;
-        for (ends) |*end| {
-            const size = end.*;
-            end.* = offset;
-            offset += size;
-        }
-        const indices = try allocator.alloc(usize, count);
-        defer allocator.free(indices);
-        for (routes.expert_ids, 0..) |expert, index| {
-            indices[ends[expert]] = index;
-            ends[expert] += 1;
-        }
+        const packing = expert_projection.ExpertRoutePacking.init(allocator, routes.expert_ids, self.experts) catch |err| switch (err) {
+            error.InvalidExpert => return error.InvalidMoeConfig,
+            else => return err,
+        };
+        defer packing.deinit(allocator);
+        const ends = packing.ends;
+        const indices = packing.forward;
         const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
         const metal_grouped = cb.kind() == .metal and mps_reference.active() and
@@ -700,7 +672,7 @@ pub const RoutedExperts = struct {
         const grouped = if (metal_grouped or cuda_grouped) readback: {
             const projected = try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control);
             defer cb.free(projected);
-            if (cuda_grouped and routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, indices);
+            if (cuda_grouped and routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, packing.inverse);
             break :readback try cb.toFloat32(projected, allocator);
         } else null;
         defer if (grouped) |values| allocator.free(values);

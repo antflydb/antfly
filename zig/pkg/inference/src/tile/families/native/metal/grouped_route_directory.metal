@@ -71,7 +71,12 @@ kernel void compact_expert_runs(device uint *histogram [[buffer(0)]],
         histogram[ix] = count;
         count += n;
     }
-    const uint nt = count > 8 ? (count + s.tile_rows - 1) / s.tile_rows : 0;
+#if defined(ANTFLY_TILED_SHORT_EXPERT_RUNS)
+    constexpr uint short_limit = 0;
+#else
+    constexpr uint short_limit = 8;
+#endif
+    const uint nt = count > short_limit ? (count + s.tile_rows - 1) / s.tile_rows : 0;
     threadgroup uint3 contributions[128];
     contributions[expert] = uint3(first, count, nt);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -131,20 +136,21 @@ kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(
     for (uint i = 0; i < run.tiles; ++i)
         projection_tiles[run.tile_start + i] = uint2(expert, i);
     const bool last = run.count && run.start + run.count == shape.z;
+    const bool use_short = run.count && run.tiles == 0;
     uint short_start = 0;
-    if (last || (run.count && run.count <= 8)) {
+    if (last || use_short) {
         for (uint i = 0; i < 128; ++i) {
             const ExpertRun other = runs[i];
-            if (other.count <= 8 && other.start < run.start) short_start += other.count;
+            if (other.tiles == 0 && other.start < run.start) short_start += other.count;
         }
-        if (run.count <= 8) {
+        if (use_short) {
             for (uint row = 0; row < run.count; ++row)
                 short_rows[short_start + row] = uint2(run.start + row, expert);
         }
     }
     if (last) {
         grid[3] = shape.y / 8u;
-        grid[4] = short_start + (run.count <= 8 ? run.count : 0);
+        grid[4] = short_start + (use_short ? run.count : 0);
         grid[5] = 1;
         grid[0] = shape.y / 64u;
         grid[1] = run.tile_start + run.tiles;

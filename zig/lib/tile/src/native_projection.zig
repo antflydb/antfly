@@ -17,6 +17,91 @@
 //! initialization, reduction/MMA schedule and epilogue publication.
 const render = @import("source_template.zig").render;
 
+/// Stable route packing by ascending expert ID. Within each expert, routes
+/// retain the router's token/rank order. The inverse addresses grouped output
+/// from the original token/rank slot used by the weighted reduction.
+pub const ExpertRoutePacking = struct {
+    storage: []usize,
+    ends: []const usize,
+    forward: []const usize,
+    inverse: []const usize,
+
+    pub fn init(allocator: @import("std").mem.Allocator, ids: []const u32, experts: usize) !ExpertRoutePacking {
+        const std = @import("std");
+        const storage = try allocator.alloc(usize, try std.math.add(usize, experts, try std.math.mul(usize, ids.len, 2)));
+        errdefer allocator.free(storage);
+        const ends = storage[0..experts];
+        const forward = storage[experts..][0..ids.len];
+        const inverse = storage[experts + ids.len ..];
+        @memset(ends, 0);
+        for (ids) |expert| {
+            if (expert >= experts) return error.InvalidExpert;
+            ends[expert] += 1;
+        }
+        var offset: usize = 0;
+        for (ends) |*end| {
+            const count = end.*;
+            end.* = offset;
+            offset += count;
+        }
+        for (ids, 0..) |expert, route| {
+            const grouped = ends[expert];
+            forward[grouped] = route;
+            inverse[route] = grouped;
+            ends[expert] += 1;
+        }
+        return .{ .storage = storage, .ends = ends, .forward = forward, .inverse = inverse };
+    }
+
+    pub fn deinit(self: ExpertRoutePacking, allocator: @import("std").mem.Allocator) void {
+        allocator.free(self.storage);
+    }
+};
+
+test "expert route packing preserves rank order within each expert and maps it back" {
+    const testing = @import("std").testing;
+    const packing = try ExpertRoutePacking.init(testing.allocator, &.{ 3, 1, 3, 0, 1, 3 }, 5);
+    defer packing.deinit(testing.allocator);
+    try testing.expectEqualSlices(usize, &.{ 1, 3, 3, 6, 6 }, packing.ends);
+    try testing.expectEqualSlices(usize, &.{ 3, 1, 4, 0, 2, 5 }, packing.forward);
+    for (packing.forward, 0..) |route, grouped| try testing.expectEqual(grouped, packing.inverse[route]);
+    try testing.expectError(error.InvalidExpert, ExpertRoutePacking.init(testing.allocator, &.{5}, 5));
+}
+
+/// Pair ranks separated by four, then add the four results in rank order.
+/// This consumes separately rounded products and publishes a BF16 result.
+pub fn sumWeightedRankPairs8(lanes: []const f32, width: usize, column: usize) f32 {
+    @setFloatMode(.strict);
+    var sum = lanes[column] + lanes[4 * width + column];
+    inline for (1..4) |rank| sum += lanes[rank * width + column] + lanes[(rank + 4) * width + column];
+    return @import("fexpr.zig").roundBf16Value(sum);
+}
+
+test "ordered expert rank pairs preserve BF16 midpoint" {
+    // Actual FP32 products, decoder layer zero, canvas row zero, column 1144.
+    const words = [_]i32{ -1130580059, 1012734266, -1163454987, -1133709336, 1007521762, 1011638806, -1140140274, 1007618084 };
+    var values: [8]f32 = undefined;
+    for (words, 0..) |word, i| values[i] = @bitCast(word);
+    const result = sumWeightedRankPairs8(&values, 1, 0);
+    try @import("std").testing.expectEqual(@as(u32, 46683) << 16, @as(u32, @bitCast(result)));
+}
+
+/// CUDA widening, separate F32 products and pair additions, then BF16 publication.
+pub const cuda_sum_weighted_rank_pairs8 =
+    \\    float sum;
+    \\    #pragma unroll
+    \\    for (unsigned rank = 0; rank < 4; ++rank) {
+    \\        const uint2 a = routes[row * 8 + rank];
+    \\        const uint2 b = routes[row * 8 + rank + 4];
+    \\        const float x = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)a.x * width + column]));
+    \\        const float y = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)b.x * width + column]));
+    \\        const float pair = __fadd_rn(__fmul_rn(x, __uint_as_float(a.y)),
+    \\                                    __fmul_rn(y, __uint_as_float(b.y)));
+    \\        sum = rank == 0 ? pair : __fadd_rn(sum, pair);
+    \\    }
+    \\    output[i] = __bfloat162float(__float2bfloat16_rn(sum));
+;
+
 /// Projection tiles over stable runs of routed rows. All three descriptor
 /// planes use the grouped output row order, including short expert runs.
 pub const GroupedRowTiles = struct {
