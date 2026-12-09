@@ -513,12 +513,39 @@ def assert_public_sql_recovery(
 ):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
+
+    def observe_operation(endpoint, receipt):
+        status, body = json_request(
+            endpoint + "/operations/status",
+            "POST",
+            {"recovery_token": receipt["recovery_token"]},
+            timeout=25,
+        )
+        recovered = json.loads(body)
+        assert status == 200, (status, recovered)
+        assert recovered["recovery_token"] == receipt["recovery_token"], recovered
+        return recovered
+
+    def recover_create(endpoint, receipt):
+        deadline = time.monotonic() + 25
+        while True:
+            recovered = observe_operation(endpoint, receipt)
+            if recovered["state"] == "committed":
+                return recovered
+            assert recovered["state"] in ("unknown", "pending"), recovered
+            assert time.monotonic() < deadline, recovered
+            time.sleep(0.5)
+
     statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
     deadline = time.monotonic() + 25
     while True:
         status, body = json_request(api, "POST", {"statement": statement}, timeout=20)
         reply = json.loads(body)
         if status == 200:
+            break
+        receipt = reply.get("catalog_receipt") or {}
+        if status == 409 and receipt.get("state") == "unknown":
+            reply["catalog_receipt"] = recover_create(api, receipt)
             break
         # Only retry the explicit refusal to admit the DDL while the relation
         # name and constraint occupancy index is still being published.
@@ -860,14 +887,53 @@ def assert_public_sql_recovery(
         read_child(survivor, [])
         return
     if sql_drop:
+        views = ()
+
+        def retirement_sources(voter):
+            names = (name, *views)
+            result = catalog_call(
+                cluster,
+                voter,
+                {
+                    "resolve_many": {
+                        "sql_sources": [{"name": {"table": source}} for source in names]
+                    }
+                },
+            )
+            assert result["sql_sources_resolved"] and len(result["sql_sources"]) == len(
+                names
+            ), result
+            return result["sql_sources"]
+
+        if sql_drop == "cascade-views":
+            views = (f"{name}_view", f"{name}_nested")
+            for view, source in zip(views, (name, views[0])):
+                status, reply = mutate(
+                    api, f"CREATE VIEW {view} AS SELECT id FROM {source}"
+                )
+                receipt = reply.get("catalog_receipt") or {}
+                if status == 409 and receipt.get("state") == "unknown":
+                    reply["catalog_receipt"] = recover_create(api, receipt)
+                else:
+                    assert status == 200, (status, reply)
+                assert reply["catalog_receipt"]["state"] == "committed", reply
+            sources = retirement_sources(2)
+            assert "table" in sources[0]["value"], sources
+            assert all("view" in source["value"] for source in sources[1:]), sources
+            assert retirement_sources(3) == sources
+            status, reply = mutate(survivor, f"SELECT id FROM {views[-1]}")
+            assert status == 200 and reply["rows"] == [["a"]], (status, reply)
+            status, reply = mutate(api, f"DROP TABLE {name} RESTRICT")
+            assert status == 400 and reply.get("code") == "2BP01", (status, reply)
+        cascade = sql_drop in ("cascade", "cascade-views")
         statement = f"DROP TABLE {name}"
-        if sql_drop == "cascade":
+        if cascade:
             statement += " CASCADE"
         status, body = json_request(api, "POST", {"statement": statement}, timeout=25)
         reply = json.loads(body)
         assert status in (200, 202), (status, reply)
         assert reply["mutation_outcome"] in ("committed", "committed_pending"), reply
-        if sql_drop == "cascade":
+        if cascade:
             receipt = reply["catalog_receipt"]
             assert receipt["kind"] == "table" and receipt["recovery_token"], receipt
         else:
@@ -877,10 +943,17 @@ def assert_public_sql_recovery(
                 assert receipt["fk_generation_publication_id"], receipt
 
         deadline = time.monotonic() + 40
+        removed = [None] * (1 + len(views))
         while True:
-            remaining = (resolve(2), resolve(3))
-            if remaining == (None, None):
-                break
+            if views:
+                remaining = (retirement_sources(2), retirement_sources(3))
+                assert all(all(cut) or cut == removed for cut in remaining), remaining
+                if remaining == (removed, removed):
+                    break
+            else:
+                remaining = (resolve(2), resolve(3))
+                if remaining == (None, None):
+                    break
             if time.monotonic() >= deadline:
                 queue = catalog_call(cluster, 2, {"table_retirement_queue": 0})
                 work = None
@@ -892,19 +965,17 @@ def assert_public_sql_recovery(
             time.sleep(0.5)
         restart_catalog_majority(cluster)
         assert resolve(2) is None and resolve(3) is None
-        if sql_drop == "cascade":
-            status, body = json_request(
-                survivor + "/operations/status",
-                "POST",
-                {"recovery_token": receipt["recovery_token"]},
-                timeout=25,
-            )
-            recovered = json.loads(body)
-            assert status == 200 and recovered["state"] == "committed", (
-                status,
-                recovered,
-            )
-            assert recovered["recovery_token"] == receipt["recovery_token"], recovered
+        if views:
+            assert retirement_sources(2) == removed == retirement_sources(3)
+        if cascade:
+            recovered = observe_operation(survivor, receipt)
+            assert recovered["state"] == "committed", recovered
+        for view in views:
+            for node in (100, 101):
+                status, reply = mutate(
+                    apis[node] + "/db/v1/sql", f"SELECT id FROM {view}"
+                )
+                assert status == 400 and reply.get("code") == "42P01", (status, reply)
         return
 
     write(survivor, f"UPDATE {name} SET score = 11 WHERE id = 'a'")
@@ -1844,6 +1915,13 @@ if __name__ == "__main__":
         help="Verify queued SQL CASCADE retirement across cold metadata restarts",
     )
     qualification.add_argument(
+        "--sql-drop-cascade-views",
+        dest="sql_drop",
+        action="store_const",
+        const="cascade-views",
+        help="Verify SQL CASCADE removes dependent views across cold metadata restarts",
+    )
+    qualification.add_argument(
         "--sql-fk",
         type=Path,
         metavar="ANTFLY_CLI",
@@ -1895,7 +1973,9 @@ if __name__ == "__main__":
         )
         raise SystemExit(0)
     if args.sql_drop:
-        operation = "DROP TABLE CASCADE" if args.sql_drop == "cascade" else "DROP TABLE"
+        operation = (
+            "DROP TABLE" if args.sql_drop == "restrict" else "DROP TABLE CASCADE"
+        )
         print(
             f"Public SQL {operation} retired the populated table and the deletion "
             "survived a cold metadata majority restart."

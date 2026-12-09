@@ -1332,6 +1332,7 @@ pub const Detail = enum(c_int) {
     body_buffer_allocation_failed = 1229,
     identified_batch_unsupported = 1230,
     request_conflict = 1231,
+    sql_dependent_objects_exist = 1232,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2652,6 +2653,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.GraphConstraintNotValidated => status(.retryable, .graph_constraint_not_validated),
         error.GraphConstraintAlreadyExists => status(.conflict, .graph_constraint_already_exists),
         error.TransactionPrepareAbortedGraphCycle => status(.conflict, .transaction_prepare_aborted_graph_cycle),
+        error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
             // Private error identities cannot cross this stable ABI. Retain
@@ -3125,6 +3127,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .graph_constraint_not_validated => "GraphConstraintNotValidated",
         .graph_constraint_already_exists => "GraphConstraintAlreadyExists",
         .transaction_prepare_aborted_graph_cycle => "TransactionPrepareAbortedGraphCycle",
+        .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
         .sql_feature_not_supported => "SqlFeatureNotSupported",
@@ -4607,6 +4610,13 @@ test "materialized view mutation rejection retains exact runtime boundary identi
     try std.testing.expectEqual(@backingInt(Code.forbidden), result.code);
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStatus(result));
     try std.testing.expectEqual(error.MaterializedViewReadOnly, errorFromStableName("MaterializedViewReadOnly").?);
+}
+
+test "dependent catalog objects retain their conflict across runtime callbacks" {
+    const result = statusFromError(error.SqlDependentObjectsExist);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1232), result.detail);
+    try std.testing.expectEqual(error.SqlDependentObjectsExist, errorFromStatus(result));
 }
 
 test "reader failures preserve retry semantics and GCS failures preserve scope semantics" {

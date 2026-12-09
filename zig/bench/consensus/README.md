@@ -92,6 +92,9 @@ no foreign-key parents. Both metadata voters must report the relation absent
 and still report it absent after a cold restart.
 Use `--sql-drop-cascade` to exercise the queued retirement worker for the same
 table and recover its committed operation receipt after the restart.
+Use `--sql-drop-cascade-views` to add two levels of ordinary views. The test
+executes a query through both views, verifies that RESTRICT refuses the drop,
+and checks that each catalog read sees the table and views disappear together.
 
 ### Mixed reads and writes through the public API
 

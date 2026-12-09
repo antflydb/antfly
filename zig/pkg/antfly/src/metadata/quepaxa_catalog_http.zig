@@ -500,6 +500,19 @@ fn AdapterFor(comptime Group: type) type {
             return mutation.kind == .table and (mutation.action == .create or mutation.action == .drop);
         }
 
+        fn supportsPreparedCatalogMutation(mutation: @import("antfly_local_sources").system_catalog_domain.Mutation, view: ?@import("../system_catalog/views.zig").Mutation) bool {
+            if (mutation.kind != .view) return supportsTableCatalogMutation(mutation);
+            const change = (view orelse return false).operation;
+            return switch (change) {
+                .publish => |publish| publish.definition.requiredFormat() < 3 or
+                    Catalog.table_topology_version >= topology_protocol.sql_document_view_indexes_version,
+                .rename => true,
+                // Cascading drops can retire a dependent materialized view's
+                // physical backing, which needs shard retirement.
+                .drop => |drop| !drop.materialized and !drop.cascade,
+            };
+        }
+
         fn mutateSqlSequence(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const operations = @import("../system_catalog/operations.zig");
             const max_attempts = 4;
@@ -561,11 +574,11 @@ fn AdapterFor(comptime Group: type) type {
                     return operations.mutate(&session, a, request, mutation);
                 },
                 .sql_catalog_prepare => |prepare| {
-                    if (!supportsTableCatalogMutation(prepare.request.mutation)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(prepare.request.mutation, if (prepare.view) |view| view.mutation else null)) return error.UnsupportedOperation;
                     return operations.prepareSqlCatalog(&session, a, request, prepare);
                 },
                 .sql_catalog_mutate => |command| {
-                    if (!supportsTableCatalogMutation(command.mutation)) return error.UnsupportedOperation;
+                    if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
                     return operations.mutateSqlCatalog(&session, a, request, command);
                 },
                 .sql_sequence_prepare,
