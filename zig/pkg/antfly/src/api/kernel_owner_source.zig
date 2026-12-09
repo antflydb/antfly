@@ -5063,7 +5063,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (self.publicationPendingLocked(group_id, table_name)) return error.StorageReadTemporarilyUnavailable;
         var stale_index: ?usize = null;
         for (self.entries.items, 0..) |entry, index| {
-            if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
+            if (entry.group_id != group_id) continue;
+            if (!std.mem.eql(u8, entry.table_name, table_name)) {
+                // A new binding must wait until teardown releases the group directory.
+                if (entry.closing) return error.StorageKernelOwnerTransitionRequired;
+                continue;
+            }
             // During another group's recovery, only an exact warm lease may
             // bypass lifecycle serialization. Never initiate retirement or
             // reconfiguration through this path. All normal fences below apply.

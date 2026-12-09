@@ -3773,7 +3773,7 @@ const OpeningLookupBridge = struct {
         const reader = self.reader orelse return storageOwnerStatusFromError(error.StorageReadTemporarilyUnavailable);
         var parsed = std.json.parseFromSlice(table_reads_api.StorageKernelLookupWireRequest, self.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
         defer parsed.deinit();
-        var result = (reader.lookup(reader.ptr, self.alloc, parsed.value.key, parsed.value.options()) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
+        var result = (reader.lookup(self.alloc, parsed.value.key, parsed.value.options()) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
         defer result.deinit(self.alloc);
         const bytes = dupBytes(result.json) catch return .out_of_memory;
         out.* = .{ .buffer = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) }, .version = result.version orelse 0 };
