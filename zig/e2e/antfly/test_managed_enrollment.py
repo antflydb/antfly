@@ -505,7 +505,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         return self.data_api_urls.index(url + "/db/v1"), verify_receipt
 
     def exercise_document_access(
-        self, roles: tuple[str, ...], notes: str, diagnosis: str | None = None
+        self,
+        roles: tuple[str, ...],
+        notes: str,
+        diagnosis: str | None = None,
+        *,
+        cold_restart: bool = False,
     ) -> None:
         api = self.data_api_urls[0]
         admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -617,6 +622,30 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 == 403
             )
             assert session.get(document, timeout=5).json() == public_row
+            if cold_restart:
+                for process in self.data_procs:
+                    process.kill()
+                for index, process in enumerate(self.data_procs):
+                    process.wait(timeout=10)
+                    self.restart_crashed_node(metadata=False, index=index)
+
+                def reopened_document():
+                    result = session.get(document, timeout=5)
+                    return result if result.status_code == 200 else None
+
+                reopened = wait_until(reopened_document, timeout_s=45)
+                assert reopened is not None, self.debug_logs()
+                assert reopened.json() == public_row
+                assert (
+                    reopened.headers["X-Antfly-Version"]
+                    == public.headers["X-Antfly-Version"]
+                )
+                assert (
+                    session.get(
+                        document, params={"decrypt": "true"}, timeout=5
+                    ).status_code
+                    == 403
+                )
 
 
 @pytest.fixture
@@ -1431,7 +1460,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         diagnosis = (
             "protected-diagnosis-" + secrets.token_hex(12) if multiple_fields else None
         )
-        cluster.exercise_document_access(role_names, document_notes, diagnosis)
+        cluster.exercise_document_access(
+            role_names, document_notes, diagnosis, cold_restart=strict_pq
+        )
         notes = document_notes.encode()
 
     secrets_to_scan = [notes, base64.b64encode(notes)]
