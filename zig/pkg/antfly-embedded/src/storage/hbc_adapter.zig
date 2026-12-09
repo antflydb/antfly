@@ -10354,9 +10354,13 @@ pub const HBCIndex = struct {
             )))
         {
             if (!try self.startExperimentalPostingCheckpointBuild(posting_store, null)) {
-                // A live immutable generation is normally available. Retain
-                // the synchronous LSM fallback for fail-closed recovery paths.
-                _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
+                // A deferred live build still owns its retry policy. Only
+                // recovery without an immutable generation needs the LSM scan.
+                if (self.retainCurrentExperimentalPostingReadGeneration()) |live| {
+                    live.release();
+                } else {
+                    _ = try self.publishExperimentalPostingCheckpoint(posting_store.covered_source_sequence);
+                }
             }
         }
         if (posting_store.wal_committed_bytes >= managedPostingIdleCheckpointWalBytes and
@@ -28023,6 +28027,17 @@ test "native posting initial acceleration is distinct from later consolidation" 
     // Pin the deadline so a slow sanitizer/CI host cannot turn this admission
     // assertion into a wall-clock race. A changed revision must bypass it.
     idx.native_acceleration_retry.not_before_ns = std.math.maxInt(u64);
+    {
+        const live = idx.retainCurrentExperimentalPostingReadGeneration().?;
+        defer live.release();
+        const previous_deadline = live.row_debt_deadline_ns;
+        defer live.row_debt_deadline_ns = previous_deadline;
+        live.row_debt_deadline_ns = 0;
+        try idx.maintainExperimentalPostingCheckpoint(&idx.experimental_posting_write_store.?);
+        const after_maintenance = try idx.experimental_posting_write_store.?.storage.readFileAlloc(alloc, current_path, 4096);
+        defer alloc.free(after_maintenance);
+        try std.testing.expectEqualSlices(u8, current_before, after_maintenance);
+    }
     try std.testing.expect(!try idx.requestNativePostingAcceleration());
     try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     // Unavailable is retryable; corruption is not. A new dependency revision
