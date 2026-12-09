@@ -3973,7 +3973,7 @@ pub const Opened = struct {
         self.orderPayloadReadsByLocation(ProjectionReadRequest, requests);
     }
 
-    fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
+    pub fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
         const Order = struct {
             fn lessThan(opened: *const Opened, a: Request, b: Request) bool {
                 if (a.located == .wal) return b.located != .wal;

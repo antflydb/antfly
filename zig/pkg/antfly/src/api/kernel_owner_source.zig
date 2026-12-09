@@ -63,6 +63,15 @@ fn platformDeadlineContext(context: request_operation.RequestContext) !request_o
     return context.platformDeadline();
 }
 
+test "cold serving document lookups join recovery without enlisting maintenance" {
+    const Controls = ProvisionedKernelOwnerSource.ReadControls;
+    const foreground = Controls.forLookup(.{ .fields = &.{"title"}, .execution_deadline_ns = 123 });
+    try std.testing.expectEqual(.join, foreground.recovery);
+    try std.testing.expectEqual(@as(?u64, 123), foreground.execution_deadline_ns);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .relational_topology_json = "{\"mode\":\"generation_gc\"}" }).recovery);
+    try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
+}
+
 test "query joins cold owner recovery while a warm shard serves and releases" {
     const Source = ProvisionedKernelOwnerSource;
     const io = std.testing.io;
@@ -89,23 +98,30 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
             self.proceed.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
         }
 
-        fn query(src: *Source, group: u64, path: []const u8) !void {
+        fn query(src: *Source, group: u64, path: []const u8, document: bool) !void {
             const desc: descriptor_contract.Descriptor = .{
                 .lsm_root_generation = table_reads.backend_current_root_generation,
                 .identity = .{ .table_id = group, .shard_id = group, .range_id = group },
             };
             // Exercise both ordinary query execution and the shared admission
             // used for distributed text statistics and aggregation partials.
-            const controls: Source.ReadControls = if (group == 1) .{ .recovery = .reuse_warm } else .forQuery(.{});
+            const controls: Source.ReadControls = if (document) .forLookup(.{}) else if (group == 1) .{ .recovery = .reuse_warm } else .forQuery(.{});
             var lease = try src.acquireDescriptorWithMode(group, "docs", path, desc, false, .resident, controls);
             defer lease.deinit();
             var child = lease.cloneRead();
             defer child.deinit();
+            if (document) {
+                if (child.owner().lookupJson("docs", "{\"key\":\"missing\"}")) |value| {
+                    var response = value;
+                    response.deinit();
+                } else |err| if (err != error.NotFound) return err;
+                return;
+            }
             var response = try child.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
             defer response.deinit();
         }
     };
-    try Fixture.query(&source, 1, a_path);
+    try Fixture.query(&source, 1, a_path, false);
     const warm_descriptor: descriptor_contract.Descriptor = .{
         .lsm_root_generation = table_reads.backend_current_root_generation,
         .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
@@ -115,13 +131,13 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     var gate: Fixture = .{};
     source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
     defer source.test_apply_control_hooks = null;
-    var first = try io.concurrent(Fixture.query, .{ &source, 2, b_path });
+    var first = try io.concurrent(Fixture.query, .{ &source, 2, b_path, false });
     defer {
         gate.proceed.set(io);
         first.await(io) catch {};
     }
     try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path });
+    var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path, true });
     defer {
         gate.proceed.set(io);
         second.await(io) catch {};
@@ -139,7 +155,7 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     inspection.retain();
     inspection.requestTransientRetirement();
     inspection.downgrade();
-    try Fixture.query(&source, 1, a_path);
+    try Fixture.query(&source, 1, a_path, false);
     inspection.deinit();
     // A's initial attempt saw a busy cold slot. A has since become warm,
     // and B now owns the slot before the retry registers a waiter.
@@ -1188,6 +1204,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub fn writeSource(self: *ProvisionedKernelOwnerSource) table_write_source.TableWriteSource {
         return .{
             .ptr = self,
+            .shares_group_owner_with_reads = true,
             .vtable = &.{
                 .batch = unsupportedTopLevelBatch,
                 .batch_group_local = batchGroupLocal,
@@ -3543,7 +3560,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ReadControls = struct {
         // Auxiliary query reads can reuse warm owners while retaining their
-        // bounded transition timeout. Only search requests join cold recovery.
+        // bounded transition timeout. Foreground searches and document lookups join cold recovery.
         recovery: enum { serialize, reuse_warm, join } = .serialize,
         cold_recheck: ?*ColdOwnerOpen.Waiter = null,
 
@@ -3555,6 +3572,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         apply_open: ?*const ApplyOpen = null,
         prepare_graph_indexes: bool = false,
         allow_deferred_catalog: bool = false,
+
+        fn forLookup(opts: db_types.LookupOptions) ReadControls {
+            var controls = from(opts);
+            // Internal probes can themselves be part of opening or publishing
+            // the owner. Never make such a probe wait on its own recovery.
+            if (!@import("antfly_local_sources").api_local_query_contract.integrityLookupMode(opts) and
+                opts.restore_staging_scope == null and !opts.cypher_prepare)
+                controls.recovery = .join;
+            return controls;
+        }
 
         fn forQuery(req: db_types.SearchRequest) ReadControls {
             var controls = from(req);
@@ -5859,7 +5886,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try self.prepareLookupRead(group_id, key, opts, consistency);
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
-        var controls = ReadControls.from(opts);
+        var controls = ReadControls.forLookup(opts);
         controls.allow_deferred_catalog = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"identity\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_publication\"}") or
             fkGenerationSourceDeferredLookupAllowed(key, opts, consistency);

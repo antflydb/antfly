@@ -2456,6 +2456,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "native memory HTTP validates route and space without loading a model",
         "native memory HTTP and MCP share persistent storage and private provenance",
     };
+    const cold_serving_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{ "cold serving", "query joins cold owner recovery" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-serving-test", "Check cold catalog, document and group admission without a workload replay")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_serving_tests).step);
+
     const read_availability_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = read_availability_filters,

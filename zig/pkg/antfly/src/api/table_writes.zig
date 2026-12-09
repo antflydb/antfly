@@ -10618,28 +10618,55 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_ready.broadcast(io);
     }
 
-    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
+    fn waitForGroupOperation(self: *ProvisionedTableWriteSource, io: Io, cancellation: db_mod.types.CancellationToken) !void {
+        if (cancellation.ptr == null) return self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
+        // Condition signals wake admitted work immediately. A bounded wait
+        // also observes tokens that cannot signal this condition.
+        self.table_activity_ready.waitTimeout(io, &self.table_activity_mutex, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } }) catch |err| if (err != error.Timeout) return err;
+        self.table_activity_mutex.unlock(io);
+        defer self.table_activity_mutex.lockUncancelable(io);
+        try cancellation.check();
+    }
+
+    const GroupReadAdmission = enum { exclusive, shared_owner };
+
+    const GroupAdmissionBlocker = enum { retiring, structural, restore, reader, status, group_operation, transition, generation };
+
+    fn reportGroupBlocker(id: ?u64, group_id: u64, last: *?GroupAdmissionBlocker, blocker: GroupAdmissionBlocker) void {
+        const batch_id = id orelse return;
+        if (last.* == blocker) return;
+        last.* = blocker;
+        std.log.info("antfly_stall_admission batch={d} group={d} blocker={s}", .{ batch_id, group_id, @tagName(blocker) });
+    }
+
+    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
         const io = self.tableActivityIo();
+        var last_blocker: ?GroupAdmissionBlocker = null;
         while (self.retiring_replica_groups.contains(group_id)) {
-            self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
+            reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
+            try self.waitForGroupOperation(io, cancellation);
         }
         self.activityEntryLocked(table_name, group_id).operation_waiters += 1;
+        errdefer self.cancelGroupOperationWaiterLocked(table_name, group_id);
         while (true) {
             if (self.retiring_replica_groups.contains(group_id)) {
-                self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
+                reportGroupBlocker(trace_id, group_id, &last_blocker, .retiring);
+                try self.waitForGroupOperation(io, cancellation);
                 continue;
             }
             if (self.findTableActivityLocked(table_name, null)) |index| {
                 const entry = self.active_table_activities.items[index];
-                if (entry.structural_active or entry.restore_preparations > 0 or entry.read_request_active > 0 or entry.status_request_active > 0) {
-                    self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
+                if (entry.structural_active or entry.restore_preparations > 0 or (admission == .exclusive and (entry.read_request_active > 0 or entry.status_request_active > 0))) {
+                    reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.structural_active) .structural else if (entry.restore_preparations > 0) .restore else if (entry.read_request_active > 0) .reader else .status);
+                    try self.waitForGroupOperation(io, cancellation);
                     continue;
                 }
             }
             if (self.findTableActivityLocked(table_name, group_id)) |index| {
                 const entry = self.active_table_activities.items[index];
                 if (entry.operation_active or entry.transition_waiters > 0 or entry.generation_preparation_active) {
-                    self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
+                    reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.operation_active) .group_operation else if (entry.transition_waiters > 0) .transition else .generation);
+                    try self.waitForGroupOperation(io, cancellation);
                     continue;
                 }
             }
@@ -10647,7 +10674,7 @@ pub const ProvisionedTableWriteSource = struct {
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
             entry.operation_active = true;
-            entry.operation_allows_reads = false;
+            entry.operation_allows_reads = admission == .shared_owner;
             return;
         }
     }
@@ -11027,7 +11054,15 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        self.beginGroupOperationLocked(table_name, group_id);
+        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null) catch unreachable;
+    }
+
+    fn beginBatchGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
+        try cancellation.check();
+        const io = self.tableActivityIo();
+        try self.table_activity_mutex.lock(io);
+        defer self.table_activity_mutex.unlock(io);
+        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id);
     }
 
     pub fn testingMarkTableRequestActive(self: *ProvisionedTableWriteSource, table_name: []const u8) void {
@@ -20289,6 +20324,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .repair_artifact_issues_group_local_controlled = repairArtifactIssuesGroupLocalControlled,
                 .update_document_artifact_child_range_placement_group_local = updateDocumentArtifactChildRangePlacementGroupLocal,
                 .apply_document_artifact_child_range_batch_group_local = applyDocumentArtifactChildRangeBatchGroupLocal,
+                .published_runtime_statuses = publishedRuntimeStatuses,
                 .local_runtime_statuses = localRuntimeStatuses,
                 .request_table_structural_reconcile = requestTableStructuralReconcile,
                 .request_table_index_structural_reconcile = requestTableIndexStructuralReconcile,
@@ -21793,7 +21829,8 @@ pub const ProvisionedTableWriteSource = struct {
         }
 
         for (grouped.items) |group| {
-            db_mod.types.write_stall_trace.phase(db_mod.types.write_stall_trace.batch(group.writes.items), "group_admission");
+            const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
+            db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
             if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
                 if (self.writeCoalescerActive(table_name, group.group_id)) {
                     try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
@@ -21804,7 +21841,12 @@ pub const ProvisionedTableWriteSource = struct {
                     try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
                 }
             } else {
-                self.beginGroupOperation(table_name, group.group_id);
+                const owner = if (group.route_fence != null and group.route_fence.?.route.execution == .native_local)
+                    self.groupLocalWriteSource()
+                else
+                    self.local_write_source;
+                const admission: GroupReadAdmission = if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
+                try self.beginBatchGroupOperation(table_name, group.group_id, cancellation, admission, trace_id);
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             }
@@ -23940,6 +23982,12 @@ pub const ProvisionedTableWriteSource = struct {
             try db.markTransactionParticipantResolved(txn_id, participant);
             self.finishTransientManagedDbWriteBeforeClose(table_name, group_id, &db);
         }
+    }
+
+    fn publishedRuntimeStatuses(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8) !?runtime_status.LocalTableRuntimeStatuses {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const cache = self.runtime_status_cache orelse return null;
+        return cache.snapshot(alloc, table_name);
     }
 
     fn localRuntimeStatuses(
@@ -33357,6 +33405,41 @@ else
     };
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
+
+test "cold serving write admission with a pinned reader and queued transition" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn check(ptr: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.calls += 1;
+            if (self.calls > 1) return error.Canceled;
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var read = source.readPreparation().beginRead("docs", .general).?;
+    defer read.deinit();
+    var probe: Probe = .{};
+    const token: db_mod.types.CancellationToken = .{ .ptr = &probe, .check_fn = Probe.check };
+    try source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null);
+    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+    source.endGroupOperation("docs", 7001);
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .exclusive, null));
+    const io = source.tableActivityIo();
+    source.table_activity_mutex.lockUncancelable(io);
+    source.activityEntryLocked("docs", 7001).transition_waiters += 1;
+    source.table_activity_mutex.unlock(io);
+    defer {
+        source.table_activity_mutex.lockUncancelable(io);
+        source.activityEntryLocked("docs", 7001).transition_waiters -= 1;
+        source.pruneTableActivityLocked("docs", 7001);
+        source.table_activity_mutex.unlock(io);
+    }
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null));
+    try std.testing.expectEqual(@as(usize, 0), source.testingGroupOperationWaiterCount("docs", 7001));
+}
 
 pub const consumer_tests = consumerTests();
 fn consumerTests() type {
