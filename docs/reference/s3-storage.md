@@ -190,7 +190,9 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
 ```
 
 After restoring an EBS snapshot, check that EC2 records the retained snapshot
-as the source of the volume attached to the recovery instance. Supply the
+as the source of the volume attached to the running recovery instance. The
+check compares the device reported by both EC2 APIs and rechecks the instance
+mapping before reporting success. Supply the
 snapshot owner's AWS account ID and the expected primary KMS key ARN for each
 resource. A replacement volume can have a different key. Run the command in
 the region of the snapshot used to create the volume. For a cross-region copy,

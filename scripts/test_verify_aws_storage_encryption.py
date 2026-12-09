@@ -197,11 +197,43 @@ class AwsEncryptionTest(unittest.TestCase):
             "Encrypted": True,
             "KmsKeyId": "replacement",
             "State": "in-use",
-            "Attachments": [{"InstanceId": "i-recovery", "State": "attached"}],
+            "Attachments": [
+                {"InstanceId": "i-recovery", "State": "attached", "Device": "/dev/sdf"}
+            ],
         }
 
-        def check(snapshots, volumes):
-            request = Mock(side_effect=[{"Snapshots": snapshots}, {"Volumes": volumes}])
+        def instance(device="/dev/sdf", attachment="attached", state="running"):
+            return {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-recovery",
+                                "State": {"Name": state},
+                                "BlockDeviceMappings": [
+                                    {
+                                        "DeviceName": device,
+                                        "Ebs": {
+                                            "VolumeId": "vol-new",
+                                            "Status": attachment,
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        def check(snapshots, volumes, first=None, last=None):
+            request = Mock(
+                side_effect=[
+                    first or instance(),
+                    {"Snapshots": snapshots},
+                    {"Volumes": volumes},
+                    last or instance(),
+                ]
+            )
             result = verify_restored_volume(
                 request,
                 "i-recovery",
@@ -212,7 +244,7 @@ class AwsEncryptionTest(unittest.TestCase):
                 "retained",
             )
             self.assertEqual(
-                request.call_args_list[0].args,
+                request.call_args_list[1].args,
                 (
                     "ec2",
                     "describe-snapshots",
@@ -222,9 +254,15 @@ class AwsEncryptionTest(unittest.TestCase):
                     "backup-account",
                 ),
             )
-            request.assert_called_with(
-                "ec2", "describe-volumes", "--volume-ids", "vol-new"
+            self.assertEqual(
+                request.call_args_list[2].args,
+                ("ec2", "describe-volumes", "--volume-ids", "vol-new"),
             )
+            for index in (0, 3):
+                self.assertEqual(
+                    request.call_args_list[index].args,
+                    ("ec2", "describe-instances", "--instance-ids", "i-recovery"),
+                )
             return result
 
         result = check([snapshot], [volume])
@@ -251,12 +289,28 @@ class AwsEncryptionTest(unittest.TestCase):
             ("Attachments", []),
             ("Attachments", [{"InstanceId": "i-other", "State": "attached"}]),
             ("Attachments", [{"InstanceId": "i-recovery", "State": "detaching"}]),
+            (
+                "Attachments",
+                [
+                    {
+                        "InstanceId": "i-recovery",
+                        "State": "attached",
+                        "Device": "/dev/sdg",
+                    }
+                ],
+            ),
         ):
             with self.subTest(volume_field=field), self.assertRaises(VerificationError):
                 check([snapshot], [{**volume, field: value}])
         for snapshots, volumes in (([], [volume]), ([snapshot], [])):
             with self.assertRaises(VerificationError):
                 check(snapshots, volumes)
+        with self.assertRaisesRegex(VerificationError, "single running instance"):
+            check([snapshot], [volume], first=instance(state="stopped"))
+        with self.assertRaisesRegex(VerificationError, "not attached on the instance"):
+            check([snapshot], [volume], last=instance(attachment="detaching"))
+        with self.assertRaisesRegex(VerificationError, "attachment changed"):
+            check([snapshot], [volume], last=instance(device="/dev/sdg"))
 
     def test_s3_checks_existing_version_and_recovery_authorization(self):
         default = {

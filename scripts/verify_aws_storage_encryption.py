@@ -44,20 +44,24 @@ def aws(region, profile, service, operation, *arguments):
     return json.loads(result.stdout)
 
 
+def running_instance(request, instance_id):
+    reservations = request("ec2", "describe-instances", "--instance-ids", instance_id)[
+        "Reservations"
+    ]
+    instances = [instance for res in reservations for instance in res["Instances"]]
+    if (
+        len(instances) != 1
+        or instances[0]["InstanceId"] != instance_id
+        or instances[0]["State"]["Name"] != "running"
+    ):
+        raise VerificationError("expected a single running instance")
+    return instances[0]
+
+
 def verify_node(request, instance_id, allowed_keys):
     def attachments():
-        reservations = request(
-            "ec2", "describe-instances", "--instance-ids", instance_id
-        )["Reservations"]
-        instances = [instance for res in reservations for instance in res["Instances"]]
-        if (
-            len(instances) != 1
-            or instances[0]["InstanceId"] != instance_id
-            or instances[0]["State"]["Name"] != "running"
-        ):
-            raise VerificationError("expected a single running instance")
         volumes = {}
-        for mapping in instances[0]["BlockDeviceMappings"]:
+        for mapping in running_instance(request, instance_id)["BlockDeviceMappings"]:
             if "Ebs" not in mapping:
                 raise VerificationError("found a device mapping outside EBS coverage")
             device, volume = mapping["DeviceName"], mapping["Ebs"]
@@ -100,6 +104,19 @@ def verify_node(request, instance_id, allowed_keys):
 def verify_restored_volume(
     request, instance_id, volume_id, volume_key, snapshot_id, owner, snapshot_key
 ):
+    def attached_device():
+        mappings = [
+            mapping
+            for mapping in running_instance(request, instance_id)["BlockDeviceMappings"]
+            if mapping.get("Ebs", {}).get("VolumeId") == volume_id
+        ]
+        if len(mappings) != 1 or mappings[0]["Ebs"]["Status"] != "attached":
+            raise VerificationError(
+                "replacement volume is not attached on the instance"
+            )
+        return mappings[0]["DeviceName"]
+
+    device = attached_device()
     snapshots = request(
         "ec2", "describe-snapshots", "--snapshot-ids", snapshot_id, "--owner-ids", owner
     )["Snapshots"]
@@ -128,12 +145,18 @@ def verify_restored_volume(
         or volume["Encrypted"] is not True
         or volume.get("KmsKeyId") != volume_key
         or not any(
-            item.get("InstanceId") == instance_id and item["State"] == "attached"
+            item.get("InstanceId") == instance_id
+            and item["State"] == "attached"
+            and item.get("Device") == device
             for item in volume["Attachments"]
         )
     ):
         raise VerificationError(
             "replacement volume source, attachment or encryption differs"
+        )
+    if attached_device() != device:
+        raise VerificationError(
+            "replacement volume attachment changed during verification"
         )
     return {
         "instance_id": instance_id,
