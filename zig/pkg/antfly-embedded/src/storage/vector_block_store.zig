@@ -3144,7 +3144,14 @@ pub const Opened = struct {
         const input_selection: CompactionMerge.Selection = if (selected) |segments|
             .{ .suffix_start = segments[0].generation }
         else if (compact_existing) .deltas else .none;
+        // Time whole shards so opt-in tracing never reads the clock per vector.
+        const profile = @import("db/write_stall_trace.zig").enabled();
+        const clock = @import("antfly_platform").time.monotonicNs;
+        var encode_ns: u64 = 0;
+        var seal_ns: u64 = 0;
+        var verify_ns: u64 = 0;
         for (0..shard_count) |shard| {
+            const begin = if (profile) clock() else 0;
             var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, input_selection);
             defer merge.deinit();
             if (merge.heap.count() == 0) continue;
@@ -3165,9 +3172,20 @@ pub const Opened = struct {
                 try output.flushIfNeeded();
             }
             try staged.ensureUnusedCapacity(self.store.alloc, 1);
-            staged.appendAssumeCapacity(try output.finish());
+            const encoded = if (profile) clock() else 0;
+            const sealed = try output.seal();
+            const durable = if (profile) clock() else 0;
+            staged.appendAssumeCapacity(try sealed.verify(&self.store, .none));
+            if (profile) {
+                encode_ns += encoded -| begin;
+                seal_ns += durable -| encoded;
+                verify_ns += clock() -| durable;
+            }
             if (compact_existing) self.discardShardResidentPages(shard, input_selection);
         }
+        if (profile) std.log.info("antfly_stall_wal_blocks generation={d} files={d} encode_flush_ns={d} finish_sync_ns={d} verify_ns={d}", .{
+            generation, staged.items.len, encode_ns, seal_ns, verify_ns,
+        });
         if (staged.items.len == 0) return error.EmptyVectorBlockGeneration;
         const root = try self.store.alloc.dupe(u8, self.store.root_dir);
         errdefer self.store.alloc.free(root);
