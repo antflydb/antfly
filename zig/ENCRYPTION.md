@@ -1142,8 +1142,15 @@ revision still identifies the fields used by the producer. Changing the
 captured row changes the publication fingerprint even if its projected
 fields are identical. A point read that applies a source row filter
 checks the commitment and filter against the same source lookup. Public
-dependency reports omit the whole-row commitments. Upgrade readers of
-these artifacts before using format 3.
+dependency reports omit the whole-row commitments. Authenticated forward
+reports check the retained commitments before returning lineage, including
+when a freshness wait times out. Reverse impact checks the exact retained
+manifest for each reported edge and requires access to its other sources.
+A shard without the private evidence read, or a result withheld by those
+checks, marks the impact response incomplete. Upgrade coordinators and
+storage owners together before depending on authenticated impact results.
+Older manifests can carry table and row identities without a row-image
+commitment.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
