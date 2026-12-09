@@ -42,7 +42,7 @@ const Source = struct {
     prepares: usize = 0,
     observations: usize = 0,
     locked: bool = false,
-    lose: enum { none, before, after } = .none,
+    lose: enum { none, before, after, superseded } = .none,
     hide: bool = false,
     fail_result_after_apply: ?*std.testing.FailingAllocator = null,
     forge_relation_placement: bool = false,
@@ -109,6 +109,7 @@ const Source = struct {
         const loss = self.lose;
         self.lose = .none;
         if (loss == .before) return error.MetadataMutationOutcomeUnknown;
+        if (loss == .superseded) return error.MetadataMutationNotApplied;
         try self.apply(a, command);
         self.applied += 1;
         if (self.fail_result_after_apply) |allocator| {
@@ -387,6 +388,12 @@ test "SQL catalog ordinary view lifecycle retains exact lost replies dependency 
         const fence = try source.setup(alloc);
         var server = source.server();
         defer server.deinit();
+        const previous_applies = source.applied;
+        const previous_observations = source.observations;
+        source.lose = .superseded;
+        try std.testing.expectError(error.MetadataMutationNotApplied, executeSql(&server, alloc, .{}, "CREATE VIEW unscoped_view AS SELECT 0::BIGINT AS id"));
+        try std.testing.expectEqual(previous_applies, source.applied);
+        try std.testing.expectEqual(previous_observations, source.observations);
         source.lose = .after;
         // Ordinary public connections retain outcomes before scope enrollment.
         const unscoped = try Lost.run(&source, &server, alloc, .{}, "CREATE VIEW unscoped_view AS SELECT 0::BIGINT AS id");

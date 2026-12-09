@@ -12,6 +12,48 @@ fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
 }
 
+test "QuePaxa HTTP catalog retries only proven non-application with the original command" {
+    const retryUnapplied = antfly.metadata.quepaxa_catalog_http.TestDriver.retry;
+    const Fake = struct {
+        cut: ?u64 = 1,
+        calls: usize = 0,
+        failures: []const anyerror,
+        prior_submission: bool = false,
+
+        fn submit(self: *@This(), request: antfly.public_api.operation.RequestContext, command: []u8) ![]u8 {
+            try std.testing.expectEqualStrings("original command", command);
+            if (self.calls != 0) try std.testing.expect(self.cut == null);
+            try std.testing.expectEqual(self.prior_submission, request.sql_completion_submission.?.*);
+            self.cut = 1;
+            request.markSQLSubmission();
+            defer self.calls += 1;
+            if (self.calls < self.failures.len) return self.failures[self.calls];
+            return command;
+        }
+    };
+    var command = "original command".*;
+    var submitted = false;
+    const request: antfly.public_api.operation.RequestContext = .{ .sql_completion_submission = &submitted };
+    var session: Fake = .{ .failures = &.{error.MetadataMutationNotApplied} };
+    try std.testing.expectEqualStrings(&command, try retryUnapplied(&session, request, Fake.submit, .{ request, &command }));
+    try std.testing.expectEqual(@as(usize, 2), session.calls);
+    try std.testing.expect(submitted);
+
+    submitted = false;
+    session = .{ .failures = &.{ error.MetadataMutationNotApplied, error.MetadataMutationOutcomeUnknown } };
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, retryUnapplied(&session, request, Fake.submit, .{ request, &command }));
+    try std.testing.expectEqual(@as(usize, 2), session.calls);
+    try std.testing.expect(submitted);
+
+    for ([_]bool{ false, true }) |prior_submission| {
+        submitted = prior_submission;
+        session = .{ .failures = &(@as([4]anyerror, @splat(error.MetadataMutationNotApplied))), .prior_submission = prior_submission };
+        try std.testing.expectError(error.MetadataMutationNotApplied, retryUnapplied(&session, request, Fake.submit, .{ request, &command }));
+        try std.testing.expectEqual(@as(usize, 4), session.calls);
+        try std.testing.expectEqual(prior_submission, submitted);
+    }
+}
+
 test "QuePaxa HTTP metadata recovers the table and range lifecycle on a surviving quorum" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

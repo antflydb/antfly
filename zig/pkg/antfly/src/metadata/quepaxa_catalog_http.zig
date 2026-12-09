@@ -35,6 +35,28 @@ const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const transition_commit = @import("transition_commit.zig");
 const AppliedCommand = @import("../common/replicated_write.zig").AppliedCommand;
 
+/// Retry the same immutable command after a lost prefix race. Each attempt
+/// recaptures the projection and reruns the operation's own validation.
+fn retryUnapplied(session: anytype, request: operation.RequestContext, comptime submit: anytype, args: anytype) ![]u8 {
+    const previously_submitted = if (request.sql_completion_submission) |observed| observed.* else false;
+    const max_attempts = 4;
+    for (0..max_attempts) |attempt| {
+        try request.ensureActive();
+        return @call(.auto, submit, .{session} ++ args) catch |err| {
+            if (err != error.MetadataMutationNotApplied) return err;
+            if (request.sql_completion_submission) |observed| observed.* = previously_submitted;
+            if (attempt + 1 == max_attempts) return err;
+            session.cut = null;
+            continue;
+        };
+    }
+    unreachable;
+}
+
+pub const TestDriver = if (@import("builtin").is_test) struct {
+    pub const retry = retryUnapplied;
+} else struct {};
+
 fn AdapterFor(comptime Group: type) type {
     return struct {
         const Adapter = @This();
@@ -513,19 +535,18 @@ fn AdapterFor(comptime Group: type) type {
             };
         }
 
-        fn mutateSqlSequence(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        fn submitTableRetirement(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: []const u8) ![]u8 {
             const operations = @import("../system_catalog/operations.zig");
-            const max_attempts = 4;
-            for (0..max_attempts) |attempt| {
-                return operations.callSqlSequence(session, a, request, input) catch |err| {
-                    if (err != error.MetadataMutationNotApplied or attempt + 1 == max_attempts) return err;
-                    // Keep the original request identity and have the shared
-                    // operation preflight it again against a fresh cut.
-                    session.cut = null;
-                    continue;
-                };
-            }
-            unreachable;
+            if (!request.setting_admin or !request.schema_validation_authority) return error.Forbidden;
+            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_table_retirement = command });
+            // A document source also needs the scope-retirement decoder
+            // when the manifest has no explicit mode marker.
+            session.ensureCatalogDecoderActivation(request, @max(required, topology_protocol.sql_scope_retirement_version)) catch |err| switch (err) {
+                // Only the protocol activation may have been proposed.
+                error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+            return operations.submitTableRetirement(session, a, request, command);
         }
 
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
@@ -579,12 +600,12 @@ fn AdapterFor(comptime Group: type) type {
                 },
                 .sql_catalog_mutate => |command| {
                     if (!supportsPreparedCatalogMutation(command.mutation, command.sql_view)) return error.UnsupportedOperation;
-                    return operations.mutateSqlCatalog(&session, a, request, command);
+                    return retryUnapplied(&session, request, operations.mutateSqlCatalog, .{ a, request, command });
                 },
                 .sql_sequence_prepare,
                 .sql_sequence_mutate,
                 .sql_sequence_counter_mutate,
-                => return mutateSqlSequence(&session, a, request, input),
+                => return retryUnapplied(&session, request, operations.callSqlSequence, .{ a, request, input }),
                 .sql_column_sequence_handoffs,
                 .sql_sequence_snapshot,
                 .sql_sequence_admission_head,
@@ -597,18 +618,7 @@ fn AdapterFor(comptime Group: type) type {
                 .table_retirement_effects,
                 .table_retirement_owner_work,
                 => return operations.callTableRetirement(&session, a, request, input),
-                .table_retirement_submit => |command| {
-                    if (!request.setting_admin or !request.schema_validation_authority) return error.Forbidden;
-                    const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_table_retirement = command });
-                    // A document source also needs the scope-retirement
-                    // decoder when the manifest has no explicit mode marker.
-                    session.ensureCatalogDecoderActivation(request, @max(required, topology_protocol.sql_scope_retirement_version)) catch |err| switch (err) {
-                        // Only the protocol activation may have been proposed.
-                        error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
-                        else => return err,
-                    };
-                    return operations.callTableRetirement(&session, a, request, input);
-                },
+                .table_retirement_submit => |command| return retryUnapplied(&session, request, submitTableRetirement, .{ a, request, command }),
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();

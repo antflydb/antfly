@@ -300,7 +300,10 @@ fn submitIntent(server: *http.ApiHttpServer, identity: ?http.AuthenticatedIdenti
     const table_id_text = if (request.mutation.kind == .table and request.mutation.action == .create) try std.fmt.allocPrint(allocators.result, "{d}", .{observation.target.table_id}) else null;
     errdefer if (table_id_text) |text| allocators.result.free(text);
     try context.ensureActive();
-    const reply = server.source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = command }) catch null;
+    const reply = server.source.systemCatalog(scratch, private, .{ .sql_catalog_mutate = command }) catch |err| switch (err) {
+        error.MetadataMutationNotApplied => return err,
+        else => null,
+    };
     var outcome = if (reply) |value| decodeOutcome(scratch, value, observation) else null;
     if (outcome == null) outcome = observe(server, identity, context, scratch, observation);
     if (outcome) |known| {
