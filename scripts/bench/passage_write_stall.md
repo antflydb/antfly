@@ -23,7 +23,9 @@ zig build antfly-cold-storage-test
 zig build antfly-cold-split-test
 ```
 
-The serving suite holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
+The queued-batch case pauses startup inspection at the kernel-owner boundary, starts a writer through production group admission, and waits for it to register on the same group. It checks that inspection yields before owner open, the writer finishes, and the exact group remains queued for another inspection. It exercises the scheduling interleaving seen in the Wolfspider trace. The 180-second duration and the operation performing I/O require the matched replay.
+
+The serving suite also holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
 
 To reproduce the cold filtered-query cache path, run `antfly-cold-split-test`. Four readers resolve persisted ordinals and their reverse mappings through the same dense index. A second case grows the cache from four threads and attempts to repopulate a deleted key from an old snapshot. The cold storage test opens 64 native shard files and requires a corrupted key to fail validation.
 

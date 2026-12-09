@@ -14451,7 +14451,7 @@ pub const ProvisionedTableWriteSource = struct {
         });
     }
 
-    const StartupRepairYield = struct {
+    const StartupCatchUpYield = struct {
         source: *ProvisionedTableWriteSource,
         table_name: []const u8,
         group_id: u64,
@@ -14496,8 +14496,11 @@ pub const ProvisionedTableWriteSource = struct {
             // candidate, but this outer group slot still excludes writers.
             // Honor both scheduling fences at durable repair page boundaries.
             var options = metadata.index_repair_options;
-            var repair_yield = StartupRepairYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
-            if (metadata.advance_index_repairs) options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupRepairYield.requested };
+            var repair_yield = StartupCatchUpYield{ .source = self, .table_name = table_name, .group_id = group_id, .upstream = options.yield_check };
+            // Ordinary startup inspection also checks this fence before loading
+            // the descriptor and before opening the owner. A batch can arrive
+            // after group admission but before either expensive operation.
+            options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
             var observation = (try local_source.reconcileTableGroupLocalObserved(
                 alloc,
                 group_id,
@@ -34374,8 +34377,8 @@ const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "imple
 test "cold serving repair yields only to its queued group or upstream scheduling fence" {
     var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
     defer source.deinit();
-    var fence = ProvisionedTableWriteSource.StartupRepairYield{ .source = &source, .table_name = "docs", .group_id = 2, .upstream = null };
-    const requested = ProvisionedTableWriteSource.StartupRepairYield.requested;
+    var fence = ProvisionedTableWriteSource.StartupCatchUpYield{ .source = &source, .table_name = "docs", .group_id = 2, .upstream = null };
+    const requested = ProvisionedTableWriteSource.StartupCatchUpYield.requested;
     _ = source.activityEntryLocked("docs", 1);
     source.activityEntryLocked("docs", 2).operation_waiters = 1;
     try std.testing.expect(requested(&fence));
@@ -34393,6 +34396,56 @@ test "cold serving repair yields only to its queued group or upstream scheduling
     try std.testing.expect(!requested(&fence));
     source.activityEntryLocked("docs", 1).transition_waiters = 1;
     try std.testing.expect(requested(&fence));
+}
+
+test "cold serving startup inspection hands the group slot to a queued batch" {
+    if (comptime !control_only_storage_sources) return error.SkipZigTest;
+    const Fixture = struct {
+        source: *ProvisionedTableWriteSource,
+        io: std.Io,
+        workers: std.Io.Group = .init,
+        writer_finished: bool = false,
+
+        fn write(self: *@This()) void {
+            self.source.beginBatchGroupOperation("passages", 7, .none, .shared_owner, null) catch return;
+            defer self.source.endGroupOperation("passages", 7);
+            self.writer_finished = true;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
+            return error.UnexpectedBatch;
+        }
+        fn observe(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: ?[]const u8, _: bool, options: db_mod.types.ArtifactRepairRunOptions, _: bool) anyerror!?table_write_source.LocalStructuralReconcileObservation {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // Pause before the owner open, after the real group slot is held.
+            try self.workers.concurrent(self.io, write, .{self});
+            for (0..2000) |_| {
+                if (self.source.testingGroupOperationWaiterCount("passages", 7) != 0) break;
+                try self.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expect(self.source.testingGroupOperationWaiterCount("passages", 7) != 0);
+            const check = options.yield_check orelse return error.MissingWriterYield;
+            try std.testing.expect(check.requested());
+            return .{ .result = .{ .state = .busy } };
+        }
+    };
+    var source = ProvisionedTableWriteSource.init("/unused", table_catalog.emptyCatalogSource());
+    defer source.deinit();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var fixture = Fixture{ .source = &source, .io = threaded.io() };
+    defer fixture.workers.cancel(fixture.io);
+    source.local_write_source = .{ .ptr = &fixture, .vtable = &.{
+        .batch = Fixture.batch,
+        .reconcile_table_group_local_observed = Fixture.observe,
+    } };
+    const result = try source.catchUpTableGroupBestEffortWithMetadata(std.testing.allocator, 7, "passages", .{});
+    try std.testing.expect(result.busy and result.had_debt);
+    try fixture.workers.await(fixture.io);
+    try std.testing.expect(fixture.writer_finished);
+    const retry = try source.snapshotDeferredStartupCatchUpGroups(std.testing.allocator);
+    defer std.testing.allocator.free(retry);
+    try std.testing.expectEqual(@as(usize, 1), retry.len);
+    try std.testing.expectEqual(@as(u64, 7), retry[0].group_id);
 }
 
 test "cold serving write admission with a pinned reader and queued transition" {
