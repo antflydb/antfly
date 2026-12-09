@@ -26605,7 +26605,7 @@ fn verifyEncryptedRedoFrontier(allocator: Allocator, file: std.Io.File, io: std.
 }
 
 pub fn isProtectedFile(prefix: []const u8) bool {
-    return ProtectedHeader.suiteFromPrefix(prefix) != null;
+    return std.mem.startsWith(u8, prefix, ProtectedHeader.signature);
 }
 
 /// Authenticate each caller before it may share an already mounted database.
@@ -26746,8 +26746,9 @@ pub fn encodeHeader(out: *[header_size]u8, header: Header) void {
 /// All geometry and format requirements are authenticated before recovery
 /// uses an offset or decides which checkpoint records to scan.
 const ProtectedHeader = struct {
+    // Keep the protected-container marker stable so older replacement tools
+    // still detect the existing destination's protection before writing it.
     const signature = "AFLEHDR1";
-    const aes_signature = "AFLEHDR2";
     const domain = "antfly/lite/header/v1";
     const length_at = signature.len + 16;
     const envelope_at = length_at + 2;
@@ -26758,14 +26759,8 @@ const ProtectedHeader = struct {
     const max_envelope = header_size - envelope_at - redo_log.FileCipher.overhead - private_len;
     const Opened = struct { header: Header, cipher: redo_log.FileCipher };
 
-    fn suiteFromPrefix(raw: []const u8) ?FileCipherSuite {
-        if (std.mem.startsWith(u8, raw, signature)) return .xchacha20_poly1305;
-        if (std.mem.startsWith(u8, raw, aes_signature)) return .aes256_gcm;
-        return null;
-    }
-
     fn payloadStart(raw: *const [header_size]u8) !usize {
-        if (suiteFromPrefix(raw) == null) return error.UnsupportedNativeFormatVersion;
+        if (!std.mem.eql(u8, raw[0..signature.len], signature)) return error.UnsupportedNativeFormatVersion;
         const len = std.mem.readInt(u16, raw[length_at..][0..2], .little);
         if (len == 0 or len > max_envelope) return error.InvalidNativeKeyEnvelope;
         return envelope_at + @as(usize, len);
@@ -26783,10 +26778,7 @@ const ProtectedHeader = struct {
         var clear: [header_size]u8 = undefined;
         encodeHeader(&clear, header);
         if (!std.mem.allEqual(u8, clear[geometry_len..header_checksum_offset], 0)) return error.UnsupportedNativeFormatVersion;
-        @memcpy(out[0..signature.len], switch (cipher.suite) {
-            .xchacha20_poly1305 => signature,
-            .aes256_gcm => aes_signature,
-        });
+        @memcpy(out[0..signature.len], signature);
         out[signature.len..][0..16].* = cipher.file_id;
         std.mem.writeInt(u16, out[length_at..][0..2], @intCast(envelope.len), .little);
         @memcpy(out[envelope_at..][0..envelope.len], envelope);
@@ -26800,8 +26792,7 @@ const ProtectedHeader = struct {
 
     fn decodeWithKey(raw: *const [header_size]u8, cipher: *const redo_log.FileCipher) !Header {
         const start = try payloadStart(raw);
-        if (suiteFromPrefix(raw) != cipher.suite or
-            !std.mem.eql(u8, raw[signature.len..][0..16], &cipher.file_id)) return error.InvalidNativeKeyEnvelope;
+        if (!std.mem.eql(u8, raw[signature.len..][0..16], &cipher.file_id)) return error.InvalidNativeKeyEnvelope;
         var scratch: [header_size]u8 = undefined;
         const plain = scratch[0 .. header_size - start - redo_log.FileCipher.overhead];
         try cipher.openAt(domain, 0, &binding(raw[0..start]), raw[start..], plain);
@@ -26830,11 +26821,10 @@ const ProtectedHeader = struct {
 pub fn decodeHeader(raw: []const u8) !Header {
     if (raw.len < header_size) return error.TruncatedNativeHeader;
     const header_raw = raw[0..header_size];
-    if (ProtectedHeader.suiteFromPrefix(header_raw)) |suite| {
+    if (isProtectedFile(header_raw)) {
         const start = try ProtectedHeader.payloadStart(header_raw);
         const file_id = header_raw[ProtectedHeader.signature.len..][0..16].*;
-        if (try FileKey.envelopeSuite(file_id, header_raw[ProtectedHeader.envelope_at..start]) != suite)
-            return error.InvalidNativeKeyEnvelope;
+        _ = try FileKey.envelopeSuite(file_id, header_raw[ProtectedHeader.envelope_at..start]);
         return error.LiteFileKeyRequired;
     }
     if (!std.mem.eql(u8, header_raw[magic_offset..][0..magic.len], magic)) return error.InvalidNativeMagic;
@@ -46136,10 +46126,15 @@ fn testEncryptedNativeRedoRecovery(indexed: bool, suite: FileCipherSuite) !void 
     const bytes = try tmp.dir.readFileAlloc(io, "redo.aflite", a, .limited(1 << 22));
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
-    try std.testing.expectEqual(@as(?FileCipherSuite, suite), ProtectedHeader.suiteFromPrefix(bytes));
     var relabeled = bytes[0..header_size].*;
-    relabeled[ProtectedHeader.signature.len - 1] = if (suite == .aes256_gcm) '1' else '2';
-    try std.testing.expectError(error.InvalidNativeKeyEnvelope, ProtectedHeader.unlock(a, ring.provider(), &relabeled));
+    try std.testing.expect(isProtectedFile(&relabeled));
+    const envelope_end = try ProtectedHeader.payloadStart(&relabeled);
+    const file_id = relabeled[ProtectedHeader.signature.len..][0..16].*;
+    try std.testing.expectEqual(suite, try FileKey.envelopeSuite(file_id, relabeled[ProtectedHeader.envelope_at..envelope_end]));
+    const scope = if (suite == .aes256_gcm) "antfly/lite-file-key/aes256-gcm/v1" else "antfly/lite-file-key/v1";
+    const offset = std.mem.indexOf(u8, &relabeled, scope).?;
+    relabeled[offset] ^= 1;
+    try std.testing.expectError(error.CorruptInput, ProtectedHeader.unlock(a, ring.provider(), &relabeled));
     const intact = try inspectWithProvider(a, io, path, ring.provider());
     try std.testing.expect(intact.valid);
     try std.testing.expectEqual(durable, intact.durable_sequence.?);

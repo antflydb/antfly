@@ -526,10 +526,11 @@ antfly backup verify --input migrated.afe --keyring recovery.json
 
 Lite supports an AES-256-GCM file profile for pages, checkpoint metadata,
 redo records and redo frontiers. Every write uses a fresh 192-bit random
-salt and derives a record key with HKDF-SHA-384. The protected header
-authenticates the cipher selection. The default remains XChaCha20-Poly1305.
-Upgrade Lite readers before creating or migrating a file to
-`aes256-gcm`.
+salt and derives a record key with HKDF-SHA-384. The authenticated key
+envelope identifies the suite. The container marker remains recognizable
+to older recovery tools, which reject the unfamiliar key envelope.
+The default remains XChaCha20-Poly1305. Upgrade the Lite and recovery
+binaries before creating or migrating a file to `aes256-gcm`.
 
 ```sh
 antfly lite --file-keyring data-keys.json init data.aflite --cipher aes256-gcm
