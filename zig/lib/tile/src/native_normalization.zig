@@ -63,17 +63,29 @@ pub const metal_ordered_packed_rms_inverse =
     \\
 ;
 
+const serial_row_attrs: []const []const u8 = &.{ "uint2 gid [[thread_position_in_grid]]", "uint2 grid [[threads_per_grid]]", "ushort simd_lane [[thread_index_in_simdgroup]]" };
+const serial_row_setup = "    const bool cooperative = grid.y > 1u;\n    const uint row = cooperative ? gid.y : gid.x;\n    const uint lane = cooperative ? gid.x : 0u;\n    if (row >= p.rows || p.hidden_size == 0u) return;\n    const uint row_base = row * p.hidden_size;\n";
+const packed_row_rms =
+    \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
+    \\        device const packed_float4 *weights = (device const packed_float4 *)weight;
+    \\        device packed_float4 *results = (device packed_float4 *)(output + row_base);
+    \\        const uint vectors = p.hidden_size / 4u;
+    \\        float inv_rms = 0.0f;
+    \\        if (lane == 0u) inv_rms = antfly_ordered_packed_rms_inverse(values, p.hidden_size, p.eps);
+    \\        if (cooperative) inv_rms = grid.x == 8u ? simd_shuffle(inv_rms, simd_lane & 24u) : simd_broadcast_first(inv_rms);
+    \\        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)
+    \\            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);
+    \\
+;
+
 /// Serial RMS has its own ordered sum-of-squares schedule. Row and one-row
 /// adapters differ only in addressing; neither selects a parallel tree.
 pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime params_type: []const u8) []const u8 {
     const base = if (rows) "row_base + i" else "i";
     const normalized = math.rms(.scale_then_weight).renderNative(math.metal, .{ .value = "input[" ++ base ++ "]", .weight = "weight[i]", .inverse = "inv_rms" }, null);
     const sum = "    float mean_square = 0.0f;\n    for (uint i = 0; i < p.hidden_size; ++i) { float x = input[" ++ base ++ "]; mean_square += x * x; }\n    mean_square /= float(p.hidden_size);\n";
-    const attrs: []const []const u8 = if (rows) &.{ "uint2 gid [[thread_position_in_grid]]", "uint2 grid [[threads_per_grid]]", "ushort simd_lane [[thread_index_in_simdgroup]]" } else &.{"uint gid [[thread_position_in_grid]]"};
-    const setup = if (rows)
-        "    const bool cooperative = grid.y > 1u;\n    const uint row = cooperative ? gid.y : gid.x;\n    const uint lane = cooperative ? gid.x : 0u;\n    if (row >= p.rows || p.hidden_size == 0u) return;\n    const uint row_base = row * p.hidden_size;\n"
-    else
-        "    if (gid != 0) return;\n    if (p.hidden_size == 0) return;\n";
+    const attrs: []const []const u8 = if (rows) serial_row_attrs else &.{"uint gid [[thread_position_in_grid]]"};
+    const setup = if (rows) serial_row_setup else "    if (gid != 0) return;\n    if (p.hidden_size == 0) return;\n";
     // Packed loads preserve scalar accumulation order and accept four-byte buffer offsets.
     const packed_rows = if (rows)
         \\#if defined(ANTFLY_PACKED_ROW_RMS) || defined(ANTFLY_PACKED_SINGLE_ROW_RMS)
@@ -85,15 +97,7 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
         \\        || p.rows == 1u
         \\#endif
         \\    )) {
-        \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
-        \\        device const packed_float4 *weights = (device const packed_float4 *)weight;
-        \\        device packed_float4 *results = (device packed_float4 *)(output + row_base);
-        \\        const uint vectors = p.hidden_size / 4u;
-        \\        float inv_rms = 0.0f;
-        \\        if (lane == 0u) inv_rms = antfly_ordered_packed_rms_inverse(values, p.hidden_size, p.eps);
-        \\        if (cooperative) inv_rms = grid.x == 8u ? simd_shuffle(inv_rms, simd_lane & 24u) : simd_broadcast_first(inv_rms);
-        \\        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)
-        \\            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);
+    ++ "\n" ++ packed_row_rms ++
         \\        return;
         \\    }
         \\#endif
@@ -103,6 +107,11 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
     const body = setup ++ packed_rows ++ (if (rows) "    float inv_rms = 0.0f;\n    if (lane == 0u) {\n" else "") ++ sum ++
         (if (rows) "    inv_rms = rsqrt(mean_square + p.eps);\n    }\n    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) " else "    float inv_rms = rsqrt(mean_square + p.eps);\n    for (uint i = 0; i < p.hidden_size; ++i) ") ++ "output[" ++ base ++ "] = " ++ normalized ++ ";\n";
     return gpu.nativeMetalExport(name, &.{ .{ .name = "input" }, .{ .name = "weight" }, .{ .name = "output", .writable = true } }, params_type, attrs, body);
+}
+
+/// The host selects complete four-value vectors for this specialization.
+pub fn metalPackedSerialRowRms(comptime name: []const u8, comptime params_type: []const u8) []const u8 {
+    return gpu.nativeMetalExport(name, &.{ .{ .name = "input" }, .{ .name = "weight" }, .{ .name = "output", .writable = true } }, params_type, serial_row_attrs, serial_row_setup ++ packed_row_rms);
 }
 
 /// The exact qualified register-row schedule uses a 256-thread shared tree,
