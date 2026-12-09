@@ -564,7 +564,7 @@ def test_context_asset_point_projection_requires_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("source_kind", ["document", "graph"])
+@pytest.mark.parametrize("source_kind", ["document", "graph", "query"])
 def test_artifact_row_filter_checks_bound_source_image(
     stateful_auth_api: AuthApi, echo_generator, source_kind
 ):
@@ -611,6 +611,16 @@ def test_artifact_row_filter_checks_bound_source_image(
             "fields": ["title"],
         }
         source_reference = "start:1"
+    elif source_kind == "query":
+        api.batch_write("row_sources", {"inserts": {"source:1": source}})
+        binding = {
+            "query": {
+                "table": "row_sources",
+                "filter_query": {"field": "org", "term": {"$source": "/source"}},
+            },
+            "fields": ["title"],
+        }
+        source_reference = "one"
     else:
         api.batch_write("row_sources", {"inserts": {"source:1": source}})
         binding = {

@@ -208,7 +208,7 @@ fn pageFrom(alloc: Allocator, owned: []u8) !resolution.Page {
     for (parsed.value.rows, rows) |src, *dst| {
         const key = try alloc.dupe(u8, src.key);
         errdefer alloc.free(key);
-        dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value) };
+        dst.* = .{ .key = key, .value = try alloc.dupe(u8, src.value), .primary_image = src.primary_image };
         filled += 1;
     }
     return .{ .rows = rows, .exhausted = parsed.value.exhausted };

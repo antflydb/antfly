@@ -1160,7 +1160,15 @@ member it fetched by key. This qualifies the reached document image.
 Graph membership and generated-edge audiences use their own
 authorization evidence.
 
-Replicated document-source capture requires durable data Raft protocol
+Clustered query sources can bind the images of retained members read
+through the primary exact-ID hydration path. The same capture can
+record primary rows hydrated for SQL, Cypher and graph requests.
+Ranked hits re-encoded from a search response carry no row-image
+commitment. A member image binds the row used to render that member.
+Query completeness, ranking and graph membership have separate
+authorization requirements.
+
+Replicated source-row capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
 rendered execution identity and the output digest. The accepted
