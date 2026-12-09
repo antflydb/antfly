@@ -46567,7 +46567,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     for (writes) |write| {
         try batch.put(write.key, write.value);
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, write.key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             try batch.put(marker_key, write.key);
         }
     }
@@ -46577,7 +46580,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
             else => return err,
         };
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             batch.delete(marker_key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,
