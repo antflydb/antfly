@@ -36916,6 +36916,42 @@ test "metal native decoderRuntimeApplyLinear q8_0 device rows match reference" {
     }
 }
 
+test "shared QKV bank allocation failure declines before encoding" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const width = 4096;
+    const raw: [18 * width]u8 = @splat(0);
+    const storage = QuantizedStorage{
+        .tensor_type = .{ .known = .Q4_0 },
+        .raw_bytes = &raw,
+        .shape = &.{ width, 32 },
+        .raw_owned = false,
+        .allocator = std.testing.allocator,
+    };
+    var bias: [width]f32 = @splat(0);
+    var dummy = [_]f32{0};
+    var stats: ops.NativeQuantTimingStats = .{};
+    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
+        .weight = MetalTensor.borrowed(&dummy, 1, &.{0}),
+        .bias = MetalTensor.borrowed(&bias, width, &.{width}),
+        .quantized_storage = @as(?*const QuantizedStorage, &storage),
+        .slot = 0,
+        .in_dim = 32,
+        .out_dim = width,
+        .retain_dense_fallback = false,
+    }, &stats));
+    var input = try MetalTensor.deviceAllocate(runtime, 32 * @sizeOf(f32), .private, &.{ 1, 32 });
+    defer input.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_begin_embedding_workspace(runtime, 32 * 1024));
+    try beginFrame(runtime);
+    defer cancelFrame(runtime) catch {};
+    // A single projection fits the quota. The three-plane bank needs 48 KiB.
+    try std.testing.expectError(error.MetalBufferAllocFailed, tryGroupedQkv(&provider, 0, 0, 0, input, 1, 32, width, width, false));
+    try std.testing.expect(try tryGroupedQkv(&provider, 0, 0, 0, input, 1, 32, width, width, true) == null);
+}
+
 test "metal native qwen embedding workspace quota and frame retirement" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
