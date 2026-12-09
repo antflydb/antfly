@@ -57184,6 +57184,19 @@ pub const DB = struct {
         };
     }
 
+    // A policy is injected as the last conjunct. Preserve that shape so the
+    // residual verifier can restrict visibility before evaluating user clauses.
+    fn combineLogicalFilterWithPolicy(a: Allocator, req: types.SearchRequest, logical: types.TextQuery) !?[]const u8 {
+        const user = (try db_query_search.stripInjectedPolicyAlloc(a, req.filter_query_json, req.authorization_filter_query_json)) orelse return null;
+        var budget = ChunkBoolFilterLoweringBudget{};
+        const lowered = lowerTextQueryToStoredPatternValueAlloc(a, logical, 0, &budget) catch |err| switch (err) {
+            error.UnsupportedQueryRequest => return null,
+            else => return err,
+        };
+        const filter = try combineStoredPatternJsonAlloc(a, a, user, lowered, .conjuncts);
+        return try std.fmt.allocPrint(a, "{{\"conjuncts\":[{s},{s}]}}", .{ filter, req.authorization_filter_query_json });
+    }
+
     fn searchLogicalValuesWithoutTextIndex(self: *DB, alloc: Allocator, req: types.SearchRequest, query: types.TextQuery) !types.SearchResult {
         const values = @import("../../search/value_query.zig");
         if (!req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -57203,27 +57216,13 @@ pub const DB = struct {
             // This path has no text index. Resolve the logical query and row
             // policy in the same stored read before the exact page is selected.
             const a = preparation.allocator();
-            const user = (try db_query_search.stripInjectedPolicyAlloc(
-                a,
-                req.filter_query_json,
-                req.authorization_filter_query_json,
-            )) orelse break :combine;
-            var budget = ChunkBoolFilterLoweringBudget{};
-            const lowered = lowerTextQueryToStoredPatternValueAlloc(a, logical_query, 0, &budget) catch |err| switch (err) {
-                error.UnsupportedQueryRequest => break :combine,
-                else => return err,
-            };
-            const filter = try combineStoredPatternJsonAlloc(a, a, user, lowered, .conjuncts);
+            const filter = (try combineLogicalFilterWithPolicy(a, req, logical_query)) orelse break :combine;
             var scoped = req;
             scoped.full_text = null;
             scoped.filter_text = null;
             scoped.exclusion_text = null;
             scoped.query = .{ .match_all = {} };
-            scoped.filter_query_json = try std.fmt.allocPrint(
-                a,
-                "{{\"conjuncts\":[{s},{s}]}}",
-                .{ filter, req.authorization_filter_query_json },
-            );
+            scoped.filter_query_json = filter;
             scoped.parsed_filter = null;
             return self.searchMatchAll(alloc, scoped);
         }
@@ -57387,6 +57386,24 @@ pub const DB = struct {
             if (lifted_bool_filter.exclusion_query_json) |json| execution_req.exclusion_query_json = json;
             if (execution_req.filter_text != null) execution_req.filter_text = null;
             if (execution_req.exclusion_text != null) execution_req.exclusion_text = null;
+        }
+        // Keep retrieval and its index domain intact. An independent logical
+        // filter would otherwise read the candidates before the policy verifier
+        // reads the very same rows, exhausting a one-pass document budget.
+        var policy_arena = std.heap.ArenaAllocator.init(alloc);
+        defer policy_arena.deinit();
+        if (!suppress_text_doc_num_filter and execution_req.authorization_filter_query_json.len != 0 and
+            execution_req.order_by.len != 0 and execution_req.value_search_execution.allow_scan)
+        {
+            if (execution_req.filter_text) |logical| {
+                if (isStoredLogicalFilter(logical)) {
+                    if (try combineLogicalFilterWithPolicy(policy_arena.allocator(), execution_req, logical)) |combined| {
+                        execution_req.filter_query_json = combined;
+                        execution_req.filter_text = null;
+                        execution_req.parsed_filter = null;
+                    }
+                }
+            }
         }
         const maybe_resolved_text_filter = if (suppress_text_doc_num_filter)
             null
@@ -168599,6 +168616,19 @@ test "public graph metric borrowed wire document scan producers preserve project
     try std.testing.expectEqual(@as(usize, 1), visitor.count);
 }
 
+fn isStoredLogicalFilter(query: types.TextQuery) bool {
+    return switch (query) {
+        .value, .match_all, .match_none => true,
+        .bool_query => |b| blk: {
+            for ([_][]const types.TextQuery{ b.must, b.should, b.must_not }) |children| {
+                for (children) |child| if (!isStoredLogicalFilter(child)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 fn textQueryHasLogicalValues(query: types.TextQuery) bool {
     return switch (query) {
         .value => true,
@@ -177878,6 +177908,15 @@ test "bounded stored residual verifies public value and row policy in one read" 
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 1), result.hits.len);
     try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 2;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    req.index_name = "ft";
+    req.value_search_execution.max_documents = 3;
+    var indexed = try db.search(a, req);
+    defer indexed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), indexed.hits.len);
+    try std.testing.expectEqualStrings("a", indexed.hits[0].id);
     req.value_search_execution.max_documents = 2;
     try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
 }
