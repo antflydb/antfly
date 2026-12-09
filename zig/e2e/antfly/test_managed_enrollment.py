@@ -26,9 +26,11 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import struct
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -43,6 +45,11 @@ from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from test_backup_restore import ThreeByThreeBackupCluster
 from test_pgcrypto import assert_no_cleartext
+from test_post_quantum_ingress import (
+    _raft_tls_proxy,
+    _require_tls_support,
+    _tls_certificate,
+)
 
 
 def _binary_hex(value: str | list[int]) -> str:
@@ -640,31 +647,149 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
         previous = Path(previous_package).resolve(strict=True)
         assert previous.is_file() and not previous.samefile(binary)
         previous_package = str(previous)
-    cluster = ManagedEnrollmentCluster(
-        str(binary),
-        root_parent=tmp_path,
-        previous_metadata_package=previous_package,
-        previous_data_package=previous_package if mixed_relational else None,
-    )
-    try:
-        yield cluster
-    finally:
-        report = getattr(request.node, "rep_call", None)
-        cluster.stop(test_failed=bool(report and report.failed))
+    strict_pq = callspec is not None and callspec.params.get("strict_pq", False)
+    with ExitStack() as resources:
+        cluster_type = (
+            _strict_tls_enrollment_cluster(tmp_path, resources)
+            if strict_pq
+            else ManagedEnrollmentCluster
+        )
+        cluster = cluster_type(
+            str(binary),
+            root_parent=tmp_path,
+            previous_metadata_package=previous_package,
+            previous_data_package=previous_package if mixed_relational else None,
+        )
+        try:
+            yield cluster
+        finally:
+            report = getattr(request.node, "rep_call", None)
+            cluster.stop(test_failed=bool(report and report.failed))
+
+
+def _strict_tls_enrollment_cluster(tmp_path, resources):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, pq_certificate=True)
+    ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    strict_env = [
+        "/usr/bin/env",
+        "ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87",
+        f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
+    ]
+
+    class StrictTlsEnrollmentCluster(ManagedEnrollmentCluster):
+        def _write_config(self):
+            super()._write_config()
+            control_ports, metadata_ports, data_ports, api_ports = [
+                self.port_reservations.reserve_many(3) for _ in range(4)
+            ]
+            self.meta_control_urls = [
+                f"https://localhost:{port}" for port in control_ports
+            ]
+            self.data_peer_urls = [f"https://localhost:{port}" for port in data_ports]
+            self.data_control_urls = [f"https://localhost:{port}" for port in api_ports]
+            metadata = {
+                "orchestration_urls": dict(enumerate(self.meta_control_urls, start=1)),
+                "raft_urls": {
+                    node: f"https://localhost:{port}"
+                    for node, port in enumerate(metadata_ports, start=1)
+                },
+            }
+            for path in (self.config_path, *self.metadata_configs):
+                config = json.loads(path.read_text())
+                config["metadata"] = metadata
+                path.write_text(json.dumps(config), encoding="utf-8")
+            data_proxy_ports = (*data_ports, *api_ports)
+            self.cohort_tls_log = resources.enter_context(
+                _raft_tls_proxy(
+                    haproxy,
+                    tmp_path / "cohort-tls",
+                    pem,
+                    group,
+                    list(
+                        zip(
+                            data_proxy_ports,
+                            (*self.data_raft_ports, *self.data_ports),
+                            strict=True,
+                        )
+                    ),
+                    lambda start: self.port_reservations.handoff_to(
+                        data_proxy_ports, start
+                    ),
+                )
+            )
+            proxy_ports = (*control_ports, *metadata_ports)
+            resources.enter_context(
+                _raft_tls_proxy(
+                    haproxy,
+                    tmp_path / "metadata-tls",
+                    pem,
+                    group,
+                    list(
+                        zip(
+                            proxy_ports,
+                            (*self.metadata_admin_ports, *self.metadata_raft_ports),
+                            strict=True,
+                        )
+                    ),
+                    lambda start: self.port_reservations.handoff_to(proxy_ports, start),
+                )
+            )
+
+        def _metadata_command(self, node_id):
+            return [*strict_env, *super()._metadata_command(node_id)]
+
+        def _data_command(self, index):
+            command = super()._data_command(index)
+            for i, flag in enumerate(command):
+                if flag == "--metadata-api":
+                    peer = self.metadata_admin_urls.index(command[i + 1])
+                    command[i + 1] = self.meta_control_urls[peer]
+            return [
+                *strict_env,
+                *command,
+                "--raft-advertise-url",
+                self.data_peer_urls[index],
+                "--api-advertise-url",
+                self.data_control_urls[index],
+            ]
+
+    return StrictTlsEnrollmentCluster
 
 
 @pytest.mark.parametrize(
-    ("storage_mode", "failover", "multiple_fields", "independent_roles"),
+    ("storage_mode", "failover", "multiple_fields", "independent_roles", "strict_pq"),
     [
-        pytest.param("protected_document", False, False, False, id="document"),
+        pytest.param("protected_document", False, False, False, False, id="document"),
         pytest.param(
-            "protected_document", True, False, False, id="document-leader-failover"
+            "protected_document", False, False, False, True, id="document-strict-pq"
         ),
         pytest.param(
-            "protected_document", True, True, False, id="document-multiple-fields"
+            "protected_document",
+            True,
+            False,
+            False,
+            False,
+            id="document-leader-failover",
         ),
-        pytest.param("protected_document", True, True, True, id="document-field-roles"),
-        pytest.param("protected_relational", False, False, False, id="relational"),
+        pytest.param(
+            "protected_document",
+            True,
+            True,
+            False,
+            False,
+            id="document-multiple-fields",
+        ),
+        pytest.param(
+            "protected_document", True, True, True, False, id="document-field-roles"
+        ),
+        pytest.param(
+            "protected_relational", False, False, False, False, id="relational"
+        ),
     ],
 )
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
@@ -673,6 +798,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     failover,
     multiple_fields,
     independent_roles,
+    strict_pq,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -1319,6 +1445,28 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
         assert_no_cleartext(replica_root, tuple(secrets_to_scan))
+    if strict_pq:
+
+        def observed_cohort_requests():
+            lines = cluster.cohort_tls_log.read_text().splitlines()
+            for endpoint, status in (
+                ("/internal/v1/managed/cohort-attest-v1", 200),
+                ("/internal/v1/managed/file-offer-v1", 200),
+                ("/raft/v2/managed-cohort/open", 200),
+                ("/raft/v2/managed-cohort/batch", 202),
+            ):
+                accepted = {
+                    line.split()[2]
+                    for line in lines
+                    if f'"POST {endpoint} ' in line and line.split()[5] == str(status)
+                }
+                if len(accepted) != 3:
+                    return False
+            return True
+
+        assert wait_until(observed_cohort_requests, timeout_s=15), (
+            cluster.cohort_tls_log.read_text()
+        )
 
 
 @pytest.mark.parametrize(

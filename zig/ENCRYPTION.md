@@ -437,7 +437,9 @@ upstream WAL fetches. Both settings also accept `require_mlkem1024` and
 `require_mlkem1024_mldsa87`.
 Configure HTTPS for the peer URLs, metadata orchestration URLs and replication
 upstream. Terminate TLS at a trusted proxy with the required group. Data
-servers register the proxy address with `--raft-advertise-url`.
+servers register the Raft proxy address with `--raft-advertise-url`.
+For managed table provisioning and point reads and writes, advertise the
+data API's HTTPS proxy with `--api-advertise-url`.
 Put metadata Raft proxy addresses in `metadata.raft_urls` and metadata API
 proxy addresses in `metadata.orchestration_urls`. Use those same API
 addresses for any explicit data-server `--metadata-api` settings. On each
@@ -472,6 +474,15 @@ publishing it. A learner joining during the build leaves the log intact.
 Automatic multi-replica compaction still needs per-group rollout admission
 and cluster recovery qualification.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
+
+A separate six-process test provisions a managed document table with the
+strict profile on both Raft and the internal metadata and data APIs. Each
+data node accepts cohort attestation, file provisioning and authenticated
+cohort traffic on its TLS proxies. The test exercises field access with
+and without decryption grants and checks all three replica roots for the
+plaintext field value. The production fixed-cohort owner currently rejects
+incoming snapshots and requires its local log to replay managed rows.
+[Managed enrollment tests](e2e/antfly/test_managed_enrollment.py)
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group with both the hybrid-only and strict
