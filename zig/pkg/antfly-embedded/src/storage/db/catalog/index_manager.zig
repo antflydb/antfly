@@ -2419,8 +2419,8 @@ pub const IndexManager = struct {
         // runtime at one stable heap address for its entire lifetime.
         index: *hbc_mod.HBCIndex,
         vector_loader_context: ?*DenseVectorLoadContext = null,
-        ordinal_vector_ids: std.AutoHashMapUnmanaged(doc_identity.DocOrdinal, u64) = .empty,
-        vector_ordinals: std.AutoHashMapUnmanaged(u64, doc_identity.DocOrdinal) = .empty,
+        ordinal_vector_ids: @import("dense_ordinal_cache.zig").Cache(doc_identity.DocOrdinal, u64) = .{},
+        vector_ordinals: @import("dense_ordinal_cache.zig").Cache(u64, doc_identity.DocOrdinal) = .{},
 
         fn matchesVerifiedServingCertificate(self: *const DenseIndex, checkpoint: apply_state.ProjectionCheckpoint, certified_count: u64) bool {
             const verified = self.verified_serving_certificate orelse return false;
@@ -20086,8 +20086,10 @@ pub const IndexManager = struct {
                     }
                 }
                 if (needs_legacy_reverse) {
-                    try legacy_vector_ordinals.ensureTotalCapacity(self.alloc, entry.ordinal_vector_ids.count());
-                    var reverse_it = entry.ordinal_vector_ids.iterator();
+                    entry.ordinal_vector_ids.gate.lockShared();
+                    defer entry.ordinal_vector_ids.gate.unlockShared();
+                    try legacy_vector_ordinals.ensureTotalCapacity(self.alloc, entry.ordinal_vector_ids.values.count());
+                    var reverse_it = entry.ordinal_vector_ids.values.iterator();
                     var reverse_count: usize = 0;
                     while (reverse_it.next()) |item| : (reverse_count += 1) {
                         if (reverse_count % exact_dense_cancellation_stride == 0) try checkDenseSearchCancelled(req);
@@ -31318,9 +31320,18 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         updates: []const DenseOrdinalVectorCacheUpdate,
     ) !void {
-        for (updates) |update| {
-            try entry.ordinal_vector_ids.put(self.alloc, update.ordinal, update.vector_id);
-            try entry.vector_ordinals.put(self.alloc, update.vector_id, update.ordinal);
+        if (updates.len == 0) return;
+        {
+            entry.ordinal_vector_ids.gate.lockExclusive();
+            defer entry.ordinal_vector_ids.gate.unlockExclusive();
+            entry.vector_ordinals.gate.lockExclusive();
+            defer entry.vector_ordinals.gate.unlockExclusive();
+            entry.ordinal_vector_ids.epoch +%= 1;
+            entry.vector_ordinals.epoch +%= 1;
+            for (updates) |update| {
+                try entry.ordinal_vector_ids.values.put(self.alloc, update.ordinal, update.vector_id);
+                try entry.vector_ordinals.values.put(self.alloc, update.vector_id, update.ordinal);
+            }
         }
         if (benchMetricsEnabled()) {
             std.log.info(
@@ -35285,6 +35296,7 @@ pub const IndexManager = struct {
             }
         }
 
+        const observed_epoch = if (self.denseIndex(index_name)) |entry| entry.ordinal_vector_ids.revision() else 0;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
 
@@ -35293,7 +35305,7 @@ pub const IndexManager = struct {
 
         if (prefer_primary_mapping) {
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals);
+            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals, observed_epoch);
         }
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -35324,6 +35336,8 @@ pub const IndexManager = struct {
         if (vector_ids.len == 0) return out;
 
         const entry = self.denseIndex(index_name) orelse return error.IndexNotFound;
+        const forward_epoch = entry.ordinal_vector_ids.revision();
+        const reverse_epoch = entry.vector_ordinals.revision();
         var missing = std.ArrayListUnmanaged(struct {
             source_index: usize,
             vector_id: u64,
@@ -35347,8 +35361,8 @@ pub const IndexManager = struct {
             const ordinal = (try self.lookupDenseVectorOrdinalTxn(&txn, index_name, item.vector_id)) orelse continue;
             out[item.source_index] = ordinal;
             if (!entry.memberBacked() and entry.embedding_names.len == 0) {
-                try entry.vector_ordinals.put(self.alloc, item.vector_id, ordinal);
-                try entry.ordinal_vector_ids.put(self.alloc, ordinal, item.vector_id);
+                try entry.vector_ordinals.fill(self.alloc, reverse_epoch, item.vector_id, ordinal);
+                try entry.ordinal_vector_ids.fill(self.alloc, forward_epoch, ordinal, item.vector_id);
             }
         }
         return out;
@@ -35365,8 +35379,10 @@ pub const IndexManager = struct {
 
         var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
         errdefer out.deinit(alloc);
+        entry.ordinal_vector_ids.gate.lockShared();
+        defer entry.ordinal_vector_ids.gate.unlockShared();
         for (ordinals) |ordinal| {
-            const vector_id = entry.ordinal_vector_ids.get(ordinal) orelse {
+            const vector_id = entry.ordinal_vector_ids.values.get(ordinal) orelse {
                 out.deinit(alloc);
                 return null;
             };
@@ -35382,6 +35398,7 @@ pub const IndexManager = struct {
         entry: *DenseIndex,
         index_name: []const u8,
         ordinals: []const doc_identity.DocOrdinal,
+        observed_epoch: u64,
     ) ![]u64 {
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
@@ -35389,11 +35406,15 @@ pub const IndexManager = struct {
         errdefer cached_out.deinit(alloc);
         var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
         defer missing.deinit(alloc);
-        for (ordinals) |ordinal| {
-            if (entry.ordinal_vector_ids.get(ordinal)) |vector_id| {
-                try cached_out.append(alloc, vector_id);
-            } else {
-                try missing.append(alloc, ordinal);
+        {
+            entry.ordinal_vector_ids.gate.lockShared();
+            defer entry.ordinal_vector_ids.gate.unlockShared();
+            for (ordinals) |ordinal| {
+                if (entry.ordinal_vector_ids.values.get(ordinal)) |vector_id| {
+                    try cached_out.append(alloc, vector_id);
+                } else {
+                    try missing.append(alloc, ordinal);
+                }
             }
         }
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
@@ -35425,15 +35446,20 @@ pub const IndexManager = struct {
         cached_out = .empty;
         errdefer out.deinit(alloc);
         var missing_count: usize = 0;
-        for (values, lookup_ordinals) |maybe_raw, ordinal| {
-            const raw = maybe_raw orelse {
-                missing_count += 1;
-                continue;
-            };
-            if (raw.len != 8) return error.InvalidDenseVectorMetadata;
-            const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-            try entry.ordinal_vector_ids.put(self.alloc, ordinal, vector_id);
-            try out.append(alloc, vector_id);
+        {
+            entry.ordinal_vector_ids.gate.lockExclusive();
+            defer entry.ordinal_vector_ids.gate.unlockExclusive();
+            const cache_current = entry.ordinal_vector_ids.epoch == observed_epoch;
+            for (values, lookup_ordinals) |maybe_raw, ordinal| {
+                const raw = maybe_raw orelse {
+                    missing_count += 1;
+                    continue;
+                };
+                if (raw.len != 8) return error.InvalidDenseVectorMetadata;
+                const vector_id = std.mem.readInt(u64, raw[0..8], .little);
+                if (cache_current) try entry.ordinal_vector_ids.values.put(self.alloc, ordinal, vector_id);
+                try out.append(alloc, vector_id);
+            }
         }
         if (missing_count == 0) return try out.toOwnedSlice(alloc);
 
@@ -35465,14 +35491,14 @@ pub const IndexManager = struct {
             if (maybe_raw) |raw| {
                 if (raw.len != 8) return error.InvalidDenseVectorMetadata;
                 const vector_id = std.mem.readInt(u64, raw[0..8], .little);
-                try entry.ordinal_vector_ids.put(self.alloc, ordinal, vector_id);
+                try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
                 if (!containsU64(out.items, vector_id)) try out.append(alloc, vector_id);
                 continue;
             }
             const doc_key = (try doc_identity.lookupDocIdTxn(self.alloc, mutable_txn, ordinal)) orelse continue;
             defer self.alloc.free(doc_key);
             const vector_id = (try self.lookupDenseVectorIdForDocKeyTxn(mutable_txn, index_name, doc_key)) orelse continue;
-            try entry.ordinal_vector_ids.put(self.alloc, ordinal, vector_id);
+            try entry.ordinal_vector_ids.fill(self.alloc, observed_epoch, ordinal, vector_id);
             if (!containsU64(out.items, vector_id)) try out.append(alloc, vector_id);
         }
 

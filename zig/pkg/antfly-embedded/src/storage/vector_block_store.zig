@@ -5204,7 +5204,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
             const from = self.blocks.len * lane / lanes;
             const to = self.blocks.len * (lane + 1) / lanes;
             for (from..to) |i| {
-                self.readers[i] = validateBlockBytes(self.blocks[i].bytes(), self.descriptors[i]) catch {
+                self.readers[i] = validateColdMappedBlock(self.blocks[i].shared.payload.mapped.bytes, self.descriptors[i]) catch {
                     self.failed.store(true, .monotonic);
                     return;
                 };
@@ -5237,6 +5237,16 @@ fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) 
     errdefer store.alloc.free(bytes);
     const reader = try validateBlockBytes(bytes, descriptor);
     return .{ .block = try RetainedBlock.init(store.alloc, .{ .heap = bytes }), .reader = reader };
+}
+
+// Native serving mappings use MADV_RANDOM for point reads. During cold
+// admission the reader walks the key and index regions in order. Allow normal
+// fault-driven readahead for that scan; never prefetch the entire vector arena.
+fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) const u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
+    if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
+    std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
+    defer std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+    return validateBlockBytes(bytes, descriptor);
 }
 
 fn validateBlockBytes(bytes: []const u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
