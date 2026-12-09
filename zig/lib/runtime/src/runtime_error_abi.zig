@@ -1331,6 +1331,14 @@ pub const Detail = enum(c_int) {
     managed_primary_key_policy_unavailable = 1239,
     managed_operation_id_conflict = 1240,
     managed_operation_id_expired = 1241,
+    checkpoint_leader_unavailable = 1242,
+    invalid_checkpoint_activation = 1243,
+    invalid_checkpoint_verifier = 1244,
+    checkpoint_activation_changed = 1245,
+    checkpoint_policy_already_activated = 1246,
+    incomplete_checkpoint_activation = 1247,
+    invalid_checkpoint_proof_policy = 1248,
+    checkpoint_proof_downgrade = 1249,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1404,6 +1412,14 @@ pub const Status = extern struct {
 
 pub fn statusFromError(err: anyerror) Status {
     return switch (err) {
+        error.CheckpointLeaderUnavailable => status(.unavailable, .checkpoint_leader_unavailable),
+        error.InvalidCheckpointActivation => status(.invalid_argument, .invalid_checkpoint_activation),
+        error.InvalidCheckpointVerifier => status(.invalid_argument, .invalid_checkpoint_verifier),
+        error.CheckpointActivationChanged => status(.conflict, .checkpoint_activation_changed),
+        error.CheckpointPolicyAlreadyActivated => status(.conflict, .checkpoint_policy_already_activated),
+        error.IncompleteCheckpointActivation => status(.conflict, .incomplete_checkpoint_activation),
+        error.InvalidCheckpointProofPolicy => status(.conflict, .invalid_checkpoint_proof_policy),
+        error.CheckpointProofDowngrade => status(.forbidden, .checkpoint_proof_downgrade),
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
@@ -2712,6 +2728,14 @@ pub fn errorFromStatus(value: Status) anyerror {
 
 fn detailErrorName(comptime detail: Detail) []const u8 {
     return switch (detail) {
+        .checkpoint_leader_unavailable => "CheckpointLeaderUnavailable",
+        .invalid_checkpoint_activation => "InvalidCheckpointActivation",
+        .invalid_checkpoint_verifier => "InvalidCheckpointVerifier",
+        .checkpoint_activation_changed => "CheckpointActivationChanged",
+        .checkpoint_policy_already_activated => "CheckpointPolicyAlreadyActivated",
+        .incomplete_checkpoint_activation => "IncompleteCheckpointActivation",
+        .invalid_checkpoint_proof_policy => "InvalidCheckpointProofPolicy",
+        .checkpoint_proof_downgrade => "CheckpointProofDowngrade",
         .relational_check_violation => "RelationalCheckViolation",
         .invalid_document_source => "InvalidDocumentSource",
         .unsupported_document_format => "UnsupportedDocumentFormat",
@@ -4942,4 +4966,15 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "checkpoint rollout errors retain their behavior and identity across runtime callbacks" {
+    const errors = [_]anyerror{ error.CheckpointLeaderUnavailable, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade };
+    const codes = [_]Code{ .unavailable, .invalid_argument, .invalid_argument, .conflict, .conflict, .conflict, .conflict, .forbidden };
+    for (errors, codes, 1242..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+    }
 }

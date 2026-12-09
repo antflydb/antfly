@@ -1892,6 +1892,7 @@ pub const AntflyApiHandler = struct {
             try self.registerProbes(server);
         }
 
+        try server.post("/db/v1/raft/checkpoint-policy/activate", httpx.Handler.bind(self, startManagedCheckpointPolicy));
         try server.post("/db/v1/changefeeds", httpx.Handler.bind(self, createChangefeed));
         try server.get("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, inspectChangefeed));
         try server.delete("/db/v1/changefeeds/:feed_id", httpx.Handler.bind(self, closeChangefeed));
@@ -10778,6 +10779,69 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    /// The public administrator requests a rollout. Only enrolled data
+    /// voters can issue approvals, and only metadata can publish the floor.
+    pub fn startManagedCheckpointPolicy(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const admitted = identity orelse return jsonErrorResponse(ctx, 403, "forbidden");
+        if (!http_server_mod.permissionsAllow(admitted.permissions, .@"*", "*", .admin))
+            return jsonErrorResponse(ctx, 403, "forbidden");
+
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing checkpoint policy request");
+        if (body.len > 512) return textResponse(ctx, 413, "checkpoint policy request too large");
+        const Wire = struct { metadata_incarnation: [32]u8, data_group: []const u8, nonce: []const u8 };
+        const parsed = std.json.parseFromSlice(Wire, ctx.allocator, body, .{}) catch
+            return textResponse(ctx, 400, "invalid checkpoint policy request");
+        defer parsed.deinit();
+        const group = parsed.value.data_group;
+        if (group.len == 0 or group[0] == '0') return textResponse(ctx, 400, "invalid checkpoint data group");
+        for (group) |digit| if (!std.ascii.isDigit(digit)) return textResponse(ctx, 400, "invalid checkpoint data group");
+
+        const rollout = @import("../metadata/managed_checkpoint_rollout.zig");
+        const decodeHex = @import("../metadata/store_root_enrollment.zig").decodeHex;
+        const request: rollout.Start = .{
+            .metadata_incarnation = parsed.value.metadata_incarnation,
+            .data_group = std.fmt.parseInt(u64, group, 10) catch return textResponse(ctx, 400, "invalid checkpoint data group"),
+            .nonce = decodeHex(32, parsed.value.nonce) catch return textResponse(ctx, 400, "invalid checkpoint policy nonce"),
+        };
+        request.validate() catch return textResponse(ctx, 400, "invalid checkpoint policy request");
+        var context = operationContext(ctx, identity);
+        context.setting_admin = true;
+        const bytes = self.api_server.source.systemCatalog(ctx.allocator, context, .{ .start_managed_checkpoint_policy = request }) catch |err|
+            return textResponse(ctx, system_catalog.httpStatus(err), @errorName(err));
+        defer ctx.allocator.free(bytes);
+        const observed = std.json.parseFromSlice(rollout.StartResult, ctx.allocator, bytes, .{}) catch
+            return textResponse(ctx, 503, "invalid checkpoint policy result");
+        defer observed.deinit();
+        var first: [20]u8 = undefined;
+        var second: [20]u8 = undefined;
+        const result = switch (observed.value) {
+            .collecting => |cut| collecting: {
+                if (cut.data_group != request.data_group or !std.meta.eql(cut.metadata_incarnation, request.metadata_incarnation) or
+                    !std.meta.eql(cut.nonce, request.nonce)) return textResponse(ctx, 503, "checkpoint policy identity mismatch");
+                break :collecting try std.json.Stringify.valueAlloc(ctx.allocator, .{
+                    .status = "collecting",
+                    .data_group = group,
+                    .leader = try std.fmt.bufPrint(&first, "{d}", .{cut.leader}),
+                    .leader_term = try std.fmt.bufPrint(&second, "{d}", .{cut.leader_term}),
+                }, .{});
+            },
+            .active => |active| active: {
+                if (active.scope.data_group != request.data_group or !std.meta.eql(active.scope.metadata_incarnation, request.metadata_incarnation))
+                    return textResponse(ctx, 503, "checkpoint policy identity mismatch");
+                break :active try std.json.Stringify.valueAlloc(ctx.allocator, .{
+                    .status = "active",
+                    .data_group = group,
+                    .policy_revision = try std.fmt.bufPrint(&first, "{d}", .{active.revision}),
+                }, .{});
+            },
+        };
+        defer ctx.allocator.free(result);
+        return jsonResponse(ctx, if (observed.value == .active) 200 else 202, result);
+    }
+
     /// Enrollment is an explicit cluster-admin approval of a root-local
     /// possession proof. The internal service credential used for store
     /// registration cannot mint this grant.
@@ -15360,6 +15424,8 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
         calls: usize = 0,
         status_reads: usize = 0,
         mismatch_enroll: bool = false,
+        rollout_requests: usize = 0,
+        rollout_active: bool = false,
         fn status(_: *anyopaque) !metadata_api.MetadataStatus {
             return .{ .metadata_group_id = 77, .metrics = .{}, .projected_stores = 1 };
         }
@@ -15367,6 +15433,25 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!context.setting_admin) return error.TestUnexpectedResult;
             switch (call) {
+                .start_managed_checkpoint_policy => |request| {
+                    try request.validate();
+                    try std.testing.expectEqual(@as(u64, 9007199254740993), request.data_group);
+                    self.rollout_requests += 1;
+                    const Rollout = @import("../metadata/managed_checkpoint_rollout.zig");
+                    const result: Rollout.StartResult = if (self.rollout_active)
+                        .{ .active = .{ .scope = .{ .metadata_incarnation = request.metadata_incarnation, .data_group = request.data_group }, .revision = 71, .cohort = @splat(2) } }
+                    else
+                        .{ .collecting = .{
+                            .metadata_incarnation = request.metadata_incarnation,
+                            .data_group = request.data_group,
+                            .catalog_revision = 63,
+                            .leader = 11,
+                            .leader_term = 42,
+                            .cohort = @splat(2),
+                            .nonce = request.nonce,
+                        } };
+                    return std.json.Stringify.valueAlloc(a, result, .{});
+                },
                 .store_root_enroll => |request| {
                     try request.validate();
                     self.calls += 1;
@@ -15450,6 +15535,28 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expect(std.mem.indexOf(u8, allowed_status.body orelse "", "\"root_incarnation\":\"7\"") != null);
     try std.testing.expectEqual(@as(usize, 1), source.status_reads);
     try std.testing.expectEqual(@as(usize, 2), source.calls);
+
+    const rollout_url = try std.fmt.allocPrint(alloc, "{s}/db/v1/raft/checkpoint-policy/activate", .{base});
+    defer alloc.free(rollout_url);
+    const rollout_body = "{\"metadata_incarnation\":\"0123456789abcdef0123456789abcdef\",\"data_group\":\"9007199254740993\",\"nonce\":\"0101010101010101010101010101010101010101010101010101010101010101\"}";
+    var denied_rollout = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &reader_headers, 20);
+    defer denied_rollout.deinit();
+    try std.testing.expectEqual(@as(u16, 403), denied_rollout.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.rollout_requests);
+    var invalid_rollout = try requestWithRetry(&client, io.io(), .POST, rollout_url, "{}", &admin_headers, 20);
+    defer invalid_rollout.deinit();
+    try std.testing.expectEqual(@as(u16, 400), invalid_rollout.status.code);
+    try std.testing.expectEqual(@as(usize, 0), source.rollout_requests);
+    var collecting = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &admin_headers, 20);
+    defer collecting.deinit();
+    try std.testing.expectEqual(@as(u16, 202), collecting.status.code);
+    try std.testing.expectEqualStrings("{\"status\":\"collecting\",\"data_group\":\"9007199254740993\",\"leader\":\"11\",\"leader_term\":\"42\"}", collecting.body.?);
+    source.rollout_active = true;
+    var active = try requestWithRetry(&client, io.io(), .POST, rollout_url, rollout_body, &admin_headers, 20);
+    defer active.deinit();
+    try std.testing.expectEqual(@as(u16, 200), active.status.code);
+    try std.testing.expectEqualStrings("{\"status\":\"active\",\"data_group\":\"9007199254740993\",\"policy_revision\":\"71\"}", active.body.?);
+    try std.testing.expectEqual(@as(usize, 2), source.rollout_requests);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {

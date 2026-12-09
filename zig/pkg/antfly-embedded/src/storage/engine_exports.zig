@@ -2592,6 +2592,12 @@ const aggregation_descriptor: aggregation_contract.Descriptor = .{
 fn getAggregationDescriptor() callconv(.c) *const aggregation_contract.Descriptor {
     return &aggregation_descriptor;
 }
+const publication_lease = @import("db/generation_lifecycle.zig").PublicationLeaseBoundary;
+const publication_lease_descriptor: publication_lease.Descriptor = .{ .dispatch = engine.Boundary.local_dispatch };
+fn getPublicationLeaseDescriptor() callconv(.c) *const publication_lease.Descriptor {
+    return &publication_lease_descriptor;
+}
+
 fn getCAllocator() callconv(.c) ?*const Allocator {
     if (comptime @import("builtin").link_libc) return &std.heap.c_allocator;
     return null;
@@ -2620,6 +2626,7 @@ comptime {
     @export(&errorDetail, .{ .name = "antfly_storage_error_detail_v1", .visibility = .hidden });
     @export(&setError, .{ .name = "antfly_storage_error_set_v1", .visibility = .hidden });
     @export(&getAggregationDescriptor, .{ .name = "antfly_storage_engine_get_aggregation_descriptor_v1", .visibility = .hidden });
+    @export(&getPublicationLeaseDescriptor, .{ .name = "antfly_storage_engine_get_publication_lease_descriptor_v1", .visibility = .hidden });
     @export(&getDescriptor, .{ .name = "antfly_storage_engine_get_descriptor_v37", .visibility = .hidden });
     @export(&getCAllocator, .{ .name = "antfly_storage_engine_c_allocator_v1", .visibility = .hidden });
 }

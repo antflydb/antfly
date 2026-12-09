@@ -657,8 +657,9 @@ snapshot and both root signing checkpoints. The SELinux catalog
 retains its minimum signing algorithm after withdrawal and restart.
 [Post-quantum migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
 
-These durable proof families still use Ed25519 in the encryption branch.
-SELinux can migrate with PR #2007.
+The following proof families still include Ed25519 in the encryption branch.
+Track post-quantum-only enforcement for each family independently. SELinux
+can migrate with PR #2007.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
@@ -666,8 +667,16 @@ SELinux can migrate with PR #2007.
 | Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
 | Managed table-file offers, work requests and acknowledgments | The physical owner signs requests and proofs that metadata accepts. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
-| Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Qualify cohort channel establishment, checkpoint offers, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
+| Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
+
+Include off-site backups and key-recovery copies in the same inventory.
+For each retained backup, identify its data-encryption algorithm, wrapping
+provider and key version, and the channel used to send the backup and its
+recovery material. Qualify a restore from an isolated recovery environment
+using the enforced TLS policy and retained verification keys. Tightening
+TLS protects subsequent transfers. Assess earlier transfers separately
+when deciding which backup and recovery material to rotate.
 
 For each format, track the signer, verification key generation and
 oldest readable proof version. Upgrade verifiers and recovery readers
@@ -739,7 +748,10 @@ Hosted checkpoint offers, capability probes and read grants honor
 the floor. Voters accept a hybrid-signed approval request only for
 a current metadata activation intent. Signing checks the installed
 Raft owner, durable term and applied frontier on both sides of the
-metadata read. After an administrator commits an activation intent,
+metadata read. If the committed entries are already durable and applied,
+a voter persists its applied watermark before approving. An idle cohort
+can finish activation without waiting for another write. After an
+administrator commits an activation intent,
 the mounted leader discovers it through a scoped metadata read. It
 requests and commits one missing approval per round, skips approvals
 already retained, and rechecks the local owner and term before each
@@ -764,6 +776,49 @@ The proof contains the verifier fingerprint, public key, and signatures
 binding both keys to the exact metadata cluster, node, store and physical
 root. Private signing checkpoints stay on the data owner and must be
 recoverable alongside the metadata enrollment.
+
+Once all voters are enrolled, a cluster administrator can request
+activation for a managed data group. Use the target metadata incarnation,
+the decimal data group ID as a JSON string, and a 32-byte random nonce in
+lowercase hexadecimal.
+
+```sh
+ROLLOUT_NONCE=$(openssl rand -hex 32)
+jq -n --arg incarnation "$METADATA_INCARNATION" --arg group "$DATA_GROUP_ID" \
+  --arg nonce "$ROLLOUT_NONCE" \
+  '{metadata_incarnation:$incarnation,data_group:$group,nonce:$nonce}' | \
+  curl --fail-with-body -sS "$ANTFLY_URL/db/v1/raft/checkpoint-policy/activate" \
+    -H "Authorization: Bearer $ANTFLY_ADMIN_TOKEN" \
+    -H 'Content-Type: application/json' --data-binary @-
+```
+
+A 202 response reports the leader and term while the voters collect
+approvals. Repeat the request with the same nonce to observe the result
+without clearing committed approvals. A 200 response reports the retained
+policy revision. If the rollout's leader changes, wait for the new leader's
+store report and submit a new nonce. Unavailable or conflicting leader
+reports defer initiation until metadata observes a stable cohort. Reports
+for protected groups come from the mounted Raft owner and include only its
+durably applied position and membership facts. A reported leader still
+needs live, scoped approvals from the voters before metadata can publish
+the policy.
+
+The six-process qualification passed with the packaged executable and a
+private ML-DSA-87 CA. It rejected activation before verifier enrollment,
+collected peer approvals over hybrid TLS, and retained the policy after
+metadata leader failover. It took the data leader offline, committed another
+protected write, then cold-started all three data voters and recovered both
+writes and the policy revision. To run this qualification from the repository
+root, use a fresh executable and a TLS proxy built with ML-KEM-1024 and
+ML-DSA-87 support.
+Set `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL` to the matching executable paths
+if they are outside `PATH`.
+
+```sh
+ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
+  uv run --project zig/e2e/antfly --locked --extra lake pytest \
+  zig/e2e/antfly/test_managed_enrollment.py -k document-strict-pq
+```
 
 Bind the verifier generation to the admitted physical root and cohort.
 Rotate the sender and verifier under a committed policy that survives
@@ -2491,8 +2546,10 @@ the row and the durable commit and applied positions on all three voters.
 A scan of their consensus and projection files found no plaintext row marker.
 The test supplied replica placement and keyrings. The recovery suite runs
 with `zig build antfly-managed-raft-recovery-test` from `zig/`. Automatic
-donor selection, adding a new voting ID, per-group apply-store provisioning,
-protocol activation and full-cluster recovery remain pending.
+donor selection, adding a new voting ID, and apply-store provisioning for
+that pinned bootstrap workflow still need qualification. The separate
+six-process test qualifies operator proof activation and cold recovery for
+an existing fixed voter set.
 
 During reconciliation the recipient downloads the encrypted checkpoint before
 publishing its Raft group. The process reserves the snapshot's bytes against

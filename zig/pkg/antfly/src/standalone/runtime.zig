@@ -3930,6 +3930,8 @@ const LocalStandaloneMetadata = struct {
                 } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 return store.managedTableFileControlJson(alloc, group, .{ .observe = command }) catch return error.MetadataMutationOutcomeUnknown;
             },
+            // Managed cohort rollout requires a hosted Raft metadata owner.
+            .store_root_pq_pins, .managed_checkpoint_authority, .start_managed_checkpoint_policy, .activate_managed_checkpoint_policy => return error.UnsupportedOperation,
             .store_root_enrollment_status => |identity| {
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 try identity.validate();

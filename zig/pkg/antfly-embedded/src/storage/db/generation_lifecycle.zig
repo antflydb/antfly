@@ -1825,22 +1825,57 @@ fn reconcilePublishedGenerationExclusive(
     return reconciled;
 }
 
+/// A distributed control runtime needs only the generation lease, without
+/// importing the physical DB type required by the complete engine adapter.
+pub const PublicationLeaseBoundary = struct {
+    const runtime = @import("antfly_runtime_abi");
+    const Method = *const fn (Allocator, []const u8, ?runtime.native_abi.IoBorrow) @import("../native_outcome.zig").Outcome(?ReadLease);
+    const Boundary = runtime.callback_abi.Boundary(struct { acquirePublicationReadLease: Method });
+
+    pub const Descriptor = extern struct {
+        version: u32 = 1,
+        method_layout: runtime.native_abi.TypeContract = runtime.native_abi.TypeContract.of(Method),
+        dispatch: runtime.callback_abi.CallbackDispatch,
+    };
+
+    extern fn antfly_storage_engine_get_publication_lease_descriptor_v1() callconv(.c) *const Descriptor;
+    extern fn antfly_storage_engine_acquirePublicationReadLease_v37() callconv(.c) *const anyopaque;
+
+    fn acquire(alloc: Allocator, path: []const u8, io: ?std.Io) !?ReadLease {
+        const descriptor = antfly_storage_engine_get_publication_lease_descriptor_v1();
+        if (descriptor.version != 1 or !descriptor.method_layout.matches(runtime.native_abi.TypeContract.of(Method)))
+            return error.UnsupportedVersion;
+        const method: Method = @ptrCast(@alignCast(antfly_storage_engine_acquirePublicationReadLease_v37()));
+        const borrow = if (io) |transport| runtime.native_abi.IoBorrow.init(&transport) else null;
+        const result = try Boundary.callRemote("acquirePublicationReadLease", descriptor.dispatch, method, .{ alloc, path, borrow });
+        if (result.failure.ptr) |name| return @import("storage_engine_errors").fromName(name[0..result.failure.len]);
+        if (result.value) |lease| try lease.validate();
+        return result.value;
+    }
+};
+
 pub fn acquirePublishedGenerationRead(alloc: Allocator, path: []const u8) !?ReadLease {
-    if (comptime @import("../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, @as(?std.Io, null) });
-    return try acquirePublishedGenerationReadWithRuntime(alloc, path, null);
+    return acquirePublishedGenerationReadWithRuntime(alloc, path, null);
+}
+
+fn acquirePublicationReadThroughOwner(alloc: Allocator, path: []const u8, io: ?std.Io) !?ReadLease {
+    const source = @import("antfly_source_root").antfly_sources;
+    if (comptime @hasDecl(source, "storage_engine"))
+        return source.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
+    return PublicationLeaseBoundary.acquire(alloc, path, io);
 }
 
 pub fn acquirePublishedGenerationReadWithRuntime(alloc: Allocator, path: []const u8, runtime: ?*background_runtime.BackendRuntime) !?ReadLease {
     if (comptime @import("../engine_selection.zig").enabled) {
         const io: ?std.Io = if (runtime) |active| active.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else null;
-        return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
+        return acquirePublicationReadThroughOwner(alloc, path, io);
     }
-    return try acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, runtime, null);
+    return acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, runtime, null);
 }
 
 pub fn acquirePublishedGenerationReadWithIo(alloc: Allocator, path: []const u8, io: std.Io) !?ReadLease {
-    if (comptime @import("../engine_selection.zig").enabled) return @import("antfly_source_root").antfly_sources.storage_engine.call("acquirePublicationReadLease", .{ alloc, path, io });
-    return try acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, null, io);
+    if (comptime @import("../engine_selection.zig").enabled) return acquirePublicationReadThroughOwner(alloc, path, io);
+    return acquirePublishedGenerationReadWithRuntimeAndIo(alloc, path, null, io);
 }
 
 fn acquirePublishedGenerationReadWithRuntimeAndIo(

@@ -1505,7 +1505,7 @@ class ThreeByThreeBackupCluster:
             )
         self._enroll_store_roots()
 
-    def _enroll_store_roots(self) -> None:
+    def _enroll_store_roots(self, *, prepare_pq: bool = False) -> None:
         leader = self.metadata_stable_leader_id(timeout_s=30)
         assert leader is not None, self.debug_logs()
         incarnation = self.metadata_snapshot(leader - 1)["status"][
@@ -1523,7 +1523,7 @@ class ThreeByThreeBackupCluster:
                     self.binary,
                     "internal",
                     "store-root",
-                    "proof",
+                    "prepare-pq-enrollment" if prepare_pq else "proof",
                     "--replica-root-dir",
                     str(self.data_volumes[node_id - 4] / f"data-{node_id}-replicas"),
                     "--metadata-incarnation",

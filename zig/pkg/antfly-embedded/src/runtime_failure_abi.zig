@@ -1103,6 +1103,13 @@ pub const Status = enum(u32) {
     invalid_managed_apply_identity = 1149,
     lsm_directory_key_missing = 1150,
     managed_apply_snapshot_protection_required = 1151,
+    invalid_checkpoint_activation = 1152,
+    invalid_checkpoint_verifier = 1153,
+    checkpoint_activation_changed = 1154,
+    checkpoint_policy_already_activated = 1155,
+    incomplete_checkpoint_activation = 1156,
+    invalid_checkpoint_proof_policy = 1157,
+    checkpoint_proof_downgrade = 1158,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

@@ -23875,6 +23875,10 @@ pub const RaftApplyStore = struct {
                 }, .{});
             },
             .pq_pins => |identities| return store_root_enrollment.encodePqPins(alloc, try self.resolveStoreRootPqPins(group_id, identities)),
+            .plan_checkpoint_policy => |request| {
+                const plan = try self.planManagedCheckpointRollout(alloc, group_id, request);
+                return std.json.Stringify.valueAlloc(alloc, plan, .{});
+            },
             .managed_checkpoint_authority => |request| return self.managedCheckpointAuthorityJson(alloc, group_id, request),
             .preflight_checkpoint_policy, .checkpoint_policy_status => |command| {
                 var txn = try self.store.beginWriteTxn();
@@ -26224,6 +26228,68 @@ pub const RaftApplyStore = struct {
             .file = .{ .authority = authority, .entry = entry, .reporter = request.reporter },
             .cohort_json = cohort_bytes,
         };
+    }
+
+    /// Choose the candidate from one metadata cut. Live data-Raft approvals
+    /// remain mandatory before the candidate can raise the proof floor.
+    fn planManagedCheckpointRollout(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: checkpoint_rollout.Start) !checkpoint_rollout.StartPlan {
+        try request.validate();
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        _ = try self.requireTopologyActivationTxn(&txn, group, topology_protocol.managed_checkpoint_pq_version);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var buf: [256]u8 = undefined;
+        const raw_cluster = (try stagingGet(&txn, try metadataIncarnationKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
+        const cluster = (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation;
+        if (!std.meta.eql(cluster, request.metadata_incarnation)) return error.CheckpointActivationChanged;
+        const data_group = request.data_group;
+        const scope: checkpoint_policy.Scope = .{ .metadata_incarnation = cluster, .data_group = data_group };
+        const floor = try stagingGet(&txn, try checkpoint_policy.key(&buf, group, data_group));
+        if (try checkpoint_policy.readActivation(scope, floor)) |active| return .{ .result = .{ .active = active } };
+
+        const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, data_group)) orelse return error.CheckpointActivationChanged;
+        const raw = (try stagingGet(&txn, try managed_cohort.key(&buf, group, data_group))) orelse return error.CheckpointActivationChanged;
+        var members = try managed_cohort.checked(a, raw);
+        defer members.deinit();
+        try members.value.requireAuthority(a, authority);
+        const commitment = managed_cohort.durableDigest(raw);
+        const nodes = try members.value.voterIds(a);
+        const roster = metadata_table_manager.voterSetFingerprint(nodes, null);
+        const revision = (try stagingGet(&txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
+        if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
+        const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
+        if (try checkpoint_rollout.readIntent(a, &txn, group, data_group)) |intent| {
+            if (std.meta.eql(intent.nonce, request.nonce) and std.meta.eql(intent.cohort, commitment) and
+                std.meta.eql(intent.metadata_incarnation, cluster) and intent.catalog_revision == catalog_revision)
+                return .{ .result = .{ .collecting = intent } };
+        }
+
+        var leader: checkpoint_rollout.LeaderObservation = .{};
+        for (members.value.replicas) |member| {
+            const store = try self.requireManagedFileStoreTxn(&txn, group, member.identity);
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            const address = try ReportAddress.active(a, &txn, group, store.store_id);
+            const report = (try readStoreGroupReportTxn(a, &txn, group, address, data_group, false)) orelse continue;
+            if (report.group_statuses.len != 1) return error.InvalidCatalogRecord;
+            const status = report.group_statuses[0];
+            const matches_roster = status.local_leader and status.local_voter and status.voter_set_known and
+                status.voter_count == nodes.len and std.meta.eql(roster, status.voter_set_fingerprint) and
+                !status.joint_consensus and !status.transition_pending and status.raft_applied_index != 0;
+            leader.observe(status.raft_term, if (matches_roster) member.identity.node_id else null);
+        }
+        const cut: checkpoint_activation.Cut = .{
+            .metadata_incarnation = cluster,
+            .data_group = data_group,
+            .catalog_revision = catalog_revision,
+            .leader = try leader.requireLeader(),
+            .leader_term = leader.term,
+            .cohort = commitment,
+            .nonce = request.nonce,
+        };
+        _ = try cut.encode();
+        return .{ .result = .{ .collecting = cut }, .needs_proposal = true };
     }
 
     const CheckpointRolloutMode = enum { preflight, commit, observe };

@@ -161,6 +161,134 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             process.wait(timeout=10)
             self.restart_crashed_node(metadata=False, index=index)
 
+    def checkpoint_data_leader(self, group: int, *, offline: int | None = None) -> int:
+        expected_roster = hashlib.sha256(
+            b"antfly-raft-voter-set-v1\0" + struct.pack(">4Q", 3, 4, 5, 6)
+        ).hexdigest()
+        last_reports = []
+
+        def observed_leader():
+            nonlocal last_reports
+            metadata = self.metadata_leader_id_once(request_timeout_s=1)
+            if metadata is None:
+                return None
+            stores = self.metadata_snapshot(metadata - 1)["stores"]
+            reports = [
+                (int(store["store_id"]), report)
+                for store in stores
+                for report in store.get("group_statuses", ())
+                if int(report["group_id"]) == group
+            ]
+            last_reports = reports
+            if not reports:
+                return None
+            term = max(int(report["raft_term"]) for _, report in reports)
+            leaders = [
+                store
+                for store, report in reports
+                if int(report["raft_term"]) == term
+                and report["local_leader"]
+                and report["local_voter"]
+                and int(report["voter_count"]) == 3
+                and report["voter_set_known"]
+                and _binary_hex(report["voter_set_fingerprint"]) == expected_roster
+                and not report["joint_consensus"]
+                and not report["transition_pending"]
+                and int(report["raft_applied_index"]) > 0
+            ]
+            if len(leaders) == 1 and leaders[0] != offline:
+                return leaders[0]
+            return None
+
+        leader = wait_until(observed_leader, timeout_s=45, interval_s=0.5)
+        assert leader in (4, 5, 6), (last_reports, self.debug_logs())
+        return leader
+
+    def start_checkpoint_rollout(self, table_id: int) -> tuple[dict, dict]:
+        route = wait_until(
+            lambda: self.catalog_read(
+                {
+                    "managed_table_point_route": {
+                        "target": {"table": "enrolled_records"},
+                        "key_hex": b"visit-a".hex(),
+                        "require_serving": True,
+                    }
+                }
+            ),
+            timeout_s=30,
+        )
+        assert route is not None, self.debug_logs()
+        assert int(route["scope"]["table_id"]) == table_id, route
+        group = int(route["range"]["group_id"])
+        metadata_leader = self.current_metadata_leader()
+        snapshot = self.metadata_snapshot(metadata_leader - 1)
+        self.checkpoint_data_leader(group)
+        request = {
+            "metadata_incarnation": snapshot["status"]["metadata_incarnation"],
+            "data_group": str(group),
+            "nonce": secrets.token_hex(32),
+        }
+        last = None
+
+        def readiness_denial():
+            nonlocal last
+            last = self.request_checkpoint_rollout(request)
+            return last if last is not None and last.status_code != 503 else None
+
+        denied = wait_until(
+            readiness_denial,
+            timeout_s=30,
+            ready_when=lambda response: response is not None,
+        )
+        assert denied is not None, (
+            last.text if last is not None else None,
+            self.debug_logs(),
+        )
+        assert denied.status_code == 400, denied.text
+        assert denied.text == "InvalidCheckpointVerifier", denied.text
+
+        # The physical table and its original classical roster already exist.
+        self._enroll_store_roots(prepare_pq=True)
+        active = self.wait_for_checkpoint_policy(request)
+        assert active["status"] == "active"
+        assert active["data_group"] == str(group)
+        assert int(active["policy_revision"]) > 0
+        return request, active
+
+    def request_checkpoint_rollout(self, request: dict) -> requests.Response | None:
+        leader = self.metadata_leader_id_once(request_timeout_s=1)
+        if leader is None:
+            return None
+        return requests.post(
+            self.metadata_public_urls[leader - 1] + "/raft/checkpoint-policy/activate",
+            json=request,
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=5,
+        )
+
+    def wait_for_checkpoint_policy(self, request: dict) -> dict:
+        last = None
+
+        def status():
+            nonlocal last
+            response = self.request_checkpoint_rollout(request)
+            if response is None:
+                return None
+            last = (response.status_code, response.text)
+            if response.status_code == 503:
+                return None
+            response.raise_for_status()
+            observed = response.json()
+            if response.status_code == 202:
+                assert observed["status"] == "collecting", observed
+                return None
+            assert response.status_code == 200, observed
+            return observed
+
+        active = wait_until(status, timeout_s=75, interval_s=0.5)
+        assert active is not None, (last, self.debug_logs())
+        return active
+
     def current_metadata_leader(self):
         origin = self.metadata_stable_leader_id(timeout_s=30)
         assert origin is not None, self.debug_logs()
@@ -517,7 +645,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         notes: str,
         diagnosis: str | None = None,
         *,
-        cold_restart: bool = False,
+        checkpoint_table_id: int | None = None,
     ) -> None:
         api = self.data_api_urls[0]
         admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -629,7 +757,52 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 == 403
             )
             assert session.get(document, timeout=5).json() == public_row
-            if cold_restart:
+            if checkpoint_table_id is not None:
+                activation_request, activated = self.start_checkpoint_rollout(
+                    checkpoint_table_id
+                )
+                metadata_leader = self.current_metadata_leader()
+                self.metadata_procs[metadata_leader - 1].kill()
+                self.metadata_procs[metadata_leader - 1].wait(timeout=10)
+                assert self.metadata_leader_id(timeout_s=30) not in (
+                    None,
+                    metadata_leader,
+                )
+                self.restart_crashed_node(metadata=True, index=metadata_leader - 1)
+                assert self.wait_for_checkpoint_policy(activation_request) == activated
+
+                group = int(activation_request["data_group"])
+                donor = self.checkpoint_data_leader(group)
+                original = self.data_procs[donor - 4]
+                original.kill()
+                original.wait(timeout=10)
+                try:
+                    successor_index = (
+                        self.checkpoint_data_leader(group, offline=donor) - 4
+                    )
+                    replacement = batch.replace(
+                        api, self.data_api_urls[successor_index], 1
+                    )
+
+                    def write_after_failover():
+                        response = session.post(
+                            replacement,
+                            json={"inserts": {"checkpoint-failover": private_row}},
+                            timeout=5,
+                        )
+                        return None if response.status_code == 503 else response
+
+                    written_after_failover = wait_until(
+                        write_after_failover,
+                        timeout_s=30,
+                        ready_when=lambda response: response is not None,
+                    )
+                    assert written_after_failover is not None, self.debug_logs()
+                    assert written_after_failover.status_code == 201, (
+                        written_after_failover.text
+                    )
+                finally:
+                    self.restart_crashed_node(metadata=False, index=donor - 4)
                 self.cold_restart_data_voters()
 
                 def reopened_document():
@@ -639,6 +812,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 reopened = wait_until(reopened_document, timeout_s=45)
                 assert reopened is not None, self.debug_logs()
                 assert reopened.json() == public_row
+                after_failover = session.get(
+                    tables + "/documents/checkpoint-failover", timeout=5
+                )
+                assert after_failover.status_code == 200, after_failover.text
+                assert after_failover.json() == public_row
+                assert self.wait_for_checkpoint_policy(activation_request) == activated
                 assert (
                     reopened.headers["X-Antfly-Version"]
                     == public.headers["X-Antfly-Version"]
@@ -727,6 +906,14 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
     class StrictTlsEnrollmentCluster(ManagedEnrollmentCluster):
         def _write_config(self):
             super()._write_config()
+            self.snapshot_keyrings = self.root / "snapshot-keyrings"
+            self.snapshot_keyrings.mkdir(mode=0o700)
+            config = json.loads(self.config_path.read_text())
+            config["storage"]["local"]["snapshot_keyring_dir"] = str(
+                self.snapshot_keyrings.resolve()
+            )
+            self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
             control_ports, metadata_ports, data_ports, api_ports = [
                 self.port_reservations.reserve_many(3) for _ in range(4)
             ]
@@ -974,6 +1161,8 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
     # The owner key becomes available with no SQL session connected. Only
     # metadata's background supervisor can advance this reservation.
+    if strict_pq:
+        _write_keyring(cluster.snapshot_keyrings / f"{primary_policy}.json")
     _write_keyring(cluster.primary_keyrings / f"{primary_policy}.json")
     published = status_in("published")
     assert published, cluster.debug_logs()
@@ -1475,7 +1664,10 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             "protected-diagnosis-" + secrets.token_hex(12) if multiple_fields else None
         )
         cluster.exercise_document_access(
-            role_names, document_notes, diagnosis, cold_restart=strict_pq
+            role_names,
+            document_notes,
+            diagnosis,
+            checkpoint_table_id=int(published["table_id"]) if strict_pq else None,
         )
         notes = document_notes.encode()
 
@@ -1494,18 +1686,19 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         def observed_cohort_requests():
             lines = cluster.cohort_tls_log.read_text().splitlines()
-            for endpoint, status in (
-                ("/internal/v1/managed/cohort-attest-v1", 200),
-                ("/internal/v1/managed/file-offer-v1", 200),
-                ("/raft/v2/managed-cohort/open", 200),
-                ("/raft/v2/managed-cohort/batch", 202),
+            for endpoint, status, required_listeners in (
+                ("/internal/v1/managed/cohort-attest-v1", 200, 3),
+                ("/internal/v1/managed/file-offer-v1", 200, 3),
+                ("/raft/v2/managed-cohort/open", 200, 3),
+                ("/raft/v2/managed-cohort/batch", 202, 3),
+                ("/raft/v2/managed-cohort/checkpoint-activation", 200, 2),
             ):
                 accepted = {
                     line.split()[2]
                     for line in lines
                     if f'"POST {endpoint} ' in line and line.split()[5] == str(status)
                 }
-                if len(accepted) != 3:
+                if len(accepted) < required_listeners:
                     return False
             return True
 

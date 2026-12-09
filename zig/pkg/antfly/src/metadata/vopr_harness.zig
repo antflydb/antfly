@@ -7060,6 +7060,7 @@ pub const MetadataAdminVoprSource = struct {
             .store_root_enrollment_status,
             .store_root_pq_pins,
             .managed_checkpoint_authority,
+            .start_managed_checkpoint_policy,
             .activate_managed_checkpoint_policy,
             .fk_initial_retirement_signed_page,
             .fk_initial_retirement_ack,

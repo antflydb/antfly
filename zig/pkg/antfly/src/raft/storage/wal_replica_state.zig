@@ -422,6 +422,19 @@ pub const WalReplicaState = struct {
         return self.durable_completed_applied_index;
     }
 
+    /// Certify an applied prefix for a control operation that cannot wait
+    /// for the next batched watermark. A commit-only Ready can leave the
+    /// durable HardState's commit cursor behind the applied watermark.
+    pub fn ensureDurablyAppliedThrough(self: *WalReplicaState, term: u64, index: u64) !bool {
+        if (term == 0 or index == 0 or self.durable_hard_state.current_term != term or self.durable_last_index < index)
+            return false;
+        if (self.durable_completed_applied_index >= index) return true;
+        if (self.append_in_progress or self.completed_applied_index < index or self.applied_index > self.durable_last_index)
+            return false;
+        try self.persistAppliedWatermark();
+        return true;
+    }
+
     pub fn statsSnapshot(self: *const WalReplicaState) WalReplicaStateStats {
         var stats = self.stats;
         stats.replay_debt_records = self.delta_records_since_checkpoint;
@@ -2712,7 +2725,12 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
         try std.testing.expect(diagnostics.skipped_no_durable_state);
         try std.testing.expectEqual(before.physical_commits, state.wal.statsSnapshot().physical_commits);
         try std.testing.expectEqual(@as(u64, 1), state.stats.commit_only_ready_calls);
+        try std.testing.expect(!try state.ensureDurablyAppliedThrough(3, 1));
         try state.setAppliedIndex(1);
+        try std.testing.expectEqual(@as(u64, 0), state.durable_hard_state.commit_index);
+        try std.testing.expect(try state.ensureDurablyAppliedThrough(3, 1));
+        try std.testing.expect(!try state.ensureDurablyAppliedThrough(3, 2));
+        try std.testing.expect(!try state.ensureDurablyAppliedThrough(4, 1));
         // A crash loses an un-applied commit observation, but not application
         // completion. Neither mutation invokes graceful shutdown/checkpoint.
         try state.groupStorage().persistReady(193, .{
@@ -2898,6 +2916,20 @@ test "wal replica state batches applied watermark persistence between durable ch
         try std.testing.expectEqual(@as(usize, 2), rd.committed_entries.len);
         try std.testing.expectEqual(@as(u64, 2), rd.committed_entries[0].index);
         try std.testing.expectEqual(@as(u64, 3), rd.committed_entries[1].index);
+
+        try reopened.setAppliedIndex(3);
+        try std.testing.expectEqual(@as(u64, 1), reopened.durableCompletedAppliedIndex());
+        try std.testing.expect(try reopened.ensureDurablyAppliedThrough(9, 3));
+        try std.testing.expectEqual(@as(u64, 3), reopened.durableCompletedAppliedIndex());
+        const writes = reopened.statsSnapshot().applied_index_persist_calls;
+        try std.testing.expect(try reopened.ensureDurablyAppliedThrough(9, 3));
+        try std.testing.expectEqual(writes, reopened.statsSnapshot().applied_index_persist_calls);
+    }
+
+    {
+        var reopened = try WalReplicaState.init(std.testing.allocator, layout, cfg);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(u64, 3), reopened.durableCompletedAppliedIndex());
     }
 }
 

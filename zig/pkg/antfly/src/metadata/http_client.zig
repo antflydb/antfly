@@ -1890,7 +1890,13 @@ pub const MetadataHttpClient = struct {
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
-        if (input == .activate_managed_checkpoint_policy and response.status == 409) {
+        if (input == .start_managed_checkpoint_policy and response.status == 503 and
+            std.mem.eql(u8, response.body, "CheckpointLeaderUnavailable")) return error.CheckpointLeaderUnavailable;
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 400) {
+            if (std.mem.eql(u8, response.body, "InvalidCheckpointVerifier")) return error.InvalidCheckpointVerifier;
+            if (std.mem.eql(u8, response.body, "InvalidCheckpointActivation")) return error.InvalidCheckpointActivation;
+        }
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 409) {
             if (std.mem.eql(u8, response.body, "CheckpointActivationChanged")) return error.CheckpointActivationChanged;
             if (std.mem.eql(u8, response.body, "CheckpointPolicyAlreadyActivated")) return error.CheckpointPolicyAlreadyActivated;
             if (std.mem.eql(u8, response.body, "IncompleteCheckpointActivation")) return error.IncompleteCheckpointActivation;
@@ -5911,6 +5917,7 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
         .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
         .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
+        .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,
         .managed_checkpoint_authority => @import("managed_checkpoint_policy.zig").Authority.max_wire_bytes,
         .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
         .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
@@ -6729,6 +6736,53 @@ test "metadata changefeed state transport validates replies and never replays un
     executor.outcome = "";
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
     try std.testing.expectEqual(@as(usize, 6), executor.calls);
+}
+
+test "managed checkpoint authority retains the ordinary wire shape and rejects foreign metadata" {
+    const a = std.testing.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        metadata_group: []const u8 = "21",
+        incarnation: []const u8 = "0123456789abcdef0123456789abcdef",
+        discovery: bool = false,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
+            try authority.verify("checkpoint-secret", "checkpoint-issuer", .admin, request.body, @intCast(now), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqual(self.discovery, std.mem.indexOf(u8, request.body, "include_activation_intent") != null);
+            try std.testing.expect(std.mem.indexOf(u8, request.body, "\"activation\"") == null);
+
+            const headers = try alloc.alloc(http_common.Header, 2);
+            headers[0] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try alloc.dupe(u8, self.metadata_group) };
+            headers[1] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try alloc.dupe(u8, self.incarnation) };
+            return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, "{}") };
+        }
+    };
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    client.setting_authority_secret = "checkpoint-secret";
+    client.setting_authority_issuer = "checkpoint-issuer";
+    var input: Call = .{ .managed_checkpoint_authority = .{
+        .ticket = .{
+            .identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 7, .store_id = 8, .root_incarnation = 17, .public_key = @splat(6) },
+            .metadata_group = 21,
+            .range_group = 401,
+            .reporter = 1,
+        },
+        .peer = 9,
+        .cohort = @splat(3),
+    } };
+    const reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    reply.deinit(a);
+    executor.discovery = true;
+    input.managed_checkpoint_authority.include_activation_intent = true;
+    executor.metadata_group = "22";
+    try std.testing.expectError(error.MetadataGroupMismatch, client.readSystemCatalog("http://metadata.invalid", input, 25, null));
+    executor.metadata_group = "21";
+    executor.incarnation = "1123456789abcdef0123456789abcdef";
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSystemCatalog("http://metadata.invalid", input, 25, null));
 }
 
 test "metadata.lake index owner projection read negotiates older peers without weakening grants" {

@@ -23,6 +23,53 @@ const A = std.mem.Allocator;
 
 pub const max_command_bytes = 32 * 1024;
 
+pub const Start = struct {
+    metadata_incarnation: [32]u8,
+    data_group: u64,
+    nonce: [32]u8,
+
+    pub fn validate(self: Start) !void {
+        const local = @import("antfly_local_sources");
+        if (!local.metadata_incarnation.isValid(self.metadata_incarnation) or
+            !local.common_group_ids.isDataGroupId(self.data_group) or
+            std.mem.allEqual(u8, &self.nonce, 0))
+            return error.InvalidCheckpointActivation;
+    }
+};
+
+pub const StartResult = union(enum) {
+    collecting: activation.Cut,
+    active: policy.Activation,
+
+    pub const max_wire_bytes = 1024;
+};
+
+pub const StartPlan = struct {
+    result: StartResult,
+    needs_proposal: bool = false,
+};
+
+/// Store reports are only hints for choosing an intent. The live participants
+/// must prove their actual leader, term and applied frontier before voting.
+pub const LeaderObservation = struct {
+    term: u64 = 0,
+    leader: ?u64 = null,
+    conflicting_leaders: bool = false,
+
+    pub fn observe(self: *LeaderObservation, term: u64, leader: ?u64) void {
+        if (term == 0 or term < self.term) return;
+        if (term > self.term) self.* = .{ .term = term };
+        const node = leader orelse return;
+        if (self.leader) |prior| self.conflicting_leaders = self.conflicting_leaders or node != prior;
+        self.leader = node;
+    }
+
+    pub fn requireLeader(self: LeaderObservation) !u64 {
+        if (self.conflicting_leaders) return error.CheckpointActivationChanged;
+        return self.leader orelse error.ReadUnavailable;
+    }
+};
+
 pub const Command = union(enum) {
     begin: activation.Cut,
     approve: struct {
@@ -327,4 +374,20 @@ test "checkpoint policy activation persists each verified vote until every curre
     try t.expectError(error.InvalidCheckpointActivation, validateSnapshotRow(a, 1, cut.metadata_incarnation, restored_intent_key, intent, &memory.rows));
     try t.expectEqual(@as(?activation.Cut, null), try readIntent(a, &memory, 1, cut.data_group));
     try t.expectError(error.CheckpointProofDowngrade, policy.requireRetained(decoded.scope, floor, null, current.commit_index + 1));
+}
+
+test "managed checkpoint rollout requires one leader at the greatest reported term" {
+    const t = std.testing;
+    var observed: LeaderObservation = .{};
+    observed.observe(7, 10);
+    observed.observe(8, null);
+    observed.observe(7, 10);
+    try t.expectError(error.ReadUnavailable, observed.requireLeader());
+    observed.observe(8, 12);
+    observed.observe(8, 12);
+    try t.expectEqual(@as(u64, 12), try observed.requireLeader());
+    observed.observe(8, 13);
+    try t.expectError(error.CheckpointActivationChanged, observed.requireLeader());
+    observed.observe(9, 13);
+    try t.expectEqual(@as(u64, 13), try observed.requireLeader());
 }

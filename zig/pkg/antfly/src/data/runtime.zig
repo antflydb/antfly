@@ -4969,13 +4969,11 @@ pub const ManagedCohortMount = struct {
             return error.ReadUnavailable;
         const status = self.host.raft.host.raftStatus(cut.data_group) orelse return error.UnknownGroup;
         const conf = status.conf_state;
-        const durable = self.host.replica.wal.durable_hard_state;
+        const wal = &self.host.replica.wal;
         const expected_role: @TypeOf(status.soft.role) = if (cut.leader == self.plan.identity.node_id) .leader else .follower;
         if (status.soft.role != expected_role or status.soft.leader_id != cut.leader or
-            status.hard.current_term != cut.leader_term or durable.current_term != cut.leader_term or
-            durable.commit_index != status.hard.commit_index or durable.commit_index == 0 or
-            self.host.replica.wal.durableCompletedAppliedIndex() < durable.commit_index or
-            conf.auto_leave or conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
+            status.hard.current_term != cut.leader_term or conf.auto_leave or
+            conf.voters_outgoing.len != 0 or conf.learners.len != 0 or conf.learners_next.len != 0)
             return error.CheckpointActivationChanged;
         if (conf.voters.len == 1 and self.link.voter_ids.len == 1) {
             if (conf.voters[0] != self.link.voter_ids[0] or conf.voters[0] != cut.leader)
@@ -4985,6 +4983,16 @@ pub const ManagedCohortMount = struct {
             if (!std.mem.eql(u8, &try peer.membershipDigest(conf.voters, cut.leader_term), &try peer.membershipDigest(self.link.voter_ids, cut.leader_term)))
                 return error.CheckpointActivationChanged;
         }
+        if (!try wal.ensureDurablyAppliedThrough(cut.leader_term, status.hard.commit_index)) {
+            std.log.scoped(.checkpoint_rollout).debug(
+                "voter {d} waiting for group {d} term {d} commit {d} to persist, durable term {d} log end {d} applied {d}",
+                .{
+                    self.plan.identity.node_id,          cut.data_group,         cut.leader_term,                    status.hard.commit_index,
+                    wal.durable_hard_state.current_term, wal.durable_last_index, wal.durableCompletedAppliedIndex(),
+                },
+            );
+            return error.CheckpointActivationChanged;
+        }
         return self.owner_epoch;
     }
 
@@ -4993,6 +5001,15 @@ pub const ManagedCohortMount = struct {
         const server = self.ranges.checkpoint_server orelse return error.ReadUnavailable;
         const epoch = try self.checkpointActivationEpoch(cut);
         const io = self.ranges.io;
+        const raft = server.data_raft orelse return error.ReadUnavailable;
+        const endpoint = raft.host.http_host.server.cfg.managed_peer_authority orelse return error.ReadUnavailable;
+        const transport = raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority orelse
+            return error.ReadUnavailable;
+        if (endpoint.resolve_cohort == null or endpoint.issuer == null or transport.resolve_cohort == null or
+            server.checkpoint_read_issuer == null)
+            return error.ReadUnavailable;
+        var keyring = try server.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = self.plan.primary_policy }, self.plan.group);
+        defer keyring.deinit(self.alloc);
         const signer_module = @import("antfly_local_sources").storage_db_root_signing_identity;
         var ed = try signer_module.load(self.alloc, io, server.write_source.replica_root_dir);
         defer std.crypto.secureZero(u8, &ed.seed);
@@ -5013,7 +5030,7 @@ pub const ManagedCohortMount = struct {
             .activation = cut,
         } });
         defer self.alloc.free(bytes);
-        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes or server.checkpoint_read_issuer == null)
+        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes)
             return error.InvalidCheckpointVerifier;
         var parsed = try std.json.parseFromSlice(CheckpointPolicy.Authority, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -5409,6 +5426,53 @@ pub const ManagedRaftRanges = struct {
             const owned = try antfly.metadata.table_manager.cloneRuntimeGroupStatusReport(alloc, report);
             reports.appendAssumeCapacity(owned);
         }
+    }
+
+    /// Managed cohorts use their own Raft hosts and are absent from ordinary
+    /// placement collection. Publish just their Raft facts on the existing
+    /// authenticated full-report and heartbeat paths.
+    fn refreshCheckpointRaftReports(self: *ManagedRaftRanges, alloc: std.mem.Allocator, statuses: *[]antfly.metadata.table_manager.GroupStatusReport, now_ms: u64) !void {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.mounts.count() == 0) return;
+
+        var positions = std.AutoHashMapUnmanaged(u64, usize).empty;
+        defer positions.deinit(alloc);
+        try positions.ensureTotalCapacity(alloc, @intCast(statuses.*.len));
+        for (statuses.*, 0..) |row, i| positions.putAssumeCapacity(row.group_id, i);
+
+        var fresh: std.ArrayList(antfly.metadata.table_manager.GroupStatusReport) = .empty;
+        defer fresh.deinit(alloc);
+        for (self.mounts.values()) |mount| {
+            const group = mount.plan.group.group_id;
+            var report: antfly.metadata.table_manager.GroupStatusReport = .{ .group_id = group };
+            if (mount.physical_file != null and !mount.selection_uncertain.load(.acquire) and !mount.compaction_failed) {
+                if (mount.host.raft.host.raftStatus(group)) |raft| {
+                    const conf = raft.conf_state;
+                    report.raft_applied_index = @min(raft.applied_index, mount.host.replica.wal.durableCompletedAppliedIndex());
+                    report.raft_term = raft.hard.current_term;
+                    report.raft_membership_index = raft.applied_index;
+                    report.updated_at_millis = now_ms;
+                    report.local_leader = raft.soft.role == .leader and raft.soft.leader_id == raft.id;
+                    report.local_voter = std.mem.indexOfScalar(u64, conf.voters, raft.id) != null;
+                    report.voter_count = @intCast(conf.voters.len);
+                    report.voter_set_known = conf.voters.len != 0;
+                    report.voter_set_fingerprint = antfly.metadata.table_manager.voterSetFingerprint(conf.voters, null);
+                    report.joint_consensus = conf.voters_outgoing.len != 0;
+                    report.transition_pending = conf.auto_leave or conf.learners.len != 0 or conf.learners_next.len != 0;
+                }
+            }
+            if (positions.get(group)) |i| {
+                report.relocation_generation = statuses.*[i].relocation_generation;
+                statuses.*[i] = report;
+            } else if (report.raft_term != 0) {
+                try fresh.append(alloc, report);
+            }
+        }
+        if (fresh.items.len == 0) return;
+        const old_len = statuses.*.len;
+        statuses.* = try alloc.realloc(statuses.*, old_len + fresh.items.len);
+        @memcpy(statuses.*[old_len..], fresh.items);
     }
 
     const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
@@ -10877,6 +10941,9 @@ pub const DataServer = struct {
         }
         const cut = parsed.value.pending_activation orelse return;
         if (cut.leader != identity.node_id) return;
+        std.log.scoped(.checkpoint_rollout).debug("leader {d} is collecting approval for group {d} term {d}, next voter {?d}", .{
+            identity.node_id, cut.data_group, cut.leader_term, parsed.value.next_activation_voter,
+        });
         if (try mount.checkpointActivationEpoch(cut) != owner.epoch) return error.CheckpointActivationChanged;
         const Rollout = @import("../metadata/managed_checkpoint_rollout.zig");
         const command: Rollout.Command = if (parsed.value.next_activation_voter) |voter| vote: {
@@ -29764,7 +29831,7 @@ pub const DataServer = struct {
                 .local_store_id = registration.store_id,
                 .placement_intents = snapshot.placement_intents,
             };
-        const group_statuses = try self.collectStoreStatusGroupStatusesWithSources(
+        var group_statuses = try self.collectStoreStatusGroupStatusesWithSources(
             self.alloc,
             self.write_source.replica_root_dir,
             local_group_ids,
@@ -29808,6 +29875,10 @@ pub const DataServer = struct {
             registration.node_id,
             registration.store_id,
         );
+        if (self.snapshot_key_registry.directory != null) {
+            if (self.managed_raft_ranges) |ranges|
+                try ranges.refreshCheckpointRaftReports(self.alloc, &group_statuses, self.backgroundRealtimeMs());
+        }
         retainCurrentReallocationRequestObservations(group_statuses, snapshot.reallocation_request);
 
         const capacity = self.observeStoreCapacityForStatus();
@@ -31272,6 +31343,10 @@ pub const DataServer = struct {
             // Retirement and relocation wait for live apply progress even
             // when no index inventory changed.
             group_status.raft_applied_index = self.localDataRaftAppliedIndex(group_status.group_id) orelse 0;
+        }
+        if (self.snapshot_key_registry.directory != null) {
+            if (self.managed_raft_ranges) |ranges|
+                try ranges.refreshCheckpointRaftReports(self.alloc, &report.group_statuses, self.backgroundRealtimeMs());
         }
         if (self.local_group_status_generation.load(.acquire) != ownership_generation) return error.StoreReportBaseMismatch;
         if (try self.publishStoreReportUpdateWithBudget(report, reference, budget)) {

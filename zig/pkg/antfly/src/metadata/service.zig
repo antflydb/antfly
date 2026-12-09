@@ -5221,6 +5221,29 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
     return coordinator.run(a, context, request);
 }
 
+pub fn startManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("managed_checkpoint_rollout.zig").Start) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try request.validate();
+    try context.ensureActive();
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const response = store.storeRootControlJson(a, service.metadata_group_id, .{ .plan_checkpoint_policy = request }) catch |err| switch (err) {
+        error.ReadUnavailable => return error.CheckpointLeaderUnavailable,
+        else => return err,
+    };
+    defer a.free(response);
+    const rollout = @import("managed_checkpoint_rollout.zig");
+    const parsed = try std.json.parseFromSlice(rollout.StartPlan, a, response, .{});
+    defer parsed.deinit();
+    const plan = parsed.value;
+    if (plan.needs_proposal) {
+        const committed = try activateManagedCheckpointPolicy(service, a, context, .{ .begin = plan.result.collecting });
+        a.free(committed);
+    }
+    return std.json.Stringify.valueAlloc(a, plan.result, .{});
+}
+
 pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_checkpoint_rollout.zig").Command) ![]u8 {
     if (!context.setting_admin) return error.Forbidden;
     try context.ensureActive();
