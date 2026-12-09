@@ -293,7 +293,7 @@ pub fn reclaimStaleNativeSnapshotAttempts(
 }
 
 pub const local_schema_json_key = "\x00\x00__metadata__:schema_json";
-const owner_catalog_initialized_key = "\x00\x00__metadata__:owner_catalog_initialized";
+const owner_catalog_initialized_key = @import("internal_keys.zig").owner_catalog_initialized_key;
 
 fn loadOwnerCatalogContract(alloc: std.mem.Allocator, db: *db_mod.DB) !?[]u8 {
     return db.core.store.get(alloc, owner_catalog_initialized_key) catch |err| switch (err) {

@@ -83,7 +83,7 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
 // The immutable state header and DB maintenance owners have new lifetime metadata.
-pub const abi_version: u32 = 143;
+pub const abi_version: u32 = 144;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1211,6 +1211,15 @@ pub const OwnerCatalogMode = enum(u8) {
     _,
 };
 
+pub const OpeningLookup = *const fn (?*anyopaque, *const JsonOperationRequest, *VersionedOwnedBytes) callconv(.c) Status;
+
+pub const OpeningLookupObserver = extern struct {
+    ctx: ?*anyopaque = null,
+    // A null function withdraws the capability and drains its borrowers
+    // synchronously before the opening owner's stack frame can unwind.
+    change: ?*const fn (?*anyopaque, ?*anyopaque, ?OpeningLookup) callconv(.c) void = null,
+};
+
 pub const OpenRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -1268,6 +1277,7 @@ pub const OpenRequest = extern struct {
     sql_preparation_issuer: BorrowedBytes = .{},
     row_policy_authority_secret: BorrowedBytes = .{},
     row_policy_authority_issuer: BorrowedBytes = .{},
+    opening_lookup: OpeningLookupObserver = .{},
 };
 
 pub const JsonOperationRequest = extern struct {
