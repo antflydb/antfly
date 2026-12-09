@@ -1450,9 +1450,10 @@ older metadata voter blocked reservation and an older data replica
 blocked file provisioning. After upgrading both, the test updated one
 column, recovered an oversized-update receipt from a successor leader,
 and replaced the other column with an empty binary value. The sibling
-values survived the updates. A separate current-version run restarted all
-three data voters and recovered both column values and the same oversized
-update outcome from the original operation ticket.
+values survived the updates. Current-version runs with shared and
+independent decryption roles restarted all three data voters. Both
+recovered the protected column values and the same oversized update
+outcome from the original operation ticket.
 
 Protocol 281 adds independent decryption roles for document fields and
 relational columns. A declaration can supply `decrypt_roles` in the same
@@ -2007,9 +2008,10 @@ test exchanged ZIP and ZLIB text and binary values with PostgreSQL 18.7
 in both directions, including 32 KiB binary values.
 With `sess-key=1`, a random AES session key encrypts each value and
 the passphrase-derived key encrypts that session key. The supported
-`s2k-cipher-algo` options are `aes`, `aes128` and `aes256`. PostgreSQL
-18.7 and Antfly's OpenPGP codec exchanged messages using AES-128 for
-the session and AES-256 for wrapping, and with the algorithms reversed.
+`s2k-cipher-algo` options are `aes`, `aes128` and `aes256`. The pgwire
+test exchanged text and binary values with PostgreSQL 18.7 in both
+directions, using AES-128 for the session and AES-256 for wrapping,
+and with the algorithms reversed.
 [Pgcrypto interoperability test](e2e/antfly/test_pgcrypto.py)
 
 Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
