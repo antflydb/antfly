@@ -99,6 +99,7 @@ const SqlGenerator = struct {
             .term => |term| blk: {
                 const field_sql = try self.targetSqlAlloc(term.target);
                 defer self.alloc.free(field_sql);
+                if (term.value == .null) break :blk try std.fmt.allocPrint(self.alloc, "{s} IS NULL", .{field_sql});
                 const placeholder = try self.appendPlaceholderAlloc(term.value);
                 defer self.alloc.free(placeholder);
                 break :blk try std.fmt.allocPrint(self.alloc, "{s} = {s}", .{ field_sql, placeholder });
@@ -111,10 +112,21 @@ const SqlGenerator = struct {
                     for (placeholders.items) |placeholder| self.alloc.free(placeholder);
                     placeholders.deinit(self.alloc);
                 }
-                for (terms.values) |value| try self.appendOwnedSql(&placeholders, try self.appendPlaceholderAlloc(value));
+                var includes_null = false;
+                for (terms.values) |value| {
+                    if (value == .null) {
+                        includes_null = true;
+                        continue;
+                    }
+                    try self.appendOwnedSql(&placeholders, try self.appendPlaceholderAlloc(value));
+                }
+                if (placeholders.items.len == 0) break :blk try std.fmt.allocPrint(self.alloc, "{s} IS NULL", .{field_sql});
                 const joined = try std.mem.join(self.alloc, ", ", placeholders.items);
                 defer self.alloc.free(joined);
-                break :blk try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
+                break :blk if (includes_null)
+                    try std.fmt.allocPrint(self.alloc, "({s} IN ({s}) OR {s} IS NULL)", .{ field_sql, joined, field_sql })
+                else
+                    try std.fmt.allocPrint(self.alloc, "{s} IN ({s})", .{ field_sql, joined });
             },
             .range => |range| blk: {
                 const field_sql = try self.targetSqlAlloc(range.target);
@@ -183,8 +195,9 @@ const SqlGenerator = struct {
                 if (clause.len > 0) try self.appendOwnedSql(&parts, try std.fmt.allocPrint(self.alloc, "({s})", .{clause}));
             }
         }
-        const constrained = boolean.must.len + boolean.filter.len + boolean.must_not.len > 0;
-        const minimum: u32 = boolean.minimum orelse if (constrained or boolean.should.len == 0) 0 else 1;
+        const has_required = boolean.must.len > 0 or boolean.filter.len > 0;
+        const semantic_floor: u32 = if (!has_required and boolean.should.len > 0) 1 else 0;
+        const minimum = @max(boolean.minimum orelse 0, semantic_floor);
         if (minimum > boolean.should.len) return error.InvalidQueryRequest;
         if (minimum > 0) {
             var alternatives = std.ArrayListUnmanaged([]u8).empty;
@@ -213,7 +226,7 @@ const SqlGenerator = struct {
         for (boolean.must_not) |child| {
             const clause = try self.predicateToSqlAlloc(child);
             defer self.alloc.free(clause);
-            try self.appendOwnedSql(&parts, if (clause.len == 0) try self.alloc.dupe(u8, "FALSE") else try std.fmt.allocPrint(self.alloc, "NOT ({s})", .{clause}));
+            try self.appendOwnedSql(&parts, if (clause.len == 0) try self.alloc.dupe(u8, "FALSE") else try std.fmt.allocPrint(self.alloc, "({s}) IS NOT TRUE", .{clause}));
         }
         return try std.mem.join(self.alloc, " AND ", parts.items);
     }
@@ -781,7 +794,7 @@ test "translate filter renders the canonical query grammar" {
     , &columns);
     defer translated.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "(\"tier\" = $1) AND (\"lifetime_value\" >= $2 AND \"lifetime_value\" < $3) AND ((\"name\" LIKE $4 ESCAPE '\\') OR (\"name\" IN ($5, $6))) AND NOT (\"lifetime_value\" IS NOT NULL) AND NOT (\"customer_id\" LIKE $7 ESCAPE '\\')",
+        "(\"tier\" = $1) AND (\"lifetime_value\" >= $2 AND \"lifetime_value\" < $3) AND ((\"name\" LIKE $4 ESCAPE '\\') OR (\"name\" IN ($5, $6))) AND (\"lifetime_value\" IS NOT NULL) IS NOT TRUE AND (\"customer_id\" LIKE $7 ESCAPE '\\') IS NOT TRUE",
         translated.where_sql,
     );
     try std.testing.expectEqual(@as(usize, 7), translated.args.len);
@@ -821,6 +834,25 @@ test "translate filter honors multiple required alternatives" {
     , &.{});
     defer translated.deinit(alloc);
     try std.testing.expectEqualStrings("((CASE WHEN \"x\" = $1 THEN 1 ELSE 0 END) + (CASE WHEN TRUE THEN 1 ELSE 0 END) + (CASE WHEN \"y\" IS NOT NULL THEN 1 ELSE 0 END) >= 2)", translated.where_sql);
+}
+
+test "translate filter requires should matches alongside exclusions" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"should":[{"term":{"field":"tier","value":"gold"}}],"must_not":[{"term":{"field":"name","value":"Alice"}}]}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("((\"tier\" = $1)) AND (\"name\" = $2) IS NOT TRUE", translated.where_sql);
+}
+
+test "translate filter matches null values using SQL null tests" {
+    const alloc = std.testing.allocator;
+    var translated = try translateAlloc(alloc, sql.postgresDialect(),
+        \\{"bool":{"filter":[{"term":{"field":"date","value":null}},{"terms":{"field":"tag","values":["blue",null]}}]}}
+    , &.{});
+    defer translated.deinit(alloc);
+    try std.testing.expectEqualStrings("(\"date\" IS NULL) AND ((\"tag\" IN ($1) OR \"tag\" IS NULL))", translated.where_sql);
+    try std.testing.expectEqualStrings("blue", translated.args[0].string);
 }
 
 test "translate filter releases SQL and parameters on allocation failure" {
