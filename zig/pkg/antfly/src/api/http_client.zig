@@ -4269,10 +4269,27 @@ pub const ApiHttpClient = struct {
         cancellation: ?*const http_common.RequestCancellation,
         encoded_route_fence: ?[]const u8,
     ) !BatchResponse {
+        return self.fetchGroupBatchForwarded(base_uri, group_id, table_name, body, timeout_ms, forwarding, cancellation, encoded_route_fence, null);
+    }
+
+    pub fn fetchGroupBatchForwarded(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        forwarding: ?internal_batch_forwarding.Context,
+        cancellation: ?*const http_common.RequestCancellation,
+        encoded_route_fence: ?[]const u8,
+        request_id: ?u128,
+    ) !BatchResponse {
+        if (request_id != null and (request_id.? == 0 or forwarding == null or encoded_route_fence == null))
+            return error.InvalidBatchRequest;
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            if (forwarding != null) routes.Routes.routed_batch_suffix else routes.Routes.batch_suffix,
+            if (request_id != null) routes.Routes.identified_batch_suffix else if (forwarding != null) routes.Routes.routed_batch_suffix else routes.Routes.batch_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -4283,7 +4300,8 @@ pub const ApiHttpClient = struct {
         var remaining_buf: [10]u8 = undefined;
         var forwards_buf: [3]u8 = undefined;
         var route_deadline_buf: [10]u8 = undefined;
-        var request_headers: [5]http_common.RequestHeader = undefined;
+        var id_buf: [32]u8 = undefined;
+        var request_headers: [6]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
@@ -4315,6 +4333,13 @@ pub const ApiHttpClient = struct {
             request_headers[header_count] = .{
                 .name = route_metadata_api.catalog_route_deadline_ms_header,
                 .value = try std.fmt.bufPrint(&route_deadline_buf, "{d}", .{@max(@as(u32, 1), route_budget_ms)}),
+            };
+            header_count += 1;
+        }
+        if (request_id) |id| {
+            request_headers[header_count] = .{
+                .name = internal_batch_forwarding.request_id_header,
+                .value = try std.fmt.bufPrint(&id_buf, "{x:0>32}", .{id}),
             };
             header_count += 1;
         }
@@ -4379,6 +4404,10 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
+            if (request_id != null and outcome == null) {
+                if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
+            }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
             // an unexpected HTTP status remains an ambiguous forwarded write.
@@ -4436,6 +4465,8 @@ pub const ApiHttpClient = struct {
             std.log.warn("internal group batch returned unexpected status={} uri={s} body={s}", .{ resp.status, uri, preview });
             return error.UnexpectedHttpStatus;
         }
+        if (request_id != null and resp.header(internal_batch_forwarding.outcome_header) != null)
+            return error.RaftBatchWriteOutcomeUnknown;
         const response = BatchResponse{
             .owner_allocator = resp.owner_allocator orelse self.alloc,
             .status = resp.status,

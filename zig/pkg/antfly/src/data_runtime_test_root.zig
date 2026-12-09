@@ -1788,32 +1788,47 @@ const QuePaxaWorkHandoff = struct {
         for (&returned) |*voter| try voter.expectRow("{\"count\":4}");
     }
 
-    fn verifyPublicReturnedBatch(io: std.Io, voters: []ReturnedVoter, catalog: CatalogSource) !u64 {
-        const leader = &voters[0];
-        var backend_runtime = try backend.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
-        defer backend_runtime.deinit();
-        var server: runtime.DataServer = .{
+    fn returnedDataServer(voter: *ReturnedVoter, catalog: CatalogSource, backend_runtime: *backend.BackendRuntime, cfg: app.public_api.http_server.ApiHttpServerConfig) runtime.DataServer {
+        return .{
             .alloc = a,
-            .backend_runtime = &backend_runtime,
-            .data_raft = &leader.managed.?,
-            .data_raft_apply = &leader.machine,
-            .kernel_owner_source = leader.owner.owner,
+            .backend_runtime = backend_runtime,
+            .data_raft = &voter.managed.?,
+            .data_raft_apply = &voter.machine,
+            .kernel_owner_source = voter.owner.owner,
             .provisioned_storage = app.public_api.ProvisionedGroupStorage.init(a),
-            .read_source = app.public_api.ProvisionedTableReadSource.init(leader.root.?, catalog, app.raft.read_gate.alreadyReadSafeBarrier()),
-            .write_source = app.public_api.ProvisionedTableWriteSource.init(leader.root.?, catalog),
+            .read_source = app.public_api.ProvisionedTableReadSource.init(voter.root.?, catalog, app.raft.read_gate.alreadyReadSafeBarrier()),
+            .write_source = app.public_api.ProvisionedTableWriteSource.init(voter.root.?, catalog),
             .status_source = undefined,
-            .api_server_cfg = .{},
+            .api_server_cfg = cfg,
             .query_async_limit = .nothing,
             .listener_cfg = undefined,
         };
-        defer {
-            server.data_raft = null;
-            server.data_raft_apply = null;
-            server.kernel_owner_source = null;
-            server.deinit();
-        }
+    }
+
+    fn deinitReturnedDataServer(server: *runtime.DataServer) void {
+        server.data_raft = null;
+        server.data_raft_apply = null;
+        server.kernel_owner_source = null;
+        server.deinit();
+    }
+
+    fn verifyPublicReturnedBatch(io: std.Io, voters: []ReturnedVoter, catalog: CatalogSource) !u64 {
+        const leader = &voters[0];
+        const follower = &voters[1];
+        var backend_runtime = try backend.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
+        defer backend_runtime.deinit();
+        const cfg: app.public_api.http_server.ApiHttpServerConfig = .{
+            .internal_service_secret = "returned-raft-test-peer-service-key",
+            .internal_service_issuer = "returned-raft",
+        };
+        var server = returnedDataServer(leader, catalog, &backend_runtime, cfg);
+        defer deinitReturnedDataServer(&server);
+        var ingress = returnedDataServer(follower, catalog, &backend_runtime, cfg);
+        defer deinitReturnedDataServer(&ingress);
         _ = server.write_source.withRaftBatcher(server.localRaftBatcher());
         _ = server.read_source.withLocalReadSource(leader.owner.owner.readSource());
+        _ = ingress.write_source.withRaftBatcher(ingress.localRaftBatcher());
+        _ = ingress.read_source.withLocalReadSource(follower.owner.owner.readSource());
         const CatalogStore = @import("storage/metadata_raft_apply_client.zig").RaftApplyStore;
         const HttpCatalog = struct {
             catalog: CatalogSource,
@@ -1855,12 +1870,37 @@ const QuePaxaWorkHandoff = struct {
         defer a.free(bytes);
         try catalog_store.applyStandaloneCommand(binding.metadata_group, .{ .apply_system_catalog = bytes });
         var http_catalog: HttpCatalog = .{ .catalog = catalog, .store = &catalog_store };
-        var api = app.public_api.http_server.ApiHttpServer.init(a, .{}, .{
+        const http = app.public_api.http_server;
+        const source: http.StatusSource = .{
             .ptr = &http_catalog,
             .routing = try catalog.routingSource(),
             .vtable = &.{ .status = HttpCatalog.status, .admin_snapshot = HttpCatalog.admin, .free_admin_snapshot = Catalog.free, .system_catalog = HttpCatalog.systemCatalog },
-        }, server.read_source.source(), server.write_source.source());
+        };
+        var leader_cfg = cfg;
+        leader_cfg.routed_raft_batch_writer = server.routedRaftBatchWriter();
+        var leader_api = http.ApiHttpServer.init(a, leader_cfg, source, server.read_source.source(), server.write_source.source());
+        defer leader_api.deinit();
+        const http_test = @import("api/http_test_runtime.zig");
+        var listener = try http_test.Runtime.startShared(a, io, &leader_api);
+        defer listener.deinit();
+        const leader_uri = try listener.baseUri(a);
+        defer a.free(leader_uri);
+        var stores = [_]app.metadata.StoreRecord{.{ .store_id = leader.node, .node_id = leader.node, .api_url = leader_uri }};
+        var forwarding_snapshot = snapshot;
+        forwarding_snapshot.stores = &stores;
+        try ingress.installTestForwardingSnapshot(io, forwarding_snapshot);
+        var api = http.ApiHttpServer.init(a, cfg, source, ingress.read_source.source(), ingress.write_source.source());
         defer api.deinit();
+
+        // The identified route requires peer credentials, including when
+        // the public API itself has authentication disabled.
+        const unauthenticated_uri = try std.fmt.allocPrint(a, "{s}/internal/v1/groups/{d}/tables/docs/batch-identified-v1", .{ leader_uri, group });
+        defer a.free(unauthenticated_uri);
+        var executor = app.raft.transport.std_http_executor.StdHttpExecutor.init(a, .{});
+        defer executor.deinit();
+        var denied = try executor.executor().execute(a, .{ .method = .POST, .uri = unauthenticated_uri, .content_type = "application/json", .body = "{}" });
+        defer denied.deinit(a);
+        try std.testing.expectEqual(@as(u16, 401), denied.status);
 
         const key = try std.fmt.allocPrint(a, "{d}:fresh-after-return", .{group});
         defer a.free(key);
@@ -1871,8 +1911,8 @@ const QuePaxaWorkHandoff = struct {
             .headers = &.{.{ .name = "Idempotency-Key", .value = key }},
             .body = "{\"transforms\":[{\"key\":\"doc\",\"operations\":[{\"op\":\"$inc\",\"path\":\"count\",\"value\":1}]}],\"sync_level\":\"write\"}",
         };
-        const execute = @import("api/http_test_runtime.zig").executeOnce;
-        var driver = try io.concurrent(drivePublicReturned, .{ io, &server, voters });
+        const execute = http_test.executeOnce;
+        var driver = try io.concurrent(drivePublicReturned, .{ io, &server, &ingress, voters });
         var driver_running = true;
         defer if (driver_running) {
             _ = driver.cancel(io) catch {};
@@ -1882,6 +1922,9 @@ const QuePaxaWorkHandoff = struct {
         if (written.status != 201) std.debug.print("Returned Raft HTTP batch returned {d}: {s}\n", .{ written.status, written.body });
         try std.testing.expectEqual(@as(u16, 201), written.status);
         const committed = try lastReturnedIndex(io, &server, leader);
+        var local_replay = try execute(a, &leader_api, request);
+        defer local_replay.deinit(a);
+        try std.testing.expectEqual(@as(u16, 201), local_replay.status);
         var replayed = try execute(a, &api, request);
         defer replayed.deinit(a);
         try std.testing.expectEqual(@as(u16, 201), replayed.status);
@@ -1903,10 +1946,12 @@ const QuePaxaWorkHandoff = struct {
         return leader.durable().storage().lastIndex();
     }
 
-    fn drivePublicReturned(io: std.Io, server: *runtime.DataServer, voters: []ReturnedVoter) !void {
+    fn drivePublicReturned(io: std.Io, server: *runtime.DataServer, ingress: *runtime.DataServer, voters: []ReturnedVoter) !void {
         while (true) {
-            if (server.data_raft_mutex.tryLock()) {
+            if (server.data_raft_mutex.tryLock()) round: {
                 defer server.data_raft_mutex.unlock();
+                if (!ingress.data_raft_mutex.tryLock()) break :round;
+                defer ingress.data_raft_mutex.unlock();
                 const previous = io.swapCancelProtection(.blocked);
                 defer _ = io.swapCancelProtection(previous);
                 const leader = voters[0].host();

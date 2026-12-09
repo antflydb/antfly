@@ -408,6 +408,7 @@ pub const TableHost = struct {
     }
 
     fn forwarded(ptr: *anyopaque, a: std.mem.Allocator, authority: group_ops.RoutedBatchAuthority, group: u64, table: []const u8, req: types.BatchRequest, hop: forwarding.Context, request: operation.RequestContext) anyerror!?void {
+        if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
         const self: *TableHost = @ptrCast(@alignCast(ptr));
         const context = try request.platformDeadline();
         var fence = switch (authority) {

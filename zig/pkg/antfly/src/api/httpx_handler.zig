@@ -2090,6 +2090,7 @@ pub const AntflyApiHandler = struct {
         try server.post(table_prefix ++ routes.text_stats_suffix, httpx.Handler.bind(self, internalTextStats));
         try server.post(table_prefix ++ routes.algebraic_partials_suffix, httpx.Handler.bind(self, internalAlgebraicPartials));
         try server.post(table_prefix ++ routes.routed_batch_suffix, httpx.Handler.bind(self, internalGroupRoutedBatch));
+        try server.post(table_prefix ++ routes.identified_batch_suffix, httpx.Handler.bind(self, internalGroupIdentifiedBatch));
         try server.post(table_prefix ++ routes.txn_begin_suffix, httpx.Handler.bind(self, internalTxnBegin));
         try server.post(table_prefix ++ routes.txn_prepare_suffix, httpx.Handler.bind(self, internalTxnPrepare));
         try server.post(table_prefix ++ routes.txn_resolve_suffix, httpx.Handler.bind(self, internalTxnResolve));
@@ -5497,6 +5498,28 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        if (ctx.header(internal_batch_forwarding.request_id_header) != null)
+            return textResponse(ctx, 400, "raft request identity requires identified endpoint");
+        return self.internalGroupForwardedBatch(ctx, null);
+    }
+
+    fn internalGroupIdentifiedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        const encoded = ctx.header(internal_batch_forwarding.request_id_header) orelse
+            return textResponse(ctx, 400, "missing raft request identity");
+        if (encoded.len != 32) return textResponse(ctx, 400, "invalid raft request identity");
+        for (encoded) |byte| {
+            if (!std.ascii.isHex(byte)) return textResponse(ctx, 400, "invalid raft request identity");
+        }
+        const id = std.fmt.parseInt(u128, encoded, 16) catch return textResponse(ctx, 400, "invalid raft request identity");
+        if (id == 0) return textResponse(ctx, 400, "invalid raft request identity");
+        return self.internalGroupForwardedBatch(ctx, id);
+    }
+
+    fn internalGroupForwardedBatch(self: *AntflyApiHandler, ctx: *httpx.Context, request_id: ?u128) !httpx.Response {
         var params = (try internalGroupTableParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
         const forwarding = internal_batch_forwarding.parseValues(
@@ -5528,10 +5551,11 @@ pub const AntflyApiHandler = struct {
         var seed_collector = public_table_http.SeedCollector{ .alloc = ctx.allocator };
         defer seed_collector.deinit();
         var routed_req = input.req;
-        if (routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
+        if (request_id == null and routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
             routed_req.seed_report = seed_collector.sink();
         var request = operationContext(ctx, null);
         request.internal_dag_source_resolution = dag_resolution;
+        if (request_id) |id| request.batch_identity = .{ .group = params.group_id, .id = id };
         const result = self.internalGroupOperations().routedBatch(
             ctx.allocator,
             request,
@@ -5543,6 +5567,8 @@ pub const AntflyApiHandler = struct {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
             error.HistoryFull => historyPressureResponse(ctx),
             error.InvalidArgument => textResponse(ctx, 400, "invalid batch request"),
+            error.IdentifiedBatchUnsupported => textResponse(ctx, 400, "IdentifiedBatchUnsupported"),
+            error.RequestConflict => textResponse(ctx, 409, "RequestConflict"),
             error.DecisionNotProposed => blk: {
                 try ctx.setHeader(internal_batch_forwarding.outcome_header, internal_batch_forwarding.outcome_not_proposed_v1);
                 break :blk textResponse(ctx, 409, "decision not proposed");
