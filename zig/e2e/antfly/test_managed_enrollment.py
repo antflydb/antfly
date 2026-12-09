@@ -657,20 +657,32 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "table": "enrolled_records",
         }
         tables = api + "/databases/default/namespaces/public/tables/enrolled_records"
-        users = api.removesuffix("/db/v1") + f"/auth/v1/users/{reader}"
-        membership = users + "/roles"
-        requests.post(
-            users,
-            auth=admin,
-            json={
-                "password": password,
-                "initial_policies": [
-                    {"resource_type": "table", "table_target": target, "type": access}
-                    for access in ("read", "write")
-                ],
-            },
-            timeout=10,
-        ).raise_for_status()
+        user_endpoints = [api]
+        if checkpoint_table_id is not None:
+            # Failover sends the write directly to a different data API.
+            # Each data process has its own HTTP user and role store.
+            user_endpoints = self.data_api_urls
+        memberships = []
+        for endpoint in user_endpoints:
+            users = endpoint.removesuffix("/db/v1") + f"/auth/v1/users/{reader}"
+            requests.post(
+                users,
+                auth=admin,
+                json={
+                    "password": password,
+                    "initial_policies": [
+                        {
+                            "resource_type": "table",
+                            "table_target": target,
+                            "type": access,
+                        }
+                        for access in ("read", "write")
+                    ],
+                },
+                timeout=10,
+            ).raise_for_status()
+            memberships.append(users + "/roles")
+        membership = memberships[0]
         reader_role, writer_role, decrypt_role, *diagnosis_roles = roles
         with requests.Session() as session:
             session.auth = (reader, password)
@@ -689,10 +701,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
 
             assert session.get(document, timeout=5).status_code == 403
             assert session.post(batch, json=rows, timeout=5).status_code == 403
-            for role in (reader_role, writer_role):
-                requests.post(
-                    membership, auth=admin, json={"role": role}, timeout=5
-                ).raise_for_status()
+            for destination in memberships:
+                for role in (reader_role, writer_role):
+                    requests.post(
+                        destination, auth=admin, json={"role": role}, timeout=5
+                    ).raise_for_status()
             artifact_seed = session.post(
                 batch,
                 json={"inserts": {"visit-a": {**private_row, "_artifacts": {}}}},
