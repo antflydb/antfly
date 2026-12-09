@@ -61744,8 +61744,6 @@ pub const DB = struct {
         budget: *graph_pattern_mod.WorkBudget,
     ) anyerror![][]u8 {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-        var txn = try self.core.store.beginProbeTxn();
-        defer txn.abort();
         const Scan = struct {
             alloc: Allocator,
             request: *const types.SearchRequest,
@@ -61769,7 +61767,15 @@ pub const DB = struct {
         defer anchor_scan.ordinals.deinit(alloc);
         const lower = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind };
         const upper = [_]u8{ internal_keys.identity_namespace, internal_keys.identity_ordinal_state_kind + 1 };
-        try self.core.store.scanReadTxnWithContext(&txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        // The search lease holds the generation across the range scan and
+        // point lookups. Release the cursor before opening the point probe.
+        {
+            var scan = try self.core.store.beginCurrentScanTxn();
+            defer scan.abort();
+            try self.core.store.scanReadTxnWithContext(&scan, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+        }
+        var txn = try self.core.store.beginProbeTxn();
+        defer txn.abort();
         var out = std.ArrayListUnmanaged([]u8).empty;
         errdefer {
             for (out.items) |id| alloc.free(id);
