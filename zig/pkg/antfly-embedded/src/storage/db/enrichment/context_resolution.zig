@@ -60,6 +60,7 @@ pub const CapturedArtifactInputs = struct {
     values_json: []const u8,
     inherited_source_table_ids: []const []const u8,
     complete: bool,
+    inherited_rows: ?[]const store.BoundSourceRow = null,
 };
 
 pub const Reader = struct {
@@ -83,6 +84,8 @@ pub const Reader = struct {
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     capture_document_rows: bool = false,
     row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
+    artifact_input_row_evidence_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
+    inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     /// Storage-engine evaluation of lowered row filters (`{"row":...}` tree
     /// nodes). Required when a declaration has any.
     row_filter: ?ctx.RowFilter = null,
@@ -151,6 +154,7 @@ pub const Resolution = struct {
     frontier: []const u8,
     inherited_source_table_ids: []const []const u8,
     inherited_audience_complete: bool,
+    inherited_rows: []const store.BoundSourceRow,
     /// Exact subscription set after reading: bound tuples plus nodes and
     /// members discovered while traversing, with residual values updated
     /// (top-N boundaries). Register before publishing.
@@ -332,6 +336,17 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
             break;
         }
     }
+    if (reader.artifact_inputs_fn != null) {
+        if (reader.artifact_input_row_evidence_fn) |capture| {
+            if (reader.inherited_rows_ready_fn) |ready| {
+                for (bindings.items) |bound| {
+                    if (bound.source.artifact_names.len == 0) continue;
+                    if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = capture;
+                    break;
+                }
+            }
+        }
+    }
     var resolved = try a.alloc(ctx.ResolvedSource, bindings.items.len);
     var inputs = std.ArrayListUnmanaged(store.ManifestInput).empty;
     var queries = std.ArrayListUnmanaged(store.ManifestQuery).empty;
@@ -484,6 +499,22 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         }
         if (captured) rendered.fingerprint = hash.finalResult();
     }
+    const inherited_rows = audience.qualifiedRows();
+    if (inherited_rows.len != 0) {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-context-inherited-rows-v1\x00");
+        hash.update(&rendered.fingerprint);
+        for (inherited_rows) |row| {
+            for ([_][]const u8{ row.table_id, row.key }) |part| {
+                var length: [8]u8 = undefined;
+                std.mem.writeInt(u64, &length, part.len, .little);
+                hash.update(&length);
+                hash.update(part);
+            }
+            hash.update(&row.row_digest);
+        }
+        rendered.fingerprint = hash.finalResult();
+    }
     return .{
         .arena = arena,
         .rendered = rendered,
@@ -496,6 +527,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         else
             inherited,
         .inherited_audience_complete = audience.complete,
+        .inherited_rows = inherited_rows,
         .tuples = blk: {
             ctx.sortUniqueTuples(&tuples);
             break :blk tuples.items;
@@ -508,6 +540,14 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
 const InputAudience = struct {
     identities: std.StringArrayHashMapUnmanaged(void) = .empty,
     complete: bool = true,
+    rows_complete: bool = true,
+    rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
+    row_key_bytes: usize = 0,
+
+    fn qualifiedRows(self: *InputAudience) []const store.BoundSourceRow {
+        if (!self.complete or !self.rows_complete) return &.{};
+        return store.canonicalizeBoundSourceRows(self.rows.items) orelse &.{};
+    }
 
     fn include(self: *InputAudience, a: Allocator, capture: CapturedArtifactInputs) !void {
         self.complete = self.complete and capture.complete;
@@ -515,6 +555,15 @@ const InputAudience = struct {
             if (store.parseServerTableIdentity(id) == null) return error.InvalidDependencyState;
             if (!self.identities.contains(id)) try self.identities.put(a, try a.dupe(u8, id), {});
         }
+        if (!self.complete or !self.rows_complete) return;
+        const rows = capture.inherited_rows orelse {
+            self.rows_complete = false;
+            return;
+        };
+        self.rows_complete = self.rows.items.len +| rows.len <= store.max_inherited_rows;
+        for (rows) |row| self.row_key_bytes +|= row.key.len;
+        self.rows_complete = self.rows_complete and self.row_key_bytes <= store.max_inherited_row_key_bytes;
+        if (self.rows_complete) try self.rows.appendSlice(a, rows);
     }
 };
 
@@ -1003,6 +1052,65 @@ test "resolution binds inherited source identity changes even for identical gene
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:42", store.incomplete_inherited_audience }), unqualified.inherited_source_table_ids);
     try tables.put("capture", "availability", "unavailable");
     try testing.expectError(error.ContextArtifactsUnavailable, resolveAlloc(alloc, reader, &bindings, .{}));
+}
+
+test "inherited rows change execution identity only after the publication floor" {
+    const alloc = testing.allocator;
+    var tables = MemoryTables{ .alloc = alloc };
+    defer tables.deinit();
+    try tables.put("srv:20", "p1", "{}");
+    try tables.put("origin", "source:1", "{\"title\":\"same\",\"classification\":1}");
+    var config = try ctx.parsePublicJson(alloc,
+        \\{"peer":{"document":{"table":"upstream","key_from":"/ref"},"fields":["_artifacts.summary"]}}
+    , "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:20";
+    var bindings = try bindJson(alloc, &config, "{\"ref\":\"p1\"}");
+    defer bindings.deinit();
+
+    const Capture = struct {
+        fn audience(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
+            return .{ .values_json = "{\"summary\":\"same bytes\"}", .inherited_source_table_ids = &.{"srv:10"}, .complete = true };
+        }
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+        fn evidence(ptr: *anyopaque, a: Allocator, table: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs {
+            var capture = try audience(ptr, a, table, key, names);
+            const raw = (try MemoryTables.lookup(ptr, a, "origin", "source:1")) orelse return capture;
+            defer a.free(raw);
+            const rows = try a.alloc(store.BoundSourceRow, 1);
+            rows[0] = .{ .table_id = "srv:10", .key = "source:1", .row_digest = store.sourceRowDigest(raw) };
+            capture.inherited_rows = rows;
+            return capture;
+        }
+    };
+    var reader = tables.reader("srv:22");
+    reader.artifact_inputs_fn = Capture.audience;
+    reader.artifact_input_row_evidence_fn = Capture.evidence;
+    var legacy = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer legacy.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), legacy.inherited_rows.len);
+    reader.inherited_rows_ready_fn = Capture.ready;
+    var first = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer first.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), first.inherited_rows.len);
+    try testing.expectEqualStrings(legacy.rendered.json, first.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &legacy.rendered.fingerprint, &first.rendered.fingerprint));
+
+    try tables.put("origin", "source:1", "{\"title\":\"same\",\"classification\":2}");
+    var changed = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer changed.deinit(alloc);
+    try testing.expectEqualStrings(first.rendered.json, changed.rendered.json);
+    try testing.expect(!std.mem.eql(u8, &first.rendered.fingerprint, &changed.rendered.fingerprint));
+    try testing.expectEqualStrings("source:1", changed.inherited_rows[0].key);
+    try testing.expectEqual(store.sourceRowDigest("{\"title\":\"same\",\"classification\":2}"), changed.inherited_rows[0].row_digest);
+
+    try tables.put("origin", "source:1", null);
+    var fallback = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer fallback.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), fallback.inherited_rows.len);
+    try testing.expectEqual(legacy.rendered.fingerprint, fallback.rendered.fingerprint);
 }
 
 test "resolution fails explicitly on overflow and missing required inputs, retains empty queries" {

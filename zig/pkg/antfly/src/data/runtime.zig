@@ -10372,6 +10372,15 @@ pub const DataServer = struct {
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_row_evidence_protocol_version;
     }
 
+    fn contextInheritedRowsReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime !linked_storage) return false;
+        if (self.data_raft == null) return false;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").context_inherited_rows_reader)) return false;
+        return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_inherited_rows_protocol_version;
+    }
+
     fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
@@ -11630,6 +11639,7 @@ pub const DataServer = struct {
             .is_leader_fn = contextIsLeader,
             .artifact_inputs_ready_fn = contextArtifactInputsReady,
             .row_evidence_ready_fn = contextRowEvidenceReady,
+            .inherited_rows_ready_fn = contextInheritedRowsReady,
             .groups_fn = contextGroups,
             .group_for_key_fn = contextGroupForKey,
             .tables_fn = contextTables,
@@ -22905,6 +22915,15 @@ pub const DataServer = struct {
                         self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").context_row_evidence_reader))
                     {
                         required_protocol_version = protocol.batch_context_row_evidence_protocol_version;
+                    }
+                    if (active >= protocol.batch_context_row_evidence_protocol_version and
+                        active < protocol.batch_context_inherited_rows_protocol_version and
+                        required_protocol_version >= protocol.batch_context_artifact_audience_protocol_version and
+                        required_protocol_version < protocol.batch_context_inherited_rows_protocol_version and
+                        now >= probe_after and antfly.db.types.canBindContextArtifactOutput(req) and
+                        self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").context_inherited_rows_reader))
+                    {
+                        required_protocol_version = protocol.batch_context_inherited_rows_protocol_version;
                     }
                 }
                 // Leader seed preparation is an optional upgrade: without it

@@ -694,6 +694,22 @@ pub const BoundSourceRow = struct {
     }
 };
 
+/// Sort and deduplicate one requirement for each table/key pair. Two
+/// different row images for a single key cannot share a row-scoped grant.
+pub fn canonicalizeBoundSourceRows(rows: []BoundSourceRow) ?[]const BoundSourceRow {
+    std.mem.sort(BoundSourceRow, rows, {}, BoundSourceRow.lessThan);
+    var count: usize = 0;
+    for (rows) |row| {
+        if (count != 0 and row.sameKey(rows[count - 1])) {
+            if (!std.crypto.timing_safe.eql(Digest, row.row_digest, rows[count - 1].row_digest)) return null;
+            continue;
+        }
+        rows[count] = row;
+        count += 1;
+    }
+    return rows[0..count];
+}
+
 pub const max_inherited_rows: usize = 4096;
 pub const max_inherited_row_key_bytes: usize = 1024 * 1024;
 
@@ -716,7 +732,7 @@ fn validateInheritedRows(rows: []const BoundSourceRow, identities: []const []con
     if (table + 1 != identities.len) return error.InvalidDependencyState;
 }
 
-fn decodeInheritedRows(a: Allocator, rows: []const BoundSourceRow.Wire, identities: []const []const u8) ![]BoundSourceRow {
+pub fn decodeInheritedRows(a: Allocator, rows: []const BoundSourceRow.Wire, identities: []const []const u8) ![]BoundSourceRow {
     if (rows.len == 0 or rows.len > max_inherited_rows) return error.InvalidDependencyState;
     const decoded = try a.alloc(BoundSourceRow, rows.len);
     errdefer a.free(decoded);

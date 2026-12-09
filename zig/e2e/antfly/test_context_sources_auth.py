@@ -133,7 +133,7 @@ def _artifact_row_manifest(owner_url: str, key: str, name: str) -> dict | None:
     if not isinstance(evidence, dict) or "bound" not in evidence:
         return None
     manifest = json.loads(evidence["bound"]["manifest"])
-    return manifest if manifest["format"] == 3 else None
+    return manifest if manifest["format"] in (3, 4) else None
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -763,6 +763,53 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     report = api.get(report_path)
     assert len(report["versions"]) >= 2
     assert "row_digest" not in json.dumps(report)
+
+    api.create_table("row_descendants", {"num_shards": 1})
+    api.put(
+        "/tables/row_descendants/artifacts/digest/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "upstream": {
+                    "document": {"table": "row_outputs", "key_from": "/upstream"},
+                    "fields": ["_artifacts.brief"],
+                }
+            },
+        ),
+    )
+    descendant_id = api.get("/tables/row_descendants")["table_id"]
+    descendant_owner = _artifact_owner_url(api, descendant_id, "descendant:1")
+    descendant = None
+    for attempt in range(1, 9):
+        api.batch_write(
+            "row_descendants",
+            {
+                "inserts": {
+                    "descendant:1": {
+                        "body": f"descendant publication {attempt}",
+                        "upstream": "out:1",
+                    }
+                },
+                "sync_level": "enrichments",
+            },
+        )
+        descendant = _artifact_row_manifest(descendant_owner, "descendant:1", "digest")
+        if descendant and descendant["format"] == 4:
+            break
+    assert descendant and descendant["format"] == 4, descendant
+    assert {
+        (item["table_id"], item["key"]): item["row_digest"]
+        for item in descendant["inherited_rows"]
+    } == {
+        (item["table_id"], item["key"]): item["row_digest"]
+        for item in refreshed["inputs"]
+    }
+    descendant_report = api.get(
+        "/tables/row_descendants/documents/descendant%3A1/artifacts/digest/dependencies"
+    )
+    public_descendant = json.dumps(descendant_report)
+    assert "inherited_rows" not in public_descendant
+    assert "row_digest" not in public_descendant
 
 
 @pytest.mark.e2e_resource("antfly_process")

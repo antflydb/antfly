@@ -50,6 +50,10 @@ pub const Op = enum(u32) {
     artifact_inputs_ready = 12,
     /// Response: "1" when the publication owner can commit source-row evidence.
     row_evidence_ready = 13,
+    /// Request: `{"table","key","names"}`. Returns values and optional exact inherited rows.
+    artifact_input_row_evidence = 14,
+    /// Response: "1" when the publication owner can commit inherited rows.
+    inherited_rows_ready = 15,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key
@@ -113,7 +117,19 @@ pub fn checkedImpactWitness(row: std.json.Value, key: []const u8, path: []const 
     return position;
 }
 
-pub const CapturedArtifactInputs = resolution.CapturedArtifactInputs;
+pub const CapturedArtifactInputs = struct {
+    values_json: []const u8,
+    inherited_source_table_ids: []const []const u8,
+    complete: bool,
+
+    pub fn resolved(self: CapturedArtifactInputs) resolution.CapturedArtifactInputs {
+        return .{
+            .values_json = self.values_json,
+            .inherited_source_table_ids = self.inherited_source_table_ids,
+            .complete = self.complete,
+        };
+    }
+};
 pub const CapturedArtifactRowEvidence = struct {
     capture: CapturedArtifactInputs,
     /// Null if any input in the batch requires table-wide scope.

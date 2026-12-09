@@ -1163,9 +1163,13 @@ commitments, query membership, or conflicting versions of a source row.
 Manifest format 4 can retain a complete set of inherited rows and bind it
 to the published output. Public reports omit those row keys and digests.
 Format 4 intents require data Raft protocol 95. Standby formats 54 and 55
-carry committed effects and intent batches, respectively. Connecting capture
-to the replicated producer, downstream authorization, and cross-namespace
-restore remains pending.
+carry committed effects and intent batches, respectively. The replicated
+producer uses the row evidence only after the owner activates protocol 95
+and its attached standby readers support format 55. Older source owners
+can still supply the table audience. Changes to inherited row images change
+the downstream execution fingerprint even when the upstream artifact bytes
+match. Downstream row-filtered authorization and cross-namespace restore
+remain pending.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its

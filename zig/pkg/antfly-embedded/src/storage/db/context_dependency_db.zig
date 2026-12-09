@@ -245,18 +245,9 @@ const InputAudience = struct {
 
     fn qualifiedRows(self: *InputAudience) ?[]const store.BoundSourceRow {
         if (!self.complete or !self.rows_complete or self.rows.items.len == 0) return null;
-        std.mem.sort(store.BoundSourceRow, self.rows.items, {}, store.BoundSourceRow.lessThan);
-        var count: usize = 0;
-        for (self.rows.items) |row| {
-            if (count != 0 and row.sameKey(self.rows.items[count - 1])) {
-                if (!std.crypto.timing_safe.eql(store.Digest, row.row_digest, self.rows.items[count - 1].row_digest)) return null;
-                continue;
-            }
-            self.rows.items[count] = row;
-            count += 1;
-        }
-        self.rows.items.len = count;
-        return self.rows.items;
+        const canonical = store.canonicalizeBoundSourceRows(self.rows.items) orelse return null;
+        self.rows.items.len = canonical.len;
+        return canonical;
     }
 
     fn addRows(self: *InputAudience, a: Allocator, fields: std.json.ObjectMap, declaration: *const ctx.Config, frontier: std.json.ObjectMap) !void {
@@ -277,7 +268,7 @@ const InputAudience = struct {
         for (proven_rows) |row| {
             // Bounds aggregate evidence independently of the artifact payloads.
             self.row_key_bytes +|= row.key.len;
-            if (self.row_key_bytes > 1024 * 1024) {
+            if (self.row_key_bytes > store.max_inherited_row_key_bytes) {
                 self.rows_complete = false;
                 return;
             }
