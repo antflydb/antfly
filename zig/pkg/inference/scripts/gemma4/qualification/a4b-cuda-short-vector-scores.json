@@ -646,5 +646,211 @@
         "frozen_prefix": 512
       }
     ]
+  },
+  "packaged_ordered_values_and_vector_scores": {
+    "isolated_checkout_base": "244465a4b4d95485cabc125405523558dbacd88a",
+    "isolated_snapshot_commit": "0db57fb98fe549b448970427ab8f724ef01f93ca",
+    "isolated_snapshot_tree": "b010cbcfea34b60b1848802fe21f6bb962f57f9a",
+    "remote_ref": "refs/qualification/short-cuda-ordered-dec2026",
+    "binary_sha256": "e833d2a196a3d98150e1bb963cac51d2a53b6290a5e0075ff217213556143a48",
+    "CUDA_source_sha256": "bcf050a302d2fefb6a08ec07e396a5966b174cdc1e38a4b1d850397f46cbbd1a",
+    "fatbin_sha256": "7bcbef6e8356e7fcba1c2a649dced47fcf5c47b8560b3359de55663e455bd6fe",
+    "shape_gate": "SM121, one query row and batch, 16 query heads, contiguous aligned F16, physical and score capacity both 544. Local 256/8/1024-window or global 512/2/full-width. The short-cap and long-prompt controls entered the ordinary consumers.",
+    "untimed_boundary_checks": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=25 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=5 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "original-512",
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=4096 first-stride=1024",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=4096 first-stride=4096",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      }
+    ],
+    "untimed_score_words_checked_and_mismatches": [
+      20224,
+      0
+    ],
+    "untimed_value_words_checked_and_mismatches": [
+      24576,
+      0
+    ]
+  },
+  "main_merge_image_check": {
+    "commit": "4427e618b3",
+    "CUDA_source_sha256": "7fac5b0536b0b507e2183700318370c9e8f8ffbc0ffabb9a14503f7b726d9edf",
+    "fatbin_sha256": "8b7a16105ee5299aaa78e40ed0e8f43598195c16f9bf7d842dcffef8c8f97603",
+    "method": "Untimed GPU check while independent CPU compilation was active. The isolated verified CLI loaded the byte-for-byte merged CUDA module in place of its own; each run confirmed exactly one replacement at cuModuleLoadDataEx. Separate captured Q/K and score/V hardware replays resolved the three named symbols directly from the merged image. The host executable was built from the isolated snapshot.",
+    "frozen_guards": [
+      {
+        "label": "prompt17",
+        "input_tokens": 17,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "28100ca3cd1b0f495b21c2d9eeef841d3fe83ca884b5ae636258bd9ad8400a3e",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=25 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=5 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "prompt32",
+        "input_tokens": 32,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "d21e811836a60687652a3a5e264f353e451e12dcd3d9b458a8a14868a445d6e2",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "original-512",
+        "input_tokens": 29,
+        "output_tokens": 512,
+        "frozen_prefix": 512,
+        "output_sha256": "9f7ffd845f2f284db1d21c5ddca92f21b71a4950aa2b22118e4afc693aed2c45",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=256 count=100 first-blocks=0 first-capacity=544 first-stride=544",
+          "observed-value symbol=3 width=512 count=20 first-blocks=0 first-capacity=544 first-stride=544"
+        ]
+      },
+      {
+        "label": "short-cap",
+        "input_tokens": 29,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "bcec4c4d78b0cccdc02d1e27a91db7d2f3d97d8f724105667b47b7574ffda3cd",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=32 first-stride=32",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      },
+      {
+        "label": "long",
+        "input_tokens": 3750,
+        "output_tokens": 16,
+        "frozen_prefix": 16,
+        "output_sha256": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+        "symbols": [
+          "observed-value symbol=0 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=0 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=1 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=2 width=256 count=375 first-blocks=0 first-capacity=4096 first-stride=1024",
+          "observed-value symbol=2 width=512 count=75 first-blocks=0 first-capacity=4096 first-stride=4096",
+          "observed-value symbol=3 width=256 count=0 first-blocks=0 first-capacity=0 first-stride=0",
+          "observed-value symbol=3 width=512 count=0 first-blocks=0 first-capacity=0 first-stride=0"
+        ]
+      }
+    ],
+    "score_words_checked_and_mismatches": [
+      20224,
+      0
+    ],
+    "value_words_checked_and_mismatches": [
+      24576,
+      0
+    ]
   }
 }
