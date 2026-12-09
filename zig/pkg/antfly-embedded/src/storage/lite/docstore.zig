@@ -13398,7 +13398,7 @@ test "lite ride-along idle-flush timer alone makes N ride-alongs durable with ex
     try std.testing.expectEqualStrings("rode along", try read.get("idle-ride2"));
 }
 
-test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
+test "lite foreground requests and busy enqueue queues defer idle redo folds" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13412,14 +13412,27 @@ test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
     try write.put("doc", "value");
     try write.commit();
 
+    // Keep pending work below the pressure threshold and drive the actual
+    // fold inline. The background loop cannot consume the overlay first.
+    store.beginForegroundRequest();
+    store.foldIdleRedoLog();
+    try std.testing.expectEqual(@as(i96, 0), store.last_redo_fold_ns);
+    store.endForegroundRequest();
+    store.foldIdleRedoLog();
+    try std.testing.expect(store.last_redo_fold_ns > 0);
+    var next_write = try store.beginWrite();
+    try next_write.put("next", "value");
+    try next_write.commit();
+    const before = store.last_redo_fold_ns;
+
     const io = store.file.runtime();
     store.commit_mutex.lockUncancelable(io);
     defer store.commit_mutex.unlock(io);
     store.foldIdleRedoLog();
-    try std.testing.expectEqual(@as(i96, 0), store.last_redo_fold_ns);
+    try std.testing.expectEqual(before, store.last_redo_fold_ns);
     store.redo_idle_overlay_entry_ceiling = 1;
     store.foldIdleRedoLog();
-    try std.testing.expect(store.last_redo_fold_ns > 0);
+    try std.testing.expect(store.last_redo_fold_ns > before);
 }
 
 test "lite redo-log idle-flush timer checkpoints an uncheckpointed overlay without a foreground checkpoint call" {
