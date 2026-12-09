@@ -183,7 +183,7 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.
 pub const WirePage = struct {
-    rows: []const struct { key: []const u8, value: []const u8 } = &.{},
+    rows: []const struct { key: []const u8, value: []const u8, primary_image: bool = false } = &.{},
     exhausted: bool = true,
 };
 
@@ -194,10 +194,27 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
     try out.appendSlice(alloc, "{\"rows\":[");
     for (rows, 0..) |row, i| {
         if (i != 0) try out.append(alloc, ',');
-        try out.print(alloc, "{{\"key\":{f},\"value\":{f}}}", .{ std.json.fmt(row.key, .{}), std.json.fmt(row.value, .{}) });
+        try out.print(alloc, "{{\"key\":{f},\"value\":{f}", .{ std.json.fmt(row.key, .{}), std.json.fmt(row.value, .{}) });
+        if (row.primary_image) try out.appendSlice(alloc, ",\"primary_image\":true");
+        try out.append(alloc, '}');
     }
     try out.print(alloc, "],\"exhausted\":{}}}", .{exhausted});
     return out.toOwnedSlice(alloc);
+}
+
+test "context page carries exact primary image provenance and defaults legacy rows to false" {
+    const a = std.testing.allocator;
+    const primary = "{\"b\":1e2, \"a\":false}";
+    const encoded = try encodePageAlloc(a, &.{
+        .{ .key = @constCast("primary"), .value = @constCast(primary), .primary_image = true },
+        .{ .key = @constCast("projected"), .value = @constCast("{\"a\":false}") },
+    }, true);
+    defer a.free(encoded);
+    const parsed = try std.json.parseFromSlice(WirePage, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(primary, parsed.value.rows[0].value);
+    try std.testing.expect(parsed.value.rows[0].primary_image);
+    try std.testing.expect(!parsed.value.rows[1].primary_image);
 }
 
 test "reverse lineage rejects a witness for another document or version" {

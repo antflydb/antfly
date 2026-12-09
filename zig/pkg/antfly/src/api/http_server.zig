@@ -22411,7 +22411,7 @@ pub const ApiHttpServer = struct {
                 if (std.mem.eql(u8, artifact, config.name)) break config;
             } else return false;
             if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
-                cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0)
+                cfg.neighbor_context != null or cfg.prior_context != null or cfg.source != null)
                 return false;
             const local = @import("antfly_local_sources");
             const sources = local.storage_db_enrichment_context_sources;

@@ -597,7 +597,7 @@ fn hydrateRows(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8,
         for (batch, hydrated.rows) |key, doc| {
             // Deleted between the scan and the read: no longer a member.
             const value = doc orelse continue;
-            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value) });
+            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value), .primary_image = true });
         }
     }
     return rows.items;

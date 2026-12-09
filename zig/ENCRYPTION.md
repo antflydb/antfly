@@ -424,8 +424,10 @@ records use 256-bit symmetric keys. Check the key establishment used
 to move those keys or data, and the signatures used to authenticate
 peers and durable proofs. The December 2026 industry statement
 supports the U.S. government's call to accelerate adoption of NIST's
-post-quantum standards. NSA separately
-calls for immediate acceleration by National Security Systems owners,
+post-quantum standards. NIST IR 8547 prioritizes migrating key
+establishment for data that needs long-term confidentiality and sets
+a transition schedule for quantum-vulnerable public-key algorithms
+under NIST standards. NSA separately calls for immediate acceleration by National Security Systems owners,
 operators and vendors.
 [Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [U.S. government joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
@@ -438,6 +440,7 @@ clients in the inventory. Test these controls independently.
 | --- | --- |
 | Client, Raft, standby and recovery traffic | Every hop carrying plaintext or key material negotiates the configured ML-KEM group. Include both sides of TLS termination and separately check ML-DSA authentication where required. Classical-only handshakes, and classical server identities under the strict authentication policy, fail before the operation. |
 | Portable backups, file keys and recovery copies | Inventory the archive and page ciphers, each key wrapper and version, and how offline keys reach recovery operators. Antfly uses symmetric wrappers for local keyrings and direct symmetric AWS KMS operations. Qualify any external public-key wrapper or delivery mechanism separately. Require approved KEMs for new public-key protection, and test restore with the destination provider and recovery identity. |
+| Client identities and deployment credentials | Inventory the actual authenticators on each protected path, including mutual TLS client certificates, service-account or workload identity signatures, certificate issuers, recovery credentials and external identity providers. Verify their configured algorithms and issuer rotation separately from the server certificate. |
 | Durable proofs and enrollment | Enroll ML-DSA verifiers before enforcing the new minimum for fresh proofs. Test that activation survives restart, voter replacement and restore. Retain historical verification keys for pre-migration backups and prevent restored historical metadata from authorizing fresh classical proofs. |
 | Customer-encrypted SQL values | Inventory passphrase strength and any external key distribution independently of table encryption and TLS. The supported `pgp_sym_*` functions produce passphrase-based OpenPGP for PostgreSQL compatibility. They neither enroll a recipient KEM key nor select the database's encryption policy. |
 
@@ -739,6 +742,9 @@ can migrate with PR #2007.
 | --- | --- |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
+| SQL relation lifecycle and restore authorization | Storage owners sign relation bindings and boot requests. Recover a pending boot and a retained terminal restore proof across physical-root rotation. Check that a historical binding cannot authorize a fresh boot or publish a replacement root. [Relation bindings](pkg/antfly/src/metadata/sql/relation_lifecycle/attestation.zig) · [Boot requests](pkg/antfly/src/metadata/sql/relation_lifecycle/boot_wire.zig) · [Terminal restore proof](pkg/antfly/src/metadata/sql/relation_lifecycle/restore_terminal.zig) |
+| Managed relational index and foreign-key generation | Owners sign index receipts and foreign-key generation publication evidence. Resume a retained build across verifier rotation and require the new proof algorithm for fresh publication and claim delivery. [Index proof](pkg/antfly/src/metadata/relational_index/root_attestation.zig) · [Foreign-key generation](pkg/antfly/src/api/relational_fk_generation_publication.zig) |
+| Replication source-apply and acknowledgement | The source signs evidence used during logical replication and prepared-transaction reconciliation. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
 | Managed table-file offers, work requests and acknowledgments | The physical owner signs requests and proofs that metadata accepts. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
@@ -1176,7 +1182,20 @@ entries and index-wide queries still require table-wide grants. Restored
 manifests need qualified identities before they can authorize reads.
 Remapping those proofs to a new namespace remains pending.
 
-Replicated document-source capture requires durable data Raft protocol
+Graph traversal also records a whole-row commitment for each returned
+member it fetched by key. This qualifies the reached document image.
+Graph membership and generated-edge audiences use their own
+authorization evidence.
+
+Clustered query sources can bind the images of retained members read
+through the primary exact-ID hydration path. The same capture can
+record primary rows hydrated for SQL, Cypher and graph requests.
+Ranked hits re-encoded from a search response carry no row-image
+commitment. A member image binds the row used to render that member.
+Query completeness, ranking and graph membership have separate
+authorization requirements.
+
+Replicated source-row capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
 rendered execution identity and the output digest. The accepted

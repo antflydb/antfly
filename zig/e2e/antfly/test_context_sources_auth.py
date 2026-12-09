@@ -564,16 +564,70 @@ def test_context_asset_point_projection_requires_source_access(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_document_artifact_row_filter_checks_bound_source_image(
-    stateful_auth_api: AuthApi, echo_generator
+@pytest.mark.parametrize("source_kind", ["document", "graph", "query"])
+def test_artifact_row_filter_checks_bound_source_image(
+    stateful_auth_api: AuthApi, echo_generator, source_kind
 ):
     api = stateful_auth_api
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("row_sources", {"num_shards": 1})
     api.create_table("row_outputs", {"num_shards": 1})
     api.create_table("row_other_sources", {"num_shards": 1})
-    source = {"org": "one", "title": "source title", "layout": "first"}
-    api.batch_write("row_sources", {"inserts": {"source:1": source}})
+    source = {
+        "org": "one",
+        "title": "source title",
+        "layout": "first",
+        "id": "source:1",
+    }
+    if source_kind == "graph":
+        api.post(
+            "/tables/row_sources/indexes/links",
+            {"type": "graph", "edge_types": [{"name": "cites", "field": "links"}]},
+        )
+        api.batch_write(
+            "row_sources",
+            {
+                "inserts": {
+                    "start:1": {"id": "start:1", "links": ["source:1"]},
+                    "source:1": source,
+                },
+                "sync_level": "full_index",
+            },
+        )
+        binding = {
+            "query": {
+                "table": "row_sources",
+                "graph_queries": {
+                    "walk": {
+                        "index": "links",
+                        "traverse": {
+                            "start": {"keys": [{"$source": "/source"}]},
+                            "edge_types": ["cites"],
+                            "max_depth": 1,
+                        },
+                    }
+                },
+            },
+            "fields": ["title"],
+        }
+        source_reference = "start:1"
+    elif source_kind == "query":
+        api.batch_write("row_sources", {"inserts": {"source:1": source}})
+        binding = {
+            "query": {
+                "table": "row_sources",
+                "filter_query": {"field": "org", "term": {"$source": "/source"}},
+            },
+            "fields": ["title"],
+        }
+        source_reference = "one"
+    else:
+        api.batch_write("row_sources", {"inserts": {"source:1": source}})
+        binding = {
+            "document": {"table": "row_sources", "key_from": "/source"},
+            "fields": ["title"],
+        }
+        source_reference = "source:1"
     api.batch_write(
         "row_other_sources", {"inserts": {"other:1": {"title": "other source"}}}
     )
@@ -582,10 +636,7 @@ def test_document_artifact_row_filter_checks_bound_source_image(
         _enrichment(
             echo_generator,
             {
-                "source": {
-                    "document": {"table": "row_sources", "key_from": "/source"},
-                    "fields": ["title"],
-                },
+                "source": binding,
                 "other": {
                     "document": {"table": "row_other_sources", "key_from": "/other"},
                     "fields": ["title"],
@@ -619,7 +670,11 @@ def test_document_artifact_row_filter_checks_bound_source_image(
             "row_outputs",
             {
                 "inserts": {
-                    "out:1": {"body": marker, "source": "source:1", "other": "other:1"}
+                    "out:1": {
+                        "body": marker,
+                        "source": source_reference,
+                        "other": "other:1",
+                    }
                 },
                 "sync_level": "enrichments",
             },
@@ -630,7 +685,13 @@ def test_document_artifact_row_filter_checks_bound_source_image(
             return statement if statement and marker in statement else None
 
         assert _wait_until(accepted, timeout=30), marker
-        return _artifact_row_manifest(owner_url, "out:1", "brief")
+        manifest = _artifact_row_manifest(owner_url, "out:1", "brief")
+        if manifest and any(
+            row["key"] == "source:1" and row.get("row_digest")
+            for row in manifest["inputs"]
+        ):
+            return manifest
+        return None
 
     original = None
     for attempt in range(1, 9):
@@ -763,6 +824,9 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     report = api.get(report_path)
     assert len(report["versions"]) >= 2
     assert "row_digest" not in json.dumps(report)
+
+    if source_kind != "document":
+        return
 
     api.create_table("row_descendants", {"num_shards": 1})
     api.put(

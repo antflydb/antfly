@@ -3728,6 +3728,9 @@ pub const ConsumedInput = struct {
     /// Extra member fields rendered before `value` (graph path, rank, ...),
     /// e.g. `"depth":1,"edge_type":"cites"`.
     extra: []const u8 = "",
+    /// Optional evidence for authorization. Rendering and projection revisions
+    /// use only the projected values and their member metadata.
+    row_digest: ?Digest = null,
 
     pub fn revision(self: ConsumedInput) Digest {
         var h = Sha256.init(.{});
