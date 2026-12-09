@@ -5446,7 +5446,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         // The DB apply guard and backend writer have unwound.
                         // Stage the immutable inputs, then reauthorize and rebuild
                         // the primary transaction against its current generation.
+                        const trace = types.write_stall_trace;
+                        const previous = trace.enter(trace.batch(req.writes));
+                        defer _ = trace.enter(previous);
+                        trace.sourcePhase("source_deferred_prepare");
                         try session.store.vtable.prepare(session.store.ptr, session.prepared.keys());
+                        trace.sourcePhase("source_deferred_prepared");
                         continue;
                     }
                     if (opts.checked_native_atomic != null or !disposition.permitsPreparationRetry(err) or retry_count >= max_prepared_generation_retries) return err;
