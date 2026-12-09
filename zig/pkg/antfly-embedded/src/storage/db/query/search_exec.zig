@@ -2177,7 +2177,7 @@ pub const PrimaryResidualPopulation = struct {
         self.legacy.deinit(alloc);
     }
 };
-pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl) anyerror!?PrimaryResidualPopulation;
+pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl, ?u64) anyerror!?PrimaryResidualPopulation;
 
 pub const StructuredFilterResolverExecutor = struct {
     open_logical_sources: ?LogicalSourceOpener = null,
@@ -11955,18 +11955,109 @@ fn ordinalResidualScope(identity: ResidualIdentityContext, set: *const doc_set.R
     return rows;
 }
 
+fn verifyPrimaryResidualBatch(
+    identity: ResidualIdentityContext,
+    req: types.SearchRequest,
+    work: ?*value_query.Work,
+    keys: []const []const u8,
+    accepted: []bool,
+    predicate: ?*const graph_exec.PreparedPatternFilter,
+    policy: ?*const graph_exec.PreparedPatternFilter,
+) !void {
+    const executor = identity.executor;
+    const load = executor.load_many_stored_values.?;
+    const memory = @import("../../../sql/memory_budget.zig");
+    const scratch = memory.reclaimingAllocator(identity.alloc);
+    if (work) |budget| try value_query.Work.charge(&budget.documents, keys.len, req.value_search_execution.max_documents);
+
+    // Preserve batched reads for small rows. A large payload shrinks the batch
+    // before it can keep many large values live together. Only a single row
+    // can require the ordinary request allocator to read before charging bytes.
+    var width = keys.len;
+    var offset: usize = 0;
+    while (offset < keys.len) {
+        try identity.control.check();
+        const count = @min(width, keys.len - offset);
+        const end = offset + count;
+        var window: memory = .{ .backing = scratch, .limit = 8 * 1024 * 1024 };
+        const bounded_window = work != null and count > 1;
+        var batch = std.heap.ArenaAllocator.init(if (bounded_window) window.allocator() else scratch);
+        defer batch.deinit();
+        const stored = load(executor.ctx, batch.allocator(), keys[offset..end]) catch |err| {
+            if (err != error.OutOfMemory or !bounded_window or !window.allocationFailureIsLocal()) return err;
+            width = count / 2;
+            continue;
+        };
+        if (stored.len != count) return error.InvalidData;
+        if (work) |budget| {
+            var bytes: u64 = 0;
+            for (stored) |maybe_value| if (maybe_value) |value| {
+                bytes +|= value.len;
+            };
+            try value_query.Work.charge(&budget.bytes, bytes, req.value_search_execution.max_bytes);
+        }
+        for (keys[offset..end], stored, accepted[offset..end]) |key, maybe_value, *keep| {
+            try identity.control.check();
+            keep.* = false;
+            const value = maybe_value orelse continue;
+            var row = std.heap.ArenaAllocator.init(scratch);
+            defer row.deinit();
+            if (policy) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            if (predicate) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            keep.* = true;
+        }
+        offset = end;
+    }
+}
+
+test "bounded stored residual retries smaller loads without charging documents again" {
+    const alloc = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        fn load(ctx: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (keys.len > 1) {
+                // Force this window to shrink without consuming any byte budget.
+                const oversized = try a.alloc(u8, 9 * 1024 * 1024);
+                defer a.free(oversized);
+                return error.TestUnexpectedResult;
+            }
+            const values = try a.alloc(?[]u8, keys.len);
+            values[0] = try a.dupe(u8, if (std.mem.eql(u8, keys[0], "a")) "{}" else "null");
+            return values;
+        }
+    };
+    var loader: Loader = .{};
+    const identity: ResidualIdentityContext = .{
+        .alloc = alloc,
+        .executor = .{ .ctx = &loader, .text_index_entry = undefined, .load_many_stored_values = Loader.load },
+        .control = .{},
+    };
+    var work: value_query.Work = .{};
+    defer work.deinit(alloc);
+    const req: types.SearchRequest = .{ .value_search_execution = .{ .allow_scan = true, .max_documents = 2, .max_bytes = 6 } };
+    const keys = &.{ "a", "b" };
+    var accepted: [2]bool = undefined;
+    try verifyPrimaryResidualBatch(identity, req, &work, keys, &accepted, null, null);
+    try std.testing.expectEqual(@as(usize, 3), loader.calls);
+    try std.testing.expectEqual(@as(u64, 2), work.documents.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 6), work.bytes.load(.monotonic));
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, &accepted);
+}
+
 fn collectPrimaryResidualKeys(
     identity: ResidualIdentityContext,
     req: types.SearchRequest,
     seed: *const doc_set.ResolvedDocSet,
     already_visible: bool,
+    work: ?*value_query.Work,
     predicate: ?*const graph_exec.PreparedPatternFilter,
     policy: ?*const graph_exec.PreparedPatternFilter,
 ) !doc_set.ResolvedDocSet {
     const alloc = identity.alloc;
     const executor = identity.executor;
     const resolve = executor.resolve_doc_set_doc_ids.?;
-    const load = executor.load_many_stored_values.?;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -12022,15 +12113,14 @@ fn collectPrimaryResidualKeys(
         const visible = if (already_visible) requested else try executor.live_filter_doc_set.?(executor.ctx, a, &requested, executor.identity_read_generation);
         const ids = (try resolve(executor.ctx, a, &visible, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
         if (req.graph_work_budget) |budget| try budget.consumeAnchors(ids.len);
-        const stored = if (predicate != null or policy != null or !already_visible) try load(executor.ctx, a, ids) else null;
-        if (stored) |values| if (values.len != ids.len) return error.InvalidData;
-        for (ids, 0..) |id, index| {
+        if (ids.len > count) return error.InvalidData;
+        var accepted: [64]bool = @splat(true);
+        if (predicate != null or policy != null or !already_visible) {
+            try verifyPrimaryResidualBatch(identity, req, work, ids, accepted[0..ids.len], predicate, policy);
+        }
+        for (ids, accepted[0..ids.len]) |id, keep| {
             try identity.control.check();
-            if (stored) |values| {
-                const value = values[index] orelse continue;
-                if (policy) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
-                if (predicate) |prepared| if (!try prepared.matchesStored(a, id, value)) continue;
-            }
+            if (!keep) continue;
             const copy = try alloc.dupe(u8, id);
             errdefer alloc.free(copy);
             try matches.append(alloc, copy);
@@ -12040,7 +12130,7 @@ fn collectPrimaryResidualKeys(
     return .{ .doc_keys = try matches.toOwnedSlice(alloc) };
 }
 
-fn collectPrimaryResidualRange(
+fn collectPrimaryResidualFilter(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: StructuredFilterResolverExecutor,
@@ -12048,7 +12138,7 @@ fn collectPrimaryResidualRange(
     filter_json: []const u8,
 ) anyerror!?doc_set.ResolvedDocSet {
     if (req.resolved_text_doc_filter != null) return null;
-    const load = executor.load_many_stored_values orelse return null;
+    if (executor.load_many_stored_values == null) return null;
     const resolve = executor.resolve_doc_set_doc_ids orelse return null;
     const live = executor.live_filter_doc_set orelse return null;
     const identity = ResidualIdentityContext{
@@ -12061,9 +12151,13 @@ fn collectPrimaryResidualRange(
         else => return null,
     };
     defer predicate.deinit();
-    if (!predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues()) return null;
-
+    // A sorted page needs the entire eligible set before it can apply its cursor.
+    // Permit stored verification only under the caller's shared scan budget.
     const policy_json = req.authorization_filter_query_json;
+    const scan_allowed = policy_json.len != 0 and requestHasSortPageOptions(req) and
+        req.value_search_execution.allow_scan and req.value_search_work != null;
+    const predicate_needs_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
+    if (predicate_needs_scan and !scan_allowed) return null;
     var policy_parse = std.heap.ArenaAllocator.init(alloc);
     defer policy_parse.deinit();
     const scratch = policy_parse.allocator();
@@ -12078,7 +12172,6 @@ fn collectPrimaryResidualRange(
             error.OutOfMemory => return err,
             else => return null,
         };
-        if (policy.?.compiled.hasLogicalValues()) return null;
         if (std.mem.eql(u8, filter_json, req.filter_query_json)) {
             if (try stripInjectedPolicyAlloc(scratch, filter_json, policy_json)) |original| {
                 user = try graph_exec.PreparedPatternFilter.init(alloc, original);
@@ -12092,18 +12185,35 @@ fn collectPrimaryResidualRange(
     defer broad.deinit(alloc);
     const user_predicate = if (user) |*prepared| prepared else &predicate;
     const policy_predicate = if (policy) |*prepared| prepared else null;
+    const policy_needs_scan = if (policy_predicate) |prepared| prepared.compiled.hasLogicalValues() else false;
+    if (policy_needs_scan and !scan_allowed) return null;
+    const scan_work = if (predicate_needs_scan or policy_needs_scan) req.value_search_work else null;
+    if (scan_work) |work| {
+        try user_predicate.compiled.bindValueWork(work, req.value_search_execution, .scan);
+        if (policy_predicate) |prepared| try prepared.compiled.bindValueWork(work, req.value_search_execution, .scan);
+    }
     const seed = if (explicit) &positive else if (prior != null and prior.?.include != .all) &prior.?.include else broad_seed: {
         const open = executor.primary_residual_scope orelse return null;
-        broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return null;
+        // Exact exclusions can remove at most their cardinality. Stop opening
+        // the population when even that reduction cannot fit the remaining
+        // budget. Stored reads reserve their actual candidate count below.
+        const max_population: ?u64 = limit: {
+            const work = scan_work orelse break :limit null;
+            const excluded = if (prior) |filter| filter.exclude.estimatedCardinality() orelse return .none else 0;
+            if (req.filter_prefix.len != 0 or req.native_key_predicate != null) break :limit null;
+            const remaining = req.value_search_execution.max_documents -| work.documents.load(.monotonic);
+            break :limit remaining +| excluded +| req.exclude_doc_ids.len;
+        };
+        broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, max_population)) orelse return null;
         if (broad.legacy != .none) {
-            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, user_predicate, policy_predicate);
+            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, scan_work, user_predicate, policy_predicate);
             errdefer legacy.deinit(alloc);
             if (broad.rows == .none or broad.rows.estimatedCardinality() == 0) return legacy;
             var known_req = req;
             var known_scope = if (prior) |filter| filter.* else doc_set.ResolvedDocFilter{};
             known_scope.include = broad.rows;
             known_req.resolved_doc_filter = &known_scope;
-            var known = (try collectPrimaryResidualRange(alloc, known_req, executor, parsed, filter_json)) orelse return error.UnsupportedQueryRequest;
+            var known = (try collectPrimaryResidualFilter(alloc, known_req, executor, parsed, filter_json)) orelse return error.UnsupportedQueryRequest;
             errdefer known.deinit(alloc);
             if (legacy == .none) return known;
             const combined = try mergeResidualPopulationMatches(alloc, scratch, executor, &known, &legacy);
@@ -12114,7 +12224,7 @@ fn collectPrimaryResidualRange(
         break :broad_seed &broad.rows;
     };
     var domain = ordinalResidualScope(identity, seed) catch |err| switch (err) {
-        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, user_predicate, policy_predicate),
+        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, scan_work, user_predicate, policy_predicate),
         else => return err,
     };
     defer domain.deinit();
@@ -12155,13 +12265,10 @@ fn collectPrimaryResidualRange(
         const requested = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
         const keys = (try resolve(executor.ctx, row_alloc, &requested, executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
         if (keys.len != count) return error.InvalidData;
-        const stored = try load(executor.ctx, row_alloc, keys);
-        if (stored.len != count) return error.InvalidData;
-        for (keys, ordinals[0..count], stored) |key, ordinal, maybe_value| {
-            try identity.control.check();
-            const value = maybe_value orelse continue;
-            if (policy) |*prepared| if (!try prepared.matchesStored(row_alloc, key, value)) continue;
-            if (try user_predicate.matchesStored(row_alloc, key, value)) try matches.add(ordinal);
+        var accepted: [64]bool = undefined;
+        try verifyPrimaryResidualBatch(identity, req, scan_work, keys, accepted[0..count], user_predicate, policy_predicate);
+        for (ordinals[0..count], accepted[0..count]) |ordinal, keep| {
+            if (keep) try matches.add(ordinal);
         }
     }
     return .{ .ordinal_bitmap = matches };
@@ -12241,7 +12348,7 @@ fn collectStructuredFilterResolvedDocSetAlloc(
         }
     }
     if (has_match) return null;
-    const residual = collectPrimaryResidualRange(alloc, req, executor, parsed, filter_query_json) catch |err| switch (err) {
+    const residual = collectPrimaryResidualFilter(alloc, req, executor, parsed, filter_query_json) catch |err| switch (err) {
         error.UnsupportedQueryRequest => null,
         else => return err,
     };
@@ -12409,7 +12516,7 @@ fn collectMixedStructuredFilterAlloc(
         const seed = if (explicit) &positive else if (finite) &prior_filter.?.include else seed: {
             const open = executor.primary_residual_scope orelse
                 break :domain try user_matcher.executeIndexedClause(.{ .match_all = {} }, null, "/universe");
-            population = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return error.UnsupportedQueryRequest;
+            population = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, null)) orelse return error.UnsupportedQueryRequest;
             if (population.legacy != .none) {
                 var key_req = req;
                 key_req.filter_doc_ids = population.legacy.doc_keys;
@@ -12434,7 +12541,7 @@ fn collectMixedStructuredFilterAlloc(
         if (ordinalResidualScope(identity, seed)) |ordinals| {
             break :domain ordinals;
         } else |err| if (err != error.UnsupportedQueryRequest) return err;
-        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null);
+        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null, null);
         if (owned_keys == .none) return .none;
         var slots = roaring.RoaringBitmap.init(alloc);
         errdefer slots.deinit();
