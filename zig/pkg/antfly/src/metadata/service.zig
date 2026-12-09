@@ -5310,10 +5310,11 @@ pub fn ensureSqlPreparedPublicationCapabilityWithContext(service: anytype, conte
     const required = switch (request.operation) {
         .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => metadata_topology_protocol.sql_subscription_apply_version,
         .admit => |admission| version: {
-            for (admission.participants) |participant| if (participant.publication_capture != null) break :version @max(publisher, admission.identity.minimumDecoderVersion());
-            break :version @max(minimum, admission.identity.minimumDecoderVersion());
+            const participant_floor = admission.identity.minimumParticipantDecoderVersion(admission.participants);
+            for (admission.participants) |participant| if (participant.publication_capture != null) break :version @max(publisher, participant_floor);
+            break :version @max(minimum, participant_floor);
         },
-        .cancel_admission => |canceled| @max(minimum, canceled.original.identity.minimumDecoderVersion()),
+        .cancel_admission => |canceled| @max(minimum, canceled.original.identity.minimumParticipantDecoderVersion(canceled.original.participants)),
         .advance => |advance| switch (advance.action) {
             .catalog_complete => metadata_topology_protocol.sql_catalog_completion_version,
             .history_published, .history_released => metadata_topology_protocol.sql_external_completion_version,

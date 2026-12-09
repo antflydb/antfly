@@ -1333,12 +1333,12 @@ pub fn commitGraphMutation(
 
 pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
     if (input.authorities) |authorities| {
-        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, input.standby_journal, authorities);
         defer cohort.deinit(input.allocator);
         try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
         return true;
     }
-    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload);
+    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload, input.standby_journal);
 }
 
 pub fn resumeGeneratedGraphPublication(
@@ -1348,10 +1348,12 @@ pub fn resumeGeneratedGraphPublication(
     table: []const u8,
     transaction: [16]u8,
     upload: local.storage_db_artifact_publication_transport.DagCustody,
+    standby_journal: bool,
 ) !bool {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     const prior = (try Registry.read(&source, a, transaction)) orelse return false;
-    if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
+    if (prior.identity.kind != .graph_commit or prior.journalsGeneratedDagUpload() != standby_journal)
+        return error.ExternalTransactionDecisionChanged;
     var seal: ?local.storage_db_artifact_publication_transport.DagSeal = null;
     var owner: ?local.metadata_catalog_route_contract.CatalogRouteFence = null;
     var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
@@ -1366,7 +1368,7 @@ pub fn resumeGeneratedGraphPublication(
         }
         if (dag.votesAsAuthority()) try authorities.append(a, .{ .route = participant.route, .domains = dag.domains });
     }
-    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, authorities.items);
+    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, standby_journal, authorities.items);
     defer cohort.deinit(a);
     try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
     return true;

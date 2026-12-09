@@ -10905,6 +10905,7 @@ pub const DataServer = struct {
             .table = table,
             .transaction = transaction,
             .upload = upload,
+            .standby_journal = hint.standby_journal,
         };
         if (hint.action == .resume_dag) {
             // A sealed source is owned by a durable metadata transaction.

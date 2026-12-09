@@ -1480,6 +1480,7 @@ pub const ExternalPreparation = struct {
         table: []const u8,
         source: metadata_api.CatalogRouteFence,
         upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagSeal,
+        standby_journal: bool,
         authorities: []const GeneratedAuthority,
     ) !ExternalPreparation {
         if (authorities.len == 0 or authorities.len >= external_registry.max_participants) return error.InvalidDagDomain;
@@ -1497,7 +1498,7 @@ pub const ExternalPreparation = struct {
         }
         var result = try fromParticipants(a, members);
         errdefer result.deinit(a);
-        result.manifest[0].dag = .{ .role = .source, .publication_upload = upload };
+        result.manifest[0].dag = .{ .role = .source, .publication_upload = upload, .standby_journal = standby_journal };
         for (authorities) |authority| {
             if (authority.route.table_id != source.table_id or authority.route.topology_epoch != source.topology_epoch or
                 authority.domains.len == 0 or authority.domains.len > 64) return error.InvalidDagDomain;
@@ -1512,6 +1513,7 @@ pub const ExternalPreparation = struct {
                 .role = if (entry == &result.manifest[0]) .source_and_authority else .authority,
                 .domains = try a.dupe([32]u8, authority.domains),
                 .publication_upload = if (entry == &result.manifest[0]) upload else null,
+                .standby_journal = entry == &result.manifest[0] and standby_journal,
             };
         }
         return result;

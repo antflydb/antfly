@@ -51714,12 +51714,14 @@ pub const RaftApplyStore = struct {
             .replication_admit, .replication_advance, .replication_ack_publish, .replication_checkpoint => topology_protocol.sql_subscription_apply_version,
             .admit => |admission| version: {
                 if (admission.identity.catalog_participant != null) break :version topology_protocol.sql_catalog_atomic_admission_version;
-                for (admission.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, admission.identity.minimumDecoderVersion());
-                break :version admission.identity.minimumDecoderVersion();
+                const participant_floor = admission.identity.minimumParticipantDecoderVersion(admission.participants);
+                for (admission.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, participant_floor);
+                break :version participant_floor;
             },
             .cancel_admission => |cancel| version: {
-                for (cancel.original.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, cancel.original.identity.minimumDecoderVersion());
-                break :version cancel.original.identity.minimumDecoderVersion();
+                const participant_floor = cancel.original.identity.minimumParticipantDecoderVersion(cancel.original.participants);
+                for (cancel.original.participants) |part| if (part.sql_locks != null) break :version @max(topology_protocol.sql_native_lock_custody_version, participant_floor);
+                break :version participant_floor;
             },
             .advance => |change| blk: {
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
@@ -51732,8 +51734,9 @@ pub const RaftApplyStore = struct {
                 if (record.publicationCaptureMask() != 0 and (change.action == .commit or change.action == .handoff))
                     break :blk topology_protocol.sql_publication_slot_version;
                 if (change.action == .publication_terminal) break :blk topology_protocol.sql_publication_terminal_version;
-                for (record.participants) |part| if (part.sql_locks != null) break :blk @max(topology_protocol.sql_native_lock_custody_version, record.identity.minimumDecoderVersion());
-                break :blk record.identity.minimumDecoderVersion();
+                const participant_floor = record.identity.minimumParticipantDecoderVersion(record.participants);
+                for (record.participants) |part| if (part.sql_locks != null) break :blk @max(topology_protocol.sql_native_lock_custody_version, participant_floor);
+                break :blk participant_floor;
             },
             .acknowledge_receipt => |ack| blk: {
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
