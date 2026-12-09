@@ -27,7 +27,7 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
 /// A repair owner reports when another bounded slice is runnable.
-pub const abi_version: u32 = 0x8000_0065;
+pub const abi_version: u32 = 0x8000_0066;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;

@@ -3754,10 +3754,10 @@ const OpeningLookupBridge = struct {
     observer: kernel_owner_abi.OpeningLookupObserver,
     reader: ?Observer.Reader = null,
 
-    fn change(ptr: *anyopaque, reader: ?Observer.Reader) void {
+    fn change(ptr: *anyopaque, reader: ?*const Observer.Reader) callconv(.c) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         if (reader) |available| {
-            self.reader = available;
+            self.reader = available.*;
             self.observer.change.?(self.observer.ctx, self, lookup);
         } else {
             self.observer.change.?(self.observer.ctx, null, null);
