@@ -37932,7 +37932,7 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         if (disposition == .apply) {
-            try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects);
+            try @import("enrichment/context_dependency_command.zig").applyCommittedEffects(self.alloc, &txn, frame.effects, frame.row_digests == true);
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(frame.entry, &marker_buf);
             try txn.put(marker.key, marker.value);
@@ -37981,9 +37981,9 @@ pub const DB = struct {
             try self.enforceReplicationWriteGate();
             try self.preflightReplicationBatchSyncCommit();
         }
-        // Marked plans are already behind the inherited-audience Raft floor.
+        // Marked plans are already behind their evidence's Raft floor.
         // Legacy dependency traffic retains its existing standby wire contract.
-        const mirror = !opts.bypass_replication_write_gate and command.carries_inherited_audience and
+        const mirror = !opts.bypass_replication_write_gate and command.requiresExactReplay() and
             self.local_execution.replication_async_batch_mirror != null;
         var outcome: context_command.Outcome = .conflict;
         {
@@ -38004,6 +38004,7 @@ pub const DB = struct {
                     .namespace = self.core.identity_namespace,
                     .entry = entry,
                     .effects = effects.items,
+                    .row_digests = if (command.carries_row_digests) true else null,
                 });
                 try self.stageRestoreStagingReplicationOutbox(&txn, payload);
             } else {

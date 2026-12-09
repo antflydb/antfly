@@ -301,6 +301,38 @@ def test_context_asset_point_projection_requires_source_access(
     consumer_id = api.get("/tables/proof_consumers")["table_id"]
     consumer_url = _artifact_owner_url(api, consumer_id, "consumer:1")
     consumer_params = _artifact_capture_params("consumer:1", "digest")
+    row_evidence_params = {
+        "read_consistency": "read_index",
+        "_relational_topology": json.dumps(
+            {
+                "mode": "context_read",
+                "context": {
+                    "op": "artifact_projection_evidence",
+                    "key": "consumer:1",
+                    "names": ["digest"],
+                    "fields": ["_artifacts"],
+                    "include_all_fields": False,
+                },
+            },
+            separators=(",", ":"),
+        ),
+    }
+
+    def row_evidence():
+        response = requests.get(
+            consumer_url,
+            headers=internal_service_headers(),
+            params=row_evidence_params,
+            timeout=5,
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        evidence = response.json()[0]
+        if not isinstance(evidence, dict) or "bound" not in evidence:
+            return None
+        manifest = json.loads(evidence["bound"]["manifest"])
+        return manifest if manifest["format"] == 3 else None
 
     def consumed(marker):
         response = requests.get(
@@ -317,7 +349,8 @@ def test_context_asset_point_projection_requires_source_access(
 
     # Each publication can advance the durable protocol. Wait for its exact
     # output before asking the next execution to capture the inherited audience.
-    for version in range(1, 7):
+    manifest = None
+    for version in range(1, 9):
         marker = f"consumer publication {version}"
         api.batch_write(
             "proof_consumers",
@@ -326,8 +359,22 @@ def test_context_asset_point_projection_requires_source_access(
         downstream = _wait_until(lambda: consumed(marker), timeout=30)
         assert downstream is not None
         if downstream["complete"]:
-            break
+            manifest = row_evidence()
+            if manifest is not None:
+                break
     assert downstream["complete"], downstream
+    assert manifest is not None
+    assert [item["key"] for item in manifest["inputs"] if "row_digest" in item] == [
+        "out:1"
+    ], manifest
+    public_deps = api.get(
+        "/tables/proof_consumers/documents/consumer%3A1/artifacts/digest/dependencies"
+    )
+    assert all(
+        "row_digest" not in item
+        for version in public_deps["versions"]
+        for item in version["inputs"]
+    )
     assert set(downstream["inherited_source_table_ids"]) == {
         f"srv:{output_id}",
         f"srv:{source_id}",

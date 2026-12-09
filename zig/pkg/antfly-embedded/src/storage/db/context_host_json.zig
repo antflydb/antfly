@@ -59,12 +59,20 @@ pub const Host = struct {
     }
 
     pub fn readSource(self: *Host) reader_mod.ReadSource {
-        return .{ .ptr = self, .lookup_fn = lookup, .query_fn = query, .request_fn = request, .scan_fn = scan, .edges_fn = edges, .artifacts_fn = artifacts, .artifact_inputs_fn = artifactInputs, .artifact_inputs_ready_fn = artifactInputsReady };
+        return .{ .ptr = self, .lookup_fn = lookup, .query_fn = query, .request_fn = request, .scan_fn = scan, .edges_fn = edges, .artifacts_fn = artifacts, .artifact_inputs_fn = artifactInputs, .artifact_inputs_ready_fn = artifactInputsReady, .row_evidence_ready_fn = rowEvidenceReady };
     }
 
     fn artifactInputsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        return capabilityReady(ptr, alloc, .artifact_inputs_ready);
+    }
+
+    fn rowEvidenceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        return capabilityReady(ptr, alloc, .row_evidence_ready);
+    }
+
+    fn capabilityReady(ptr: *anyopaque, alloc: Allocator, op: Op) anyerror!bool {
         const self: *Host = @ptrCast(@alignCast(ptr));
-        const out = try self.call.call(alloc, .artifact_inputs_ready, "");
+        const out = try self.call.call(alloc, op, "");
         defer alloc.free(out);
         if (std.mem.eql(u8, out, "1")) return true;
         if (std.mem.eql(u8, out, "0")) return false;
@@ -218,7 +226,7 @@ test "json host adapter round trips pages and lookups" {
                     break :blk a.dupe(u8, "");
                 },
                 .is_leader => a.dupe(u8, "1"),
-                .artifact_inputs_ready => a.dupe(u8, "1"),
+                .artifact_inputs_ready, .row_evidence_ready => a.dupe(u8, "1"),
                 .lookup => if (std.mem.indexOf(u8, req, "\"k1\"") != null) a.dupe(u8, "{\"value\":\"{\\\"x\\\":1}\"}") else a.dupe(u8, "{\"value\":null}"),
                 .query, .request, .scan => encodePageAlloc(a, &.{.{ .key = @constCast("r1"), .value = @constCast("{\"t\":\"a\"}") }}, true),
                 .edges => a.dupe(u8, "[{\"edge_type\":\"cites\",\"neighbor\":\"n2\",\"outgoing\":true}]"),

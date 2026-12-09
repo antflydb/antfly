@@ -20,12 +20,23 @@ pub const ContextDependencyEffects = struct {
     namespace: @import("doc_identity_namespace.zig").Namespace,
     entry: types.OrderedApplyReceipt,
     effects: []const @import("enrichment/context_dependency_command.zig").CommittedEffect,
+    row_digests: ?bool = null,
+
+    pub fn jsonStringify(self: ContextDependencyEffects, writer: anytype) !void {
+        if (self.row_digests) |marked| return writer.write(.{
+            .namespace = self.namespace,
+            .entry = self.entry,
+            .effects = self.effects,
+            .row_digests = marked,
+        });
+        return writer.write(.{ .namespace = self.namespace, .entry = self.entry, .effects = self.effects });
+    }
 
     pub fn validate(self: ContextDependencyEffects) !void {
         const max_effects = @import("enrichment/context_dependency_command.zig").max_effects;
         // Plan writes and deletes, rebuilds, two keys per outbox
         // acknowledgement, and the applied-plan receipt ring.
-        if (self.entry.term == 0 or self.entry.index == 0 or self.effects.len > 4 * max_effects + 1)
+        if (self.entry.term == 0 or self.entry.index == 0 or self.effects.len > 4 * max_effects + 1 or self.row_digests == false)
             return error.InvalidContextDependencyCommand;
     }
 };

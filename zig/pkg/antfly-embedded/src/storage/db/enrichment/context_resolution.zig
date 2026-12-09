@@ -82,6 +82,7 @@ pub const Reader = struct {
     artifact_inputs_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror!CapturedArtifactInputs = null,
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     capture_document_rows: bool = false,
+    row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool = null,
     /// Storage-engine evaluation of lowered row filters (`{"row":...}` tree
     /// nodes). Required when a declaration has any.
     row_filter: ?ctx.RowFilter = null,
@@ -313,6 +314,14 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     errdefer arena.deinit();
     const a = arena.allocator();
     var reader = host;
+    var capture_document_rows = limits.capture_document_rows;
+    if (reader.row_evidence_ready_fn) |ready| {
+        for (bindings.items) |bound| {
+            if (bound.source.kind != .document or bound.key == null) continue;
+            capture_document_rows = try ready(reader.ptr, a);
+            break;
+        }
+    }
     if (reader.artifact_inputs_ready_fn) |ready| {
         reader.artifact_inputs_fn = null;
         for (bindings.items) |bound| {
@@ -372,7 +381,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
                     .table_id = table_identity,
                     .key = key,
                     .revision = member.revision(),
-                    .row_digest = if (limits.capture_document_rows) store.sourceRowDigest(raw) else null,
+                    .row_digest = if (capture_document_rows) store.sourceRowDigest(raw) else null,
                 });
             },
             .query => {
@@ -461,7 +470,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
         }
         rendered.fingerprint = hash.finalResult();
     }
-    if (limits.capture_document_rows) {
+    if (capture_document_rows) {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly-context-row-images-v1\x00");
         hash.update(&rendered.fingerprint);

@@ -126,7 +126,9 @@ pub const dag_authority_activation_journal_version: u32 = 48;
 pub const dag_authority_terminal_journal_version: u32 = 49;
 pub const dag_receipt_release_journal_version: u32 = 50;
 pub const graph_upload_begin_journal_version: u32 = 51;
-pub const artifact_journal_format = graph_upload_begin_journal_version;
+pub const committed_context_row_evidence_version: u32 = 52;
+pub const context_row_evidence_intent_version: u32 = 53;
+pub const artifact_journal_format = context_row_evidence_intent_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -142,6 +144,10 @@ const ContextDependencyEnvelope = struct {
     context_dependency_effects: replicated_mutation.ContextDependencyEffects,
 };
 
+fn isContextEffectsVersion(version: u32) bool {
+    return version == committed_context_dependency_version or version == committed_context_row_evidence_version;
+}
+
 pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !void {
     if (!std.mem.eql(u8, &try canonicalRequestHash(request), &try canonicalRequestHash(.{})))
         return error.InvalidBatchRequest;
@@ -149,7 +155,8 @@ pub fn validateContextDependencyEffectsRequest(request: db_types.BatchRequest) !
 
 pub fn encodeContextDependencyEffectsAlloc(alloc: Allocator, frame: replicated_mutation.ContextDependencyEffects) ![]u8 {
     try frame.validate();
-    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = committed_context_dependency_version, .request = .{}, .context_dependency_effects = frame }, .{});
+    const version = if (frame.row_digests == true) committed_context_row_evidence_version else committed_context_dependency_version;
+    return std.json.Stringify.valueAlloc(alloc, ContextDependencyEnvelope{ .schema_version = version, .request = .{}, .context_dependency_effects = frame }, .{});
 }
 
 const DagPublicationSealEnvelope = struct {
@@ -306,6 +313,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != restore_context_audience_version and payload.schema_version != restore_owner_audience_version and
         payload.schema_version != restore_missing_audience_version and
         payload.schema_version != inherited_context_audience_intent_version and
+        payload.schema_version != context_row_evidence_intent_version and
         payload.accepted_inherited_publication == null and
         payload.schema_version != graph_upload_begin_journal_version and
         payload.schema_version != artifact_upload_journal_version and
@@ -355,7 +363,10 @@ pub const restore_missing_audience_version = 35;
 pub const inherited_context_audience_intent_version = 36;
 
 fn batchMutationVersion(request: db_types.BatchRequest) u32 {
-    if (request.context_dependency) |command| if (command.carries_inherited_audience) return inherited_context_audience_intent_version;
+    if (request.context_dependency) |command| {
+        if (command.carries_row_digests) return context_row_evidence_intent_version;
+        if (command.carries_inherited_audience) return inherited_context_audience_intent_version;
+    }
     if (hasSqlLocks(request)) return 24;
     if (request.resolver_review != null) return 22;
     if (request.graph_endpoint_cleanup) return 18;
@@ -1481,14 +1492,15 @@ pub fn decodeBatchMutationRequest(
     if (carries_outcome and (!isJournaledFinalize(parsed.value.request) or parsed.value.request.artifact_publication_transport.?.created_index == 0))
         return error.InvalidBatchRequest;
     if (isJournaledFinalize(parsed.value.request) and !carries_outcome and !accepted) return error.UnsupportedBatchMutationPayloadVersion;
-    if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
-        if (parsed.value.schema_version != committed_context_dependency_version) return error.UnsupportedBatchMutationPayloadVersion;
+    if (parsed.value.context_dependency_effects != null or isContextEffectsVersion(parsed.value.schema_version)) {
+        if (!isContextEffectsVersion(parsed.value.schema_version)) return error.UnsupportedBatchMutationPayloadVersion;
         var strict = std.json.parseFromSlice(ContextDependencyEnvelope, alloc, record.payload, .{}) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidContextDependencyCommand,
         };
         defer strict.deinit();
         const frame = parsed.value.context_dependency_effects orelse return error.InvalidContextDependencyCommand;
+        if (frame.row_digests != (if (parsed.value.schema_version == committed_context_row_evidence_version) @as(?bool, true) else null)) return error.UnsupportedBatchMutationPayloadVersion;
         try frame.validate();
         return parsed;
     }
@@ -1640,7 +1652,7 @@ pub fn decodeRestoreFinishForReplay(
             dag_source_fence: ?struct {} = null,
             artifact_publication: ?struct {} = null,
             artifact_publication_transport: ?struct { standby_journal: bool = false, graph_journal: bool = false } = null,
-            context_dependency: ?struct { carries_inherited_audience: bool = false } = null,
+            context_dependency: ?struct { carries_inherited_audience: bool = false, carries_row_digests: bool = false } = null,
             merge_proof_adoption: ?struct {} = null,
             restore_staging: ?struct {
                 finish: ?Finish = null,
@@ -1676,7 +1688,7 @@ pub fn decodeRestoreFinishForReplay(
         defer control.deinit();
         return null;
     }
-    if (parsed.value.context_dependency_effects != null or parsed.value.schema_version == committed_context_dependency_version) {
+    if (parsed.value.context_dependency_effects != null or isContextEffectsVersion(parsed.value.schema_version)) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;
@@ -1689,9 +1701,12 @@ pub fn decodeRestoreFinishForReplay(
         defer control.deinit();
         return null;
     }
-    const inherited_audience = if (parsed.value.request.context_dependency) |command| command.carries_inherited_audience else false;
-    if (inherited_audience != (parsed.value.schema_version == inherited_context_audience_intent_version)) return error.UnsupportedBatchMutationPayloadVersion;
-    if (inherited_audience) {
+    const context_version: ?u32 = if (parsed.value.request.context_dependency) |command|
+        if (command.carries_row_digests) context_row_evidence_intent_version else if (command.carries_inherited_audience) inherited_context_audience_intent_version else null
+    else
+        null;
+    if (context_version != null or parsed.value.schema_version == inherited_context_audience_intent_version or parsed.value.schema_version == context_row_evidence_intent_version) {
+        if (context_version != parsed.value.schema_version) return error.UnsupportedBatchMutationPayloadVersion;
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;
@@ -2234,6 +2249,21 @@ test "committed context dependency effects require the dedicated standby envelop
     defer decoded.deinit();
     try std.testing.expectEqualDeep(frame, decoded.value.context_dependency_effects.?);
     try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+
+    var row_frame = frame;
+    row_frame.row_digests = true;
+    const row_wire = try encodeContextDependencyEffectsAlloc(alloc, row_frame);
+    defer alloc.free(row_wire);
+    record.payload = row_wire;
+    var decoded_row = try decodeBatchMutationRequest(alloc, record);
+    defer decoded_row.deinit();
+    try std.testing.expectEqual(committed_context_row_evidence_version, decoded_row.value.schema_version);
+    try std.testing.expectEqualDeep(row_frame, decoded_row.value.context_dependency_effects.?);
+    try std.testing.expect((try decodeRestoreFinishForReplay(alloc, record)) == null);
+    record.payload =
+        \\{"schema_version":37,"request":{},"context_dependency_effects":{"namespace":{},"entry":{"term":7,"index":11},"effects":[],"row_digests":true}}
+    ;
+    try std.testing.expectError(error.UnsupportedBatchMutationPayloadVersion, decodeBatchMutationRequest(alloc, record));
 
     for ([_][]const u8{
         \\{"schema_version":1,"request":{},"context_dependency_effects":{"namespace":{},"entry":{"term":7,"index":11},"effects":[]}}

@@ -48,6 +48,8 @@ pub const Op = enum(u32) {
     artifact_inputs = 11,
     /// Response: "1" when the publication owner has activated audience capture.
     artifact_inputs_ready = 12,
+    /// Response: "1" when the publication owner can commit source-row evidence.
+    row_evidence_ready = 13,
 };
 
 /// A group-local context read (lookup mode `context_read`), routed by key

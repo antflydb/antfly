@@ -105,9 +105,12 @@ pub const batch_graph_authority_terminal_protocol_version: u16 = 91;
 pub const batch_graph_receipt_release_protocol_version: u16 = 92;
 /// Version 93 binds the graph journal to a staged upload on its first write.
 pub const batch_graph_upload_journal_protocol_version: u16 = 93;
-pub const batch_protocol_version: u16 = batch_graph_upload_journal_protocol_version;
+/// Version 94 commits source-row evidence in a publication intent.
+pub const batch_context_row_evidence_protocol_version: u16 = 94;
+pub const batch_protocol_version: u16 = batch_context_row_evidence_protocol_version;
 
 pub fn contextArtifactProtocolVersion(req: anytype) ?u16 {
+    if (req.context_dependency) |command| if (command.carries_row_digests) return batch_context_row_evidence_protocol_version;
     if (req.artifact_publication_transport) |upload| {
         if (upload.graph_journal) return batch_graph_upload_journal_protocol_version;
         if (upload.standby_journal) return batch_artifact_standby_journal_protocol_version;

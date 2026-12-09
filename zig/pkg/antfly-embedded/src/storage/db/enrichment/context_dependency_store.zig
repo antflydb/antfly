@@ -657,7 +657,7 @@ pub fn sourceRowDigest(raw: []const u8) Digest {
     return hash.finalResult();
 }
 
-fn hasRowDigests(inputs: []const ManifestInput) bool {
+pub fn hasRowDigests(inputs: []const ManifestInput) bool {
     for (inputs) |input| if (input.row_digest != null) return true;
     return false;
 }
@@ -1222,12 +1222,28 @@ fn putSubscriptionValue(alloc: Allocator, reader: Reader, plan: *Plan, t: ctx.Su
 /// state (freshness, subscriptions, lineage) commit together everywhere.
 pub const intent_family: u8 = 0x09;
 
-pub fn intentRecordsInheritedAudience(alloc: Allocator, key: []const u8, value: []const u8) !bool {
-    if (!std.mem.startsWith(u8, key, &familyPrefix(intent_family))) return false;
-    const Header = struct { inherited_source_table_ids: ?[]const []const u8 = null };
+pub const IntentEvidence = struct {
+    inherited_audience: bool = false,
+    row_digests: bool = false,
+};
+
+pub fn intentEvidence(alloc: Allocator, key: []const u8, value: []const u8) !IntentEvidence {
+    if (!std.mem.startsWith(u8, key, &familyPrefix(intent_family))) return .{};
+    const Header = struct {
+        const Input = struct { row_digest: ?[]const u8 = null };
+        inherited_source_table_ids: ?[]const []const u8 = null,
+        inputs: []const Input = &.{},
+        absent: []const Input = &.{},
+    };
     var parsed = try std.json.parseFromSlice(Header, alloc, value, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    return if (parsed.value.inherited_source_table_ids) |ids| ids.len != 0 else false;
+    var result: IntentEvidence = .{ .inherited_audience = if (parsed.value.inherited_source_table_ids) |ids| ids.len != 0 else false };
+    for (parsed.value.absent) |input| if (input.row_digest != null) return error.InvalidContextIntent;
+    for (parsed.value.inputs) |input| if (input.row_digest) |digest| {
+        _ = try digestOf(digest);
+        result.row_digests = true;
+    };
+    return result;
 }
 
 /// Document key of a publish intent key (null when malformed).
@@ -1259,7 +1275,7 @@ fn appendLenPrefixed(alloc: Allocator, list: *std.ArrayListUnmanaged(u8), bytes:
     try list.appendSlice(alloc, bytes);
 }
 
-const WireInput = struct { source: []const u8, table_id: []const u8, key: []const u8, revision: []const u8 };
+const WireInput = struct { source: []const u8, table_id: []const u8, key: []const u8, revision: []const u8, row_digest: ?[]const u8 = null };
 const WireQuery = struct { source: []const u8, table_id: []const u8, query_identity: []const u8, member_count: u32, membership: []const u8, complete: bool };
 const WireTuple = struct { spec: []const u8, tuple: []const u8, residual: []const u8 };
 const WireIntent = struct {
@@ -1294,7 +1310,7 @@ fn digestOf(hex: []const u8) !Digest {
 /// Plan the intent for `output_digest` (pivot carriers expanded against the
 /// leader's pivots, so replicas promote plain tuples).
 pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key: []const u8, artifact: []const u8, output_digest: Digest, input: PublishInput) !void {
-    if (hasRowDigests(input.inputs) or hasRowDigests(input.absent)) return error.InvalidContextIntent;
+    if (hasRowDigests(input.absent) or (hasRowDigests(input.inputs) and !input.record_publication_audience)) return error.InvalidContextIntent;
     if (input.inherited_source_table_ids.len != 0) {
         if (!input.record_publication_audience) return error.InvalidDependencyState;
         for (input.inherited_source_table_ids) |identity| try validateInheritedAudienceIdentity(identity);
@@ -1308,7 +1324,13 @@ pub fn planPublishIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     const Conv = struct {
         fn inputs(ca: Allocator, list: []const ManifestInput) ![]WireInput {
             const out = try ca.alloc(WireInput, list.len);
-            for (list, out) |m, *w| w.* = .{ .source = m.source, .table_id = m.table_id, .key = m.key, .revision = try hexOf(ca, &m.revision) };
+            for (list, out) |m, *w| w.* = .{
+                .source = m.source,
+                .table_id = m.table_id,
+                .key = m.key,
+                .revision = try hexOf(ca, &m.revision),
+                .row_digest = if (m.row_digest) |digest| try hexOf(ca, &digest) else null,
+            };
             return out;
         }
     };
@@ -1370,7 +1392,15 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     if (!std.mem.eql(u8, &(try digestOf(intent.output_digest)), &output_digest)) return .none;
     const input_fingerprint = try digestOf(intent.input_fingerprint);
     const inherited = intent.inherited_source_table_ids orelse &.{};
-    if (inherited.len != 0) {
+    var row_digests = false;
+    for (intent.absent) |input| if (input.row_digest != null) return error.InvalidContextIntent;
+    for (intent.inputs) |input| if (input.row_digest != null) {
+        row_digests = true;
+        break;
+    };
+    if (row_digests and (!bind_output or !record_audience)) return error.InvalidContextIntent;
+    const requires_exact_replay = inherited.len != 0 or row_digests;
+    if (requires_exact_replay) {
         // A newer resolution may generate the very same output bytes while
         // using a different set of sources. Only its own token can consume it.
         const identity = execution_identity orelse return error.EnrichmentSourceChanged;
@@ -1382,7 +1412,13 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
     const Conv = struct {
         fn inputs(ca: Allocator, list: []const WireInput) ![]ManifestInput {
             const out = try ca.alloc(ManifestInput, list.len);
-            for (list, out) |w, *m| m.* = .{ .source = w.source, .table_id = w.table_id, .key = w.key, .revision = try digestOf(w.revision) };
+            for (list, out) |w, *m| m.* = .{
+                .source = w.source,
+                .table_id = w.table_id,
+                .key = w.key,
+                .revision = try digestOf(w.revision),
+                .row_digest = if (w.row_digest) |digest| try digestOf(digest) else null,
+            };
             return out;
         }
     };
@@ -1408,7 +1444,7 @@ pub fn planPromoteIntent(alloc: Allocator, reader: Reader, plan: *Plan, doc_key:
         error.DependencyGenerationSuperseded => return .none,
         else => return err,
     };
-    return if (inherited.len == 0) .ordinary else .inherited;
+    return if (requires_exact_replay) .inherited else .ordinary;
 }
 
 pub const PublishResult = struct {

@@ -13383,6 +13383,10 @@ test "relational index system standby preserves committed context dependency eff
     const TestDirectory = @import("../../../../common/test_directory.zig").TestDirectory;
     const store = @import("../../enrichment/context_dependency_store.zig");
     const command_mod = @import("../../enrichment/context_dependency_command.zig");
+    const replication_effects = @import("../../replication_effects.zig");
+    const selected =
+        \\{"inputs":[{"row_digest":"abababababababababababababababababababababababababababababababab"}]}
+    ;
     const options: db_mod.OpenOptions = .{
         .start_optional_runtimes = false,
         .primary_backend = .{ .lsm = .{} },
@@ -13403,7 +13407,6 @@ test "relational index system standby preserves committed context dependency eff
         const key = try store.intentKeyAlloc(alloc, "doc", "summary");
         defer alloc.free(key);
         const previous = "{}";
-        const selected = "{\"inherited_source_table_ids\":[\"srv:10\"]}";
         try primary.core.store.putBatch(&.{.{ .key = key, .value = previous }}, &.{});
         try standby.core.store.putBatch(&.{.{ .key = key, .value = "{\"different\":true}" }}, &.{});
         var expected = store.MemoryStore{ .alloc = alloc };
@@ -13421,7 +13424,8 @@ test "relational index system standby preserves committed context dependency eff
         defer update.deinit();
         try update.put(key, selected);
         const command = try recorder.commandAlloc(&update);
-        try std.testing.expect(command.carries_inherited_audience);
+        try std.testing.expect(command.carries_row_digests);
+        try std.testing.expect(!command.carries_inherited_audience);
         const request: db_mod.types.BatchRequest = .{ .context_dependency = command };
         const entry: db_mod.OrderedApplyReceipt = .{ .term = 3, .index = 9 };
 
@@ -13430,6 +13434,7 @@ test "relational index system standby preserves committed context dependency eff
         try std.testing.expectError(error.TestPublicationUnavailable, server_test_adapter.applyOrdered(&primary, request, entry));
         try std.testing.expectEqual(entry, (try primary.orderedApplyReceipt()).?);
         const payload = publisher.payload.?;
+        try std.testing.expectEqual(replication_effects.committed_context_row_evidence_version, try replication_effects.batchMutationEnvelopeVersion(alloc, payload));
         publisher.fail = false;
         try server_test_adapter.applyOrdered(&primary, request, entry);
         try std.testing.expectEqual(@as(usize, 2), publisher.attempts);
@@ -13460,7 +13465,7 @@ test "relational index system standby preserves committed context dependency eff
     defer alloc.free(key);
     const received = (try reopened.core.getStoreValue(alloc, key)).?;
     defer alloc.free(received);
-    try std.testing.expectEqualStrings("{\"inherited_source_table_ids\":[\"srv:10\"]}", received);
+    try std.testing.expectEqualStrings(selected, received);
 }
 
 test "relational index system standby replays marked upload stages in order" {

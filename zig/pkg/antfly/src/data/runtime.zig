@@ -10363,6 +10363,15 @@ pub const DataServer = struct {
         return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_inherited_context_audience_protocol_version;
     }
 
+    fn contextRowEvidenceReady(ptr: *anyopaque, group_id: u64) anyerror!bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (comptime !linked_storage) return false;
+        if (self.data_raft == null) return false;
+        const protocol = @import("../common/data_raft_protocol.zig");
+        if (!self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").context_row_evidence_reader)) return false;
+        return try self.durableDataRaftBatchProtocolVersion(group_id) >= protocol.batch_context_row_evidence_protocol_version;
+    }
+
     fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const catalog = antfly.public_api.table_catalog;
@@ -11620,6 +11629,7 @@ pub const DataServer = struct {
             .propose_fn = contextPropose,
             .is_leader_fn = contextIsLeader,
             .artifact_inputs_ready_fn = contextArtifactInputsReady,
+            .row_evidence_ready_fn = contextRowEvidenceReady,
             .groups_fn = contextGroups,
             .group_for_key_fn = contextGroupForKey,
             .tables_fn = contextTables,
@@ -22608,13 +22618,16 @@ pub const DataServer = struct {
     fn requireArtifactJournalStandbys(self: *DataServer, req: antfly.db.types.BatchRequest) !void {
         const journaled_upload = if (req.artifact_publication_transport) |upload| upload.standby_journal else false;
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
+        const row_evidence = if (req.context_dependency) |command| command.carries_row_digests else false;
         const api = @import("../storage/hot_standby/replication_api.zig");
         const preseal_abort = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_abort_upload != null else false;
         const authority_vote = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_authority_journal else false;
         const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
-        const format = if (graph_begin)
+        const format = if (row_evidence)
+            api.context_row_evidence_reader
+        else if (graph_begin)
             api.graph_upload_begin_journal_reader
         else if (authority_vote or authority_terminal or receipt_release)
             api.dag_receipt_release_journal_reader
@@ -22880,6 +22893,15 @@ pub const DataServer = struct {
                         now >= probe_after and antfly.db.types.canBindContextArtifactOutput(req) and self.artifactJournalStandbysReady())
                     {
                         required_protocol_version = protocol.batch_inherited_context_audience_protocol_version;
+                    }
+                    if (active >= protocol.batch_inherited_context_audience_protocol_version and
+                        active < protocol.batch_context_row_evidence_protocol_version and
+                        required_protocol_version >= protocol.batch_context_artifact_audience_protocol_version and
+                        required_protocol_version < protocol.batch_context_row_evidence_protocol_version and
+                        now >= probe_after and antfly.db.types.canBindContextArtifactOutput(req) and
+                        self.artifactJournalStandbysSupport(@import("../storage/hot_standby/replication_api.zig").context_row_evidence_reader))
+                    {
+                        required_protocol_version = protocol.batch_context_row_evidence_protocol_version;
                     }
                 }
                 // Leader seed preparation is an optional upgrade: without it

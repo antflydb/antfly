@@ -296,6 +296,7 @@ pub const Primitives = struct {
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
     artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -419,8 +420,9 @@ pub const Host = struct {
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
-            .artifact_inputs_ready => {
-                const ready = if (p.artifact_inputs_ready_fn) |check| try check(p.ptr, group_id) else false;
+            .artifact_inputs_ready, .row_evidence_ready => {
+                const check = if (op == .artifact_inputs_ready) p.artifact_inputs_ready_fn else p.row_evidence_ready_fn;
+                const ready = if (check) |f| try f(p.ptr, group_id) else false;
                 return alloc.dupe(u8, if (ready) "1" else "0");
             },
             .deliver => {

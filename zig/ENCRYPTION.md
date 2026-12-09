@@ -1126,9 +1126,18 @@ captured row changes the publication fingerprint even if its projected
 fields are identical. A point read that applies a source row filter
 checks the commitment and filter against the same source lookup. Public
 dependency reports omit the whole-row commitments. Upgrade readers of
-these embedded artifacts before using format 3. Replicated producers
-continue to use the existing wire formats while the ordered intent and
-standby paths gain support for the new evidence.
+these artifacts before using format 3.
+
+Replicated document-source capture requires durable data Raft protocol
+94 on the publication owner and standby journal reader 53 on its
+attached slots. A publication intent binds the row digest to the
+rendered execution identity and the output digest. The accepted
+publication consumes that intent in the same transaction as the
+artifact. Standby format 52 carries the exact committed intent effects.
+Format 53 identifies a row-evidence intent encoded as a batch. Promotion
+and replay use the existing accepted-publication and upload-finalization
+receipts, which require a matching intent. Readers below the active
+journal version cannot fetch the new intent records.
 
 Authenticated native search checks the declared source audience before
 executing a query that selects a context-backed index. It follows producer

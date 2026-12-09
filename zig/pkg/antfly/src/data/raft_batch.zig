@@ -953,6 +953,18 @@ test "raft protocol barrier classifies inherited context publication intents" {
     var decoded = try decode(a, raw);
     defer decoded.deinit(a);
     try std.testing.expect(decoded.batch.req.context_dependency.?.carries_inherited_audience);
+    req.context_dependency.?.carries_row_digests = true;
+    const row_version = protocol.batch_context_row_evidence_protocol_version;
+    try std.testing.expectEqual(@as(?u16, row_version), protocol.contextArtifactProtocolVersion(req));
+    if (protocol_version < row_version) {
+        try std.testing.expectError(error.UnsupportedRaftBatchProtocolVersion, encode(a, "rows", req));
+    } else {
+        const row_wire = try encode(a, "rows", req);
+        defer a.free(row_wire);
+        var row_entry = try decode(a, row_wire);
+        defer row_entry.deinit(a);
+        try std.testing.expect(row_entry.batch.req.context_dependency.?.carries_row_digests);
+    }
 }
 
 test "raft protocol barrier classifies journaled artifact upload stages" {
