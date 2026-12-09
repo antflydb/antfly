@@ -92,6 +92,7 @@ pub const dag_source_fence_journal_reader = replication_effects.dag_source_fence
 pub const dag_publication_resolution_journal_reader = replication_effects.dag_publication_resolution_journal_version;
 pub const dag_publication_preseal_abort_journal_reader = replication_effects.dag_publication_preseal_abort_journal_version;
 pub const dag_authority_vote_journal_reader = replication_effects.dag_authority_vote_journal_version;
+pub const dag_authority_activation_journal_reader = replication_effects.dag_authority_activation_journal_version;
 
 pub fn parseArtifactJournalFormat(raw: ?[]const u8) !u32 {
     const text = raw orelse return 0;

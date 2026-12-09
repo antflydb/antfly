@@ -124,6 +124,25 @@ test "storage.hot_standby DAG control records require qualified journal readers"
     try std.testing.expectEqual(@as(usize, 1), cleanup_response.records.len);
     const cleanup_record = try ha_replication_record_mod.decode(cleanup_response.records[0].encoded);
     try std.testing.expectEqualSlices(u8, abort, cleanup_record.payload);
+
+    const activation = try ha_effects_mod.encodeDagAuthorityActivationAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 11 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .namespace = options.identity_namespace.?,
+        .transaction = @splat(7),
+        .seal = null,
+        .vote_digest = @splat(8),
+    });
+    defer alloc.free(activation);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, activation, .{ .table_id = 9, .shard_id = 3 });
+    fetch.artifact_journal_format = api.dag_authority_vote_journal_reader;
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_authority_activation_journal_reader;
+    var activation_response = try api.startReplication(alloc, &stream, fetch);
+    defer activation_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), activation_response.records.len);
+    const activation_record = try ha_replication_record_mod.decode(activation_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, activation, activation_record.payload);
 }
 
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {

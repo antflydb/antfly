@@ -944,9 +944,12 @@ its routed namespace and exact transaction identity. A separately routed
 standby can recreate the authority’s BEGIN from the journal. A co-located
 authority checks the upload and binding from the source seal. The vote
 and replay cursor commit together. Data Raft protocol 90 carries the
-prepare command. Automatic graph upload journaling still requires
-standby replay of authority activation, terminal decisions and receipt
-release on all participating groups.
+prepare command. Format 48 binds commit activation to a digest of the
+prepared authority vote and, for a co-located source, to its seal. On
+replay the standby checks these bindings before installing the read
+barrier and advancing its cursor. Automatic graph upload journaling
+still requires standby replay of authority terminal decisions and
+receipt release on all participating groups.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

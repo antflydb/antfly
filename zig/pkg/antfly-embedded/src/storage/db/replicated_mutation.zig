@@ -155,6 +155,29 @@ pub const DagAuthorityVote = struct {
     }
 };
 
+pub const DagAuthorityActivation = struct {
+    entry: types.OrderedApplyReceipt,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    namespace: @import("doc_identity_namespace.zig").Namespace,
+    transaction: types.TxnId,
+    seal: ?@import("artifact_publication_transport.zig").DagSeal,
+    vote_digest: [32]u8,
+
+    pub fn validate(self: DagAuthorityActivation) !void {
+        const std = @import("std");
+        if (self.entry.term == 0 or self.entry.index == 0 or self.namespace.table_id == 0 or
+            std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.vote_digest, 0))
+            return error.InvalidBatchRequest;
+        try self.owner.validate();
+        if (self.seal) |seal| {
+            try (DagPublicationActivation{ .entry = self.entry, .owner = self.owner, .seal = seal }).validate();
+            if (!std.mem.eql(u8, &self.transaction, &seal.upload.transactionId()) or
+                !std.mem.eql(u8, &seal.upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.namespace)))
+                return error.InvalidBatchRequest;
+        }
+    }
+};
+
 pub const JournaledFinalizeOutcome = union(enum) {
     accepted,
     rejected: @import("artifact_publication.zig").Rejection,
@@ -166,6 +189,7 @@ pub const Batch = struct {
     dag_publication_resolution: ?DagPublicationResolution = null,
     dag_publication_preseal_abort: ?DagPublicationPresealAbort = null,
     dag_authority_vote: ?DagAuthorityVote = null,
+    dag_authority_activation: ?DagAuthorityActivation = null,
     journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,

@@ -769,11 +769,14 @@ pub const OrderedPublicationOutbox = struct {
 
 pub const DagPublicationActivation = struct {
     already_applied: bool = false,
+    source_bound: bool = true,
+    vote_digest: ?dag.Digest = null,
     outbox: ?OrderedPublicationOutbox = null,
 };
 
 pub const MutationExtraBatch = struct {
     dag_authority_outbox: ?OrderedPublicationOutbox = null,
+    journaled_dag_vote: bool = false,
     dag_publication_activation: ?DagPublicationActivation = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
@@ -1781,7 +1784,8 @@ pub const TxnManager = struct {
         try self.requireNativeMutationPin(extra_batch.native_pin);
         if (extra_batch.document_revision_scope == null and extra_batch.document_revision_references.len != 0) return error.InvalidTxnRecord;
         if (extra_batch.index_span_digests.len > max_read_guards_per_transaction) return error.TransactionTooLarge;
-        if (extra_batch.dag_authority_outbox != null and (extra_batch.dag_prepare == null or
+        if (extra_batch.dag_authority_outbox != null and !extra_batch.journaled_dag_vote) return error.InvalidTxnRecord;
+        if (extra_batch.journaled_dag_vote and (extra_batch.dag_prepare == null or
             extra_batch.external_decision_owner == null or intents.len != 0 or predicates.len != 0 or
             extra_batch.dag_source_provisional or extra_batch.publication_prepare_sink != null))
             return error.InvalidTxnRecord;
@@ -1844,6 +1848,7 @@ pub const TxnManager = struct {
                 .next = 0,
                 .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = vote } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
+                .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
             }, null);
 
             // Add the authority reservation to the existing sealed source
@@ -1861,6 +1866,7 @@ pub const TxnManager = struct {
                 .next = 0,
                 .dag_batch = .{ .attach_vote = .{ .id = txn_id, .payload = vote } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
+                .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
             }, null);
             try ticket.wait();
             return backend_erased.Ticket.alreadyDurable();
@@ -1893,6 +1899,7 @@ pub const TxnManager = struct {
                 .next = 0,
                 .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = replay } },
                 .ordered_publication_outbox = extra_batch.dag_authority_outbox,
+                .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
             }, null);
         }
         if (!first_prepare and extra_batch.dag_prepare != null) return error.GraphConstraintAttemptConflict;
@@ -2246,6 +2253,7 @@ pub const TxnManager = struct {
             .next = admission.reservation(),
             .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare, .source_provisional = extra_batch.dag_source_provisional } } else null,
             .ordered_publication_outbox = extra_batch.dag_authority_outbox,
+            .journaled_dag_vote = if (extra_batch.journaled_dag_vote) txn_id else null,
             .capture = if (extra_batch.publication_prepare_sink) |sink| .{ .id = txn_id, .sink = sink } else null,
             .publication = .{ .source = extra_batch.replication_prepare, .input = extra_batch.publication_capture, .id = txn_id, .revision = record.intent_revision, .intents = intents },
         }, null);
@@ -2280,11 +2288,17 @@ pub const TxnManager = struct {
         if (!held.eql(owner)) return error.ExternalTransactionDecisionChanged;
         if (!record.prepared or record.status == .aborted) return error.DecisionConflict;
         if (extra.dag_publication_activation) |journal| {
-            // A co-located authority vote must first have its own standby
-            // lifecycle. An activation cannot synthesize its acceptance.
-            if (!record.dag_source_required or record.dag_prepared or record.status != .pending or
+            if (journal.source_bound != record.dag_source_required or record.status != .pending or
                 (journal.already_applied and !record.external_commit_started))
                 return error.GraphConstraintNotReady;
+            if (journal.vote_digest) |expected| {
+                var read = try self.store.beginProbe();
+                defer read.abort();
+                const actual = (try readDagAuthorityVoteDigest(&read, txn_id)) orelse return error.GraphConstraintNotReady;
+                if (!std.mem.eql(u8, &expected, &actual)) return error.GraphConstraintRevisionChanged;
+                if (!record.dag_prepared and !(record.dag_source_required and record.external_commit_started))
+                    return error.GraphConstraintNotReady;
+            } else if (record.dag_prepared) return error.GraphConstraintNotReady;
         }
         var barrier_value: [8]u8 = undefined;
         const install_barrier = !record.external_commit_started;
@@ -5611,7 +5625,8 @@ pub const TxnManager = struct {
         try deletes.append(self.alloc, &admission_key);
         const completion_admission_key = makeSidecarKey(completion_admission_prefix, txn_id);
         try deletes.append(self.alloc, &completion_admission_key);
-        try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key });
+        const authority_vote_digest_key = makeSidecarKey(dag_authority_vote_digest_prefix, txn_id);
+        try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key, &authority_vote_digest_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
         const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
         var accepted_keys: [max_dag_domains_per_participant][accepted_prefix.len + 32]u8 = undefined;
@@ -5738,6 +5753,7 @@ pub const TxnManager = struct {
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
         ordered_publication_outbox: ?OrderedPublicationOutbox = null,
+        journaled_dag_vote: ?TxnId = null,
         preseal_graph_abort: ?OrderedPublicationOutbox = null,
         dag_batch: ?DagBatch = null,
         dag_source_resolution: ?struct {
@@ -6100,6 +6116,7 @@ pub const TxnManager = struct {
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
         };
+        if (reservation) |change| if (change.journaled_dag_vote) |id| try stageDagAuthorityVoteDigest(batch, id);
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
             if (resolve.required) {
                 const custody = @import("db/artifact_publication_transport.zig").DagCustody;
@@ -6182,9 +6199,37 @@ pub const TxnManager = struct {
 const DagPreparedSource = @import("db/dag_graph_effects.zig").PreparedSource;
 const dag_source_input_prefix = "\x00\x00__txn_dag_source_input__:";
 const dag_domains_prefix = "\x00\x00__txn_dag_domains__:";
+const dag_authority_vote_digest_prefix = "\x00\x00__txn_dag_authority_vote_digest__:";
+
+pub fn readDagAuthorityVoteDigest(read: anytype, id: TxnId) !?dag.Digest {
+    const raw = read.get(&makeSidecarKey(dag_authority_vote_digest_prefix, id)) catch |err| {
+        if (err == error.NotFound) return null;
+        return err;
+    };
+    if (raw.len != @sizeOf(dag.Digest) or std.mem.allEqual(u8, raw, 0)) return error.InvalidTxnRecord;
+    return raw[0..@sizeOf(dag.Digest)].*;
+}
+
+fn stageDagAuthorityVoteDigest(batch: anytype, id: TxnId) !void {
+    const vote = try batch.get(&makeSidecarKey(dag_domains_prefix, id));
+    if (!std.mem.startsWith(u8, vote, dag_vote_magic)) return error.InvalidTxnRecord;
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/graph-authority-vote-journal/v1\x00");
+    hash.update(&id);
+    hash.update(vote);
+    var digest: dag.Digest = undefined;
+    hash.final(&digest);
+    if (try readDagAuthorityVoteDigest(batch, id)) |existing| {
+        if (!std.mem.eql(u8, &existing, &digest)) return error.GraphConstraintAttemptConflict;
+        return;
+    }
+    try batch.put(&makeSidecarKey(dag_authority_vote_digest_prefix, id), &digest);
+}
+
 pub fn isDagAuthorityKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, dag_source_input_prefix) or
         std.mem.startsWith(u8, key, dag_domains_prefix) or
+        std.mem.startsWith(u8, key, dag_authority_vote_digest_prefix) or
         std.mem.startsWith(u8, key, DagPreparedSource.storage_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:dag-");
 }

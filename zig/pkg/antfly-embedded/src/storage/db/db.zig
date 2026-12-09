@@ -10396,6 +10396,21 @@ pub const DB = struct {
                 mutation.accepted_inherited_publication or mutation.index_owner_control != null or mutation.context_dependency_effects != null)
                 return error.InvalidBatchRequest;
         }
+        if (mutation.dag_authority_activation) |frame| {
+            if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
+                mutation.index_owner_control != null or mutation.accepted_inherited_publication or
+                mutation.journaled_finalize_outcome != null or mutation.dag_publication_seal != null or
+                mutation.dag_publication_activation != null or mutation.dag_publication_resolution != null or
+                mutation.dag_publication_preseal_abort != null or mutation.dag_authority_vote != null)
+                return error.InvalidBatchRequest;
+            try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
+            try frame.validate();
+            if (!frame.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+            return self.applyExternalTransactionActivation(frame.transaction, frame.owner, frame.entry, null, .{
+                .binding = .{ .authority = .{ .seal = frame.seal, .vote_digest = frame.vote_digest } },
+                .sequence = sequence,
+            });
+        }
         if (mutation.dag_authority_vote) |frame| {
             if (sequence == 0 or mutation.receipt != .none or mutation.context_dependency_effects != null or
                 mutation.index_owner_control != null or mutation.accepted_inherited_publication or
@@ -10436,7 +10451,7 @@ pub const DB = struct {
             try replication_effects_mod.validateContextDependencyEffectsRequest(mutation.request);
             try frame.validate();
             return self.applyExternalTransactionActivation(frame.seal.upload.transactionId(), frame.owner, frame.entry, null, .{
-                .frame = frame,
+                .binding = .{ .source = frame.seal },
                 .sequence = sequence,
             });
         }
@@ -33772,6 +33787,7 @@ pub const DB = struct {
         const ticket = try manager.writeIntentsExtraBatchStaged(frame.transaction, &.{}, &.{}, .{
             .external_decision_owner = frame.owner,
             .dag_prepare = .{ .domains = frame.votes, .budget = &budget, .witness = &witness },
+            .journaled_dag_vote = true,
             .schema_binding = frame.schema,
             .writes = &.{ orderedApplyReceiptWrite(frame.entry, &entry_bytes), replicationAppliedSequenceWrite(sequence, &lsn_bytes) },
         });
@@ -35030,7 +35046,7 @@ pub const DB = struct {
                 txn_id,
                 locked.final_intents,
                 locked.final_predicates,
-                .{ .dag_prepare = dag_prepare, .dag_authority_outbox = authority_outbox, .dag_source_provisional = req.dag_source_provisional, .dag_source_input_digest = dag_source_input_digest, .document_revision_scope = if (req.document_revision_handoff) |value| value.scope else null, .document_revision_references = if (req.document_revision_handoff) |value| value.references else &.{}, .replication_prepare = source_prepare, .publication_capture = capture_input, .prepared_enrichments_json = req.prepared_enrichments_json, .external_decision_owner = req.external_decision_owner, .native_pin = try self.relationPhysicalPin(), .ordinary_producer = req.completion_ordinary_producer, .legacy_producer = req.completion_legacy_producer, .completion_owner = req.completion_owner, .completion_input_digest = req.completion_input_digest, .source_purpose = source_purpose, .source_scope = req.completion_source_scope, .writes = &.{marker}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
+                .{ .dag_prepare = dag_prepare, .dag_authority_outbox = authority_outbox, .journaled_dag_vote = req.dag_authority_journal, .dag_source_provisional = req.dag_source_provisional, .dag_source_input_digest = dag_source_input_digest, .document_revision_scope = if (req.document_revision_handoff) |value| value.scope else null, .document_revision_references = if (req.document_revision_handoff) |value| value.references else &.{}, .replication_prepare = source_prepare, .publication_capture = capture_input, .prepared_enrichments_json = req.prepared_enrichments_json, .external_decision_owner = req.external_decision_owner, .native_pin = try self.relationPhysicalPin(), .ordinary_producer = req.completion_ordinary_producer, .legacy_producer = req.completion_legacy_producer, .completion_owner = req.completion_owner, .completion_input_digest = req.completion_input_digest, .source_purpose = source_purpose, .source_scope = req.completion_source_scope, .writes = &.{marker}, .schema_binding = .{ .version = if (prepared_schema_view) |view| view.version() else null }, .preparation_allocator = preparation_alloc, .index_span_digests = index_spans, .graph_sources = graph_sources, .document_revisions = req.document_version_scheme == .revision_v1 or (req.document_version_scheme == .admit_current and ordered_receipt == null) },
             );
             try ticket.wait();
             if (source_prepare != null) self.core.table_catalog.logical_capture_format = @max(self.core.table_catalog.logical_capture_format, table_catalog_mod.replication_source_apply_format);
@@ -35938,7 +35954,16 @@ pub const DB = struct {
         if (mirror != null) try self.flushDurableReplicationOutboxes();
     }
 
-    const DagPublicationActivationReplay = struct { frame: replicated_mutation.DagPublicationActivation, sequence: u64 };
+    const DagPublicationActivationReplay = struct {
+        binding: union(enum) {
+            source: @import("artifact_publication_transport.zig").DagSeal,
+            authority: struct {
+                seal: ?@import("artifact_publication_transport.zig").DagSeal,
+                vote_digest: [32]u8,
+            },
+        },
+        sequence: u64,
+    };
 
     fn applyExternalTransactionActivation(
         self: *DB,
@@ -35986,24 +36011,44 @@ pub const DB = struct {
         const journal: ?transactions_mod.DagPublicationActivation = if (mirror != null or replay != null) block: {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
-            const upload = (try transport.DagCustody.read(&read, txn_id)) orelse {
+            const upload = try transport.DagCustody.read(&read, txn_id);
+            const vote_digest = try transactions_mod.readDagAuthorityVoteDigest(&read, txn_id);
+            if (upload == null and vote_digest == null) {
                 if (replay != null) return error.GraphConstraintNotReady;
                 break :block null;
-            };
-            if (replication_activation != null or !std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
-                return error.GraphConstraintOwnerChanged;
-            _ = try @import("../source_authority.zig").require(&read, .raft, upload.namespace);
-            const manifest = try transport.requireUploadIncarnation(&read, upload.namespace, upload.digest, upload.root, upload.created_index);
-            if (!manifest.standby_journal) return error.GraphConstraintNotReady;
-            const source = (try @import("dag_graph_effects.zig").PreparedSource.load(a, &read, txn_id, upload.namespace)) orelse return error.GraphConstraintNotReady;
-            const seal: transport.DagSeal = .{ .upload = upload, .source_binding_digest = try source.authorityBindingDigest() };
+            }
+            if (replication_activation != null) return error.GraphConstraintOwnerChanged;
+            const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+            _ = try @import("../source_authority.zig").require(&read, .raft, namespace);
+            const seal: ?transport.DagSeal = if (upload) |custody| source: {
+                if (!std.mem.eql(u8, &custody.namespace, &namespace)) return error.GraphConstraintOwnerChanged;
+                const manifest = try transport.requireUploadIncarnation(&read, custody.namespace, custody.digest, custody.root, custody.created_index);
+                if (!manifest.standby_journal) return error.GraphConstraintNotReady;
+                const prepared = (try @import("dag_graph_effects.zig").PreparedSource.load(a, &read, txn_id, custody.namespace)) orelse return error.GraphConstraintNotReady;
+                break :source .{ .upload = custody, .source_binding_digest = try prepared.authorityBindingDigest() };
+            } else null;
             if (replay) |frame| {
-                if (!std.meta.eql(seal, frame.frame.seal)) return error.GraphConstraintRevisionChanged;
-                break :block .{ .already_applied = already_applied };
+                switch (frame.binding) {
+                    .source => |expected| if (vote_digest != null or !std.meta.eql(seal, @as(?transport.DagSeal, expected)))
+                        return error.GraphConstraintRevisionChanged,
+                    .authority => |expected| if (!std.meta.eql(seal, expected.seal) or !std.meta.eql(vote_digest, @as(?[32]u8, expected.vote_digest)))
+                        return error.GraphConstraintRevisionChanged,
+                }
+                break :block .{ .already_applied = already_applied, .source_bound = seal != null, .vote_digest = vote_digest };
             }
             const publisher = mirror.?;
             try self.preflightReplicationBatchSyncCommit();
-            const payload = try replication_effects_mod.encodeDagPublicationActivationAlloc(a, .{ .entry = ordered.?, .owner = owner, .seal = seal });
+            const payload = if (vote_digest) |digest|
+                try replication_effects_mod.encodeDagAuthorityActivationAlloc(a, .{
+                    .entry = ordered.?,
+                    .owner = owner,
+                    .namespace = self.core.identity_namespace,
+                    .transaction = txn_id,
+                    .seal = seal,
+                    .vote_digest = digest,
+                })
+            else
+                try replication_effects_mod.encodeDagPublicationActivationAlloc(a, .{ .entry = ordered.?, .owner = owner, .seal = seal.? });
             try publisher.publisher.admitRecord(publisher, .{
                 .kind = .restore_batch,
                 .codec = .json,
@@ -36011,7 +36056,7 @@ pub const DB = struct {
                 .namespace = self.core.identity_namespace,
             });
             pending = .{ .db = self, .payload = payload };
-            break :block .{ .outbox = pending.writer() };
+            break :block .{ .outbox = pending.writer(), .source_bound = seal != null, .vote_digest = vote_digest };
         } else null;
         var manager = try self.core.initTxnManager();
         defer manager.deinit();
@@ -178261,6 +178306,8 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                     seal.fenced_inputs_digest[0] ^= 1;
                 } else if (altered.dag_publication_activation) |*activation_frame| {
                     activation_frame.seal.source_binding_digest[0] ^= 1;
+                } else if (altered.dag_authority_activation) |*activation_frame| {
+                    activation_frame.vote_digest[0] ^= 1;
                 } else if (altered.dag_publication_resolution) |*resolution| {
                     resolution.seal.source_binding_digest[0] ^= 1;
                 } else return error.TestUnexpectedResult;
@@ -178510,7 +178557,26 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
                 try std.testing.expectError(error.IntentConflict, transactions_mod.checkExternalReadAdmission(&view));
                 try std.testing.expectError(error.NotFound, view.get(edge_key));
             }
-            try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
+            {
+                var replica = try DB.open(alloc, authority_replica_path, authority_options);
+                defer replica.close();
+                var mirror: GraphMirror = .{ .replica = &replica, .next_lsn = 2 };
+                authority.local_execution.replication_async_batch_mirror = mirror.bind();
+                defer authority.local_execution.replication_async_batch_mirror = null;
+                try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
+                try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, activation_request, activation_entry);
+            }
+            {
+                var replica = try DB.open(alloc, authority_replica_path, authority_options);
+                defer replica.close();
+                try std.testing.expectEqual(activation_entry, (try replica.orderedApplyReceipt()).?);
+                try std.testing.expectEqual(@as(u64, 2), try replica.replicationAppliedSequence());
+                var view = try replica.core.store.beginReadTxn();
+                defer view.abort();
+                try std.testing.expectError(error.IntentConflict, transactions_mod.checkExternalReadAdmission(&view));
+                try std.testing.expect((try transactions_mod.externalParticipant(&view, transaction)).?.prepared);
+                try std.testing.expect((try dag.Storage.load(&view, domain)).pending.?.validated);
+            }
             var owner_resolution = resolution;
             owner_resolution.resolved_participant = "authority";
             try authority.resolveExternalTransaction(owner_resolution);
