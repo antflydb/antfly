@@ -799,6 +799,10 @@ pub fn serializeTextProjectionSchema(alloc: Allocator, schema: TableSchema) ![]u
     return serializeSchemaFormat(alloc, projection_schema, projection_format_version);
 }
 
+pub const test_support = if (@import("builtin").is_test) struct {
+    pub const serializeSchemaAtVersion = serializeSchemaFormat;
+} else struct {};
+
 fn serializeSchemaFormat(alloc: Allocator, schema: TableSchema, format_version: u32) ![]u8 {
     std.debug.assert(format_version >= 11 and format_version <= storage_format_version);
     if (!exactFieldsValid(schema.exact_fields)) return error.InvalidSchema;
