@@ -695,11 +695,11 @@ class HACluster:
 
     def seed_identity(self):
         return {
-            "ha_cluster_id": self.primary.cluster_id,
-            "ha_shard_id": self.primary.shard_id or 0,
-            "ha_table_id": self.primary.table_id or 0,
-            "ha_timeline_id": self.primary.timeline_id,
-            "ha_epoch": self.primary.epoch,
+            "cluster_id": self.primary.cluster_id,
+            "shard_id": self.primary.shard_id or 0,
+            "table_id": self.primary.table_id or 0,
+            "timeline_id": self.primary.timeline_id,
+            "epoch": self.primary.epoch,
         }
 
     def activate_captured_seed(self, capture, generation, slot, binding, target):

@@ -419,11 +419,12 @@ uv run --project zig/e2e/antfly pytest -q \
 Antfly's Lite pages, encrypted portable backups and local wrapping
 records use 256-bit symmetric keys. Check the key establishment used
 to move those keys or data, and the signatures used to authenticate
-peers and durable proofs. The December 2026 joint statement calls for
-accelerating adoption of NIST's post-quantum standards. NSA separately
+peers and durable proofs. The December 2026 industry statement
+supports the U.S. government's call to accelerate adoption of NIST's
+post-quantum standards. NSA separately
 calls for immediate acceleration by National Security Systems owners,
 operators and vendors.
-[Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
+[Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [U.S. government joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
 Set the native CLI policy separately for administration and SQL.
@@ -525,12 +526,24 @@ until it can verify the post-quantum chain.
 [OpenSSL post-quantum TLS](https://openssl-corporation.org/post/2026-04-22-icmc26-day-2/)
 
 The separate store-root migration adds an ML-DSA-87
-verifier for initial foreign-key retirement proofs. Schema and audit
-attestations, deployment PKI and externally issued signatures need
-their own migration and recovery checks. For each durable signature
-format, track the signer, verification key, and oldest supported
-verification version through rotation and restore.
+verifier for initial foreign-key retirement proofs.
 [Store-root migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+
+The Zig branch still uses Ed25519 for these durable proof families.
+
+| Proof | Signer and location to qualify |
+| --- | --- |
+| Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
+| Replication initialization and child-root receipts | The source owner signs initialization or bootstrap evidence. Replay retained receipts across the cluster upgrade. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
+| Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
+| SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
+
+For each format, track the signer, verification key generation and
+oldest readable proof version. Upgrade verifiers and recovery readers
+before writers emit a new format. After activation, require the new
+algorithm for fresh proofs and retain the historical verification keys
+that backups and snapshots still reference. Qualify deployment PKI,
+audit attestations and externally issued signatures with their owners.
 
 CNSA 2.0 specifies AES-256 for symmetric encryption. Portable backup
 archives can use AES-256-GCM when created with `antfly backup encrypt`
