@@ -1764,8 +1764,8 @@ pub const Store = struct {
     }
 
     pub fn interface(self: *Store) payload.Store {
-        const normal: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit };
-        const scheduled: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit, .retired_payloads = retiredPayloads };
+        const normal: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .prepare_without_checkpoint = prepareWithoutCheckpoint, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit };
+        const scheduled: payload.Store.VTable = .{ .retain = retain, .release = release, .prepare = prepare, .prepare_without_checkpoint = prepareWithoutCheckpoint, .resolve = resolve, .resolve_dense_batch = resolveDenseBatch, .unresolved_commit = unresolvedCommit, .retired_payloads = retiredPayloads };
         return .{ .ptr = self, .vtable = if (self.debt_scheduling) &scheduled else &normal };
     }
 
@@ -1902,7 +1902,7 @@ pub const Store = struct {
         return true;
     }
 
-    fn reservePreparationLocked(self: *Store, record_count: usize, payload_bytes: u64) !?resources.BudgetedAllocator.ScratchReservation {
+    fn reservePreparationLocked(self: *Store, record_count: usize, payload_bytes: u64, allow_checkpoint: bool) !?resources.BudgetedAllocator.ScratchReservation {
         const budget = self.budget orelse return null;
         // Eligibility already totals float32 payload bytes. Reuse that total
         // instead of scanning every record again. This is the same admission
@@ -1915,6 +1915,7 @@ pub const Store = struct {
         ));
         return budget.reserveScratch(bytes) catch |err| {
             if (err != error.ResourceBudgetExceeded or !self.discardCollectionForPressureLocked()) return err;
+            if (!allow_checkpoint and (self.checkpoint_running or self.walNeedsAdmissionCheckpoint())) return error.VectorPayloadAdmissionPending;
             if (self.checkpoint_running) self.waitCheckpointLocked();
             if (self.poisoned) return error.VectorPayloadStorePoisoned;
             // A cancelled mark no longer prevents flushing its growing WAL.
@@ -1996,7 +1997,17 @@ pub const Store = struct {
         }
     }
 
+    fn prepareWithoutCheckpoint(ptr: *anyopaque, prepared: []const payload.Prepared) !void {
+        const self = cast(ptr);
+        _ = self.prepare_requests.fetchAdd(1, .monotonic);
+        return self.prepareBatchMode(prepared, false);
+    }
+
     fn prepareBatch(self: *Store, prepared: []const payload.Prepared) !void {
+        return self.prepareBatchMode(prepared, true);
+    }
+
+    fn prepareBatchMode(self: *Store, prepared: []const payload.Prepared, allow_checkpoint: bool) !void {
         if (self.read_only) return error.ReadOnly;
         const reserve = self.migration_disk_reserve.load(.acquire);
         if (reserve != 0) {
@@ -2027,7 +2038,11 @@ pub const Store = struct {
         @import("db/write_stall_trace.zig").sourcePhase("source_admission");
         var wake: ?CheckpointWake = null;
         defer if (wake) |target| target.notify(target.ptr);
-        self.lock();
+        if (allow_checkpoint) {
+            self.lock();
+        } else if (!self.mutex.tryLock()) {
+            return error.VectorPayloadAdmissionPending;
+        }
         defer self.mutex.unlock();
         @import("db/write_stall_trace.zig").sourcePhase("source_locked");
         // Checkpoint publication preserves all durable identities. A retry
@@ -2046,6 +2061,7 @@ pub const Store = struct {
             }
         }
         @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint_admission");
+        if (!allow_checkpoint and self.checkpointBlocksAppend()) return error.VectorPayloadAdmissionPending;
         self.waitWriteAdmissionLocked();
         @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
@@ -2126,7 +2142,8 @@ pub const Store = struct {
             const prior_generation = self.opened.store.manifest.?.latest_generation;
             const prior_epoch = self.checkpoint_epoch.load(.acquire);
             @import("db/write_stall_trace.zig").sourcePhase("source_reserve");
-            scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes);
+            if (!allow_checkpoint and self.walNeedsAdmissionCheckpoint()) return error.VectorPayloadAdmissionPending;
+            scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes, allow_checkpoint);
             if (self.walNeedsAdmissionCheckpoint()) {
                 @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint");
                 try self.checkpointLocked(false);

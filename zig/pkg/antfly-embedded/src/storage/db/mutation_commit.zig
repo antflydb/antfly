@@ -4861,7 +4861,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null)
                     S.ownerField(self, "local_execution").*.durable_replication_outbox_maybe.store(true, .release);
                 const stage_span = write_stage_profile.begin(.primary_stage);
-                primary_ticket = try S.ownerField(self, "core").*.store.putBatchWithHistoryTimeStaged(
+                primary_ticket = S.ownerField(self, "core").*.store.putBatchWithHistoryTimeStaged(
                     S.ownerField(self, "backend_runtime").*.io(),
                     write_buffers.store_writes.items,
                     write_buffers.delete_keys.items,
@@ -4872,7 +4872,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         std.math.cast(i64, S.ownerField(self, "backend_runtime").*.clock().nowRealtimeNs()) orelse 0
                     else
                         opts.ordered_history_commit_time_ns,
-                );
+                    if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
+                ) catch |err| {
+                    if (opts.prepared_commit_disposition) |d| {
+                        if (d.deferred_source != null) d.source_mutation = snapshot_mutation.retain();
+                    }
+                    stage_span.end();
+                    return err;
+                };
                 stage_span.end();
                 schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
@@ -5431,6 +5438,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var attempt_options = opts;
                 attempt_options.prepared_commit_disposition = &disposition;
                 self.batchInternalPrepared(req, profile, attempt_options, &generated_memo, allocator_guard) catch |err| {
+                    if (disposition.deferred_source) |session| {
+                        defer disposition.source_mutation.?.release();
+                        defer session.release();
+                        if (err != error.VectorPayloadAdmissionPending or disposition.state != .preparing) return err;
+                        try opts.visibility_cancellation.check();
+                        // The DB apply guard and backend writer have unwound.
+                        // Stage the immutable inputs, then reauthorize and rebuild
+                        // the primary transaction against its current generation.
+                        try session.store.vtable.prepare(session.store.ptr, session.prepared.keys());
+                        continue;
+                    }
                     if (opts.checked_native_atomic != null or !disposition.permitsPreparationRetry(err) or retry_count >= max_prepared_generation_retries) return err;
                     retry_count += 1;
                     continue;
