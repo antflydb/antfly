@@ -2109,7 +2109,8 @@ pub const SemanticStatusResolver = struct {
     ) !db_mod.types.DenseKnnQuery {
         const self: *SemanticStatusResolver = @ptrCast(@alignCast(ptr));
         try ensureRequestActive(self.query_cancellation);
-        const planned = try internal_query_operations.planSemanticQuery(.{
+        const planned = internal_query_operations.planSemanticQuery(.{
+            .distinguish_missing_index = self.server != null,
             .indexes_json = self.pinned_indexes_json,
             .ptr = self.source.ptr,
             .admin_snapshot = self.source.vtable.admin_snapshot orelse return error.UnsupportedQueryRequest,
@@ -2132,7 +2133,11 @@ pub const SemanticStatusResolver = struct {
             .query_cancellation = self.query_cancellation,
             .request_id = self.request_id,
             .retry_not_before_ns = if (self.catalog_resolver) |resolver| &resolver.query_embedding_retry_not_before_ns else null,
-        }, alloc, table_name, index_name, semantic_search, embedding_template, limit);
+        }, alloc, table_name, index_name, semantic_search, embedding_template, limit) catch |err| {
+            if (err == error.QueryIndexNotFound) try query_request_diagnostics.recordMissingIndex(self.server.?.alloc, index_name);
+            return err;
+        };
+        errdefer alloc.free(planned.vector);
         try ensureRequestActive(self.query_cancellation);
         return planned;
     }
@@ -35254,7 +35259,9 @@ pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
 }
 
 fn normalizePublicQueryParseError(err: anyerror) anyerror {
-    if (err == error.ModelNotFound or
+    if (err == error.QueryIndexNotFound or
+        err == error.EmbeddingIndexNotFound or
+        err == error.ModelNotFound or
         err == error.OutOfMemory or
         err == error.InvalidFilterQueryRequest or
         err == error.InvalidExclusionQueryRequest or

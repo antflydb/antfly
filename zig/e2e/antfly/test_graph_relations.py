@@ -83,12 +83,17 @@ def test_graph_operations_start_from_named_relations(stateful_api, num_shards):
             "cited": {"type": "terms", "field": "tag", "from": "$graph.list"}
         },
         "fields": ["body"],
-        "limit": 10,
+        "limit": 1,
+        "offset": 1,
     }
     response = stateful_api.query_table(table, body)["responses"][0]
     assert response.get("status", 200) == 200, response
     graph = response["graph_results"]
-    for name in ("hits", "list", "fused", "candidates"):
+    hits = response["hits"]["hits"]
+    assert len(hits) == 1
+    expected_target = {"a": "c", "b": "d"}[hits[0]["_id"]]
+    assert {node["key"] for node in graph["hits"]["nodes"]} == {expected_target}
+    for name in ("list", "fused", "candidates"):
         reached = {node["key"] for node in graph[name]["nodes"]}
         assert reached == {"c", "d"}, (name, graph[name])
     buckets = response["aggregations"]["cited"]["buckets"]

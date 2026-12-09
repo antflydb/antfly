@@ -35,6 +35,9 @@ def test_missing_index_is_a_named_not_found(stateful_api, num_shards):
         "semantic": {
             "retrievers": {"m": {"semantic": {"index": "nope", "vector": [1, 0, 0]}}}
         },
+        "semantic text": {
+            "retrievers": {"m": {"semantic": {"index": "nope", "text": "database"}}}
+        },
         "text index": {
             "retrievers": {"m": {"text": {"index": "nope", **_TEXT["text"]}}}
         },
