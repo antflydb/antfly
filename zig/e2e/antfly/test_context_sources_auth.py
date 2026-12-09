@@ -66,6 +66,44 @@ def _create_user(api: AuthApi, name: str, policies: list[tuple[str, ...]]) -> No
     )
 
 
+def _artifact_owner_url(api: AuthApi, table_id: int, key: str) -> str:
+    metadata = requests.get(
+        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
+        timeout=5,
+    )
+    metadata.raise_for_status()
+    snapshot = metadata.json()
+    physical_name = next(
+        quote(table["name"], safe="")
+        for table in snapshot["tables"]
+        if int(table["table_id"]) == int(table_id)
+    )
+    group_id = next(
+        item["group_id"]
+        for item in snapshot["ranges"]
+        if int(item["table_id"]) == int(table_id)
+        and item["start_key"] <= key
+        and (item["end_key"] is None or key < item["end_key"])
+    )
+    return (
+        f"{api.url.removesuffix('/db/v1')}/internal/v1/groups/{group_id}"
+        f"/tables/{physical_name}/documents/%00relational_control"
+    )
+
+
+def _artifact_capture_params(key: str, name: str) -> dict:
+    return {
+        "read_consistency": "read_index",
+        "_relational_topology": json.dumps(
+            {
+                "mode": "context_read",
+                "context": {"op": "artifact_inputs", "key": key, "names": [name]},
+            },
+            separators=(",", ":"),
+        ),
+    }
+
+
 @pytest.mark.e2e_resource("antfly_process")
 def test_context_asset_point_projection_requires_source_access(
     stateful_auth_api: AuthApi, echo_generator
@@ -182,28 +220,7 @@ def test_context_asset_point_projection_requires_source_access(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     source_id = api.get("/tables/proof_sources")["table_id"]
     output_id = api.get("/tables/proof_outputs")["table_id"]
-    metadata = requests.get(
-        f"{api._server._server.metadata_admin_url}/metadata/v1/admin/snapshot",
-        timeout=5,
-    )
-    metadata.raise_for_status()
-    snapshot = metadata.json()
-    physical_name = next(
-        quote(table["name"], safe="")
-        for table in snapshot["tables"]
-        if int(table["table_id"]) == int(output_id)
-    )
-    group_id = next(
-        item["group_id"]
-        for item in snapshot["ranges"]
-        if int(item["table_id"]) == int(output_id)
-        and item["start_key"] <= "out:1"
-        and (item["end_key"] is None or "out:1" < item["end_key"])
-    )
-    audience_url = (
-        f"{api.url.removesuffix('/db/v1')}/internal/v1/groups/{group_id}"
-        f"/tables/{physical_name}/documents/%00relational_control"
-    )
+    audience_url = _artifact_owner_url(api, output_id, "out:1")
     publication = 0
 
     def original_audience_recorded():
@@ -246,20 +263,7 @@ def test_context_asset_point_projection_requires_source_access(
         return None
 
     assert _wait_until(original_audience_recorded, timeout=60, interval=1)
-    capture_params = {
-        "read_consistency": "read_index",
-        "_relational_topology": json.dumps(
-            {
-                "mode": "context_read",
-                "context": {
-                    "op": "artifact_inputs",
-                    "key": "out:1",
-                    "names": ["brief"],
-                },
-            },
-            separators=(",", ":"),
-        ),
-    }
+    capture_params = _artifact_capture_params("out:1", "brief")
     unauthenticated = requests.get(audience_url, params=capture_params, timeout=5)
     assert unauthenticated.status_code == 401, unauthenticated.text
     capture = requests.get(
@@ -273,6 +277,70 @@ def test_context_asset_point_projection_requires_source_access(
     assert captured["complete"], captured
     assert captured["inherited_source_table_ids"] == [f"srv:{source_id}"], captured
     assert json.loads(captured["values_json"])["brief"] is not None, captured
+
+    api.create_table("proof_consumers", {"num_shards": 1})
+    api.put(
+        "/tables/proof_consumers/artifacts/digest/enrichment",
+        _enrichment(
+            echo_generator,
+            {
+                "brief": {
+                    "document": {"table": "proof_outputs", "key_from": "/upstream"},
+                    "fields": ["_artifacts.brief"],
+                }
+            },
+        ),
+    )
+    consumer_id = api.get("/tables/proof_consumers")["table_id"]
+    consumer_url = _artifact_owner_url(api, consumer_id, "consumer:1")
+    consumer_params = _artifact_capture_params("consumer:1", "digest")
+
+    def consumed(marker):
+        response = requests.get(
+            consumer_url,
+            headers=internal_service_headers(),
+            params=consumer_params,
+            timeout=5,
+        )
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        observation = response.json()
+        return observation if marker in observation["values_json"] else None
+
+    # Each publication can advance the durable protocol. Wait for its exact
+    # output before asking the next execution to capture the inherited audience.
+    for version in range(1, 7):
+        marker = f"consumer publication {version}"
+        api.batch_write(
+            "proof_consumers",
+            {"inserts": {"consumer:1": {"body": marker, "upstream": "out:1"}}},
+        )
+        downstream = _wait_until(lambda: consumed(marker), timeout=30)
+        assert downstream is not None
+        if downstream["complete"]:
+            break
+    assert downstream["complete"], downstream
+    assert set(downstream["inherited_source_table_ids"]) == {
+        f"srv:{output_id}",
+        f"srv:{source_id}",
+    }, downstream
+    _create_user(
+        api,
+        "proof_downstream_reader",
+        [("proof_outputs", "read"), ("proof_consumers", "read")],
+    )
+    public_path = (
+        "/tables/proof_consumers/documents/consumer%3A1?fields=body,_artifacts"
+    )
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    assert "digest" in api.get(public_path).get("_artifacts", {})
+    _as(api, "proof_downstream_reader", "proof_downstream_reader")
+    downstream_public = api.get(public_path)
+    assert downstream_public["body"] == marker
+    assert "digest" not in downstream_public.get("_artifacts", {}), downstream_public
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+
     api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
     api.batch_write(
         "proof_replacement",
