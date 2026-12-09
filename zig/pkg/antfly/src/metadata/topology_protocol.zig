@@ -439,7 +439,9 @@ pub const restore_audience_bindings_version: u16 = 282;
 pub const graph_publication_journal_version: u16 = 283;
 /// Store-root enrollment can retain a verifier for post-quantum proofs.
 pub const pq_store_root_version: u16 = 284;
-pub const current_version: u16 = pq_store_root_version;
+/// Retained checkpoint proof floors and voter approvals.
+pub const managed_checkpoint_pq_version: u16 = 285;
+pub const current_version: u16 = managed_checkpoint_pq_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

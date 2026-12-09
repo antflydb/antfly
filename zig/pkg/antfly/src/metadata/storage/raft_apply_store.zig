@@ -107,6 +107,8 @@ const managed_file = @import("../managed_table_file.zig");
 const managed_birth = @import("../managed_table_birth.zig");
 const managed_cohort = @import("../managed_replica_cohort.zig");
 const checkpoint_policy = @import("../managed_checkpoint_policy.zig");
+const checkpoint_rollout = @import("../managed_checkpoint_rollout.zig");
+const checkpoint_activation = @import("../../raft/transport/managed_checkpoint_activation.zig");
 
 pub const AppliedMetadataCheckpoint = apply_contract.AppliedMetadataCheckpoint;
 /// Cleanup may outlive the apply lock after successful commit. Release this
@@ -13662,6 +13664,7 @@ pub const TransitionCommand = union(enum) {
     apply_managed_table_file: []const u8,
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
+    apply_managed_checkpoint_policy: []const u8,
     seal_managed_table: managed_birth.Ready,
     publish_managed_table: managed_birth.Publish,
     advance_managed_table_grants: managed_birth.GrantRevisionUpdate,
@@ -13842,7 +13845,7 @@ pub const TransitionCommand = union(enum) {
             .mutate_lake_index_lifecycle => |*command| command.mutation.deinitOwned(alloc),
             .apply_changefeed_control, .apply_pg_publication, .apply_source_control, .apply_restore_staging, .reserve_sql_catalog_restore, .accept_sql_catalog_progress, .update_sql_selinux_authority, .apply_relation_reconciliation => |bytes| alloc.free(bytes),
             .upsert_schema_progress_batch => |records| alloc.free(records),
-            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
+            .apply_transaction_sessions, .apply_sql_relation_boot, .apply_sql_completion_reference, .apply_table_retirement, .apply_scope_retirement, .apply_sql_graph_preparation, .apply_sql_lock_scope, .apply_sql_prepared_transaction, .apply_resolver_authority, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .ack_relational_index_publication, .begin_relational_index_publication, .publish_secret_collection, .activate_topology_protocol, .apply_system_catalog, .apply_sql_settings, .apply_sql_policies, .apply_sql_policy_publication, .apply_fk_generation_publication, .apply_fk_initial_create, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .ack_initial_fk_retirement, .apply_store_report_update, .apply_store_report_baseline => |bytes| alloc.free(bytes),
             .upsert_node, .register_node => |*record| {
                 metadata_table_manager.freeNode(alloc, record.*);
             },
@@ -14023,6 +14026,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_managed_replica_cohort => |bytes| if (bytes.len == 0 or bytes.len > managed_cohort.max_bytes) return error.CatalogCommandTooLarge,
+        .apply_managed_checkpoint_policy => |bytes| if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge,
         .publish_managed_table => |publish| try publish.validate(),
         .seal_managed_table => |ready| try ready.validate(),
         .advance_managed_table_grants => |update| try update.validate(),
@@ -20354,7 +20358,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .apply_managed_checkpoint_policy, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -23872,6 +23876,13 @@ pub const RaftApplyStore = struct {
             },
             .pq_pins => |identities| return store_root_enrollment.encodePqPins(alloc, try self.resolveStoreRootPqPins(group_id, identities)),
             .managed_checkpoint_authority => |request| return self.managedCheckpointAuthorityJson(alloc, group_id, request),
+            .preflight_checkpoint_policy, .checkpoint_policy_status => |command| {
+                var txn = try self.store.beginWriteTxn();
+                defer txn.abort();
+                const mode: CheckpointRolloutMode = if (control == .preflight_checkpoint_policy) .preflight else .observe;
+                try self.applyManagedCheckpointRolloutTxn(&txn, group_id, command, mode);
+                return alloc.dupe(u8, "{}");
+            },
             .enrollment_status, .authorized_page => {
                 const identity = if (control == .enrollment_status) control.enrollment_status else control.authorized_page.identity;
                 var txn = try self.store.beginReadTxn();
@@ -26211,6 +26222,54 @@ pub const RaftApplyStore = struct {
             .file = .{ .authority = authority, .entry = entry, .reporter = request.reporter },
             .cohort_json = cohort_bytes,
         };
+    }
+
+    const CheckpointRolloutMode = enum { preflight, commit, observe };
+
+    fn applyManagedCheckpointRolloutTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, command: checkpoint_rollout.Command, mode: CheckpointRolloutMode) !void {
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_checkpoint_pq_version);
+        const cut = command.cut();
+        if (!group_ids.isDataGroupId(cut.data_group)) return error.InvalidCheckpointActivation;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const authority = (try self.managedRangeAuthorityTxn(a, txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
+        var buf: [256]u8 = undefined;
+        const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, cut.data_group))) orelse return error.CheckpointActivationChanged;
+        var members = try managed_cohort.checked(a, raw);
+        defer members.deinit();
+        try members.value.requireAuthority(a, authority);
+        const voters = try a.alloc(checkpoint_activation.Voter, members.value.replicas.len);
+        var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
+        for (members.value.replicas, voters) |member, *voter| {
+            const identity = member.identity;
+            const store = try self.requireManagedFileStoreTxn(txn, group, identity);
+            defer metadata_table_manager.freeStore(self.alloc, store);
+            try self.requireManagedFileServingRoleTxn(txn, group, authority.pending.placement.?.role, store);
+            const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+            const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return error.InvalidCheckpointVerifier;
+            voter.* = .{
+                .node = identity.node_id,
+                .store = identity.store_id,
+                .physical_root = identity.root_incarnation,
+                .reporter = store.reporter_incarnation,
+                .classical_key = identity.public_key,
+                .pq_key_id = enrolled.pq_key_id.?,
+            };
+            if (command == .approve and command.approve.node == identity.node_id) approving_key = public;
+        }
+        const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
+        if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
+        const applied = try durableAppliedIndexTxn(txn, group);
+        return checkpoint_rollout.apply(a, txn, group, .{
+            .cluster = authority.binding().metadata_incarnation,
+            .group = cut.data_group,
+            .cohort = managed_cohort.durableDigest(raw),
+            .catalog_revision = std.mem.readInt(u64, revision[0..8], .little),
+            .commit_index = if (mode == .preflight) applied +| 1 else applied,
+            .voters = voters,
+            .approving_key = approving_key,
+        }, command, mode == .observe);
     }
 
     fn managedCheckpointAuthorityJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, query: checkpoint_policy.Query) ![]u8 {
@@ -39429,6 +39488,8 @@ pub const RaftApplyStore = struct {
         managed_table_birth,
         managed_table_range,
         managed_replica_cohort,
+        managed_checkpoint_policy,
+        managed_checkpoint_rollout,
         managed_table_publication,
     };
     const MetadataSnapshotKey = union(enum) {
@@ -39533,6 +39594,8 @@ pub const RaftApplyStore = struct {
         .{ .projection = .managed_table_publication, .key = .{ .prefix = managed_birth.Publication.prefix } },
         .{ .projection = .managed_table_range, .key = .{ .prefix = managed_birth.rangePrefix } },
         .{ .projection = .managed_replica_cohort, .key = .{ .prefix = managed_cohort.prefix } },
+        .{ .projection = .managed_checkpoint_policy, .key = .{ .prefix = checkpoint_policy.keyPrefix } },
+        .{ .projection = .managed_checkpoint_rollout, .key = .{ .prefix = checkpoint_rollout.prefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
         .{ .projection = .reconcile_lease, .key = .{ .point = reconcileLeaseKeyForGroup } },
         .{ .projection = .reallocation_request, .key = .{ .point = reallocationRequestKeyForGroup } },
@@ -39579,6 +39642,7 @@ pub const RaftApplyStore = struct {
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
+            .apply_managed_checkpoint_policy => metadataSnapshotProjectionBit(.managed_checkpoint_policy) | metadataSnapshotProjectionBit(.managed_checkpoint_rollout),
             .seal_managed_table, .advance_managed_table_grants => metadataSnapshotProjectionBit(.managed_table_publication),
             .publish_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.relation_names) |
                 metadataSnapshotProjectionBit(.relation_source) | metadataSnapshotProjectionBit(.relation_live) | metadataSnapshotProjectionBit(.relation_candidates),
@@ -39872,6 +39936,15 @@ pub const RaftApplyStore = struct {
         };
         defer freeMetadataSnapshotRows(alloc, existing);
         try requireSnapshotRetainsPqEnrollments(alloc, group_id, existing, rows);
+        var cluster_buf: [160]u8 = undefined;
+        const cluster_key = try metadataIncarnationKeyForGroup(&cluster_buf, group_id);
+        const cluster = for (rows) |row| {
+            if (std.mem.eql(u8, row.key, cluster_key)) break (try decodeMetadataIncarnationRecord(row.value)).incarnation;
+        } else @as([32]u8, @splat(0));
+        checkpoint_policy.requireSnapshotRetains(alloc, group_id, cluster, existing, rows, commit_index) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMetadataSnapshot,
+        };
         const derived_existing = blk: {
             var read_txn = try self.store.beginReadTxn();
             defer read_txn.abort();
@@ -42870,6 +42943,15 @@ pub const RaftApplyStore = struct {
             .seal_managed_table => |ready| self.sealManagedTableTxn(txn, group_id, ready, false) catch |err| switch (err) {
                 error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
+            },
+            .apply_managed_checkpoint_policy => |bytes| {
+                if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge;
+                var parsed = try std.json.parseFromSlice(checkpoint_rollout.Command, self.alloc, bytes, .{});
+                defer parsed.deinit();
+                self.applyManagedCheckpointRolloutTxn(txn, group_id, parsed.value, .commit) catch |err| switch (err) {
+                    error.CheckpointActivationChanged, error.IncompleteCheckpointActivation, error.CheckpointPolicyAlreadyActivated, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.SignatureVerificationFailed, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
+                    else => return err,
+                };
             },
             .apply_managed_replica_cohort => |bytes| self.applyManagedReplicaCohortTxn(txn, group_id, bytes, false) catch |err| switch (err) {
                 error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
@@ -57885,6 +57967,7 @@ const TransitionTag = enum(u8) {
     apply_managed_table_file = 109,
     reserve_managed_table = 110,
     apply_managed_replica_cohort = 111,
+    apply_managed_checkpoint_policy = 115,
     seal_managed_table = 112,
     publish_managed_table = 114,
     advance_managed_table_grants = 113,
@@ -58186,6 +58269,11 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             const bytes = try std.json.Stringify.valueAlloc(alloc, ready, .{});
             defer alloc.free(bytes);
             try out.append(alloc, @backingInt(TransitionTag.seal_managed_table));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .apply_managed_checkpoint_policy => |bytes| {
+            if (bytes.len == 0 or bytes.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge;
+            try out.append(alloc, @backingInt(TransitionTag.apply_managed_checkpoint_policy));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_managed_replica_cohort => |bytes| {
@@ -58859,6 +58947,11 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
             const bytes = try readRequiredString(alloc, encoded, &pos);
             defer alloc.free(bytes);
             break :blk .{ .seal_managed_table = try managed_birth.Ready.decode(alloc, bytes) };
+        },
+        .apply_managed_checkpoint_policy => blk: {
+            const raw = try borrowRequiredString(encoded, &pos);
+            if (raw.len == 0 or raw.len > checkpoint_rollout.max_command_bytes) return error.CatalogCommandTooLarge;
+            break :blk .{ .apply_managed_checkpoint_policy = try alloc.dupe(u8, raw) };
         },
         .apply_managed_replica_cohort => blk: {
             if (encoded.len > managed_cohort.max_bytes + 16) return error.CatalogCommandTooLarge;
@@ -63224,6 +63317,25 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
         const result = try seen.getOrPut(alloc, row.key);
         if (result.found_existing) return error.InvalidMetadataSnapshot;
         result.value_ptr.* = row.value;
+    }
+    var checkpoint_floor_buf: [96]u8 = undefined;
+    var checkpoint_rollout_buf: [96]u8 = undefined;
+    const floor_prefix = try checkpoint_policy.keyPrefix(&checkpoint_floor_buf, group_id);
+    const rollout_prefix = try checkpoint_rollout.prefix(&checkpoint_rollout_buf, group_id);
+    const has_checkpoint_policy = for (rows) |row| {
+        if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
+        if (std.mem.startsWith(u8, row.key, floor_prefix) or std.mem.startsWith(u8, row.key, rollout_prefix)) break true;
+    } else false;
+    if (has_checkpoint_policy) {
+        var activation_buf: [160]u8 = undefined;
+        const bytes = seen.get(try RaftApplyStore.topologyActivationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        var activation = try std.json.parseFromSlice(topology_protocol.Activation, alloc, bytes, .{});
+        defer activation.deinit();
+        const raw_cluster = seen.get(try metadataIncarnationKeyForGroup(&activation_buf, group_id)) orelse return error.InvalidMetadataSnapshot;
+        if (activation.value.version < topology_protocol.managed_checkpoint_pq_version or
+            activation.value.version > topology_protocol.current_version or
+            !std.meta.eql(activation.value.incarnation, (try decodeMetadataIncarnationRecord(raw_cluster)).incarnation))
+            return error.InvalidMetadataSnapshot;
     }
     var root_enrollment_buf: [96]u8 = undefined;
     const root_enrollment_prefix = try store_root_enrollment.prefix(&root_enrollment_buf, group_id);

@@ -4584,6 +4584,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
             else
                 metadata_topology_protocol.managed_table_file_version;
         },
+        .apply_managed_checkpoint_policy => return metadata_topology_protocol.managed_checkpoint_pq_version,
         .apply_managed_replica_cohort => |bytes| {
             const parsed = std.json.parseFromSlice(@import("managed_replica_cohort.zig").Cohort, a, bytes, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -5218,6 +5219,28 @@ pub fn assembleManagedReplicaCohort(service: anytype, a: std.mem.Allocator, cont
         },
     };
     return coordinator.run(a, context, request);
+}
+
+pub fn activateManagedCheckpointPolicy(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, command: @import("managed_checkpoint_rollout.zig").Command) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_checkpoint_pq_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+    defer a.free(bytes);
+    if (bytes.len > @import("managed_checkpoint_rollout.zig").max_command_bytes) return error.CatalogCommandTooLarge;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    const checked = try store.storeRootControlJson(a, service.metadata_group_id, .{ .preflight_checkpoint_policy = command });
+    a.free(checked);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .apply_managed_checkpoint_policy = bytes });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    try service.ensureLinearizableReadWithContext(context);
+    return store.storeRootControlJson(a, service.metadata_group_id, .{ .checkpoint_policy_status = command }) catch return error.MetadataMutationOutcomeUnknown;
 }
 
 pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {

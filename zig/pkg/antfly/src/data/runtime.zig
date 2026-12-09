@@ -4849,6 +4849,102 @@ pub const ManagedCohortMount = struct {
     pending_compaction: ?ManagedRaftRanges.PendingCompaction = null,
     compaction_failed: bool = false,
     compaction_retry_ns: i96 = 0,
+    checkpoint_floor: CheckpointSigner.RetainedFloor = .{},
+    checkpoint_authority_supported: std.atomic.Value(bool) = .init(false),
+
+    const CheckpointIdentity = @import("../metadata/store_root_enrollment.zig").Identity;
+    const CheckpointPolicy = @import("../metadata/managed_checkpoint_policy.zig");
+    const CheckpointProof = @import("../raft/transport/managed_checkpoint_proof.zig");
+    const CheckpointSigner = @import("../raft/transport/managed_checkpoint_signer.zig");
+
+    fn checkpointContext(server: *DataServer) antfly.public_api.operation.RequestContext {
+        return .{
+            .setting_admin = true,
+            .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s,
+            .cancellation = .fromAtomic(&server.background_jobs_shutdown),
+        };
+    }
+
+    fn legacyCheckpointAuthority(self: *ManagedCohortMount, server: *DataServer, context: antfly.public_api.operation.RequestContext, request: wire.TicketRequest) !cohort.CheckpointAuthority.Resolved {
+        if (self.checkpoint_authority_supported.load(.acquire)) return error.CheckpointProofDowngrade;
+        // The old catalog can confirm only legacy mode. Require a fresh
+        // linearizable view of this same metadata group and incarnation.
+        var catalog = (try server.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+        defer server.status_source.freeAdminSnapshot(&catalog);
+        const versions = @import("../metadata/topology_protocol.zig");
+        const decoder = catalog.status.table_topology_protocol_version;
+        if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_group_id != self.plan.group.metadata_group_id or
+            !std.meta.eql(catalog.status.metadata_incarnation, @as(?[32]u8, self.plan.identity.metadata_incarnation)) or
+            decoder < versions.managed_file_provision_ticket_version or decoder >= versions.pq_store_root_version)
+            return error.CheckpointProofDowngrade;
+        const bytes = try server.status_source.systemCatalog(self.alloc, context, .{ .managed_raft_bootstrap_ticket = request });
+        defer self.alloc.free(bytes);
+        if (bytes.len == 0 or bytes.len > wire.max_bootstrap_ticket_bytes) return error.InvalidCheckpointVerifier;
+        const checked = try std.json.parseFromSlice(wire.BootstrapTicket, self.alloc, bytes, .{});
+        defer checked.deinit();
+        if (!std.meta.eql(checked.value.file.entry.plan, self.plan) or checked.value.file.reporter != request.reporter)
+            return error.StoreRootEnrollmentChanged;
+        if (self.checkpoint_authority_supported.load(.acquire)) return error.CheckpointProofDowngrade;
+        return .{ .floor = try self.checkpoint_floor.observe(null) };
+    }
+
+    fn resolveCheckpointAuthority(ptr: *anyopaque, group: u64, commitment: [32]u8, source: CheckpointIdentity, recipient: CheckpointIdentity) !cohort.CheckpointAuthority.Resolved {
+        const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
+        const server = self.ranges.checkpoint_server orelse return error.ReadUnavailable;
+        if (group != self.plan.group.group_id or !std.meta.eql(self.plan.cohort_digest, @as(?[32]u8, commitment)))
+            return error.StoreRootEnrollmentChanged;
+        const local_identity = self.plan.identity;
+        const sends = std.meta.eql(source, local_identity);
+        if (!sends and !std.meta.eql(recipient, local_identity)) return error.StoreRootEnrollmentChanged;
+        const peer = if (sends) recipient else source;
+        const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var root = try root_signing.load(self.alloc, self.ranges.io, server.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        const ticket = try (wire.TicketRequest{
+            .identity = local_identity,
+            .metadata_group = self.plan.group.metadata_group_id,
+            .range_group = group,
+            .reporter = self.reporter,
+        }).sign(root, .bootstrap);
+        const context = checkpointContext(server);
+        const bytes = server.status_source.systemCatalog(self.alloc, context, .{ .managed_checkpoint_authority = .{
+            .ticket = ticket,
+            .peer = peer.node_id,
+            .cohort = commitment,
+        } }) catch |err| switch (err) {
+            error.UnsupportedOperation => return self.legacyCheckpointAuthority(server, context, ticket),
+            else => return err,
+        };
+        defer self.alloc.free(bytes);
+        if (bytes.len == 0 or bytes.len > CheckpointPolicy.Authority.max_wire_bytes) return error.InvalidCheckpointVerifier;
+        const parsed = try std.json.parseFromSlice(CheckpointPolicy.Authority, self.alloc, bytes, .{});
+        defer parsed.deinit();
+        const verified = parsed.value;
+        if (!std.crypto.timing_safe.eql([32]u8, verified.cohort, commitment)) return error.StoreRootEnrollmentChanged;
+        const floor = try self.checkpoint_floor.observe(verified.policy_revision);
+        self.checkpoint_authority_supported.store(true, .release);
+        if (verified.local == null or verified.remote == null) {
+            if (floor == .mldsa87_required) return error.InvalidCheckpointVerifier;
+            return .{ .floor = floor };
+        }
+        const from = if (sends) verified.local.? else verified.remote.?;
+        const to = if (sends) verified.remote.? else verified.local.?;
+        if (!std.crypto.timing_safe.eql([32]u8, from.key_id, CheckpointProof.keyId(&from.public_key)) or
+            !std.crypto.timing_safe.eql([32]u8, to.key_id, CheckpointProof.keyId(&to.public_key)))
+            return error.InvalidCheckpointVerifier;
+        return .{
+            .floor = floor,
+            .keys = .{ .sender_id = from.key_id, .sender_public = from.public_key, .recipient_id = to.key_id },
+        };
+    }
+
+    fn signCheckpointOffer(ptr: *anyopaque, source: CheckpointIdentity, transcript: CheckpointProof.Transcript) !CheckpointProof.Signature {
+        const self: *ManagedCohortMount = @ptrCast(@alignCast(ptr));
+        const server = self.ranges.checkpoint_server orelse return error.ReadUnavailable;
+        if (!std.meta.eql(source, self.plan.identity)) return error.StoreRootEnrollmentChanged;
+        const signer: CheckpointSigner.Owner = .{ .incarnation = source.root_incarnation, .classical_public_key = source.public_key };
+        return signer.signOffer(self.alloc, self.ranges.io, server.write_source.replica_root_dir, transcript);
+    }
 
     fn pending(_: *anyopaque, _: @import("../metadata/store_root_enrollment.zig").Identity, _: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
         return error.ReadUnavailable;
@@ -4894,8 +4990,15 @@ pub const ManagedCohortMount = struct {
         mount.pending_compaction = null;
         mount.compaction_failed = false;
         mount.compaction_retry_ns = 0;
+        mount.checkpoint_floor = .{};
+        mount.checkpoint_authority_supported = .init(false);
         mount.link = try cohort.Link.init(a, io, cfg.replica_root_dir, ticket, request, destinations, executor, .{ .ptr = mount, .accept = pending }, max_bytes);
         errdefer mount.link.deinit();
+        if (ranges.checkpoint_server != null) mount.link.checkpoint_authority = .{
+            .ptr = mount,
+            .resolve = resolveCheckpointAuthority,
+            .sign = signCheckpointOffer,
+        };
         // Init can queue initial traffic. Run all network delivery off the
         // Raft owner from the first send, including during host installation.
         try mount.link.startAsyncDelivery(delivery);
@@ -5143,6 +5246,7 @@ pub const ManagedRaftRanges = struct {
     compaction_active: bool = false,
     next_owner_epoch: u64 = 0,
     executor: HttpExecutor,
+    checkpoint_server: ?*DataServer = null,
 
     pub fn init(a: std.mem.Allocator, io: std.Io, node_id: u64) !ManagedRaftRanges {
         const executor_config = try @import("../raft/host.zig").peerHttpExecutorConfig(.{ .resolve_before_connect = true });
@@ -13884,6 +13988,7 @@ pub const DataServer = struct {
                 const ranges = try self.alloc.create(ManagedRaftRanges);
                 errdefer self.alloc.destroy(ranges);
                 ranges.* = try .init(self.alloc, io, registration.node_id);
+                ranges.checkpoint_server = self;
                 self.managed_raft_ranges = ranges;
                 raft.host.http_host.server.cfg.managed_cohort_router = &ranges.router;
             }

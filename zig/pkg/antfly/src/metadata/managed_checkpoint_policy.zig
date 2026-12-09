@@ -104,7 +104,7 @@ pub fn key(buf: []u8, metadata_group: u64, data_group: u64) ![]const u8 {
     return buf[0 .. prefix.len + tail.len];
 }
 
-fn keyPrefix(buf: []u8, metadata_group: u64) ![]const u8 {
+pub fn keyPrefix(buf: []u8, metadata_group: u64) ![]const u8 {
     if (metadata_group == 0) return error.InvalidCheckpointProofPolicy;
     return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-checkpoint-proof-floor:", .{metadata_group});
 }

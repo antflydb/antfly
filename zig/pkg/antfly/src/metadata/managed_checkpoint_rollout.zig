@@ -1,0 +1,259 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Transactional handoff from current voter approvals to the retained
+//! post-quantum checkpoint floor. Each approval is one bounded command.
+const std = @import("std");
+const policy = @import("managed_checkpoint_policy.zig");
+const activation = @import("../raft/transport/managed_checkpoint_activation.zig");
+const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+const A = std.mem.Allocator;
+
+pub const max_command_bytes = 32 * 1024;
+
+pub const Command = union(enum) {
+    begin: activation.Cut,
+    approve: struct {
+        cut: activation.Cut,
+        node: u64,
+        proof: activation.Approval,
+    },
+    publish: activation.Cut,
+
+    pub fn cut(self: Command) activation.Cut {
+        return switch (self) {
+            .begin, .publish => |value| value,
+            .approve => |value| value.cut,
+        };
+    }
+};
+
+/// All values come from the committing metadata transaction. Enrolled
+/// public keys are only needed for the voter contributing a proof.
+pub const Current = struct {
+    cluster: [32]u8,
+    group: u64,
+    cohort: [32]u8,
+    catalog_revision: u64,
+    commit_index: u64,
+    voters: []const activation.Voter,
+    approving_key: ?*const signing.PqPublicKey = null,
+};
+
+pub fn prefix(buf: []u8, metadata_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-checkpoint-proof-rollout:", .{metadata_group});
+}
+
+fn intentKey(buf: []u8, metadata_group: u64, group: u64) ![]const u8 {
+    const base = try prefix(buf, metadata_group);
+    const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}:intent", .{group});
+    return buf[0 .. base.len + ending.len];
+}
+
+fn approvalKey(buf: []u8, metadata_group: u64, group: u64, node: u64) ![]const u8 {
+    const base = try prefix(buf, metadata_group);
+    const ending = try std.fmt.bufPrint(buf[base.len..], "{x:0>16}:approval:{x:0>16}", .{ group, node });
+    return buf[0 .. base.len + ending.len];
+}
+
+fn optional(txn: anytype, key: []const u8) !?[]const u8 {
+    return txn.get(key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+}
+
+fn deleteIfPresent(txn: anytype, key: []const u8) !void {
+    txn.delete(key) catch |err| switch (err) {
+        error.NotFound => {},
+        else => return err,
+    };
+}
+
+const receipt_size = 8 + 48;
+
+fn encodeReceipt(receipt: activation.Verified) [receipt_size]u8 {
+    var bytes: [receipt_size]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], receipt.node, .big);
+    bytes[8..].* = receipt.message;
+    return bytes;
+}
+
+fn decodeReceipt(bytes: []const u8) !activation.Verified {
+    if (bytes.len != receipt_size) return error.InvalidCheckpointActivation;
+    return .{ .node = std.mem.readInt(u64, bytes[0..8], .big), .message = bytes[8..][0..48].* };
+}
+
+fn checkedRoster(current: Current, cut: activation.Cut) !void {
+    if (cut.data_group != current.group or !std.mem.eql(u8, &cut.metadata_incarnation, &current.cluster) or
+        !std.mem.eql(u8, &cut.cohort, &current.cohort) or cut.catalog_revision != current.catalog_revision)
+        return error.CheckpointActivationChanged;
+    var previous: u64 = 0;
+    var leader = false;
+    for (current.voters) |voter| {
+        if (voter.node <= previous) return error.InvalidCheckpointActivation;
+        previous = voter.node;
+        leader = leader or voter.node == cut.leader;
+        _ = try voter.message(cut);
+    }
+    if (!leader) return error.InvalidCheckpointActivation;
+}
+
+/// Execute inside one owner transaction. All expected admission failures are
+/// detected before writes, and I/O failures abort the enclosing transaction.
+pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command: Command, observe: bool) !void {
+    const cut = command.cut();
+    try checkedRoster(current, cut);
+    const scope: policy.Scope = .{ .metadata_incarnation = current.cluster, .data_group = current.group };
+    var floor_buf: [112]u8 = undefined;
+    const floor_key = try policy.key(&floor_buf, metadata_group, current.group);
+    if (try policy.readActivation(scope, try optional(txn, floor_key))) |retained| {
+        if (command == .publish and std.mem.eql(u8, &retained.cohort, &cut.cohort)) return;
+        return error.CheckpointPolicyAlreadyActivated;
+    }
+    if (observe and command == .publish) return error.MetadataMutationOutcomeUnknown;
+    var intent_buf: [112]u8 = undefined;
+    const intent = try intentKey(&intent_buf, metadata_group, current.group);
+    const prior = if (try optional(txn, intent)) |raw| try std.json.parseFromSlice(activation.Cut, a, raw, .{}) else null;
+    defer if (prior) |parsed| parsed.deinit();
+    const same_intent = if (prior) |parsed| std.meta.eql(parsed.value, cut) else false;
+
+    var approval_buf: [144]u8 = undefined;
+    switch (command) {
+        .begin => {
+            if (same_intent) return;
+            if (observe) return error.MetadataMutationOutcomeUnknown;
+            const encoded = try std.json.Stringify.valueAlloc(a, cut, .{});
+            defer a.free(encoded);
+            // A replacement nonce must acquire every approval anew.
+            for (current.voters) |voter|
+                try deleteIfPresent(txn, try approvalKey(&approval_buf, metadata_group, current.group, voter.node));
+            try txn.put(intent, encoded);
+        },
+        .approve => |vote| {
+            if (!same_intent) return error.CheckpointActivationChanged;
+            const voter = for (current.voters) |voter| {
+                if (voter.node == vote.node) break voter;
+            } else return error.InvalidCheckpointActivation;
+            const key = try approvalKey(&approval_buf, metadata_group, current.group, voter.node);
+            const public = current.approving_key orelse return error.InvalidCheckpointVerifier;
+            const receipt = encodeReceipt(try activation.verify(cut, voter, public, &vote.proof));
+            if (try optional(txn, key)) |stored| {
+                if (std.mem.eql(u8, stored, &receipt)) return;
+                return error.CheckpointActivationChanged;
+            }
+            if (observe) return error.MetadataMutationOutcomeUnknown;
+            try txn.put(key, &receipt);
+        },
+        .publish => {
+            if (!same_intent or current.commit_index <= cut.catalog_revision) return error.CheckpointActivationChanged;
+            const verified = try a.alloc(activation.Verified, current.voters.len);
+            defer a.free(verified);
+            for (current.voters, verified) |voter, *receipt| {
+                const key = try approvalKey(&approval_buf, metadata_group, current.group, voter.node);
+                receipt.* = try decodeReceipt((try optional(txn, key)) orelse return error.IncompleteCheckpointActivation);
+            }
+            try activation.requireAll(cut, current.voters, verified);
+            const record: policy.Activation = .{ .scope = scope, .revision = current.commit_index, .cohort = current.cohort };
+            const encoded = try record.encode();
+            try txn.put(floor_key, &encoded);
+            for (current.voters) |voter|
+                try deleteIfPresent(txn, try approvalKey(&approval_buf, metadata_group, current.group, voter.node));
+            try deleteIfPresent(txn, intent);
+        },
+    }
+}
+
+test "checkpoint policy activation persists each verified vote until every current voter approves" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Memory = struct {
+        rows: std.StringHashMapUnmanaged([]const u8) = .empty,
+        fn deinit(self: *@This()) void {
+            var it = self.rows.iterator();
+            while (it.next()) |row| {
+                t.allocator.free(row.key_ptr.*);
+                t.allocator.free(row.value_ptr.*);
+            }
+            self.rows.deinit(t.allocator);
+        }
+        pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+            return self.rows.get(key) orelse error.NotFound;
+        }
+        pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
+            const bytes = try t.allocator.dupe(u8, value);
+            errdefer t.allocator.free(bytes);
+            const owned = try t.allocator.dupe(u8, key);
+            errdefer t.allocator.free(owned);
+            const old = try self.rows.fetchPut(t.allocator, owned, bytes);
+            if (old) |entry| {
+                t.allocator.free(owned);
+                t.allocator.free(entry.value);
+            }
+        }
+        pub fn delete(self: *@This(), key: []const u8) anyerror!void {
+            const row = self.rows.fetchRemove(key) orelse return error.NotFound;
+            t.allocator.free(row.key);
+            t.allocator.free(row.value);
+        }
+    };
+    var memory: Memory = .{};
+    defer memory.deinit();
+    const cut: activation.Cut = .{
+        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+        .data_group = 37,
+        .catalog_revision = 42,
+        .leader = 1,
+        .leader_term = 3,
+        .cohort = @splat(5),
+        .nonce = @splat(6),
+    };
+    var voters: [3]activation.Voter = undefined;
+    var public: [3]signing.PqPublicKey = undefined;
+    var approvals: [3]activation.Approval = undefined;
+    for (&voters, &public, &approvals, 1..) |*voter, *key, *approval, i| {
+        const node: u8 = @intCast(i);
+        const ed = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(node));
+        const pq = try signing.MLDSA87.KeyPair.generateDeterministic(@splat(node + 3));
+        key.* = pq.public_key.toBytes();
+        voter.* = .{ .node = node, .store = node + 10, .physical_root = node + 20, .reporter = node + 30, .classical_key = ed.public_key.toBytes(), .pq_key_id = signing.pqKeyId(key) };
+        const message = try voter.message(cut);
+        approval.* = .{ .classical = (try ed.sign(&message, null)).toBytes(), .pq = (try pq.signWithContext(&message, null, activation.context)).toBytes() };
+    }
+    var current: Current = .{ .cluster = cut.metadata_incarnation, .group = cut.data_group, .cohort = cut.cohort, .catalog_revision = cut.catalog_revision, .commit_index = 51, .voters = &voters };
+    try t.expectError(error.MetadataMutationOutcomeUnknown, apply(a, &memory, 1, current, .{ .begin = cut }, true));
+    try apply(a, &memory, 1, current, .{ .begin = cut }, false);
+    try apply(a, &memory, 1, current, .{ .begin = cut }, true);
+    try t.expectError(error.IncompleteCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
+    for (voters, &public, approvals) |voter, *key, signed| {
+        current.approving_key = key;
+        const command: Command = .{ .approve = .{ .cut = cut, .node = voter.node, .proof = signed } };
+        try apply(a, &memory, 1, current, command, false);
+        try apply(a, &memory, 1, current, command, true);
+    }
+    voters[1].reporter += 1;
+    try t.expectError(error.InvalidCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
+    voters[1].reporter -= 1;
+    try apply(a, &memory, 1, current, .{ .publish = cut }, false);
+    try apply(a, &memory, 1, current, .{ .publish = cut }, true);
+    try t.expectError(error.CheckpointPolicyAlreadyActivated, apply(a, &memory, 1, current, .{ .begin = cut }, false));
+
+    var buf: [112]u8 = undefined;
+    const floor = try memory.get(try policy.key(&buf, 1, current.group));
+    const decoded = try policy.Activation.decode(floor);
+    try t.expectEqual(current.commit_index, decoded.revision);
+    try t.expectEqual(@as(usize, 1), memory.rows.count());
+    try t.expectError(error.CheckpointProofDowngrade, policy.requireRetained(decoded.scope, floor, null, current.commit_index + 1));
+}
