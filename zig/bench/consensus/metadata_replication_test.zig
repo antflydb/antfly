@@ -879,6 +879,98 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     try std.testing.expectEqualStrings("null", work.body);
     try std.testing.expectEqualDeep(applied_cut, try survivor.readCut());
 
+    const scope = .{ .database = @as(u64, 1), .namespace = @as(u64, 2), .creator = .{ .kind = "bootstrap", .instance = @as([16]u8, @splat(0)) } };
+    const Guard = @FieldType(CatalogCall, "table_retirement_prepare");
+    const table_target: @FieldType(Guard, "target") = .{ .name = "sql_receipt" };
+    const namespace = try client.readSystemCatalog(follower_uri, .{ .read = .{ .kind = .namespace, .name = "public" } }, 5000, null);
+    defer namespace.deinit(a);
+    const NamespaceRecords = struct { resources: []const struct { id: u64, parent_id: u64, name: []const u8 } };
+    const names = try std.json.parseFromSliceLeaky(NamespaceRecords, tmp, namespace.body, .{ .ignore_unknown_fields = true });
+    for (names.resources) |record| {
+        if (!std.mem.eql(u8, record.name, "public")) continue;
+        try std.testing.expectEqual(scope.namespace, record.id);
+        try std.testing.expectEqual(scope.database, record.parent_id);
+        break;
+    } else return error.MissingNamespace;
+    const table_binding = try client.readSystemCatalog(follower_uri, .{ .resolve_many = .{ .relations = &.{table_target} } }, 5000, null);
+    defer table_binding.deinit(a);
+    const Resolved = struct {
+        relation_epoch: struct { incarnation: [16]u8 },
+        relations: []const ?struct { owner: @FieldType(Guard, "owner") },
+    };
+    const resolved = try std.json.parseFromSliceLeaky(Resolved, tmp, table_binding.body, .{ .ignore_unknown_fields = true });
+    const manifest_request: CatalogCall = .{ .table_retirement_prepare = .{
+        .target = table_target,
+        .logical_table = "sql_receipt",
+        .owner = resolved.relations[0].?.owner,
+        .incarnation = resolved.relation_epoch.incarnation,
+    } };
+    var denied_retirement = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/system-catalog", .{follower_uri}),
+        .body = "{\"table_retirement_queue\":0}",
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer denied_retirement.deinit(a);
+    try std.testing.expectEqual(403, denied_retirement.status);
+    const manifest_reply = try client.readSystemCatalog(follower_uri, manifest_request, 5000, null);
+    defer manifest_reply.deinit(a);
+    const manifest = try std.json.parseFromSliceLeaky(std.json.Value, tmp, manifest_reply.body, .{});
+    const lookup: @FieldType(CatalogCall, "table_retirement_owner_work") = .{
+        .group = group,
+        .table = mutation.table_id,
+        .id = @splat(81),
+    };
+    const reservation: CatalogCall = .{ .table_retirement_submit = try std.json.Stringify.valueAlloc(tmp, .{
+        .begin = .{ .id = lookup.id, .scope = scope, .manifest = manifest },
+    }, .{}) };
+    const reserved = try client.forwardSystemCatalog(follower_uri, reservation, forwarding, true);
+    defer a.free(reserved);
+    const Observation = struct {
+        request: @FieldType(CatalogCall, "table_retirement_receipt"),
+        head: struct { phase: enum { reserved, canceled }, revision: u64 },
+        accepted: bool,
+    };
+    const reservation_observation = try std.json.parseFromSliceLeaky(Observation, tmp, reserved, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(reservation_observation.accepted);
+    try std.testing.expectEqual(.reserved, reservation_observation.head.phase);
+    const observed_reservation = try client.readSystemCatalog(peer_uri, .{ .table_retirement_receipt = reservation_observation.request }, 5000, null);
+    defer observed_reservation.deinit(a);
+    try std.testing.expectEqualStrings(reserved, observed_reservation.body);
+    const queued = try client.readSystemCatalog(peer_uri, .{ .table_retirement_queue = 0 }, 5000, null);
+    defer queued.deinit(a);
+    const Page = struct { lookup: ?@TypeOf(lookup) };
+    const page = try std.json.parseFromSliceLeaky(Page, tmp, queued.body, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualDeep(lookup, page.lookup.?);
+    const effects = try client.readSystemCatalog(peer_uri, .{ .table_retirement_effects = lookup }, 5000, null);
+    defer effects.deinit(a);
+    try std.testing.expectEqualStrings(manifest_reply.body, effects.body);
+    const owner_work = try client.readSystemCatalog(peer_uri, .{ .table_retirement_owner_work = lookup }, 5000, null);
+    defer owner_work.deinit(a);
+    const owner_state = try std.json.parseFromSliceLeaky(struct { head: @FieldType(Observation, "head") }, tmp, owner_work.body, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualDeep(reservation_observation.head, owner_state.head);
+    const cancellation: CatalogCall = .{ .table_retirement_submit = try std.json.Stringify.valueAlloc(tmp, .{
+        .cancel = .{ .lookup = lookup, .expected_revision = reservation_observation.head.revision },
+    }, .{}) };
+    const canceled = try client.forwardSystemCatalog(peer_uri, cancellation, forwarding, true);
+    defer a.free(canceled);
+    const canceled_observation = try std.json.parseFromSliceLeaky(Observation, tmp, canceled, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(canceled_observation.accepted);
+    try std.testing.expectEqual(.canceled, canceled_observation.head.phase);
+    const canceled_cut = try survivor.readCut();
+    const replayed = try client.forwardSystemCatalog(follower_uri, cancellation, forwarding, true);
+    defer a.free(replayed);
+    try std.testing.expectEqualStrings(canceled, replayed);
+    try std.testing.expectEqualDeep(canceled_cut, try survivor.readCut());
+    const retirement_image = try survivor.store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(retirement_image);
+    var restored_retirement = try MetadataStore.init(a, .{ .root_dir = try std.fs.path.join(tmp, &.{ root, "restored-retirement" }) });
+    defer restored_retirement.deinit();
+    try restored_retirement.installQuePaxaSnapshot(a, group, canceled_cut.index, retirement_image, null, canceled_cut.prefix);
+    const recovered_cancellation = try restored_retirement.tableRetirementReceiptJson(a, group, canceled_observation.request);
+    defer a.free(recovered_cancellation);
+    try std.testing.expectEqualStrings(canceled, recovered_cancellation);
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
@@ -891,6 +983,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer no_quorum.deinit(a);
     try std.testing.expectEqual(503, no_quorum.status);
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog(follower_uri, fk_prepare, 5000, null));
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog(follower_uri, .{ .table_retirement_queue = 0 }, 5000, null));
 }
 
 // Match the document worker's persisted outer job and inner run record.

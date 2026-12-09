@@ -578,6 +578,24 @@ fn AdapterFor(comptime Group: type) type {
                 .sql_sequence_outcome,
                 .sql_sequence_counter_outcome,
                 => return operations.callSqlSequence(&session, a, request, input),
+                .table_retirement_prepare,
+                .table_retirement_receipt,
+                .table_retirement_queue,
+                .table_retirement_effects,
+                .table_retirement_owner_work,
+                => return operations.callTableRetirement(&session, a, request, input),
+                .table_retirement_submit => |command| {
+                    if (!request.setting_admin or !request.schema_validation_authority) return error.Forbidden;
+                    const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_table_retirement = command });
+                    // A document source also needs the scope-retirement
+                    // decoder when the manifest has no explicit mode marker.
+                    session.ensureCatalogDecoderActivation(request, @max(required, topology_protocol.sql_scope_retirement_version)) catch |err| switch (err) {
+                        // Only the protocol activation may have been proposed.
+                        error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
+                        else => return err,
+                    };
+                    return operations.callTableRetirement(&session, a, request, input);
+                },
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();

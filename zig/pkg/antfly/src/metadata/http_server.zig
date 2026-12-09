@@ -2193,7 +2193,7 @@ pub const MetadataHttpServer = struct {
         try server.postWithBodyLimit(@import("../common/secret_delivery.zig").path, @import("../common/secret_delivery.zig").max_request_bytes, httpx.Handler.bind(self, metadataSecretRead));
         try self.registerSystemCatalog(server);
         try server.post(routes.Routes.internal_schema_validation, httpx.Handler.bind(self, metadataSchemaValidation));
-        try server.postWithBodyLimit(routes.Routes.internal_table_retirement, @import("retirement/table/ledger.zig").max_command_bytes, httpx.Handler.bind(self, metadataTableRetirement));
+        try self.registerTableRetirement(server);
         try server.postWithBodyLimit(routes.Routes.internal_query_population_job, @import("query_population_job.zig").max_command_bytes, httpx.Handler.bind(self, metadataQueryPopulationJob));
         try server.postWithBodyLimit(routes.Routes.internal_scope_retirement, @import("retirement/scope/wire.zig").max_command_bytes, httpx.Handler.bind(self, metadataScopeRetirement));
         try self.registerCatalogPublicationChecks(server);
@@ -2802,6 +2802,10 @@ pub const MetadataHttpServer = struct {
 
     pub fn registerSystemCatalog(self: *MetadataHttpServer, server: *httpx.Server) !void {
         try server.post("/internal/v1/system-catalog", httpx.Handler.bind(self, metadataSystemCatalog));
+    }
+
+    pub fn registerTableRetirement(self: *MetadataHttpServer, server: *httpx.Server) !void {
+        try server.postWithBodyLimit(routes.Routes.internal_table_retirement, @import("retirement/table/ledger.zig").max_command_bytes, httpx.Handler.bind(self, metadataTableRetirement));
     }
 
     pub fn registerStoreReporting(self: *MetadataHttpServer, server: *httpx.Server) !void {

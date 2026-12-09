@@ -1738,6 +1738,10 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
+        if (mutationWasNotApplied(response)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;

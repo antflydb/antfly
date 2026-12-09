@@ -1681,6 +1681,21 @@ fn readTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operatio
     };
 }
 
+pub fn callTableRetirement(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .table_retirement_submit => |command| submitTableRetirement(svc, alloc, context, command),
+        .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => readTableRetirement(svc, alloc, context, input),
+        .table_retirement_prepare => |guard| blk: {
+            if (!context.setting_admin) return error.Forbidden;
+            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.prepareTableRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, guard, context);
+        },
+        else => error.InvalidCatalogMutation,
+    };
+}
+
 pub fn submitSchemaValidation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: []const u8) ![]u8 {
     if (!context.schema_validation_authority) return error.Forbidden;
     const ledger = @import("../metadata/schema_validation/ledger.zig");
@@ -2815,8 +2830,13 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .policy_publication_begin => |request| beginPolicyPublication(svc, alloc, context, request),
         .policy_definition_mutate => |command| mutatePolicyDefinition(svc, alloc, context, command),
         .policy_publication_mutate => |command| mutatePolicyPublication(svc, alloc, context, command),
-        .table_retirement_submit => |command| submitTableRetirement(svc, alloc, context, command),
-        .table_retirement_receipt, .table_retirement_queue, .table_retirement_effects, .table_retirement_owner_work => readTableRetirement(svc, alloc, context, input),
+        .table_retirement_prepare,
+        .table_retirement_submit,
+        .table_retirement_receipt,
+        .table_retirement_queue,
+        .table_retirement_effects,
+        .table_retirement_owner_work,
+        => callTableRetirement(svc, alloc, context, input),
         .scope_retirement_work, .scope_retirement_manifest => blk: {
             if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
             try svc.ensureLinearizableReadWithContext(context);
@@ -2894,13 +2914,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk store.prepareScopeRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, request, context);
-        },
-        .table_retirement_prepare => |guard| blk: {
-            if (!context.setting_admin) return error.Forbidden;
-            _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.foreign_key_directory_version);
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.prepareTableRetirementManifestJsonWithContext(alloc, svc.metadata_group_id, guard, context);
         },
         .fk_generation_publication_begin => |plan| mutateFkGenerationPublication(svc, alloc, context, .{ .plan_id = plan.id, .child_table_id = plan.child_before.table_id, .expected_revision = 0, .action = .begin, .plan = plan, .catalog_coverage = plan.catalog_coverage }),
         .fk_generation_publication_mutate => |command| mutateFkGenerationPublication(svc, alloc, context, command),
@@ -3033,7 +3046,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),
         .fk_initial_retirement_signed_page => |request| storeRootPage(svc, alloc, context, request),
         .setting_mutate => |request| mutateSetting(svc, alloc, context, request),
-        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision => blk: {
+        .store_report_basis, .write_validation_revision, .write_validation, .query_definition, .table_record_read, .resolve, .resolve_many, .sql_trigger_snapshot, .policy_publication_status, .quepaxa_replica_admission, .table_status, .list_tables, .fk_initial_child_decision, .fk_initial_create_status, .fk_generation_table_locked, .fk_initial_create_work, .fk_initial_parent_decision, .read => blk: {
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             try svc.ensureLinearizableReadWithContext(context);
@@ -3050,11 +3063,6 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
             try svc.ensureLinearizableReadWithContext(context);
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             break :blk std.json.Stringify.valueAlloc(alloc, try store.graphAuthority(alloc, svc.metadata_group_id, request), .{});
-        },
-        .read => |request| blk: {
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.systemCatalogRead(alloc, svc.metadata_group_id, request);
         },
         .snapshot => snapshotJson(svc, alloc, context),
         .relation_schema_mutate => |request| blk: {

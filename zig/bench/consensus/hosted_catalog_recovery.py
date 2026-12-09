@@ -379,6 +379,7 @@ def catalog_call(cluster, voter, query, *, retryable=False):
             "sql_sequence_snapshot",
             "sql_sequence_counter_mutate",
             "sql_sequence_counter_outcome",
+            "table_retirement_queue",
         )
     ):
         purpose = "admin"
@@ -1677,6 +1678,11 @@ def exercise(
         assert recovered["tables"] == [definition], recovered
         status, body = request(cluster, 2, "POST", readiness_route, {})
         assert status == 200 and json.loads(body)["activated_version"] == activated
+        for voter in (2, 3):
+            retirement_queue = catalog_call(
+                cluster, voter, {"table_retirement_queue": 0}
+            )
+            assert retirement_queue == {"next": 0, "lookup": None}, retirement_queue
         status, body = request(cluster, 2, "POST", update_route, update)
         assert status == 200 and json.loads(body) == cursor, (status, body)
         newer_report = {
