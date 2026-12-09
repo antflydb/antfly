@@ -233,9 +233,10 @@ def test_aws_kms_lite_cli_cold_recovery(tmp_path):
         arn = os.environ[f"ANTFLY_TEST_KMS_{name.upper()}_ARN"]
         arns.add(arn)
         path = tmp_path / f"{name}.json"
-        path.write_text(
-            json.dumps({"active": arn, "keys": [{"id": arn, "aws_kms": {}}]})
-        )
+        entry = {"id": arn, "aws_kms": {}}
+        if name != "writer":
+            entry["cipher"] = "aes256-gcm"
+        path.write_text(json.dumps({"active": arn, "keys": [entry]}))
         keys.append(path)
     assert len(arns) == 3
     profiles = [

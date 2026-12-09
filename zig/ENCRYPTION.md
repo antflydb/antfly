@@ -309,6 +309,7 @@ keyring and give the archive writer a separate keyring for the recovery ARN.
   "keys": [
     {
       "id": "arn:aws:kms:us-east-1:123456789012:key/10000000-aaaa-bbbb-cccc-000000000001",
+      "cipher": "aes256-gcm",
       "aws_kms": {}
     }
   ]
@@ -322,6 +323,15 @@ key to KMS on wrap and the KMS ciphertext blob on unwrap. It binds both
 requests to the same encryption context, a SHA-256 digest of the framed
 record scope, identity, revision and wrapping-key ID. A mounted Lite handle
 encrypts pages locally. A fresh handle authenticates its own open.
+
+Set `"cipher": "aes256-gcm"` on the keyring entry to seal its new
+AFSE records with AES-256-GCM on the Antfly host. KMS continues to wrap
+the envelope key with `SYMMETRIC_DEFAULT`. AWS KMS uses AES-256-GCM
+for that key spec and uses SM4 in China Regions. The Lite page and
+portable archive frame ciphers have their own settings. Upgrade
+recovery readers before publishing AFSE v2 records. Upgraded readers
+recover either AFSE version using the recorded wrapping key.
+[AWS KMS symmetric key specifications](https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html)
 
 Grant `kms:Encrypt` for wrapping and `kms:Decrypt` for unwrapping on the
 specific keys needed by each operation. To rotate, supply the new ARN in a
@@ -578,9 +588,9 @@ the AFSE records they seal. The local wrapper derives a one-time AES
 key from a fresh 24-byte salt and the configured wrapping key using
 HKDF-SHA-384. AFSE v2 uses AES-256-GCM with a fresh record data key and
 authenticates the full header. The setting also accepts
-`"xchacha20-poly1305"`, which is the default when omitted. AWS KMS
-entries continue to use their provider's wrapping and legacy AFSE
-encoding.
+`"xchacha20-poly1305"`, which is the default when omitted. The same
+setting on an AWS KMS entry selects the AFSE payload cipher. KMS
+applies its own wrapping algorithm to the envelope key.
 
 Upgrade readers before adding the new field to a shared keyring or
 publishing an AFSE v2 record. Upgraded readers use the on-disk format

@@ -174,10 +174,13 @@ def kms(tmp_path, monkeypatch, request):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
 
-        def ring(name, arn):
+        def ring(name, arn, *, cipher=None):
             path = tmp_path / f"{name}.json"
             options = {"endpoint": f"https://127.0.0.1:{server.server_port}", "ca_file": str(cert)}
-            path.write_text(json.dumps({"active": arn, "keys": [{"id": arn, "aws_kms": options}]}))
+            entry = {"id": arn, "aws_kms": options}
+            if cipher is not None:
+                entry["cipher"] = cipher
+            path.write_text(json.dumps({"active": arn, "keys": [entry]}))
             return path
 
         try:
@@ -213,7 +216,9 @@ def test_kms_requires_hybrid_before_sending_keys(require_native, tmp_path, kms):
 
 def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
     ring, calls, denied, reply_key, bindings, recovery_env = kms
-    writer, backup, recovery = ring("writer", WRITER), ring("backup", BACKUP), ring("recovery", RECOVERY)
+    writer = ring("writer", WRITER)
+    backup = ring("backup", BACKUP, cipher="aes256-gcm")
+    recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
     path, archive, destination = (tmp_path / name for name in ("original.aflite", "portable.afe", "recovered.aflite"))
     marker = secrets.token_hex(2048)
     with af.create(path, file_keyring=writer) as db:
@@ -240,6 +245,8 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
     ):
         stored = file.read_bytes()
         assert marker.encode() not in stored
+        suite = b"\x01\x00" if arn == WRITER else b"\x02\x00"
+        assert b"AFSE" + suite * 2 in stored[:8192]
         object_id = stored[offset : offset + 16].hex()
         framed = json.dumps(["antfly-wrapping-key-v1", scope, object_id, 1, arn], separators=(",", ":")).encode()
         assert bindings[arn] == {hashlib.sha256(framed).hexdigest()}
@@ -260,6 +267,10 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
     with pytest.raises(af.errors.AntflyError):
         af.open(path, file_keyring=invalid)
     assert len(calls) == before
+    # Selecting AES for future writes still opens the existing legacy file.
+    writer = ring("writer", WRITER, cipher="aes256-gcm")
+    with af.open_readonly(path, file_keyring=writer) as db:
+        assert db.lookup("0") == {"value": marker}
     reply_key[WRITER] = BACKUP
     with pytest.raises(af.errors.AntflyError):
         af.open(path, file_keyring=writer)
@@ -274,6 +285,8 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
     assert len(calls) == before  # An ARN absent from the operator's keyring never reaches KMS.
     path.unlink()
     writer.unlink()
+    # The archive's authenticated version selects AES even without a writer preference.
+    backup = ring("backup", BACKUP)
     with af.create(destination, file_keyring=recovery) as db:
         denied.add(BACKUP)
         with pytest.raises(af.errors.AntflyError):
@@ -284,6 +297,7 @@ def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatc
         db.import_encrypted_file(archive, keyring=backup, staging_dir=tmp_path)
         assert calls[before_restore:].count(("TrentService.Decrypt", BACKUP)) == 1
     denied.add(BACKUP)
+    assert b"AFSE\x02\x00\x02\x00" in destination.read_bytes()[:8192]
     with af.open_readonly(destination, file_keyring=recovery) as db:
         assert db.check()["valid"]
         for i in range(24):

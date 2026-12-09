@@ -89,7 +89,6 @@ pub const Keyring = struct {
                 if (item.aws_kms != null or hex.len != 64) return error.CorruptInput;
                 for (hex) |c| if (!std.ascii.isHex(c)) return error.CorruptInput;
             } else if (item.aws_kms) |options| {
-                if (item.cipher != null) return error.CorruptInput;
                 if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
                 kms.validate(item.id, options) catch return error.CorruptInput;
             } else return error.CorruptInput;
@@ -115,14 +114,18 @@ pub const Keyring = struct {
         defer alloc.free(associated);
         const owned_id = try alloc.dupe(u8, loaded.entry.id);
         errdefer alloc.free(owned_id);
+        const cipher = loaded.entry.cipher orelse .@"xchacha20-poly1305";
+        const record_cipher: record.Cipher = switch (cipher) {
+            .@"xchacha20-poly1305" => .xchacha20_poly1305,
+            .@"aes256-gcm" => .aes256_gcm,
+        };
         if (loaded.entry.aws_kms) |options| {
             if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
-            return .{ .key_id = owned_id, .bytes = try kms.wrap(alloc, self.io, options, owned_id, associated, key) };
+            return .{ .key_id = owned_id, .bytes = try kms.wrap(alloc, self.io, options, owned_id, associated, key), .cipher = record_cipher };
         }
         var local: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &local);
         _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
-        const cipher = loaded.entry.cipher orelse .@"xchacha20-poly1305";
         const out = try alloc.alloc(u8, switch (cipher) {
             .@"xchacha20-poly1305" => legacy_wrapped_len,
             .@"aes256-gcm" => aes_wrapped_len,
@@ -145,7 +148,7 @@ pub const Keyring = struct {
         return .{
             .key_id = owned_id,
             .bytes = out,
-            .cipher = if (cipher == .@"aes256-gcm") .aes256_gcm else .xchacha20_poly1305,
+            .cipher = record_cipher,
         };
     }
 

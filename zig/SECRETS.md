@@ -202,8 +202,8 @@ the record (XChaCha20-Poly1305 by default). Its unwrap callback receives the
 expected identity, key identifier, and blob and fills a temporary 32-byte key.
 A provider must authenticate its wrapping format and enforce allowed key IDs and
 scope policy. The backend selects the provider from trusted bootstrap
-configuration. The mounted local keyring selects AFSE v2 when
-the active hex-key entry requests `"cipher": "aes256-gcm"`.
+configuration. The mounted keyring selects AFSE v2 when its active
+hex-key or AWS KMS entry requests `"cipher": "aes256-gcm"`.
 [Local key rotation](ENCRYPTION.md#post-quantum-migration)
 
 The canonical binary format uses unsigned little-endian integers:
