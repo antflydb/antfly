@@ -48,12 +48,16 @@ func TestHybridTLSHTTPClientKeyExchange(t *testing.T) {
 		name       string
 		group      tls.CurveID
 		maxVersion uint16
+		strict     bool
 		allowed    bool
 	}{
 		{name: "X25519MLKEM768", group: tls.X25519MLKEM768, allowed: true},
 		{name: "SecP384r1MLKEM1024", group: tls.SecP384r1MLKEM1024, allowed: true},
 		{name: "classical TLS 1.3", group: tls.X25519},
 		{name: "TLS 1.2", group: tls.X25519, maxVersion: tls.VersionTLS12},
+		{name: "strict ML-KEM-1024", group: tls.SecP384r1MLKEM1024, strict: true, allowed: true},
+		{name: "strict rejects ML-KEM-768", group: tls.X25519MLKEM768, strict: true},
+		{name: "strict rejects classical", group: tls.X25519, strict: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -71,7 +75,11 @@ func TestHybridTLSHTTPClientKeyExchange(t *testing.T) {
 
 			roots := x509.NewCertPool()
 			roots.AddCert(server.Certificate())
-			httpClient := NewHybridTLSHTTPClient(roots)
+			newHTTPClient := NewHybridTLSHTTPClient
+			if test.strict {
+				newHTTPClient = NewMLKEM1024TLSHTTPClient
+			}
+			httpClient := newHTTPClient(roots)
 			t.Cleanup(httpClient.CloseIdleConnections)
 			client, err := NewClient(Config{BaseURL: server.URL, HTTPClient: httpClient})
 			require.NoError(t, err)

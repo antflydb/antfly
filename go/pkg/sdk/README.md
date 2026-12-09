@@ -47,6 +47,14 @@ defer client.Close()
 Both database and inference requests use this transport. Any separate
 inference endpoint also needs hybrid TLS support.
 
+Use `NewMLKEM1024TLSHTTPClient` in the same configuration to require
+`SecP384r1MLKEM1024` on every connection. To require ML-DSA-87 server
+authentication as well, build with Go 1.27 or later and trust only the
+intended post-quantum CA for these endpoints. Configure the server with
+an ML-DSA-87 identity and verify that the deployed certificate chain
+and clients use that policy. Both constructors apply normal Go
+certificate verification.
+
 ## Usage
 
 Reuse one client to share its HTTP connections. Set `Config.RequestAdmission` to bound

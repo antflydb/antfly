@@ -476,7 +476,8 @@ uv run --project zig/e2e/antfly pytest -q \
 ```
 
 Go applications can use `sdk.NewHybridTLSHTTPClient` to require
-X25519MLKEM768 or SecP384r1MLKEM1024 on HTTP API links. This includes
+X25519MLKEM768 or SecP384r1MLKEM1024 on HTTP API links. Use
+`sdk.NewMLKEM1024TLSHTTPClient` to require the latter group. This includes
 both database and inference endpoints when the consolidated SDK shares
 the transport. Qualification of each deployment includes its other
 SDK runtimes, internal API links, and certificate chains. Record the
@@ -492,6 +493,11 @@ with ML-DSA-87. The ingress qualification also tests an ML-DSA-87
 certificate with OpenSSL and libpq, and confirms both listeners reject
 clients that accept only a classical handshake signature. Qualify
 certificate issuance, rotation and trust for every deployed client.
+Go clients that connect to an ML-DSA identity need Go 1.27 or later
+and the relevant trust roots. The native Zig HTTP client currently
+supports hybrid ML-KEM key exchange with classical certificate
+signatures. Keep a separately qualified endpoint for that client
+until it can verify the post-quantum chain.
 [OpenSSL post-quantum TLS](https://openssl-corporation.org/post/2026-04-22-icmc26-day-2/)
 
 The separate store-root migration adds an ML-DSA-87
