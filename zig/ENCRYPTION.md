@@ -501,9 +501,18 @@ elected the compacted voter in a new term. The restored voter accepted the
 signed checkpoint offer and fetched the paired snapshot over strict
 post-quantum TLS. It durably applied 64 more log entries without changing
 its selected checkpoint, then reopened that selection in a subsequent
-term. The drill uses the existing voter identity and keys. A replacement
-with a new identity follows the enrollment and membership-change path.
-[Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
+term. A subsequent run transferred and selected the checkpoint, then
+stalled during a cold restart. Two voters stopped at the same applied
+index and the native protected-document owner rejected the next replayed
+mutation. Reopening a copy of those disks reproduced the failure without
+new writes. Cold journal replay after transfer remains an open qualification
+gate.
+
+The drill uses the existing voter identity and keys. Admitting a replacement
+with a new identity requires a cohort membership transition. The existing
+enrollment binds the fixed roster to its table and proof authority. The
+new-identity transition and its replay qualification remain open.
+[Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py) · [Compaction and catch-up tests](e2e/antfly/test_managed_enrollment.py)
 
 For enrolled cohorts, a local trim must first publish a complete encrypted
 checkpoint for the same applied term and index. The encrypted WAL checkpoint
