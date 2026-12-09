@@ -46,6 +46,16 @@ const Gate = if (builtin.single_threaded or builtin.os.tag == .freestanding or b
 /// Writes invalidate in-flight fills. A reader can populate from a primary
 /// transaction only while the cache still represents the same mutation epoch.
 pub fn Cache(comptime Key: type, comptime Value: type) type {
+    return MappingCache(Key, Value, true);
+}
+
+// Reverse lookups visit scattered vector IDs. One lightweight shared lock
+// amortizes admission over the batch without taking most stripes per query.
+pub fn ReverseCache(comptime Key: type, comptime Value: type) type {
+    return MappingCache(Key, Value, false);
+}
+
+fn MappingCache(comptime Key: type, comptime Value: type, comptime striped: bool) type {
     return struct {
         const Self = @This();
         // Adjacent ordinals are commonly queried together. Mix page numbers so
@@ -54,7 +64,8 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
             values: std.AutoHashMapUnmanaged(Key, Value) = .empty,
             gate: Gate = .{},
         };
-        stripes: [16]Stripe = @splat(.{}),
+        const all_stripes: u16 = if (striped) 0xffff else 1;
+        stripes: [if (striped) 16 else 1]Stripe = @splat(.{}),
         epoch: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
         pub fn page(key: Key) Key {
@@ -62,6 +73,7 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
         }
 
         fn stripeIndex(key: Key) u4 {
+            if (!striped) return 0;
             return @intCast((@as(u64, page(key)) *% 0x9e3779b97f4a7c15) >> 60);
         }
 
@@ -99,8 +111,8 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
         }
 
         pub fn count(self: *Self) u32 {
-            self.lockMask(0xffff, false);
-            defer self.unlockMask(0xffff, false);
+            self.lockMask(all_stripes, false);
+            defer self.unlockMask(all_stripes, false);
             var total: u32 = 0;
             for (&self.stripes) |*part| total += part.values.count();
             return total;
@@ -141,8 +153,8 @@ pub fn Cache(comptime Key: type, comptime Value: type) type {
         }
 
         pub fn clearRetainingCapacity(self: *Self) void {
-            self.lockMask(0xffff, true);
-            defer self.unlockMask(0xffff, true);
+            self.lockMask(all_stripes, true);
+            defer self.unlockMask(all_stripes, true);
             self.invalidate();
             for (&self.stripes) |*part| part.values.clearRetainingCapacity();
         }
