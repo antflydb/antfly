@@ -1437,69 +1437,79 @@ def test_standby_requires_hybrid_tls_with_private_ca(
             ":"
         ):
             pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
-        trusted_ca = tmp_path / "pq-ca.pem"
-        ca_key = tmp_path / "pq-ca-key.pem"
-        leaf_request = tmp_path / "pq-leaf-request.pem"
-        leaf_cert = tmp_path / "pq-leaf.pem"
-        leaf_key = tmp_path / "pq-leaf-key.pem"
-        commands = (
-            [
-                "req",
-                "-x509",
-                "-newkey",
-                "ML-DSA-87",
-                "-nodes",
-                "-subj",
-                "/CN=Antfly standby test CA",
-                "-days",
-                "1",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-                "-keyout",
-                str(ca_key),
-                "-out",
-                str(trusted_ca),
-            ],
-            [
-                "req",
-                "-new",
-                "-newkey",
-                "ML-DSA-87",
-                "-nodes",
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost",
-                "-keyout",
-                str(leaf_key),
-                "-out",
-                str(leaf_request),
-            ],
-            [
-                "x509",
-                "-req",
-                "-in",
-                str(leaf_request),
-                "-CA",
-                str(trusted_ca),
-                "-CAkey",
-                str(ca_key),
-                "-set_serial",
-                "2",
-                "-days",
-                "1",
-                "-copy_extensions",
-                "copy",
-                "-out",
-                str(leaf_cert),
-            ],
-        )
-        for command in commands:
-            subprocess.run(
-                [openssl, *command], check=True, capture_output=True, timeout=15
+
+        def issue_identity(name: str) -> tuple[Path, Path]:
+            issuer = tmp_path / f"{name}-ca.pem"
+            ca_key = tmp_path / f"{name}-ca-key.pem"
+            leaf_request = tmp_path / f"{name}-leaf-request.pem"
+            leaf_cert = tmp_path / f"{name}-leaf.pem"
+            leaf_key = tmp_path / f"{name}-leaf-key.pem"
+            commands = (
+                [
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ML-DSA-87",
+                    "-nodes",
+                    "-subj",
+                    f"/CN=Antfly standby test CA {name}",
+                    "-days",
+                    "1",
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-keyout",
+                    str(ca_key),
+                    "-out",
+                    str(issuer),
+                ],
+                [
+                    "req",
+                    "-new",
+                    "-newkey",
+                    "ML-DSA-87",
+                    "-nodes",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=DNS:localhost",
+                    "-keyout",
+                    str(leaf_key),
+                    "-out",
+                    str(leaf_request),
+                ],
+                [
+                    "x509",
+                    "-req",
+                    "-in",
+                    str(leaf_request),
+                    "-CA",
+                    str(issuer),
+                    "-CAkey",
+                    str(ca_key),
+                    "-set_serial",
+                    "2",
+                    "-days",
+                    "1",
+                    "-copy_extensions",
+                    "copy",
+                    "-out",
+                    str(leaf_cert),
+                ],
             )
-        trusted_pem = tmp_path / "pq-proxy.pem"
-        trusted_pem.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+            for command in commands:
+                subprocess.run(
+                    [openssl, *command], check=True, capture_output=True, timeout=15
+                )
+            identity = tmp_path / f"{name}-proxy.pem"
+            identity.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+            return issuer, identity
+
+        trusted_ca, trusted_pem = issue_identity("original")
+        replacement_ca, replacement_pem = issue_identity("replacement")
+        overlapping_ca = tmp_path / "overlapping-ca.pem"
+        overlapping_ca.write_bytes(
+            trusted_ca.read_bytes() + replacement_ca.read_bytes()
+        )
 
     proxy_config = tmp_path / "haproxy.cfg"
 
@@ -1527,17 +1537,63 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     )
 
     cases = [
-        ("classical_group", "X25519", trusted_ca, trusted_pem, "TlsAlert"),
-        ("untrusted_ca", group, trusted_ca, trusted_pem, "TlsCertificateNotVerified"),
+        ("classical_group", "X25519", trusted_ca, trusted_pem, trusted_ca, "TlsAlert"),
+        (
+            "untrusted_ca",
+            group,
+            trusted_ca,
+            trusted_pem,
+            None,
+            "TlsCertificateNotVerified",
+        ),
     ]
     if pq_authentication:
-        cases.append(("classical_identity", group, cert, pem, "TlsAlert"))
-    cases.append(("trusted", group, trusted_ca, trusted_pem, None))
-    for case, proxy_group, control_ca, proxy_pem, expected_failure in cases:
-        if case == "untrusted_ca":
+        cases.append(("classical_identity", group, cert, pem, trusted_ca, "TlsAlert"))
+    cases.append(("trusted", group, trusted_ca, trusted_pem, trusted_ca, None))
+    if pq_authentication:
+        cases.extend(
+            [
+                (
+                    "overlap_original",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "rollover",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    overlapping_ca,
+                    None,
+                ),
+                (
+                    "retired_issuer",
+                    group,
+                    trusted_ca,
+                    trusted_pem,
+                    replacement_ca,
+                    "TlsCertificateNotVerified",
+                ),
+                (
+                    "replacement",
+                    group,
+                    replacement_ca,
+                    replacement_pem,
+                    replacement_ca,
+                    None,
+                ),
+            ]
+        )
+
+    written = {}
+    for case, proxy_group, control_ca, proxy_pem, standby_ca, expected_failure in cases:
+        if standby_ca is None:
             monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
         else:
-            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(trusted_ca))
+            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(standby_ca))
         with LoopbackPortReservations("127.0.0.1") as ports:
             port = ports.reserve()
             proxy_config.write_text(
@@ -1599,15 +1655,18 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                     _wait_for_standby_applied(
                         ha_cluster, seed["backup_lsn"], require_live_replication=True
                     )
+                    key = f"doc:{case}"
                     _write_and_wait_for_standby_durability(
-                        ha_cluster, table_name, {"doc:pq": {"title": "hybrid WAL"}}
+                        ha_cluster, table_name, {key: {"title": case}}
                     )
-                    assert (
-                        _wait_for_standby_lookup(ha_cluster, table_name, "doc:pq")[
-                            "title"
-                        ]
-                        == "hybrid WAL"
-                    )
+                    written[key] = case
+                    for key, title in written.items():
+                        assert (
+                            _wait_for_standby_lookup(ha_cluster, table_name, key)[
+                                "title"
+                            ]
+                            == title
+                        )
                 finally:
                     proxy.terminate()
                     try:
