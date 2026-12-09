@@ -1007,7 +1007,11 @@ Retried uploads keep the format of the original manifest, including after
 the environment setting changes. Four macOS package tests verified the
 choice in the admitted transaction with a ready deployment, an older
 metadata package, an unavailable readiness endpoint and journaling disabled.
-Qualification with mixed data voters and standby failover remains in progress.
+A six-process test held one data voter on the older package while a current
+voter led the source shard. The admitted transaction used the legacy format
+and rejected a graph cycle. After the third voter reopened its existing data
+directory on the current package, a fresh transaction used the standby
+journal and repaired the graph. Standby failover remains to be qualified.
 
 Run the generated publication rollout test with a current package and a
 preserved package from before the readiness endpoint. It checks the journal
@@ -1018,7 +1022,7 @@ successful repair through the public API.
 ANTFLY_BIN=/path/to/current/antfly \
 ANTFLY_PRE_GRAPH_JOURNAL_BIN=/path/to/previous/antfly \
 uv run --project zig/e2e/antfly pytest -q zig/e2e/antfly/test_graph.py \
-  -k upload_journal_rollout
+  -k generated_dag_upload_journal
 ```
 
 The graph WAL regression rejects a format-41 fetch of a fence record and
