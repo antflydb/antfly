@@ -21816,7 +21816,9 @@ pub const ProvisionedTableWriteSource = struct {
         owner_entry: *WriteCoalesceEntry,
     ) void {
         const io = self.tableActivityIo();
-        self.beginGroupOperation(table_name, group_id);
+        self.table_activity_mutex.lockUncancelable(io);
+        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null) catch unreachable;
+        self.table_activity_mutex.unlock(io);
         defer self.endGroupOperation(table_name, group_id);
 
         while (true) {
@@ -22290,27 +22292,30 @@ pub const ProvisionedTableWriteSource = struct {
         return error.RaftBatchWritePartialOutcome;
     }
 
+    fn batchReadAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch) GroupReadAdmission {
+        // Only the explicitly paired reader/writer can safely overlap an open.
+        // Other routes must drain readers before adopting a physical DB.
+        const owner = if (group.route_fence != null and group.route_fence.?.route.execution == .native_local)
+            self.groupLocalWriteSource()
+        else
+            self.local_write_source;
+        return if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
+    }
+
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
         const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
         db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
+        const admission = self.batchReadAdmission(group);
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-            } else if (self.tryBeginGroupOperation(table_name, group.group_id)) {
+            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id) else self.tryBeginGroupOperation(table_name, group.group_id)) {
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             } else {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
             }
         } else {
-            // A native route pins one kernel owner for reads and writes and
-            // revalidates the route before applying. Draining table-wide
-            // reads here couples unrelated shard I/O to write admission.
-            const owner = if (group.route_fence != null and group.route_fence.?.route.execution == .native_local)
-                self.groupLocalWriteSource()
-            else
-                self.local_write_source;
-            const admission: GroupReadAdmission = if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
             try self.beginBatchGroupOperation(table_name, group.group_id, cancellation, admission, trace_id);
             defer self.endGroupOperation(table_name, group.group_id);
             try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
@@ -36016,6 +36021,7 @@ fn consumerTests() type {
                 fn source(self: *@This()) TableWriteSource {
                     return .{
                         .ptr = self,
+                        .shares_group_owner_with_reads = true,
                         .vtable = &.{
                             .batch = unexpectedTopLevelBatch,
                             .batch_group_local = batchGroupLocal,
@@ -36053,13 +36059,23 @@ fn consumerTests() type {
             defer source.deinit();
             _ = source.withLocalWriteSource(capture.source());
 
-            _ = try source.source().batch(std.testing.allocator, "docs", .{
+            var reader = source.readPreparation().beginRead("docs", .general).?;
+            defer reader.deinit();
+            const Deadline = struct {
+                end: u64,
+                fn check(raw: *const anyopaque) !void {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    if (platform_time.monotonicNs() >= self.end) return error.Timeout;
+                }
+            };
+            const deadline: Deadline = .{ .end = platform_time.monotonicNs() + std.time.ns_per_s };
+            _ = try source.batchWithVisibilityCancellation(std.testing.allocator, "docs", .{
                 .writes = &.{
                     .{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" },
                     .{ .key = "doc:b", .value = "{\"title\":\"beta\"}" },
                 },
                 .sync_level = .write,
-            });
+            }, .{ .ptr = &deadline, .check_fn = Deadline.check });
 
             try std.testing.expectEqual(@as(usize, 1), capture.call_count);
             try std.testing.expectEqual(@as(u64, 7001), capture.group_id);

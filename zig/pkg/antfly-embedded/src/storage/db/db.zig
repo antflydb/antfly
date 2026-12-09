@@ -5747,6 +5747,8 @@ pub const DB = struct {
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
+        source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
+            self.start_index_workers and self.start_independent_maintenance;
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
         source.capacity_source = self.capacity_source;
@@ -44439,7 +44441,7 @@ pub const DB = struct {
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .row_heap = self.core.store.row_heap_collection_pending.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| value.background_checkpoint else false,
+            .background_checkpoint = if (source) |value| value.checkpointApproaching() else false,
         };
     }
 
