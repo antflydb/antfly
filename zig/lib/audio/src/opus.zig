@@ -1677,7 +1677,11 @@ test "Opus packet adoption transfers payloads only on success" {
 
 test "Opus packet adoption releases allocations on failure" {
     const Case = struct {
-        fn run(a: std.mem.Allocator) !void {
+        fn run(backing: std.mem.Allocator) !void {
+            // Address-dependent in-place remapping changes the number of
+            // allocations. Exercise the same relocation path at every index.
+            var moving = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            const a = moving.allocator();
             var sequence = try ogg.parsePacketsAlloc(a, tone_opus_bytes);
             defer sequence.deinit();
             var taken = try takeOggPacketsAlloc(a, &sequence);
