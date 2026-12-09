@@ -52,6 +52,7 @@ pub const Protection = struct {
     issuer: []const u8,
     policy: @import("protected_documents.zig").Policy,
     relational_schema: ?[]const u8 = null,
+    file_cipher: ?@import("file_cipher.zig").Suite = null,
     file_rotation: ?FileRotation = null,
     field_rekey: ?FieldRekey = null,
 
@@ -70,7 +71,7 @@ pub const Protection = struct {
             try writer.objectField(field);
             try writer.write(@field(self, field));
         }
-        inline for (.{ "file_rotation", "enrolled_file_id", "enrollment_tag", "field_rekey" }) |field| {
+        inline for (.{ "file_cipher", "file_rotation", "enrolled_file_id", "enrollment_tag", "field_rekey" }) |field| {
             if (@field(self, field)) |value| {
                 try writer.objectField(field);
                 try writer.write(value);
@@ -108,6 +109,7 @@ pub const Reservation = struct {
 
     pub fn matches(self: Reservation, desired: Protection) bool {
         const previous = self.protection;
+        if (previous.file_cipher != desired.file_cipher) return false;
         inline for (.{ "issuer", "relational_schema" }) |field_name| {
             const left: ?[]const u8 = @field(previous, field_name);
             const right: ?[]const u8 = @field(desired, field_name);

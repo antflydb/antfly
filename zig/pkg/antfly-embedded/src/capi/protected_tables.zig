@@ -26,6 +26,7 @@ pub const Options = struct {
     database: []const u8,
     issuer: []const u8,
     file_keyring: []const u8,
+    file_cipher: ?enum { @"xchacha20-poly1305", @"aes256-gcm" } = null,
     field_keyring: ?[]const u8 = null,
     auth_revision: u64,
     catalog_epoch: u64,
@@ -88,7 +89,19 @@ pub const Mount = struct {
 
     pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
         try self.verifyCatalogEnrollment(desc);
-        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .enrolled_file_id = desc.enrolled_file_id, .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .legacy, .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
+        return .{
+            .policy = desc.policy,
+            .issuer = desc.issuer,
+            .signing_secret = self.secret,
+            .auth_revision = &self.revision,
+            .sql_catalog_epoch = &self.epoch,
+            .file_keys = self.disk.provider(),
+            .file_cipher = desc.file_cipher,
+            .enrolled_file_id = desc.enrolled_file_id,
+            .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .legacy,
+            .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null,
+            .field_keys = if (self.field) |*k| k.provider() else null,
+        };
     }
 };
 
@@ -152,5 +165,13 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
     try authority.io.io().randomSecure(&policy_id);
     const generation = authority.epoch.load(.acquire);
     const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = decl.grants.field, .fields = decl.grants.fields, .generation = 1, .catalog_epoch = generation, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role, .decrypt_roles = decl.grants.decrypt_roles, .index_read_roles = decl.grants.index_read_roles };
-    return .{ .issuer = authority.options.issuer, .policy = policy, .relational_schema = decl.relational_schema };
+    return .{
+        .issuer = authority.options.issuer,
+        .policy = policy,
+        .relational_schema = decl.relational_schema,
+        .file_cipher = if (authority.options.file_cipher) |suite| switch (suite) {
+            .@"xchacha20-poly1305" => .xchacha20_poly1305,
+            .@"aes256-gcm" => .aes256_gcm,
+        } else null,
+    };
 }

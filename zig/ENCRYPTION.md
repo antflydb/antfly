@@ -952,6 +952,15 @@ Embedded Zig callers can set `Connection.Options.file_cipher` to
 opening an existing file. Stable snapshots preserve the file suite.
 Rekey can change the suite by writing a new encrypted generation.
 
+For new named protected document and relational tables in an embedded
+directory, include `"file_cipher": "aes256-gcm"` in the options passed
+to `configure_protected_tables` or `antfly_db_set_protected_table_authority`
+before enrollment. The table catalog pins the suite, and each open verifies
+it against the authenticated Lite file envelope. File wrapping-key rotation,
+field data-key replacement, and portable backup and restore preserve that
+suite. Changing the mount option selects the suite for subsequent
+enrollments. Upgrade embedded readers and recovery tools before selecting it.
+
 Set `ANTFLY_LSM_WAL_CIPHER=aes256-gcm` on a process that mounts managed
 encrypted directories. The managed directory API also accepts
 `.wal_cipher = .aes256_gcm`. The setting selects version 3 records for

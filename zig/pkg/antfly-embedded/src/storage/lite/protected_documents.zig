@@ -135,6 +135,7 @@ pub const Config = struct {
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
     replica: ?Replica = null,
+    file_cipher: ?@import("file_cipher.zig").Suite = null,
     file_wrapping_key_id: ?[]const u8 = null,
     provision_field_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
@@ -173,7 +174,16 @@ const FileKeys = struct {
     }
 
     fn expected(self: *FileKeys, id: record.Identity, buffer: []u8) !record.Identity {
-        if (!std.mem.eql(u8, id.scope, "antfly/lite-file-key/v1") or id.revision != 1 or id.key.len != 32) return error.InvalidProtectedFieldPolicy;
+        if (id.revision != 1 or id.key.len != 32) return error.InvalidProtectedFieldPolicy;
+        const Suite = @import("file_cipher.zig").Suite;
+        // Bind the inner envelope to the page cipher as well as the physical
+        // table identity. Keep the original revision for existing files.
+        const revision: u64 = if (std.mem.eql(u8, id.scope, Suite.xchacha20_poly1305.keyScope()))
+            1
+        else if (std.mem.eql(u8, id.scope, Suite.aes256_gcm.keyScope()))
+            2
+        else
+            return error.InvalidProtectedFieldPolicy;
         if (self.enrolled_file_id) |file_id| {
             const required = std.fmt.bytesToHex(file_id, .lower);
             if (!std.mem.eql(u8, id.key, &required)) return error.InvalidProtectedFieldPolicy;
@@ -181,7 +191,7 @@ const FileKeys = struct {
         const scope = if (self.signed_enrollment)
             (if (self.relational) "antfly/lite/protected-column-file/v2" else "antfly/lite/protected-document-file/v2")
         else if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1";
-        return .{ .scope = scope, .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = 1 };
+        return .{ .scope = scope, .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = revision };
     }
 
     fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
@@ -718,13 +728,24 @@ pub const Table = opaque {
             if (config.enrollment == .reserved) {
                 // A catalog assigns the file ID, while the native owner always
                 // generates a fresh data key locally and immediately wraps it.
-                var generation: @import("native.zig").GenerationKey = .{ .cipher = .{ .file_id = config.enrollment.reserved.file_id, .key = undefined }, .envelope = undefined };
+                var generation: @import("native.zig").GenerationKey = .{
+                    .cipher = .{
+                        .file_id = config.enrollment.reserved.file_id,
+                        .key = undefined,
+                        .suite = config.file_cipher orelse .xchacha20_poly1305,
+                    },
+                    .envelope = undefined,
+                };
                 defer generation.cipher.deinit();
                 try io.randomSecure(&generation.cipher.key);
                 generation.envelope = try generation.cipher.wrap(a, io, s.file_keys.scoped());
                 defer a.free(generation.envelope);
                 s.connection = try db.Connection.createGeneration(a, candidate, true, .{ .create_default_full_text_index = false }, &generation);
-            } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
+            } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{
+                .file_key_provider = s.file_keys.scoped(),
+                .file_cipher = config.file_cipher,
+                .create_default_full_text_index = false,
+            });
             defer s.connection.close();
             if (s.schema_bytes) |bytes| {
                 try s.connection.db.setSchemaJson(a, bytes);
@@ -768,7 +789,10 @@ pub const Table = opaque {
     }
 
     fn mount(s: *State, path: []const u8, read_only: bool) !*Table {
-        s.connection = try db.Connection.openWithOptions(s.alloc, path, if (read_only) .query_readonly else .writer, .{ .file_key_provider = s.file_keys.scoped() });
+        s.connection = try db.Connection.openWithOptions(s.alloc, path, if (read_only) .query_readonly else .writer, .{
+            .file_key_provider = s.file_keys.scoped(),
+            .file_cipher = s.config.file_cipher,
+        });
         errdefer s.connection.close();
         if (s.schema_bytes) |expected| {
             const stored = (try s.connection.db.getSchemaJson(s.alloc)) orelse return error.InvalidProtectedColumnPolicy;

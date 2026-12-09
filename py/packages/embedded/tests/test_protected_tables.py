@@ -626,10 +626,13 @@ def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_nat
         )
 
 
-def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path):
+@pytest.mark.parametrize("file_cipher", [None, "aes256-gcm"])
+def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path, file_cipher):
     path = tmp_path / "main"
     secret = secrets.token_bytes(32)
     options = {"database": "main", "issuer": "hospital", "auth_revision": 7, "catalog_epoch": 4}
+    if file_cipher is not None:
+        options["file_cipher"] = file_cipher
     keys = {scope: {version: secrets.token_hex(32) for version in ("old", "new")} for scope in ("field", "file")}
 
     def deploy(scope, active, ids):
@@ -655,7 +658,9 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         db.create_table("reports", schema)
         table = db.protected_table("reports")
-        policy = table.policy()["policy"]
+        enrolled = table.policy()
+        assert enrolled.get("file_cipher") == ("aes256_gcm" if file_cipher else None)
+        policy = enrolled["policy"]
         table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", {"notes": "secret", "v": 9})
         before = table.key_dependencies(operator_secret=secret)
         expected = dict(before)
@@ -685,6 +690,11 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         files = path / "embedded" / "tables"
         assert (files / (prefix + ".aflite")).exists()
         assert len(list(files.glob(prefix + "-*.aflite"))) == 1
+        if file_cipher is not None:
+            for physical in files.glob(f"{prefix}*.aflite"):
+                with physical.open("rb") as file:
+                    assert b"antfly/lite-file-key/aes256-gcm/v1" in file.read(65536)
+    options.pop("file_cipher", None)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
@@ -729,15 +739,17 @@ def test_ordinary_schema_setter_rejects_managed_declarations(require_native, tmp
 
 
 @pytest.mark.parametrize(
-    ("relational", "multiple_columns"),
+    ("relational", "multiple_columns", "file_cipher"),
     [
-        pytest.param(False, False, id="nested-document"),
-        pytest.param(True, False, id="relational-bytea"),
-        pytest.param(True, True, id="relational-multiple-bytea"),
+        pytest.param(False, False, None, id="nested-document"),
+        pytest.param(True, False, None, id="relational-bytea"),
+        pytest.param(True, True, None, id="relational-multiple-bytea"),
+        pytest.param(False, False, "aes256-gcm", id="aes-nested-document"),
+        pytest.param(True, True, "aes256-gcm", id="aes-relational-multiple-bytea"),
     ],
 )
 def test_field_rekey_resumes_across_reopen_and_restores_successor(
-    require_native, tmp_path, relational, multiple_columns
+    require_native, tmp_path, relational, multiple_columns, file_cipher
 ):
     from test_file_encryption import write_ring
 
@@ -751,6 +763,8 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
     grants = {**fields, "read_role": roles[0], "write_role": roles[1], "decrypt_role": roles[2]}
     mode = "protected_relational" if relational else "protected_document"
     options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
+    if file_cipher is not None:
+        options["file_cipher"] = file_cipher
     path = tmp_path / "main"
     archive = tmp_path / "successor.afe"
     prior_archive = tmp_path / "predecessor.afe"
@@ -821,6 +835,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
             operator_secret=secret,
         )
     child = path / "embedded" / "tables" / f"{policy['table_id']}.aflite"
+    options.pop("file_cipher", None)
     original_image = tmp_path / "before-freeze.aflite"
     shutil.copyfile(child, original_image)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
@@ -888,6 +903,7 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         table = db.protected_table("reports")
         assert table.rekey_field(**request) == result
         assert table.policy()["policy"] == policy
+        assert table.policy().get("file_cipher") == ("aes256_gcm" if file_cipher else None)
         if multiple_columns:
             assert table.get_columns(token("read", [roles[0], roles[2]]), "1", decrypt=True) == (
                 {"visits": 1},

@@ -22,7 +22,17 @@ const XChaCha = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
 const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
-pub const Suite = enum { xchacha20_poly1305, aes256_gcm };
+pub const Suite = enum {
+    xchacha20_poly1305,
+    aes256_gcm,
+
+    pub fn keyScope(self: Suite) []const u8 {
+        return switch (self) {
+            .xchacha20_poly1305 => "antfly/lite-file-key/v1",
+            .aes256_gcm => "antfly/lite-file-key/aes256-gcm/v1",
+        };
+    }
+};
 
 pub const FileCipher = struct {
     file_id: [16]u8,
@@ -49,10 +59,7 @@ pub const FileCipher = struct {
     }
 
     fn identity(suite: Suite, id: *const [32]u8) record.Identity {
-        return .{ .scope = switch (suite) {
-            .xchacha20_poly1305 => "antfly/lite-file-key/v1",
-            .aes256_gcm => "antfly/lite-file-key/aes256-gcm/v1",
-        }, .key = id, .revision = 1 };
+        return .{ .scope = suite.keyScope(), .key = id, .revision = 1 };
     }
 
     pub fn wrap(self: *const FileCipher, allocator: std.mem.Allocator, io: std.Io, provider: record.KeyProvider) ![]u8 {
