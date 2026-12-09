@@ -970,7 +970,10 @@ the terminal fence on a standby seeded before BEGIN. Data Raft protocol
 receipt release to the retained authority vote or the exact source
 upload. The standby can collect that transaction metadata after the
 coordinator acknowledges it. Data Raft protocol 92 carries the release
-command. Automatic graph upload journaling still requires rollout
+command. Journal format 51 and Data Raft protocol 93 bind the graph
+format into the upload manifest when it is created. Recovery can
+identify a staged graph from the manifest before replaying its
+coordinator. Automatic graph upload journaling still requires rollout
 gates across participating data and metadata groups and end-to-end
 qualification of mixed and co-located graph participants.
 The graph WAL regression rejects a format-41 fetch of a fence record and

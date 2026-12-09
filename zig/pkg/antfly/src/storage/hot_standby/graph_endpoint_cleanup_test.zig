@@ -182,6 +182,28 @@ test "storage.hot_standby DAG control records require qualified journal readers"
     try std.testing.expectEqual(@as(usize, 1), release_response.records.len);
     const release_record = try ha_replication_record_mod.decode(release_response.records[0].encoded);
     try std.testing.expectEqualSlices(u8, release, release_record.payload);
+
+    const graph_begin = try ha_effects_mod.encodeArtifactPublicationTransportMutationRequestAlloc(alloc, .{
+        .artifact_publication_transport = .{
+            .action = .begin,
+            .namespace = ns,
+            .publication_digest = @splat(11),
+            .command_digest = @splat(11),
+            .encoded_len = 12,
+            .chunk_hashes = &.{@splat(12)},
+            .standby_journal = true,
+            .graph_journal = true,
+        },
+    }, .{ .term = 2, .index = 14 });
+    defer alloc.free(graph_begin);
+    fetch.from_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, graph_begin, .{ .table_id = 9, .shard_id = 3 });
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.graph_upload_begin_journal_reader;
+    var begin_response = try api.startReplication(alloc, &stream, fetch);
+    defer begin_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), begin_response.records.len);
+    const begin_record = try ha_replication_record_mod.decode(begin_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, graph_begin, begin_record.payload);
 }
 
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {

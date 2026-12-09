@@ -10712,18 +10712,20 @@ pub const DataServer = struct {
         group: u64,
         table: []const u8,
         begin: *@import("antfly_local_sources").storage_db_artifact_publication_transport.Request,
+        graph_publication: bool,
         cancellation: antfly.db.types.CancellationToken,
     ) !?u64 {
         if (comptime !linked_storage) return null;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const protocol = @import("../common/data_raft_protocol.zig");
-        const prefer_journal = if (platform.env.getenvSlice("ANTFLY_ARTIFACT_UPLOAD_JOURNAL")) |value| std.mem.eql(u8, value, "1") else false;
+        const prefer_journal = !graph_publication and if (platform.env.getenvSlice("ANTFLY_ARTIFACT_UPLOAD_JOURNAL")) |value| std.mem.eql(u8, value, "1") else false;
         if (!prefer_journal) {
             const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
                 error.UnsupportedOperation => return null,
                 else => return err,
             };
-            if (durable < protocol.batch_artifact_standby_journal_protocol_version) return null;
+            const required = if (graph_publication) protocol.batch_graph_upload_journal_protocol_version else protocol.batch_artifact_standby_journal_protocol_version;
+            if (durable < required) return null;
         }
 
         const term = leader: {
@@ -10737,6 +10739,30 @@ pub const DataServer = struct {
         };
         const deadline = platform_time.monotonicNs() +| data_raft_batch_leader_wait_ns;
         try self.waitDataReadSafeWithCancellation(group, "artifact-upload-format", null, cancellation);
+        if (graph_publication) {
+            const catalog = antfly.public_api.table_catalog;
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const routes = self.write_source.catalog;
+            const budget = routes.deadlineFrom(.{ .deadline_ns = deadline, .cancellation = cancellation });
+            var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, routes, table, budget)) orelse return error.TopologyChanged;
+            defer snapshot.deinit(a);
+            const range = for (snapshot.ranges) |candidate| {
+                if (candidate.group_id == group) break candidate;
+            } else return error.TopologyChanged;
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+            if (!std.mem.eql(u8, &route.namespace, &begin.namespace)) return error.IdentityNamespaceMismatch;
+            const existing = try self.readDagActivationControl(a, table, cancellation, ?transport.GraphUploadLookup.Format, route, .{
+                .mode = @as(enum { dag_artifact_upload_format }, .dag_artifact_upload_format),
+                .dag_artifact_upload = transport.GraphUploadLookup.fromBegin(begin.*),
+            });
+            if (existing) |format| {
+                begin.standby_journal = format != .legacy;
+                begin.graph_journal = format == .graph;
+            }
+            return term;
+        }
         const source = try self.ensureKernelOwnerSource();
         const existing = try source.readArtifactUploadFormat(self.alloc, group, table, transport.UploadLookup.fromBegin(begin.*), .{
             .deadline_ns = deadline,
@@ -10829,7 +10855,8 @@ pub const DataServer = struct {
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
             var begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
-            if (command.producer_kind != .graph) local_route.required_local_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, cancellation.token());
+            if (command.producer_kind != .graph or job.graph_publication)
+                local_route.required_local_term = try self.selectArtifactUploadFormat(job.proposal.group_id, table_name, &begin, job.graph_publication, cancellation.token());
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
             job.upload_term = local_route.required_local_term;
             job.upload_standby_journal = begin.standby_journal;
