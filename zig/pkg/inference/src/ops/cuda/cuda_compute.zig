@@ -7825,7 +7825,13 @@ pub const CudaCompute = struct {
         // share this owner without inventing aliases or copying embeddings.
         // An admitted error propagates; it must not retry an eager KV write.
         const rows = dc.query_sequence_len;
-        var spec = @import("../../architectures/frontends/decoder_prefill.zig").Spec{ .config = config, .rows = rows, .output = output_contract, .attn_or_mask = dc.attn_or_mask };
+        var spec = @import("../../architectures/frontends/decoder_prefill.zig").Spec{
+            .config = config,
+            .rows = rows,
+            .output = output_contract,
+            .attn_or_mask = dc.attn_or_mask,
+            .frame_visibility_on_sliding_layers = dc.frame_visibility_on_sliding_layers,
+        };
         const hidden_shape = [_]i64{ @intCast(rows), config.hidden_size };
         const ple_shape = [_]i64{ @intCast(rows), @intCast(config.num_hidden_layers * config.ple_hidden_size) };
         const Capture = @import("../../execution/capture.zig");
@@ -8163,8 +8169,15 @@ pub const CudaCompute = struct {
     pub fn nativePrefillChunkRows(cb: *const ops.ComputeBackend, prompt_rows: usize, requested_rows: usize) ?usize {
         if (!acceptsPhysicalImplementation(cb.vtable)) return null;
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const plan = self.gemma4.native_plan orelse return null;
-        return plan.geometry.prefillChunkRows(prompt_rows, requested_rows);
+        if (self.gemma4.native_plan) |plan| return plan.geometry.prefillChunkRows(prompt_rows, requested_rows);
+        // Media embeddings otherwise run as a single query. Keep each chunk
+        // within the generated Q16 Flash schedule, including the final tail.
+        if (self.gemma4.dense_qualified and self.kernels.f16_gqa16_warp_split_enabled and self.kernels.q16_flash_prefill == .dense_q16) {
+            const limit = @import("../../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_2048_4k.maxQueryRows();
+            const rows = if (requested_rows == 0) limit else @min(requested_rows, limit);
+            if (prompt_rows > rows) return rows;
+        }
+        return null;
     }
 
     pub fn gemma4SharedKvPrefillEnabled(cb: *const ops.ComputeBackend) bool {
@@ -16232,7 +16245,12 @@ fn allocDeviceBufferWithRole(self: *CudaCompute, len: usize, policy: TempAllocPo
     if (self.temp_scan_profile.enabled) self.temp_scan_profile.sections[2].operations += 1;
     if (lock_sample) |sample| self.temp_scan_profile.end(2, sample, 0);
     if (role != .tensor and self.temp_slot_config.configured_period == 0) {
-        if (role == .scalar_decode_scratch or self.temp_arena_planner.observing) {
+        const capturing = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
+        // An admitted request may reuse an operation bank observed in eager
+        // decode. The bank allocator refuses to grow storage during capture.
+        if (role == .scalar_decode_scratch or self.temp_arena_planner.observing or
+            (capturing and self.gemma4.request_replay_capacity != null))
+        {
             // One scalar bank covers both ordinary and shared-layer FFN
             // widths from the installed plan, including their F32 activations.
             const reserve = if (role == .scalar_decode_scratch and self.gemma4.native_plan != null)
@@ -41122,6 +41140,10 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     releaseDeviceBuffer(&compute, &nested);
     try std.testing.expectError(error.InvalidCudaState, retireDecoderReplayScratch(&compute));
     releaseDeviceBuffer(&compute, &outer);
+    // Replay follows the eager observation phase. The request may only borrow
+    // storage funded by those observations once graph recording begins.
+    compute.gemma4.request_replay_capacity = 128;
+    compute.temp_arena_planner.observing = false;
     try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
     compute.debug_cuda_graph_capture_active = true;

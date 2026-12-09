@@ -1,0 +1,17 @@
+--- a/vllm_gguf_plugin/weights_adapter/gemma4.py
++++ b/vllm_gguf_plugin/weights_adapter/gemma4.py
+@@ -157,7 +157,13 @@
+ 
+     @classmethod
+     def matches(cls, config) -> bool:
+-        return config.model_type == "gemma4"
++        return config.model_type in ("gemma4", "gemma4_unified")
++
++    @classmethod
++    def architecture(cls, config):
++        if config.model_type == "gemma4_unified":
++            return "Gemma4UnifiedForConditionalGeneration"
++        return super().architecture(config)
+ 
+     def patch_hf_config(
+         self,

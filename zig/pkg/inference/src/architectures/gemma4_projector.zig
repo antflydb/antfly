@@ -766,7 +766,13 @@ pub const PortableVideoFrames = struct {
         if (kept == 0) return error.EmptyVideo;
         const timestamps = try a.dupe(i64, timestamps_us[0..kept]);
         errdefer a.free(timestamps);
-        const reuse_batches = cb.kind() == .metal and platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES");
+        // Portable decoders already retain prepared pixels on the host. The
+        // exact comparison can reuse projected device rows without a readback.
+        const reuse_batches = switch (cb.kind()) {
+            .cuda => platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH"),
+            .metal => platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES"),
+            else => false,
+        };
         const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, .{}, reuse_batches);
         return .{ .images = images, .timestamps_us = timestamps, .stats = .{ .decoder_source_bytes = decoder_source_bytes, .selected_frames = kept } };
     }
@@ -2337,6 +2343,15 @@ pub fn encodeProjectedAudioInputs(cb: *const ComputeBackend, allocator: std.mem.
     return encodeProjectedAudioInputsWithWeights(cb, allocator, &weights, inputs);
 }
 
+fn promptAudioConfig(cb: *const ComputeBackend, file: *const gguf_format.File) !AudioConfig {
+    var cfg = try parseAudioConfig(file);
+    if (cb.execution_control) |*control| {
+        const work = control.imageWorkControl();
+        cfg.audio_decode_options.control = .{ .context = work.context, .check_fn = work.check_fn };
+    }
+    return cfg;
+}
+
 /// Prompt projection can hand rows directly to the decoder's device backend.
 pub fn encodeProjectedAudioForPrompt(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, inputs: []const AudioInput) !ProjectedAudio {
     const resident_handoff = switch (cb.kind()) {
@@ -2345,7 +2360,7 @@ pub fn encodeProjectedAudioForPrompt(cb: *const ComputeBackend, allocator: std.m
         else => false,
     };
     if (!resident_handoff) return encodeProjectedAudioInputs(cb, allocator, projector, inputs);
-    const cfg = try parseAudioConfig(&projector.gguf.parsed);
+    const cfg = try promptAudioConfig(cb, &projector.gguf.parsed);
     if (inputs.len == 0) return error.EmptyEmbeddingInput;
     var weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
     defer weights.deinit();
@@ -2406,7 +2421,7 @@ fn encodeProjectedAudioWithWeights(
 }
 
 fn encodeProjectedAudioInputsWithWeights(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, inputs: []const AudioInput) !ProjectedAudio {
-    const cfg = try parseAudioConfig(&store.gguf.?.parsed);
+    const cfg = try promptAudioConfig(cb, &store.gguf.?.parsed);
 
     var all_embeddings = std.ArrayListUnmanaged(f32).empty;
     errdefer all_embeddings.deinit(allocator);
@@ -2423,9 +2438,11 @@ fn encodeProjectedAudioInputsWithWeights(cb: *const ComputeBackend, allocator: s
         try tokens_per_audio.append(allocator, encoded.tokens);
     }
 
+    const embeddings = try all_embeddings.toOwnedSlice(allocator);
+    errdefer allocator.free(embeddings);
     return .{
         .allocator = allocator,
-        .embeddings = try all_embeddings.toOwnedSlice(allocator),
+        .embeddings = embeddings,
         .tokens_per_audio = try tokens_per_audio.toOwnedSlice(allocator),
         .hidden_size = cfg.text_hidden,
     };
@@ -2833,7 +2850,7 @@ fn encodeUnifiedDirectAudio(cb: *const ComputeBackend, a: std.mem.Allocator, sto
 
 fn encodeUnifiedDirectAudioResident(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, input: AudioInput) !?ResidentEncodedAudio {
     const frames = switch (input) {
-        .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
+        .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.audio_decode_options, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
         .pcm => |pcm| pcm_frames: {
             for (pcm.samples) |sample| if (!std.math.isFinite(sample)) return error.InvalidAudioSamples;
             break :pcm_frames try prepareGemma4RawAudioFramesPcm(a, pcm, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens);
@@ -2859,10 +2876,11 @@ fn projectUnifiedAudioMatrix(cb: *const ComputeBackend, a: std.mem.Allocator, st
 fn prepareGemma4RawAudioFrames(
     allocator: std.mem.Allocator,
     audio_bytes: []const u8,
+    options: audio.DecodeOptions,
     samples_per_token: usize,
     max_tokens: usize,
 ) ![]f32 {
-    var decoded = try audio.decodeBounded(allocator, audio_bytes, .{}, audio.default_decode_working_bytes);
+    var decoded = try audio.decodeBounded(allocator, audio_bytes, options, audio.default_decode_working_bytes);
     defer decoded.deinit();
     return prepareGemma4RawAudioFramesPcm(allocator, .{ .samples = decoded.samples, .sample_rate = decoded.sample_rate }, samples_per_token, max_tokens);
 }
@@ -2952,7 +2970,7 @@ test "gemma4 direct audio frames preserve raw waveform samples" {
     });
     defer allocator.free(wav_bytes);
 
-    const frames = try prepareGemma4RawAudioFrames(allocator, wav_bytes, 4, 4);
+    const frames = try prepareGemma4RawAudioFrames(allocator, wav_bytes, .{}, 4, 4);
     defer allocator.free(frames);
 
     try std.testing.expectEqual(@as(usize, 8), frames.len);
@@ -3168,21 +3186,58 @@ pub fn embeddingGemma2EncodedAudioSequenceBoundWithOptions(bytes: []const u8, op
     return 8192;
 }
 
+// A container's video duration cannot bound its soundtrack. Count the selected
+// audio access units, including timestamp gaps, without constructing PCM.
+fn containerAudioSampleBound(allocator: std.mem.Allocator, bytes: []const u8, options: audio.DecodeOptions) !?AudioSampleGeometry {
+    const generic = @import("inference_audio");
+    const kind = generic.detectFormatWithOptions(bytes, options) orelse return null;
+    if (kind != .webm and kind != .mp4) return null;
+    var budget = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = allocator, .limit = generic.default_decode_working_bytes };
+    const control = @import("antfly_media").source.Control{ .context = options.control.context, .check_fn = options.control.check_fn };
+    try control.check();
+    if (kind == .webm) {
+        var track = @import("antfly_media").webm_audio.demuxControlled(budget.allocator(), bytes, control) catch |err| return if (budget.denied) error.AudioTooLarge else err;
+        defer track.deinit();
+        const bound = (try generic.webm.sampleUpperBound(track, options.control)) orelse return null;
+        return .{ .samples = bound.samples, .rate = bound.rate };
+    }
+    var track = @import("antfly_media").mp4_audio.demuxControlled(budget.allocator(), bytes, control) catch |err| return if (budget.denied) error.AudioTooLarge else err;
+    defer track.deinit();
+    try options.control.check();
+    const frames: usize, const rate: u32 = switch (track.codec) {
+        .alac => b: {
+            const cookie = try generic.alac.parseMagicCookie(track.decoder_config);
+            break :b .{ cookie.frame_length, cookie.sample_rate };
+        },
+        .aac => b: {
+            const asc = try generic.aac.parseAudioSpecificConfig(track.decoder_config);
+            if (asc.object_type != 2 or asc.sample_rate != track.sample_rate or asc.extension_sample_rate != null) return null;
+            // AAC-LC carries at most 1024 core samples per access unit. Allow
+            // a doubled output frame for implicit spectral band replication.
+            break :b .{ 2048, asc.sample_rate };
+        },
+    };
+    const upper = track.access_units.len *| frames;
+    return .{ .samples = @min(upper, track.playable_frames orelse upper), .rate = rate };
+}
+
 /// Upper bound for soft audio rows and prompt wrappers, before projection.
 /// Consume the loaded projector's frontend metadata instead of assuming an
 /// embedding model's sample limit, stride, or raw-waveform layout.
-pub fn projectedAudioPromptTokenAllowance(file: *const gguf_format.File, inputs: []const AudioInput) !usize {
-    return audioPromptTokenAllowanceForConfig(try parseAudioConfig(file), inputs);
+pub fn projectedAudioPromptTokenAllowance(allocator: std.mem.Allocator, file: *const gguf_format.File, inputs: []const AudioInput, control: @import("inference_audio").work_control.Control) !usize {
+    var cfg = try parseAudioConfig(file);
+    cfg.audio_decode_options.control = control;
+    return audioPromptTokenAllowanceForConfig(allocator, cfg, inputs);
 }
 
-fn audioPromptTokenAllowanceForConfig(cfg: AudioConfig, inputs: []const AudioInput) !usize {
+fn audioPromptTokenAllowanceForConfig(allocator: std.mem.Allocator, cfg: AudioConfig, inputs: []const AudioInput) !usize {
     const stride = if (cfg.direct_unified) cfg.raw_samples_per_token else 640;
     if (stride == 0) return error.InvalidAudioInput;
     const maximum = if (cfg.direct_unified) cfg.max_direct_audio_tokens else (cfg.max_audio_samples + 639) / 640;
     var total: usize = 0;
     for (inputs) |input| {
         const geometry: ?AudioSampleGeometry = switch (input) {
-            .encoded => |bytes| try encodedAudioSampleGeometry(bytes, cfg.audio_decode_options),
+            .encoded => |bytes| (try encodedAudioSampleGeometry(bytes, cfg.audio_decode_options)) orelse if (cfg.direct_unified) try containerAudioSampleBound(allocator, bytes, cfg.audio_decode_options) else null,
             .pcm => |pcm| .{ .samples = pcm.samples.len, .rate = pcm.sample_rate },
         };
         var rows = maximum;
@@ -3196,6 +3251,33 @@ fn audioPromptTokenAllowanceForConfig(cfg: AudioConfig, inputs: []const AudioInp
         total = try std.math.add(usize, total, try std.math.add(usize, rows, 4));
     }
     return total;
+}
+
+test "unified soundtrack admission bounds decoded samples without charging the full context" {
+    inline for (.{ "codecs/hevc-aac.mp4", "vp8-opus-speech.webm" }) |name| {
+        const bytes = @embedFile("../testdata/video/" ++ name);
+        const bound = (try containerAudioSampleBound(std.testing.allocator, bytes, .{})).?;
+        var pcm = try audio.decodeBounded(std.testing.allocator, bytes, .{}, audio.default_decode_working_bytes);
+        defer pcm.deinit();
+        try std.testing.expect(@as(u128, bound.samples) * pcm.sample_rate >= @as(u128, pcm.samples.len) * bound.rate);
+        try std.testing.expect(bound.samples < @as(usize, bound.rate) * 30);
+    }
+}
+
+test "unified soundtrack preparation honors cancellation" {
+    const Cancel = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    const bytes = @embedFile("../testdata/video/vp8-opus-speech.webm");
+    try std.testing.expectError(error.Canceled, prepareGemma4RawAudioFrames(
+        std.testing.allocator,
+        bytes,
+        .{ .control = .{ .check_fn = Cancel.check } },
+        640,
+        750,
+    ));
 }
 
 pub fn prepareEmbeddingGemma2AudioForBackend(a: std.mem.Allocator, bytes: []const u8, options: audio.DecodeOptions, backend: @import("../backends/backends.zig").BackendType) !PreparedAudio {
@@ -3340,7 +3422,7 @@ pub fn prepareNamedAudio(a: std.mem.Allocator, file: *const gguf_format.File, in
     const cfg = try parseAudioConfig(file);
     if (cfg.direct_unified) {
         const frames = switch (input) {
-            .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
+            .encoded => |bytes| try prepareGemma4RawAudioFrames(a, bytes, cfg.audio_decode_options, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
             .pcm => |pcm| try prepareGemma4RawAudioFramesPcm(a, pcm, cfg.raw_samples_per_token, cfg.max_direct_audio_tokens),
         };
         errdefer a.free(frames);
@@ -4437,10 +4519,19 @@ test "portable video batch equality checks ordered normalized pixels and geometr
 
 test "portable video Metal projection qualifies complete output rows" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    try qualifyPortableVideoProjection(.metal);
+}
+
+test "portable video CUDA projection qualifies complete output rows" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    try qualifyPortableVideoProjection(.cuda);
+}
+
+fn qualifyPortableVideoProjection(backend: @import("../backends/backends.zig").BackendType) !void {
     const projector_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_PROJECTOR") orelse return error.SkipZigTest;
     const clip_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
     const allocator = std.testing.allocator;
-    var device = try @import("../backends/compute_context.zig").BackendContext.init(allocator, .metal, null);
+    var device = try @import("../backends/compute_context.zig").BackendContext.init(allocator, backend, null);
     defer device.deinit(allocator);
     const cb = device.computeBackend();
     const projector = try ProjectorStore.open(allocator, projector_path);
@@ -10634,7 +10725,7 @@ test "gemma4 video CUDA projects resident frames and matches native patch projec
             try std.testing.expectEqual(@as(usize, 32), fallback.timestamps_us.len);
             try std.testing.expectEqual(@as(i64, 0), fallback.timestamps_us[0]);
             try std.testing.expectEqual(@as(i64, 60000000), fallback.timestamps_us[31]);
-            const prompt = try @import("gemma4_multimodal.zig").expandVideoPromptText(a, "<|video|>", fallback.timestamps_us, false);
+            const prompt = try @import("gemma4_multimodal.zig").expandVideoPromptText(a, "<|video|>", fallback.timestamps_us, .none);
             defer a.free(prompt);
             try std.testing.expect(std.mem.endsWith(u8, prompt, "01:00 <|image|>"));
         }
@@ -13015,7 +13106,7 @@ test "gemma4 decoded PCM frontend matches encoded audio without codec work" {
     defer encoded.deinit();
     var decoded = try prepareAudioPcmBounded(a, pcm, 128, true, false, 480000, false);
     defer decoded.deinit();
-    const encoded_frames = try prepareGemma4RawAudioFrames(a, bytes, 640, 750);
+    const encoded_frames = try prepareGemma4RawAudioFrames(a, bytes, .{}, 640, 750);
     defer a.free(encoded_frames);
     const pcm_frames = try prepareGemma4RawAudioFramesPcm(a, pcm, 640, 750);
     defer a.free(pcm_frames);
@@ -13753,17 +13844,17 @@ test "Gemma4 CUDA audio prompt admission follows loaded frontend geometry" {
     var cfg = AudioConfig{ .text_hidden = 4, .audio_hidden = 4, .output_hidden = 4, .intermediate_size = 8, .block_count = 1, .head_count = 1, .mel_bins = 128, .layer_norm_eps = 1e-5 };
     const encoded = [_]AudioInput{.{ .encoded = bytes }};
     const pcm = [_]AudioInput{.{ .pcm = .{ .samples = &samples, .sample_rate = 16000 } }};
-    try std.testing.expectEqual(@as(usize, 14), try audioPromptTokenAllowanceForConfig(cfg, &encoded));
-    try std.testing.expectEqual(@as(usize, 14), try audioPromptTokenAllowanceForConfig(cfg, &pcm));
+    try std.testing.expectEqual(@as(usize, 14), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &encoded));
+    try std.testing.expectEqual(@as(usize, 14), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &pcm));
     cfg.max_audio_samples = 3200;
-    try std.testing.expectEqual(@as(usize, 9), try audioPromptTokenAllowanceForConfig(cfg, &encoded));
+    try std.testing.expectEqual(@as(usize, 9), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &encoded));
     cfg.direct_unified = true;
     cfg.raw_samples_per_token = 320;
     cfg.max_direct_audio_tokens = 100;
-    try std.testing.expectEqual(@as(usize, 24), try audioPromptTokenAllowanceForConfig(cfg, &encoded));
+    try std.testing.expectEqual(@as(usize, 24), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &encoded));
     const combined = [_]AudioInput{ encoded[0], pcm[0] };
-    try std.testing.expectEqual(@as(usize, 48), try audioPromptTokenAllowanceForConfig(cfg, &combined));
+    try std.testing.expectEqual(@as(usize, 48), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &combined));
     cfg.max_direct_audio_tokens = 12;
-    try std.testing.expectEqual(@as(usize, 16), try audioPromptTokenAllowanceForConfig(cfg, &pcm));
-    try std.testing.expectError(error.UnsupportedAudioFormat, audioPromptTokenAllowanceForConfig(cfg, &.{.{ .pcm = .{ .samples = &samples, .sample_rate = 0 } }}));
+    try std.testing.expectEqual(@as(usize, 16), try audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &pcm));
+    try std.testing.expectError(error.UnsupportedAudioFormat, audioPromptTokenAllowanceForConfig(std.testing.allocator, cfg, &.{.{ .pcm = .{ .samples = &samples, .sample_rate = 0 } }}));
 }

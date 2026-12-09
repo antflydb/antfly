@@ -222,5 +222,100 @@
     ],
     "frozen_ids_per_request": 32,
     "decision": "Leave the existing replay shader outside production dispatch; its warm median saving was 1.5 ms across 31 decode steps."
+  },
+  "native_package": {
+    "rows": [
+      {
+        "arm": "native-control512",
+        "token_count": 512,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3498,
+        "first_decode_ms": 6864,
+        "fresh_kv_repeat_prefill_ms": 3257,
+        "fresh_kv_repeat_decode_ms": 6697,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0"
+        ],
+        "report_sha256": "eaa7a661269e0d3aea1e0d7f98a89b26359e8872c9cfeaf88fa02a9d5bad36a8"
+      },
+      {
+        "arm": "native-fused-observe",
+        "token_count": 32,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3550,
+        "first_decode_ms": 426,
+        "fresh_kv_repeat_prefill_ms": 3261,
+        "fresh_kv_repeat_decode_ms": 392,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0",
+          "qkv_native_pso: pipelines=1 dispatched=1550"
+        ],
+        "report_sha256": "35237f86c17b7bb48b02deaf908ceca281c946739ed3305d6f293bbd665c06a1"
+      },
+      {
+        "arm": "native-fused512",
+        "token_count": 512,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3500,
+        "first_decode_ms": 6502,
+        "fresh_kv_repeat_prefill_ms": 3249,
+        "fresh_kv_repeat_decode_ms": 6332,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0"
+        ],
+        "report_sha256": "6f1f2243e5f607c930416b615e3d1e71f4e74d2dbe8c15fe1e8fc4af573c1f46"
+      },
+      {
+        "arm": "native-original-fused512",
+        "token_count": 512,
+        "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3495,
+        "first_decode_ms": 6437,
+        "fresh_kv_repeat_prefill_ms": 3258,
+        "fresh_kv_repeat_decode_ms": 6398,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0"
+        ],
+        "report_sha256": "67e55e0e5bc366e624723f5ba9305474d6c0b730b87d0596cdfb8c94bf939faa"
+      },
+      {
+        "arm": "native-original-tail-fused512",
+        "token_count": 512,
+        "prompt_ids_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+        "output_ids_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3423,
+        "first_decode_ms": 6434,
+        "fresh_kv_repeat_prefill_ms": 3185,
+        "fresh_kv_repeat_decode_ms": 6333,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0"
+        ],
+        "report_sha256": "afc944c9fc4266ce05d5ad4463ca098524673ff0847b43e50e6bb49a07ec98e9"
+      },
+      {
+        "arm": "native-tail-fused512",
+        "token_count": 512,
+        "prompt_ids_sha256": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2",
+        "output_ids_sha256": "287ca9458797d64af2f950f3e1cef6434e009ccc69c221f0f0ca775142a239aa",
+        "package_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
+        "first_prefill_ms": 3447,
+        "first_decode_ms": 6437,
+        "fresh_kv_repeat_prefill_ms": 3182,
+        "fresh_kv_repeat_decode_ms": 6334,
+        "markers": [
+          "fresh_kv_repeat: prompt_rows=3750 cached_prompt=0"
+        ],
+        "report_sha256": "91bd1ff2143cde296684124aba73c54eebee3680c32d02a06573360bf71863ec"
+      }
+    ]
   }
 }

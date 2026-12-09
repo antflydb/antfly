@@ -719,6 +719,7 @@ pub const DecodeContext = struct {
     decoder_runtime_resident_kv_position_offset: ?usize = null,
     sliding_window: usize = 0,
     attn_or_mask: ?[]const u8 = null,
+    frame_visibility_on_sliding_layers: bool = false,
     kv_cache: ?KvCacheView = null,
     kv_manager: ?*runtime.kv.manager.KvManager = null,
     kv_storage: ?*runtime.kv.storage_runtime.KvStorageRuntime = null,
@@ -3063,7 +3064,7 @@ pub fn nativeSharedKvPrefillEnabled(config: Config) bool {
     return @import("../execution/gemma4_native_plan.zig").cpuSharedKvPrefillDefault(config);
 }
 
-fn sharedKvPrefillBoundaryForBackend(cb: *const ComputeBackend, config: Config, dc: DecodeContext) ?usize {
+pub fn sharedKvPrefillBoundaryForBackend(cb: *const ComputeBackend, config: Config, dc: DecodeContext) ?usize {
     // Functional prefill owns its donor values and has no paged backend state.
     // Its traced and ordinary calls must select the same structural boundary.
     const supports_functional = hasFunctionalPrefillKv(dc) or cb.kind() == .native or (build_options.enable_cuda and cb.kind() == .cuda and
@@ -7095,7 +7096,7 @@ fn decoderBlockImpl(
                 var attention = attentionContext(seq_len, decode_context);
                 attention.layer_index = kv_layer_index;
                 attention.skip_kv_write = shares_kv;
-                attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+                setLayerAttentionWindow(&attention, config, layer, decode_context);
                 if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
                 break :blk attention;
             },
@@ -7163,7 +7164,7 @@ fn decoderBlockImpl(
                 var attention = attentionContext(seq_len, decode_context);
                 attention.layer_index = kv_layer_index;
                 attention.skip_kv_write = shares_kv;
-                attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+                setLayerAttentionWindow(&attention, config, layer, decode_context);
                 if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
                 break :blk attention;
             },
@@ -7516,7 +7517,7 @@ fn decoderBlockImpl(
                             var attention = attentionContext(seq_len, decode_context);
                             attention.layer_index = kv_layer_index;
                             attention.skip_kv_write = shares_kv;
-                            attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+                            setLayerAttentionWindow(&attention, config, layer, decode_context);
                             if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
                             break :blk attention;
                         },
@@ -7555,7 +7556,7 @@ fn decoderBlockImpl(
                             var attention = attentionContext(seq_len, decode_context);
                             attention.layer_index = kv_layer_index;
                             attention.skip_kv_write = shares_kv;
-                            attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+                            setLayerAttentionWindow(&attention, config, layer, decode_context);
                             if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
                             break :blk attention;
                         },
@@ -10611,7 +10612,7 @@ pub fn applyPreparedAttention(
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
-    attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+    setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) attention.sliding_window = 0;
     if (config.hasQwen35VisionArchitectureContract() and attention.sliding_window == 0) {
         if (decode_context) |dc| if (dc.packed_query_lengths) |lengths| {
@@ -10946,7 +10947,7 @@ fn applyAttentionWithSinkWithCleanup(
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
-    attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+    setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) {
         attention.sliding_window = 0;
     }
@@ -11335,7 +11336,7 @@ pub fn applyAttentionResidualWithCleanup(
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
-    attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+    setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) {
         attention.sliding_window = 0;
     }
@@ -11429,7 +11430,7 @@ pub fn applyPreparedAttentionResidual(
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
-    attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+    setLayerAttentionWindow(&attention, config, layer, decode_context);
     if (disableSlidingAttentionDebug()) {
         attention.sliding_window = 0;
     }
@@ -11526,6 +11527,32 @@ test "shared KV placeholder rows preserve BF16 rotary capture geometry" {
 /// interpreter's ExecuteOptions.
 pub fn attentionContextFromDecode(dc: *const DecodeContext) ops.AttentionContext {
     return attentionContext(dc.total_sequence_len, dc);
+}
+
+fn setLayerAttentionWindow(attention: *ops.AttentionContext, config: Config, layer: usize, decode_context: ?*const DecodeContext) void {
+    attention.sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+    // Gemma 4 applies frame visibility on sliding layers. Global layers
+    // retain the causal mask for every modality.
+    if (attention.sliding_window == 0) if (decode_context) |context| {
+        if (context.frame_visibility_on_sliding_layers) attention.attn_or_mask = null;
+    };
+}
+
+test "Gemma 4 frame visibility is omitted only on global layers" {
+    const cfg = Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024, .sliding_window_pattern = 2 };
+    const mask = [_]u8{ 0, 1, 0, 0 };
+    var decode = DecodeContext{ .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .attn_or_mask = &mask };
+    var global = attentionContext(2, &decode);
+    setLayerAttentionWindow(&global, cfg, 1, &decode);
+    try std.testing.expectEqualSlices(u8, &mask, global.attn_or_mask.?);
+
+    decode.frame_visibility_on_sliding_layers = true;
+    setLayerAttentionWindow(&global, cfg, 1, &decode);
+    try std.testing.expect(global.attn_or_mask == null);
+    var sliding = attentionContext(2, &decode);
+    setLayerAttentionWindow(&sliding, cfg, 0, &decode);
+    try std.testing.expectEqual(@as(usize, 1024), sliding.sliding_window);
+    try std.testing.expectEqualSlices(u8, &mask, sliding.attn_or_mask.?);
 }
 
 fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.AttentionContext {
