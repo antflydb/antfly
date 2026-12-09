@@ -142,19 +142,29 @@ fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, oper
 }
 
 fn storeDecoderReadinessCall(comptime Service: type, comptime required_version: u16) *const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness {
+    return decoderReadinessCall(Service, required_version, metadata_api.StoreDecoderReadiness);
+}
+
+fn decoderReadinessCall(comptime Service: type, comptime required_version: u16, comptime Result: type) *const fn (*anyopaque, operation.RequestContext) anyerror!Result {
     return struct {
-        fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
+        fn call(ptr: *anyopaque, request: operation.RequestContext) !Result {
             const svc: *Service = @ptrCast(@alignCast(ptr));
             const proof = try svc.ensureTableTopologyProtocolReadyWithContext(request, required_version);
+            const incarnation = proof.metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             const activation = (try store.topologyActivation(svc.metadata_group_id)) orelse return error.TableTopologyProtocolUpgradeRequired;
             if (!activation.satisfies(.{
                 .version = required_version,
-                .incarnation = proof.metadata_incarnation orelse return error.MetadataIncarnationUnavailable,
+                .incarnation = incarnation,
                 .member_count = proof.protected_member_count,
                 .membership_fingerprint = proof.protected_membership_fingerprint,
             })) return error.TableTopologyProtocolUpgradeRequired;
             try svc.validateTableTopologyProtocolReadinessWithContext(request, proof);
+            if (comptime Result == metadata_api.GraphPublicationJournalReadiness) return .{
+                .activated_version = activation.version,
+                .metadata_group_id = svc.metadata_group_id,
+                .metadata_incarnation = incarnation,
+            };
             return .{ .activated_version = activation.version };
         }
     }.call;
@@ -221,6 +231,22 @@ test "store-root readiness returns only an exact durable v17 activation" {
     signing_fake.store.activation.?.member_count += 1;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, signing_call(&signing_fake, .{}));
     try std.testing.expect(!signing_fake.validated);
+
+    var graph_proof = proof;
+    graph_proof.required_version = protocol.graph_publication_journal_version;
+    var graph_fake: Fake = .{ .store = .{ .activation = activation }, .proof = graph_proof };
+    const graph_call = comptime decoderReadinessCall(Fake, protocol.graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, graph_call(&graph_fake, .{}));
+    graph_fake.store.activation.?.version = protocol.graph_publication_journal_version;
+    try std.testing.expectEqualDeep(metadata_api.GraphPublicationJournalReadiness{
+        .activated_version = protocol.graph_publication_journal_version,
+        .metadata_group_id = graph_fake.metadata_group_id,
+        .metadata_incarnation = incarnation,
+    }, try graph_call(&graph_fake, .{}));
+    graph_fake.validated = false;
+    graph_fake.store.activation.?.membership_fingerprint[0] ^= 1;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, graph_call(&graph_fake, .{}));
+    try std.testing.expect(!graph_fake.validated);
 }
 
 test "system catalog schema reader readiness binds exact durable membership after activation" {
@@ -292,6 +318,7 @@ pub const AdminSource = struct {
         ensure_store_root_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreRootReadiness = null,
         ensure_store_root_signing_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreRootReadiness = null,
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
+        ensure_graph_publication_journal_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.GraphPublicationJournalReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
@@ -405,6 +432,11 @@ pub const AdminSource = struct {
     pub fn ensureStoreRootSigningReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.StoreRootReadiness {
         const fn_ptr = self.vtable.ensure_store_root_signing_readiness orelse return error.UnsupportedOperation;
         return try fn_ptr(self.ptr, request);
+    }
+
+    pub fn ensureGraphPublicationJournalReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.GraphPublicationJournalReadiness {
+        const fn_ptr = self.vtable.ensure_graph_publication_journal_readiness orelse return error.UnsupportedOperation;
+        return fn_ptr(self.ptr, request);
     }
 
     pub fn ensureSchemaReaderReadiness(self: AdminSource, request: operation.RequestContext) !metadata_api.StoreDecoderReadiness {
@@ -738,6 +770,7 @@ pub const AdminSource = struct {
                 .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataService),
                 .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").store_root_signing_decoder_version),
                 .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataService),
+                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataServiceLinearizableSnapshot,
                 .runtime_topology = metadataServiceRuntimeTopology,
                 .status = metadataServiceStatus,
@@ -816,6 +849,7 @@ pub const AdminSource = struct {
                 .ensure_store_root_readiness = comptime storeRootReadinessCall(service.MetadataHttpService),
                 .ensure_store_root_signing_readiness = comptime storeDecoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").store_root_signing_decoder_version),
                 .ensure_schema_reader_readiness = comptime schemaReaderReadinessCall(service.MetadataHttpService),
+                .ensure_graph_publication_journal_readiness = comptime decoderReadinessCall(service.MetadataHttpService, @import("topology_protocol.zig").graph_publication_journal_version, metadata_api.GraphPublicationJournalReadiness),
                 .linearizable_snapshot = metadataHttpServiceLinearizableSnapshot,
                 .runtime_topology = metadataHttpServiceRuntimeTopology,
                 .status = metadataHttpServiceStatus,
@@ -2193,6 +2227,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_store_root_readiness, httpx.Handler.bind(self, metadataStoreRootReadiness));
         try server.post(routes.Routes.internal_store_root_signing_readiness, httpx.Handler.bind(self, metadataStoreRootSigningReadiness));
         try server.post(routes.Routes.internal_schema_reader_readiness, httpx.Handler.bind(self, metadataSchemaReaderReadiness));
+        try server.post(routes.Routes.internal_graph_publication_journal_readiness, httpx.Handler.bind(self, metadataGraphPublicationJournalReadiness));
         try server.post(routes.Routes.internal_linearizable_snapshot, httpx.Handler.bind(self, metadataLinearizableSnapshot));
         try server.post(routes.Routes.internal_provisioning_snapshot, httpx.Handler.bind(self, metadataProvisioningSnapshot));
         try server.post(routes.Routes.internal_restore_staging_authority, httpx.Handler.bind(self, metadataRestoreStagingAuthority));
@@ -2758,6 +2793,15 @@ pub const MetadataHttpServer = struct {
             return ctx.status(403).text("authenticated service required");
         const request = requestContext(ctx);
         const result = self.source.ensureStoreRootSigningReadiness(request) catch |err| return metadataMutationError(ctx, err);
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return self.trackedJson(ctx, result);
+    }
+
+    fn metadataGraphPublicationJournalReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        if (ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
+            return ctx.status(403).text("authenticated service required");
+        const request = requestContext(ctx);
+        const result = self.source.ensureGraphPublicationJournalReadiness(request) catch |err| return metadataMutationError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return self.trackedJson(ctx, result);
     }

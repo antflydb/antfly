@@ -265,6 +265,12 @@ pub const StoreDecoderReadiness = struct {
 };
 pub const StoreRootReadiness = StoreDecoderReadiness;
 
+pub const GraphPublicationJournalReadiness = struct {
+    activated_version: u16,
+    metadata_group_id: u64,
+    metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation,
+};
+
 pub const AdminSnapshot = struct {
     /// Compact observational peer view. Never substitutes for a catalog view.
     peer_view: bool = false,

@@ -21,10 +21,12 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from threading import Barrier
 
 import pytest
 import requests
+import conftest as harness
 from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
 from helpers import (
     assert_created_index,
@@ -39,6 +41,7 @@ from test_backup_restore import (
     _seed_cluster_docs_when_writable,
     three_by_three_backup_cluster as replicated_cluster_fixture,
 )
+from test_managed_raft_upgrade import record_traffic
 
 three_by_three_backup_cluster = replicated_cluster_fixture
 
@@ -345,6 +348,119 @@ def generated_dag(dag_raft_api):
         return None
 
     return api, table, root, leaf, fact, relation, inspection
+
+
+@pytest.mark.fresh_antfly_process
+@pytest.mark.parametrize(
+    "profile", ("legacy-opt-out", "metadata-unavailable", "previous-metadata", "ready")
+)
+def test_generated_dag_upload_journal_rollout(profile, monkeypatch, request):
+    if os.environ.get("ANTFLY_STATEFUL_URL"):
+        pytest.skip("requires a test-owned metadata and data process")
+    if profile == "previous-metadata":
+        previous = os.environ.get("ANTFLY_PRE_GRAPH_JOURNAL_BIN")
+        if not previous:
+            pytest.skip("Set ANTFLY_PRE_GRAPH_JOURNAL_BIN to a preserved package")
+        previous = harness.resolve_binary_path(previous)
+        current = harness.resolve_binary_path(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+        )
+        assert os.path.isfile(previous) and os.path.isfile(current)
+        assert not os.path.samefile(previous, current)
+        original_metadata_command = harness._metadata_command
+
+        def metadata_command(_binary, **kwargs):
+            return original_metadata_command(previous, **kwargs)
+
+        monkeypatch.setattr(harness, "_metadata_command", metadata_command)
+    journal_route = "/internal/v1/catalog/graph-publication-journal-readiness"
+    catalog_route = "/internal/v1/system-catalog"
+    original_command = harness._data_command
+    traffic = []
+    denied_readiness = []
+
+    with ExitStack() as cleanup:
+
+        def deny(path, _):
+            if path == journal_route and profile == "metadata-unavailable":
+                denied_readiness.append(path)
+                return True
+            return False
+
+        def data_command(*args, **kwargs):
+            port = int(kwargs["metadata_admin_base_uri"].rsplit(":", 1)[1])
+            proxy, attempts = record_traffic(
+                cleanup,
+                port,
+                catalog_route,
+                deny=deny,
+            )
+            traffic.append(attempts)
+            return original_command(
+                *args, **{**kwargs, "metadata_admin_base_uri": proxy}
+            )
+
+        monkeypatch.setattr(harness, "_data_command", data_command)
+        monkeypatch.setenv(
+            "ANTFLY_ARTIFACT_UPLOAD_JOURNAL",
+            "0" if profile == "legacy-opt-out" else "1",
+        )
+        api, table, root, leaf, fact, relation, inspection = request.getfixturevalue(
+            "generated_dag"
+        )
+        api.batch_write(table, inserts={fact: relation(leaf, root)})
+
+        def rejected():
+            report = inspection(fact)
+            return report if report and report.get("latest_rejection") else None
+
+        rejection = wait_until(rejected, timeout_s=120, interval_s=0.5)
+        assert rejection and rejection["latest_rejection"]["code"] == "graph_cycle", (
+            api.debug_logs()
+        )
+        api.batch_write(table, inserts={fact: relation(leaf, "30-other")})
+
+        def repaired():
+            report = inspection(fact)
+            return report if report and report["output_status"] == "repaired" else None
+
+        assert wait_until(repaired, timeout_s=120, interval_s=0.5), api.debug_logs()
+        admissions = {}
+        observed_readiness = []
+        for stream in traffic:
+            for method, path, status, body in stream:
+                if method == "POST" and path == journal_route:
+                    observed_readiness.append(status)
+                if method != "POST" or status != 200 or not body:
+                    continue
+                command = body.get("sql_prepared_mutate", {}).get("operation", {})
+                admit = command.get("admit", {})
+                if admit.get("identity", {}).get("kind") == "graph_commit":
+                    sources = [
+                        p
+                        for p in admit["participants"]
+                        if p["dag"].get("publication_upload")
+                    ]
+                    if sources:
+                        assert len(sources) == 1
+                        identity = json.dumps(admit["identity"]["operation_id"])
+                        assert admissions.setdefault(identity, sources[0]) == sources[0]
+        if profile == "ready":
+            assert 200 in observed_readiness, api.debug_logs()
+        elif profile == "previous-metadata":
+            assert observed_readiness and set(observed_readiness) <= {404, 405, 426}, (
+                api.debug_logs()
+            )
+        else:
+            assert not observed_readiness, api.debug_logs()
+        assert bool(denied_readiness) == (profile == "metadata-unavailable"), (
+            api.debug_logs()
+        )
+        assert len(admissions) >= 2, api.debug_logs()
+        # This test owns one table. Metadata records its physical name.
+        assert len({source["table_name"] for source in admissions.values()}) == 1
+        for source in admissions.values():
+            assert source["dag"].get("standby_journal", False) == (profile == "ready")
 
 
 @pytest.mark.fresh_antfly_process

@@ -1771,6 +1771,7 @@ pub const ApiHttpServerConfig = struct {
     shard_ops: ?raft_mod.ShardOperationAdapter = null,
     shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
     routed_raft_batch_writer: ?internal_group_operations.RoutedRaftBatchWriter = null,
+    graph_upload_journal_readiness: ?internal_group_operations.GraphUploadJournalReadiness = null,
     native_source_plan_control: ?@import("source_plan_operations.zig").ControlPort = null,
     native_source_plan_observe: ?@import("source_plan_operations.zig").ObservePort = null,
     native_source_scope_control: ?@import("source_scope_control_operations.zig").Port = null,

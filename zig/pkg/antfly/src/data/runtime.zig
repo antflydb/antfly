@@ -10306,6 +10306,7 @@ pub const DataServer = struct {
             self.routedRaftBatchWriter()
         else
             null;
+        api_server_cfg.graph_upload_journal_readiness = if (linked_storage and self.data_raft != null) .{ .ptr = self, .check = checkGraphUploadJournalReadiness } else null;
         api_server_cfg.native_source_plan_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourcePlanControlOperation } else null;
         api_server_cfg.native_source_plan_observe = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = sourcePlanObserveOperation } else null;
         api_server_cfg.native_source_scope_control = if (linked_storage and self.data_raft != null) .{ .ptr = self, .execute_fn = sourceScopeControlOperation } else null;
@@ -10718,14 +10719,13 @@ pub const DataServer = struct {
         if (comptime !linked_storage) return null;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const protocol = @import("../common/data_raft_protocol.zig");
-        const prefer_journal = !graph_publication and if (platform.env.getenvSlice("ANTFLY_ARTIFACT_UPLOAD_JOURNAL")) |value| std.mem.eql(u8, value, "1") else false;
-        if (!prefer_journal) {
+        const prefer_journal = if (platform.env.getenvSlice("ANTFLY_ARTIFACT_UPLOAD_JOURNAL")) |value| std.mem.eql(u8, value, "1") else false;
+        if (!graph_publication and !prefer_journal) {
             const durable = self.durableDataRaftBatchProtocolVersion(group) catch |err| switch (err) {
                 error.UnsupportedOperation => return null,
                 else => return err,
             };
-            const required = if (graph_publication) protocol.batch_graph_upload_journal_protocol_version else protocol.batch_artifact_standby_journal_protocol_version;
-            if (durable < required) return null;
+            if (durable < protocol.batch_artifact_standby_journal_protocol_version) return null;
         }
 
         const term = leader: {
@@ -10760,6 +10760,17 @@ pub const DataServer = struct {
             if (existing) |format| {
                 begin.standby_journal = format != .legacy;
                 begin.graph_journal = format == .graph;
+            } else if (prefer_journal) {
+                const ready = self.graphUploadJournalReady(a, table, &snapshot, route, cancellation) catch |err| switch (err) {
+                    error.Canceled, error.Cancelled, error.DeadlineExceeded, error.Timeout => ready: {
+                        try cancellation.check();
+                        break :ready false;
+                    },
+                    error.GraphConstraintNotReady, error.TableTopologyProtocolUpgradeRequired, error.Unsupported, error.UnsupportedOperation, error.StoreRootReadinessUnavailable, error.MissingMetadataApi, error.Unavailable => false,
+                    else => return err,
+                };
+                begin.standby_journal = ready;
+                begin.graph_journal = ready;
             }
             return term;
         }
@@ -10770,6 +10781,31 @@ pub const DataServer = struct {
         });
         begin.standby_journal = existing orelse prefer_journal;
         return term;
+    }
+
+    fn graphUploadJournalReady(self: *DataServer, a: std.mem.Allocator, table: []const u8, snapshot: *const antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, source: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) !bool {
+        const metadata = self.remote_metadata orelse return false;
+        if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return false;
+        const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+        const token = deadline.token();
+        if (!try self.readDagActivationControl(a, table, token, bool, source, UploadJournalReadiness{ .role = .source })) return false;
+        const bindings = try self.readDagSourceBindings(a, table, source, token);
+        if (bindings.len == 0) return false;
+        var authorities: std.AutoHashMapUnmanaged([24]u8, void) = .empty;
+        for (bindings) |binding| {
+            // The source profile includes the authority decoder and reader.
+            if (!std.mem.eql(u8, &source.namespace, &binding.authority_namespace)) try authorities.put(a, binding.authority_namespace, {});
+        }
+        for (snapshot.ranges) |range| {
+            if (authorities.count() == 0) break;
+            try token.check();
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+            if (!authorities.remove(route.namespace)) continue;
+            if (!try self.readDagActivationControl(a, table, token, bool, route, UploadJournalReadiness{ .role = .authority })) return false;
+        }
+        if (authorities.count() != 0) return error.GraphConstraintOwnerChanged;
+        var signal = antfly.common.http.http_common.RequestCancellation.fromToken(token);
+        return metadata.graphPublicationJournalReady(source.fence, .{ .deadline_ns = deadline.deadline_ns.?, .io = self.dataRaftIo(), .cancellation = &signal });
     }
 
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
@@ -17966,6 +18002,61 @@ pub const DataServer = struct {
         };
     }
 
+    const UploadJournalReadiness = @import("antfly_local_sources").storage_db_dag_activation_contract.UploadJournalReadiness;
+
+    /// Preflight the exact leader and applying members of one participating
+    /// group. The ordered write still owns activation and must recheck its
+    /// protocol floor and standby slots at proposal time.
+    fn checkGraphUploadJournalReadiness(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, role: UploadJournalReadiness.Role) !bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const raft = self.data_raft orelse return false;
+        if (fence.route.execution != .raft) return error.InvalidArgument;
+        const normalized = try context.platformDeadline();
+        const deadline = normalized.deadline_ns orelse platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+        const catalog = antfly.public_api.table_catalog;
+        const budget: catalog.RoutingBudget = .{ .deadline_ns = deadline, .cancellation = normalized.cancellation };
+        try catalog.validateRaftDecision(self.write_source.catalog, table, fence, budget);
+
+        const protocol = @import("../common/data_raft_protocol.zig");
+        const replication = @import("../storage/hot_standby/replication_api.zig");
+        const required: u16 = switch (role) {
+            .source => protocol.batch_graph_upload_journal_protocol_version,
+            .authority => protocol.batch_graph_receipt_release_protocol_version,
+        };
+        const reader: u32 = switch (role) {
+            .source => replication.graph_upload_begin_journal_reader,
+            .authority => replication.dag_receipt_release_journal_reader,
+        };
+        if (data_raft_batch.protocol_version < required or !self.artifactJournalStandbysSupport(reader)) return false;
+
+        const group = fence.route.group_id;
+        const captured = capture: {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
+            if (!host.isLocalLeader(group)) return error.NotLeader;
+            break :capture .{ .term = status.hard.current_term, .plan = try self.dataRaftProtocolProbePlanLocked(a, raft, group, status.conf_state, host.cfg.local_node_id) };
+        };
+        var plan = captured.plan;
+        defer plan.deinit(a);
+        var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(normalized.cancellation);
+        const probe_deadline = self.dataRaftMonotonicNs() +| (deadline -| platform_time.monotonicNs());
+        const preflight = self.dataRaftBatchProtocolPreflight(a, plan, required, probe_deadline, &cancellation);
+        try budget.checkpoint();
+        if (preflight.activatable_version < required) return false;
+        try catalog.validateRaftDecision(self.write_source.catalog, table, fence, budget);
+        {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            const host = raft.host.http_host.host;
+            const status = host.raftStatus(group) orelse return error.GroupLeaderUnavailable;
+            if (!host.isLocalLeader(group) or status.hard.current_term != captured.term) return error.NotLeader;
+            if (preflight.conf_state_fingerprint != dataRaftConfStateFingerprint(status.conf_state)) return false;
+        }
+        return self.artifactJournalStandbysSupport(reader);
+    }
+
     fn readDagActivationControlBounded(
         self: *DataServer,
         allocator: std.mem.Allocator,
@@ -17983,10 +18074,10 @@ pub const DataServer = struct {
         try route.validate();
         const json = try std.json.Stringify.valueAlloc(allocator, control, .{ .emit_strings_as_arrays = true });
         defer allocator.free(json);
+        var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
+        budget.cancellation = cancellation;
         if (self.read_source.distributed_router) |router| {
             const group_id = route.fence.route.group_id;
-            var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
-            budget.cancellation = cancellation;
             var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
             defer target.deinit(allocator);
             if (target == .remote) {
@@ -18001,11 +18092,22 @@ pub const DataServer = struct {
                     .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
                     .catalog_route_fence = route.fence,
                     .relational_topology_json = json,
-                }) catch |err| return dagLookupError(err);
+                }) catch |err| {
+                    if (comptime @TypeOf(control) == UploadJournalReadiness) switch (err) {
+                        // Servers that predate this control reject its mode.
+                        // An unconfirmed peer cannot admit the journal.
+                        error.UnexpectedHttpStatus, error.CatalogRouteFenceUnsupported => return false,
+                        else => {},
+                    };
+                    return dagLookupError(err);
+                };
                 defer response.deinit(allocator);
                 try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
                 return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
             }
+        }
+        if (comptime @TypeOf(control) == UploadJournalReadiness) {
+            return checkGraphUploadJournalReadiness(self, allocator, .{ .deadline_ns = budget.clock.deadline_ns, .cancellation = cancellation }, table, route.fence, control.role);
         }
         var reads = self.read_source.source();
         reads.route_fence = route.fence;
@@ -39524,6 +39626,18 @@ const RemoteMetadataSource = struct {
                 return client.schemaReaderReadiness(base_uri);
             }
         }.call, {});
+    }
+
+    fn graphPublicationJournalReady(self: *RemoteMetadataSource, fence: antfly.metadata_api.CatalogRouteFence, request_budget: antfly.metadata_http_client.RequestBudget) !bool {
+        return self.withMetadataApiClientBudget(bool, struct {
+            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, expected: antfly.metadata_api.CatalogRouteFence, budget: ?antfly.metadata_http_client.RequestBudget) !bool {
+                const ready = (try client.graphPublicationJournalReadiness(base_uri, budget)) orelse return error.UnsupportedOperation;
+                if (ready.metadata_group_id != expected.metadata_group_id) return error.MetadataGroupMismatch;
+                const incarnation = expected.metadata_incarnation orelse return error.MetadataIncarnationUnavailable;
+                if (!std.mem.eql(u8, &incarnation, &ready.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+                return true;
+            }
+        }.call, fence, request_budget);
     }
 
     fn reportNodeStatus(self: *RemoteMetadataSource, report: antfly.metadata.table_manager.StoreStatusReport) !void {

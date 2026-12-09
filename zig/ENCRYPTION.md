@@ -973,9 +973,31 @@ coordinator acknowledges it. Data Raft protocol 92 carries the release
 command. Journal format 51 and Data Raft protocol 93 bind the graph
 format into the upload manifest when it is created. Recovery can
 identify a staged graph from the manifest before replaying its
-coordinator. Automatic graph upload journaling still requires rollout
-gates across participating data and metadata groups and end-to-end
-qualification of mixed and co-located graph participants.
+coordinator. With `ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1`, a fresh graph upload
+checks the source and bound authority groups before it chooses this format.
+The source requires Data Raft protocol 93 and standby reader 51. A separate
+authority requires Data Raft protocol 92 and standby reader 50. A shared
+group uses the source requirement. The metadata leader must report durable
+protocol 283 or later for the metadata group and incarnation in the route.
+The ordered writes enforce their protocol floors again. An older decoder
+or an unavailable readiness endpoint selects the legacy format for a fresh
+upload. A conflicting owner or metadata identity stops the attempt.
+Retried uploads keep the format of the original manifest, including after
+the environment setting changes. Mixed-version and failover qualification
+of the entire publication path remains in progress.
+
+Run the generated publication rollout test with a current package and a
+preserved package from before the readiness endpoint. It checks the journal
+choice in metadata's admitted transaction, along with cycle rejection and
+successful repair through the public API.
+
+```sh
+ANTFLY_BIN=/path/to/current/antfly \
+ANTFLY_PRE_GRAPH_JOURNAL_BIN=/path/to/previous/antfly \
+uv run --project zig/e2e/antfly pytest -q zig/e2e/antfly/test_graph.py \
+  -k upload_journal_rollout
+```
+
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

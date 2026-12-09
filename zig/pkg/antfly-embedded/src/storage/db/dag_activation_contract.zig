@@ -46,6 +46,7 @@ pub fn isLookupMode(mode: []const u8) bool {
         dag_prepared_source,
         dag_staged_publication_preview,
         dag_artifact_upload_format,
+        dag_upload_journal_readiness,
         dag_authority_receipt,
         dag_accepted_vote,
         dag_accepted_votes,
@@ -53,6 +54,13 @@ pub fn isLookupMode(mode: []const u8) bool {
         dag_bound_domains,
     }, mode) != null;
 }
+
+pub const UploadJournalReadiness = struct {
+    pub const Role = enum { source, authority };
+
+    mode: enum { dag_upload_journal_readiness } = .dag_upload_journal_readiness,
+    role: Role,
+};
 
 pub const AcceptedVoteRequest = struct {
     namespace: [24]u8,

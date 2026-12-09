@@ -3178,6 +3178,7 @@ pub const AntflyApiHandler = struct {
             },
             .reject_unrouted_batch = self.api_server.cfg.routed_raft_batch_writer != null,
             .routed_raft_batch_writer = self.api_server.cfg.routed_raft_batch_writer,
+            .graph_upload_journal_readiness = self.api_server.cfg.graph_upload_journal_readiness,
             .sql_lock_validator = .{ .ptr = self.api_server, .check = struct {
                 fn check(raw: *anyopaque, a: std.mem.Allocator, context: operation_contract.RequestContext, group: u64, table: []const u8, command: @import("antfly_local_sources").storage_pessimistic_lock_control.Command) !@import("antfly_local_sources").storage_pessimistic_lock_control.Command {
                     return @import("sql/session/data_locks.zig").authorize(@ptrCast(@alignCast(raw)), a, context, group, table, command);

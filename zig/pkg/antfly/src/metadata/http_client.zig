@@ -949,26 +949,40 @@ pub const MetadataHttpClient = struct {
         return version != 0;
     }
 
+    pub fn graphPublicationJournalReadiness(self: *MetadataHttpClient, base_uri: []const u8, budget: ?RequestBudget) !?metadata_api.GraphPublicationJournalReadiness {
+        return self.decoderReadiness(metadata_api.GraphPublicationJournalReadiness, base_uri, routes.Routes.internal_graph_publication_journal_readiness, topology_protocol.graph_publication_journal_version, budget);
+    }
+
     fn storeDecoderReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !u16 {
+        const ready = (try self.decoderReadiness(metadata_api.StoreDecoderReadiness, base_uri, route, required_version, null)) orelse return 0;
+        return ready.activated_version;
+    }
+
+    fn decoderReadiness(self: *MetadataHttpClient, comptime Result: type, base_uri: []const u8, route: []const u8, required_version: u16, budget: ?RequestBudget) !?Result {
+        const max_response_bytes = 1024;
         const uri = try join(self.alloc, base_uri, route);
         defer self.alloc.free(uri);
-        var response = try self.executeWithRetry(.{
+        var response = self.executeWithRetryBudget(.{
             .method = .POST,
             .uri = uri,
             .body = "",
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+            .max_response_bytes = max_response_bytes,
+        }, budget) catch |err| switch (err) {
+            error.ResponseTooLarge => return error.InvalidStoreRootReadinessResponse,
+            else => return err,
+        };
         defer response.deinit(self.alloc);
-        if (response.status == 404 or response.status == 405 or response.status == 426) return 0;
+        if (response.status == 404 or response.status == 405 or response.status == 426) return null;
         if (response.status != 200) return error.StoreRootReadinessUnavailable;
-        if (response.body.len > 1024) return error.InvalidStoreRootReadinessResponse;
-        var parsed = parseJson(struct { activated_version: u16 }, self.alloc, response.body) catch
+        if (response.body.len > max_response_bytes) return error.InvalidStoreRootReadinessResponse;
+        var parsed = parseJson(Result, self.alloc, response.body) catch
             return error.InvalidStoreRootReadinessResponse;
         defer parsed.deinit();
         if (parsed.value.activated_version < required_version)
             return error.InvalidStoreRootReadinessResponse;
-        return parsed.value.activated_version;
+        return parsed.value;
     }
 
     pub fn requestNodeShutdown(
@@ -5342,6 +5356,43 @@ test "store-root enrollment status is a body-bound admin read and preserves abse
         .public_key = @splat(1),
     };
     try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
+}
+
+test "metadata http client bounds graph publication readiness and requires a versioned identity" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 426,
+        body: []const u8 = "",
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(.POST, request.method);
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_graph_publication_journal_readiness));
+            try std.testing.expectEqual(@as(?usize, 1024), request.max_response_bytes);
+            if (self.body.len > request.max_response_bytes.?) return error.ResponseTooLarge;
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const endpoint = "http://metadata.invalid";
+    try std.testing.expect((try client.graphPublicationJournalReadiness(endpoint, null)) == null);
+
+    executor.status = 200;
+    const incarnation = "0123456789abcdef0123456789abcdef";
+    executor.body = "{\"activated_version\":282,\"metadata_group_id\":7,\"metadata_incarnation\":\"" ++ incarnation ++ "\"}";
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
+    executor.body = "{\"activated_version\":283,\"metadata_group_id\":7}";
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
+    executor.body = "{\"activated_version\":283,\"metadata_group_id\":7,\"metadata_incarnation\":\"" ++ incarnation ++ "\"}";
+    const result = (try client.graphPublicationJournalReadiness(endpoint, null)).?;
+    try std.testing.expectEqual(@as(u16, 283), result.activated_version);
+    try std.testing.expectEqual(@as(u64, 7), result.metadata_group_id);
+    try std.testing.expectEqualStrings(incarnation, &result.metadata_incarnation);
+
+    const oversized: [1025]u8 = @splat(' ');
+    executor.body = &oversized;
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
 }
 
 test "system catalog index prepare unsupported owner returns after one request" {
