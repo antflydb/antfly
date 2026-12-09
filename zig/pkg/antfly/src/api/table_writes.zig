@@ -21397,7 +21397,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) void {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(owner_entry.group), null) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, self.batchReadAdmission(), null) catch unreachable;
         self.table_activity_mutex.unlock(io);
         defer self.endGroupOperation(table_name, group_id);
 
@@ -21840,20 +21840,17 @@ pub const ProvisionedTableWriteSource = struct {
         self.notifyLocalChange(table_name, .data);
     }
 
-    fn batchReadAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch) GroupReadAdmission {
+    fn batchReadAdmission(self: *ProvisionedTableWriteSource) GroupReadAdmission {
         // Only the explicitly paired reader/writer can safely overlap an open.
         // Other routes must drain readers before adopting a physical DB.
-        const owner = if (group.route_fence != null and group.route_fence.?.route.execution == .native_local)
-            self.groupLocalWriteSource()
-        else
-            self.local_write_source;
+        const owner = if (comptime control_only_storage_sources) self.groupLocalWriteSource() else self.local_write_source;
         return if (owner != null and owner.?.shares_group_owner_with_reads) .shared_owner else .exclusive;
     }
 
     fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
         const trace_id = db_mod.types.write_stall_trace.batch(group.writes.items);
         db_mod.types.write_stall_trace.phase(trace_id, "group_admission");
-        const admission = self.batchReadAdmission(group);
+        const admission = self.batchReadAdmission();
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);

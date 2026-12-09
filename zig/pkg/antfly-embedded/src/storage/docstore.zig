@@ -1184,7 +1184,9 @@ pub const DocStore = struct {
             if (payload_session) |session| try session.prepareCommit();
             if (payload_session) |session| session.primary_commit_attempted = true;
             if (self.runtime) |*runtime| {
+                @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
                 try runtime.commit();
+                @import("db/write_stall_trace.zig").sourcePhase("primary_backend_committed");
             }
             if (payload_session) |session| {
                 session.committed = true;
