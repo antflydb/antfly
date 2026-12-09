@@ -26,7 +26,7 @@ pub const Options = struct {
     database: []const u8,
     issuer: []const u8,
     file_keyring: []const u8,
-    file_cipher: ?enum { @"xchacha20-poly1305", @"aes256-gcm" } = null,
+    file_cipher: ?values.definition.FileCipherOption = null,
     field_keyring: ?[]const u8 = null,
     auth_revision: u64,
     catalog_epoch: u64,
@@ -161,6 +161,7 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const decl = try input.declaration(a);
+    const file_cipher = decl.grants.file_cipher orelse authority.options.file_cipher;
     var policy_id: [16]u8 = undefined;
     try authority.io.io().randomSecure(&policy_id);
     const generation = authority.epoch.load(.acquire);
@@ -169,9 +170,6 @@ pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []
         .issuer = authority.options.issuer,
         .policy = policy,
         .relational_schema = decl.relational_schema,
-        .file_cipher = if (authority.options.file_cipher) |suite| switch (suite) {
-            .@"xchacha20-poly1305" => .xchacha20_poly1305,
-            .@"aes256-gcm" => .aes256_gcm,
-        } else null,
+        .file_cipher = if (file_cipher) |cipher| cipher.suite() else null,
     };
 }

@@ -441,7 +441,9 @@ pub const graph_publication_journal_version: u16 = 283;
 pub const pq_store_root_version: u16 = 284;
 /// Retained checkpoint proof floors and voter approvals.
 pub const managed_checkpoint_pq_version: u16 = 285;
-pub const current_version: u16 = managed_checkpoint_pq_version;
+/// The managed table enrollment can pin the Lite file cipher in its policy.
+pub const managed_table_file_cipher_version: u16 = 286;
+pub const current_version: u16 = managed_table_file_cipher_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

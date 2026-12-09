@@ -26,6 +26,18 @@ pub const IndexReadRole = struct {
     role: []const u8,
 };
 
+pub const FileCipherOption = enum {
+    @"xchacha20-poly1305",
+    @"aes256-gcm",
+
+    pub fn suite(self: FileCipherOption) @import("file_cipher.zig").Suite {
+        return switch (self) {
+            .@"xchacha20-poly1305" => .xchacha20_poly1305,
+            .@"aes256-gcm" => .aes256_gcm,
+        };
+    }
+};
+
 /// Immutable enrollment; changing its meaning requires an explicit migration.
 pub const Policy = struct {
     id: [16]u8,
@@ -46,6 +58,9 @@ pub const Policy = struct {
     /// When present, each role covers the field at the same position.
     decrypt_roles: []const []const u8 = &.{},
     index_read_roles: []const IndexReadRole = &.{},
+    /// Binds a clustered enrollment and its replica checkpoints to the
+    /// chosen Lite suite. Older enrollments omit this field from the digest.
+    file_cipher: ?FileCipherOption = null,
 
     pub fn jsonStringify(self: Policy, writer: anytype) !void {
         try writer.beginObject();
@@ -58,6 +73,8 @@ pub const Policy = struct {
                 self.decrypt_roles.len != 0
             else if (comptime std.mem.eql(u8, name, "index_read_roles"))
                 self.index_read_roles.len != 0
+            else if (comptime std.mem.eql(u8, name, "file_cipher"))
+                self.file_cipher != null
             else if (comptime std.mem.eql(u8, name, "decrypt_role"))
                 self.decrypt_roles.len == 0 or self.decrypt_role.len != 0
             else if (comptime std.mem.eql(u8, name, "field"))
@@ -177,6 +194,7 @@ pub const Grants = struct {
     /// When present, each role covers the field at the same position.
     decrypt_roles: []const []const u8 = &.{},
     index_read_roles: []const IndexReadRole = &.{},
+    file_cipher: ?FileCipherOption = null,
 };
 
 pub const Declaration = struct {

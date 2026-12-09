@@ -1139,6 +1139,12 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     )
     if callspec is not None and callspec.params.get("independent_roles"):
         previous_package = os.environ.get("ANTFLY_PRE_FIELD_ROLES_BIN")
+    elif (
+        callspec is not None
+        and callspec.params.get("file_cipher") is not None
+        and not callspec.params.get("strict_pq")
+    ):
+        previous_package = os.environ.get("ANTFLY_PRE_MANAGED_FILE_CIPHER_BIN")
     elif mixed_relational:
         previous_package = os.environ.get("ANTFLY_PRE_RELATIONAL_COLUMNS_BIN")
     if previous_package:
@@ -1275,10 +1281,21 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
         "independent_roles",
         "strict_pq",
         "checkpoint_compaction",
+        "file_cipher",
     ),
     [
         pytest.param(
-            "protected_document", False, False, False, False, None, id="document"
+            "protected_document", False, False, False, False, None, None, id="document"
+        ),
+        pytest.param(
+            "protected_document",
+            False,
+            False,
+            False,
+            False,
+            None,
+            "aes256-gcm",
+            id="document-aes",
         ),
         pytest.param(
             "protected_document",
@@ -1286,6 +1303,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             False,
             True,
+            None,
             None,
             id="document-strict-pq",
         ),
@@ -1296,6 +1314,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             True,
             "local",
+            None,
             id="document-strict-pq-compaction",
         ),
         pytest.param(
@@ -1305,6 +1324,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             True,
             "transfer",
+            None,
             id="document-strict-pq-compacted-catchup",
         ),
         pytest.param(
@@ -1313,6 +1333,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             False,
             False,
+            None,
             None,
             id="document-leader-failover",
         ),
@@ -1323,6 +1344,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             False,
             None,
+            None,
             id="document-multiple-fields",
         ),
         pytest.param(
@@ -1332,10 +1354,18 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             True,
             False,
             None,
+            None,
             id="document-field-roles",
         ),
         pytest.param(
-            "protected_relational", False, False, False, False, None, id="relational"
+            "protected_relational",
+            False,
+            False,
+            False,
+            False,
+            None,
+            None,
+            id="relational",
         ),
         pytest.param(
             "protected_relational",
@@ -1344,7 +1374,18 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             True,
             "transfer",
+            None,
             id="relational-strict-pq-compacted-catchup",
+        ),
+        pytest.param(
+            "protected_relational",
+            False,
+            False,
+            False,
+            True,
+            "transfer",
+            "aes256-gcm",
+            id="relational-aes-strict-pq-compacted-catchup",
         ),
     ],
 )
@@ -1356,6 +1397,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     independent_roles,
     strict_pq,
     checkpoint_compaction,
+    file_cipher,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -1433,6 +1475,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ),
             "read_role": read_role,
             "write_role": write_role,
+            **({"file_cipher": file_cipher} if file_cipher is not None else {}),
             **decrypt_grants,
         }
     )
@@ -2169,12 +2212,25 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         diagnosis_bytes = diagnosis.encode()
         secrets_to_scan.extend([diagnosis_bytes, base64.b64encode(diagnosis_bytes)])
     cluster.assert_processes_alive()
+    recovered_primaries = []
     for node_id in range(4, 7):
         replica_root = cluster.root / f"data-{node_id}-replicas"
         primary_files = list(replica_root.glob("managed-tables/group-*/primary.aflite"))
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
+        if file_cipher == "aes256-gcm":
+            recovered = list(
+                replica_root.glob("group-*/node-*/cohort-recovery/cut-*/primary.aflite")
+            )
+            recovered_primaries.extend(recovered)
+            for path in primary_files + recovered:
+                with path.open("rb") as primary:
+                    assert b"antfly/lite-file-key/aes256-gcm/v1" in primary.read(
+                        65536
+                    ), path
         assert_no_cleartext(replica_root, tuple(secrets_to_scan))
+    if file_cipher == "aes256-gcm" and checkpoint_compaction == "transfer":
+        assert recovered_primaries, cluster.debug_logs()
     if strict_pq:
 
         def observed_cohort_requests():

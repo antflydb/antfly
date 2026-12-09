@@ -276,6 +276,7 @@ pub const Node = struct {
             .file_keys = opened.keyring.provider(),
             .field_keys = config.field_keys,
             .replica = replica,
+            .file_cipher = if (definition.policy.file_cipher) |cipher| cipher.suite() else null,
             .enrollment = .{ .reserved = .{
                 .file_id = file_id,
                 .tag = policy.ManagedFileProof.tagFor(.reservation, config.operator_secret, binding, file_id),

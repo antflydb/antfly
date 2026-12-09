@@ -283,6 +283,10 @@ const State = struct {
             state.schema_bytes = try scratch.dupe(u8, bytes);
         }
         if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
+        if (cfg.replica != null) {
+            const enrolled_cipher = if (cfg.policy.file_cipher) |cipher| cipher.suite() else null;
+            if (cfg.file_cipher != enrolled_cipher) return error.InvalidProtectedFieldPolicy;
+        }
         state.policy_digest = key_policy.managedTablePolicyDigest(description, cfg.issuer, schema);
         state.file_keys.binding = try bindOwnerPolicy(cfg.policy, state.policy_digest, cfg.replica);
         if (cfg.enrollment == .reserved) {

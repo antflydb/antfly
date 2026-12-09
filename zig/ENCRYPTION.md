@@ -961,6 +961,26 @@ field data-key replacement, and portable backup and restore preserve that
 suite. Changing the mount option selects the suite for subsequent
 enrollments. Upgrade embedded readers and recovery tools before selecting it.
 
+For a new clustered protected document or relational table, add
+`"file_cipher": "aes256-gcm"` to the JSON in
+`antfly.managed_encryption` in the table's `CREATE TABLE` statement.
+The committed enrollment includes the suite in its policy digest, which
+binds the authorized file and replica checkpoint identities. Each data
+owner creates and opens the Lite primary with the enrolled suite.
+Checkpoint recovery writes the recipient's primary with the same suite
+and fresh keys. Upgrade metadata, data nodes, and recovery readers before
+creating a table with this option. Metadata requires decoder protocol 286
+for the reservation. Existing enrollments retain their original format.
+
+The packaged document test rejected enrollment with a protocol-285 metadata
+voter and succeeded after that voter upgraded. The relational test recovered
+a lagging voter from an encrypted checkpoint over strict ML-KEM-1024 and
+ML-DSA-87 TLS. It verified the AES-256-GCM envelope on the recovered primary,
+then cold-started the cohort and checked the protected value and retained SQL
+mutation receipts. The tests also checked all voter roots for the test
+values in raw and base64 form.
+[Clustered enrollment and recovery tests](e2e/antfly/test_managed_enrollment.py)
+
 Set `ANTFLY_LSM_WAL_CIPHER=aes256-gcm` on a process that mounts managed
 encrypted directories. The managed directory API also accepts
 `.wal_cipher = .aes256_gcm`. The setting selects version 3 records for
