@@ -1131,7 +1131,7 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            (primary.artifact_version >= 1 and primary.artifact_version <= wal_checkpoint.managed_directory_version));
+            (primary.artifact_version >= 1 and primary.artifact_version <= wal_checkpoint.managed_aes_version));
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1145,7 +1145,7 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
     const has_store = manifestContainsArtifact(manifest, "store.bin");
     const has_lsm_manifest = manifestContainsArtifact(manifest, primary_lsm_directory_name ++ "/manifest.bin");
     const key_path = primary_lsm_directory_name ++ "/" ++ directory_key.basename;
-    const managed = physical and manifest.primary.artifact_version == wal_checkpoint.managed_directory_version;
+    const managed = physical and wal_checkpoint.isManagedVersion(manifest.primary.artifact_version);
     if (manifestContainsArtifact(manifest, key_path) != managed) return error.InvalidNativeBackupManifest;
     if (physical) {
         if (has_store or !has_lsm_manifest) return error.InvalidNativeBackupManifest;

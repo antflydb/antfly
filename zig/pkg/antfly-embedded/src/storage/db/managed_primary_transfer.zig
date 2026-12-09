@@ -42,7 +42,7 @@ fn readControl(a: Allocator, io: std.Io, dir: Dir, name: []const u8, limit: usiz
 fn loadManifest(a: Allocator, io: std.Io, source: Dir, protection: *const wal.Protection) !manifest.BorrowedManifest {
     const encoded = try readControl(a, io, source, "manifest.bin", checkpoint.max_manifest_bytes);
     defer a.free(encoded);
-    if (checkpoint.version(encoded) != checkpoint.managed_directory_version) return error.InvalidNativeCheckpoint;
+    if (!checkpoint.isManagedVersion(checkpoint.version(encoded))) return error.InvalidNativeCheckpoint;
     const raw = try checkpoint.open(a, protection, encoded);
     errdefer {
         std.crypto.secureZero(u8, raw);
@@ -117,6 +117,7 @@ fn copyRuns(a: Allocator, io: std.Io, source: Dir, target: Dir, parsed: *const m
 pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.Managed, output: Dir, destination_key: keys.Managed, cancellation: Cancellation) !void {
     try cancellation.check();
     if (std.mem.eql(u8, source_key.owner, destination_key.owner)) return error.LsmSplitRequiresDistinctStore;
+    const suite = try @import("../lsm_backend/managed_directory.zig").configuredWalCipher(destination_key);
     var entries = output.iterate();
     if (try entries.next(io) != null) return error.InvalidNativeCheckpointDestination;
     try checkSourceLayout(io, source);
@@ -144,6 +145,7 @@ pub fn writeUnpublished(a: Allocator, io: std.Io, source: Dir, source_key: keys.
     if (!std.crypto.timing_safe.eql([32]u8, next.key, verified.key) or !std.mem.eql(u8, &next.store_id, &verified.store_id)) return error.AuthenticationFailed;
     var fresh = wal.Protection.initForManaged(destination_key.io, &verified);
     defer fresh.deinit();
+    fresh.setWriteSuite(suite);
     const sealed = try checkpoint.seal(a, &fresh, parsed.raw);
     defer a.free(sealed);
 

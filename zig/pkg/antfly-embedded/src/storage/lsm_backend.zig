@@ -12108,7 +12108,7 @@ fn implementationTests() type {
             try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, .{ .wal_protection = &direct }));
         }
 
-        test "protected live manifest recovers an interrupted encrypted edit before the next append" {
+        test "protected live manifest recovers mixed cipher edits and an interrupted AES append" {
             const a = std.testing.allocator;
             const io = std.testing.io;
             const set = repository_mod.manifest_set;
@@ -12132,8 +12132,10 @@ fn implementationTests() type {
             const name = try set.pathAlloc(a, root, id, .journal);
             defer a.free(name);
             const codec = @import("lsm_backend/manifest_edit_cipher.zig");
+            scope.setWriteSuite(.aes256_gcm);
             const wire = try codec.sealAlloc(a, &scope, id, sequence, "partial body that must never reach replay");
             defer a.free(wire);
+            try std.testing.expectEqualStrings("AFMEDIT2", wire[0..8]);
             const saved_size: u64 = blk: {
                 const f = try std.Io.Dir.cwd().openFile(io, name, .{ .mode = .read_write });
                 defer f.close(io);
@@ -12158,6 +12160,7 @@ fn implementationTests() type {
                 try std.testing.expectEqual(saved_size, try db.storage.?.fileSize(name));
                 try db.ingestSortedTableEntries(&.{.{ .key = "third", .value = "complete retry" }});
             }
+            scope.setWriteSuite(.xchacha20_poly1305);
             var db = try Backend.open(a, root, ro);
             defer db.close();
             var txn = try db.beginRead();

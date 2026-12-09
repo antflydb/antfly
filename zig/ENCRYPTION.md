@@ -551,18 +551,27 @@ opening an existing file. Stable snapshots preserve the file suite.
 Rekey can change the suite by writing a new encrypted generation.
 
 Set `ANTFLY_LSM_WAL_CIPHER=aes256-gcm` on a process that mounts managed
-encrypted directories to write version 3 WAL records. The managed
-directory API also accepts `.wal_cipher = .aes256_gcm`. The setting
-covers state and changefeed WAL and the protected vector and posting
-streams that use the same framing. Readers authenticate each record's
+encrypted directories. The managed directory API also accepts
+`.wal_cipher = .aes256_gcm`. The setting selects version 3 records for
+state and changefeed WAL and the protected vector and posting streams
+that use the same framing. Readers authenticate each record's
 version and position, so older XChaCha20-Poly1305 records and new AES
 records can share a segment during migration. The AES record key comes
 from HKDF-SHA-384 and a fresh random value, with distinct nonces for the
 header and body.
 
-Upgrade directory readers and recovery tools before enabling this
-profile. Selecting `xchacha20-poly1305` applies to subsequent writes.
-Version 3 readers remain necessary while AES records are retained.
+The same profile selects AES-256-GCM for new sorted runs, live manifest
+checkpoint pages and journal edits. A manifest journal can contain both
+edit formats. Managed native checkpoints use artifact version 6 with
+an authenticated AES-256-GCM manifest. Native backup restore, checkpoint
+transfer between store owners and Raft snapshot extraction accept
+managed versions 5 and 6.
+
+Upgrade directory readers, recovery tools and Raft peers before enabling
+this profile. Selecting `xchacha20-poly1305` changes subsequent WAL and
+manifest writes. Keep upgraded readers while any AES WAL, manifest
+edits or version 6 checkpoints remain in use or are retained for recovery.
+
 For a local hex-key entry in a mounted keyring, set
 `"cipher": "aes256-gcm"` to use AES-256-GCM for new key wrappers and
 the AFSE records they seal. The local wrapper derives a one-time AES
@@ -581,11 +590,9 @@ envelope while preserving the encrypted frames. Rewrap a Lite file or
 managed directory using the corresponding rotation procedure. Any
 retained original still needs its original wrapping key.
 
-Encrypted LSM run blocks select AES-256-GCM where supported.
-Encrypted LSM manifests still use XChaCha20-Poly1305. A CNSA 2.0
-deployment also needs AES-256 across its required storage and wrapping
-paths, with qualification of deployed key establishment and signature
-policies.
+Qualify the selected ciphers across all required storage and wrapping
+paths for a CNSA 2.0 deployment, including volume and backup providers,
+key establishment and signature policies.
 [NSA CNSA 2.0 guidance](https://www.nsa.gov/Press-Room/Digital-Media-Center/Document-Gallery/igphoto/2003071836/)
 
 ### Use independent Lite database and backup keys

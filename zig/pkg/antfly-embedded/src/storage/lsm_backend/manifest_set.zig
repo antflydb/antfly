@@ -542,6 +542,7 @@ test "protected live manifest checkpoint streams and authenticates header body a
     try storage.createDirPath(root);
     var scope = Protection.initForDirectory(std.testing.io, &@splat(0x21), @splat(8));
     defer scope.deinit();
+    scope.setWriteSuite(.aes256_gcm);
     var sibling = Protection.initForDirectory(std.testing.io, &@splat(0x21), @splat(9));
     defer sibling.deinit();
     const bound = try a.alloc(u8, 145 * 1024 + 7);

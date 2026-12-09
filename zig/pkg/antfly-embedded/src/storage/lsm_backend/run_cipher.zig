@@ -46,23 +46,25 @@ pub const Suite = enum(u8) {
         };
     }
 
-    fn encrypt(self: Suite, out: []u8, tag: *[tag_len]u8, plain: []const u8, ad: []const u8, iv: Nonce, key: Key) void {
+    pub fn encrypt(self: Suite, out: []u8, tag: *[tag_len]u8, plain: []const u8, ad: []const u8, iv: Nonce, key: Key) void {
         switch (self) {
             inline else => |suite| suite.algorithm().encrypt(out, tag, plain, ad, iv, key),
         }
     }
 
-    fn decrypt(self: Suite, out: []u8, cipher: []const u8, tag: [tag_len]u8, ad: []const u8, iv: Nonce, key: Key) !void {
+    pub fn decrypt(self: Suite, out: []u8, cipher: []const u8, tag: [tag_len]u8, ad: []const u8, iv: Nonce, key: Key) !void {
         switch (self) {
             inline else => |suite| try suite.algorithm().decrypt(out, cipher, tag, ad, iv, key),
         }
     }
 };
 
+pub const default_suite: Suite = if (std.crypto.core.aes.has_hardware_support) .aes_256_gcm else .chacha20_poly1305;
+
 pub const Protection = struct {
     key: Key,
     io: std.Io,
-    write_suite: Suite = if (std.crypto.core.aes.has_hardware_support) .aes_256_gcm else .chacha20_poly1305,
+    write_suite: Suite = default_suite,
 
     pub fn initForStore(io: std.Io, table_key: *const Key, store_id: [16]u8) Protection {
         var mac = Hmac.init(table_key);

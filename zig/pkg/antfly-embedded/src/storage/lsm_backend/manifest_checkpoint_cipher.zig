@@ -64,6 +64,7 @@ pub const Writer = struct {
     pub fn init(self: *Writer, sink: *io.AtomicWriteSink, scope: *const Protection, id: u64, sequence: u64) !void {
         var key = try pageProtection(scope, sequence);
         defer key.deinit();
+        if (scope.write_suite == .aes256_gcm) key.write_suite = .aes_256_gcm;
         try self.pages.init(sink, &key, id);
     }
 

@@ -29319,7 +29319,7 @@ pub const DB = struct {
             if (opts.primary_backend != .lsm) return error.UnsupportedBackupFormat;
             const version = native_manifest.?.primary.artifact_version;
             const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
-            if (version == checkpoint.managed_directory_version) {
+            if (checkpoint.isManagedVersion(version)) {
                 if (opts.primary_backend.lsm.directory_key == null) return error.LsmDirectoryKeyRequired;
             } else if (version >= 2 and opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired;
             const manifest_path = try std.fs.path.join(alloc, &.{ path, "manifest.bin" });
@@ -102434,14 +102434,14 @@ test "db managed directory key splits with a durable independent child identity"
 }
 
 test "db managed directory native checkpoint recovers with its captured wrapping key" {
-    try verifyManagedDirectoryCheckpointRecovery(false);
+    try verifyManagedDirectoryCheckpointRecovery(false, .xchacha20_poly1305);
 }
 
 test "protected directory text native backup recovers its physical index after removing the source" {
-    try verifyManagedDirectoryCheckpointRecovery(true);
+    try verifyManagedDirectoryCheckpointRecovery(true, .aes256_gcm);
 }
 
-fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
+fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("../lsm_backend/wal_cipher.zig").Suite) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var source = try TestDirectory.init("source");
@@ -102459,7 +102459,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
     var primary = db_config.primary_lsm_options_default;
-    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .index_format = if (include_text) .text else .primary };
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .index_format = if (include_text) .text else .primary, .wal_cipher = suite };
     const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
     const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/managed", .{source.path()});
     defer a.free(snapshot);
@@ -102470,7 +102470,8 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
     var segment_install_path: ?[]u8 = null;
     defer if (segment_install_path) |path| a.free(path);
     var segment_digest: [32]u8 = undefined;
-    const managed_version = @import("../lsm_backend/wal_checkpoint.zig").managed_directory_version;
+    const checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+    const managed_version = if (suite == .aes256_gcm) checkpoint.managed_aes_version else checkpoint.managed_directory_version;
     {
         var db = try DB.open(a, source.path(), options);
         defer db.close();

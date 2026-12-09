@@ -68,11 +68,18 @@ pub const Protection = struct {
         return scope;
     }
 
+    pub fn setWriteSuite(self: *Protection, suite: Suite) void {
+        self.write_suite = suite;
+        if (self.runs) |*runs| {
+            runs.write_suite = if (suite == .aes256_gcm) .aes_256_gcm else @import("run_cipher.zig").default_suite;
+        }
+    }
+
     pub fn deriveIndex(self: *const Protection, name: []const u8, comptime purpose: []const u8) Protection {
         var key = self.controlTag(purpose, name);
         defer std.crypto.secureZero(u8, &key);
         var derived = initForDirectory(self.io, &key, self.scope_id);
-        derived.write_suite = self.write_suite;
+        derived.setWriteSuite(self.write_suite);
         return derived;
     }
 

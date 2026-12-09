@@ -383,7 +383,7 @@ pub const PrimaryStoreOwner = union(enum) {
             .backend = .{ .read_only = true, .create_if_missing = false },
             .read_runtime = lsm_backend_mod.storage_io.ReadRuntime.init(io),
         };
-        if (artifact_version == @import("../lsm_backend/wal_checkpoint.zig").managed_directory_version) {
+        if (@import("../lsm_backend/wal_checkpoint.zig").isManagedVersion(artifact_version)) {
             const owner = self.lsmBackend() orelse return error.LsmDirectoryKeyRequired;
             opts.directory_key = owner.directoryKeyForRead() orelse return error.LsmDirectoryKeyRequired;
         } else if (artifact_version >= 2) {

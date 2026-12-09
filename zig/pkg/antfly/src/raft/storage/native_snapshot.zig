@@ -154,7 +154,7 @@ fn isManagedCheckpoint(primary: *const core.PinnedStoreSnapshot) !bool {
     if (primary.* != .lsm) return error.UnsupportedSnapshotFormat;
     const checkpoint = &primary.lsm;
     const managed = checkpoint.directory_key_envelope != null;
-    if ((checkpoint.artifactVersion() == checkpoint_format.managed_directory_version) != managed) return error.InvalidSnapshot;
+    if (checkpoint_format.isManagedVersion(checkpoint.artifactVersion()) != managed) return error.InvalidSnapshot;
     if (checkpoint.directory_key_envelope) |wrapped| {
         if (wrapped.len == 0 or wrapped.len > checkpoint_format.max_managed_key_bytes or checkpoint.manifest_bytes.len > checkpoint_format.max_manifest_bytes)
             return error.InvalidSnapshot;
@@ -427,7 +427,7 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
         const wrapped_key = key != null and index == 1;
         if (index == 0) {
             manifest = raw[offset..end];
-            if ((checkpoint_format.version(manifest) == checkpoint_format.managed_directory_version) != (key != null)) return error.InvalidSnapshot;
+            if (checkpoint_format.isManagedVersion(checkpoint_format.version(manifest)) != (key != null)) return error.InvalidSnapshot;
             if (key != null and size > checkpoint_format.max_manifest_bytes) return error.InvalidSnapshot;
         } else if (wrapped_key) {
             if (size == 0 or size > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
@@ -479,7 +479,7 @@ test "relational index system native Raft snapshot transfers authenticated manag
     const root = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "primary" });
     defer a.free(root);
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-    const source_key = lsm.DirectoryKey{ .io = io, .provider = ring.provider(), .owner = "test-group-22" };
+    const source_key = lsm.DirectoryKey{ .io = io, .provider = ring.provider(), .owner = "test-group-22", .wal_cipher = .aes256_gcm };
     var backend = try lsm.Backend.open(a, root, .{ .directory_key = source_key });
     defer backend.close();
     try backend.ingestSortedTableEntries(&.{.{ .key = "active-row", .value = "private-active-value" }});
@@ -495,6 +495,7 @@ test "relational index system native Raft snapshot transfers authenticated manag
         .activated_protocol = required - 1,
     };
     defer capture.deinit();
+    try std.testing.expectEqual(checkpoint_format.managed_aes_version, capture.primary.lsm.artifactVersion());
     var output: std.Io.Writer.Allocating = .init(a);
     defer output.deinit();
     try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.encodedSize());

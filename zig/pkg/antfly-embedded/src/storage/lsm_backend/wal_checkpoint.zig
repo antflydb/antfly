@@ -22,14 +22,19 @@ const directory_key = @import("../../common/directory_key.zig");
 pub const managed_key_file = directory_key.basename;
 pub const max_managed_key_bytes = directory_key.max_envelope_bytes;
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Hkdf = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
 
 pub const magic = "AFWLCK01";
 pub const legacy_directory_magic = "AFDRCK01";
 pub const directory_magic = "AFDMCK01";
 pub const managed_directory_magic = "AFDMCK02";
 pub const managed_directory_version: u32 = 5;
+const managed_aes_magic = "AFDMCK03";
+pub const managed_aes_version: u32 = 6;
 
 pub fn version(prefix: []const u8) u32 {
+    if (std.mem.startsWith(u8, prefix, managed_aes_magic)) return managed_aes_version;
     if (std.mem.startsWith(u8, prefix, managed_directory_magic)) return managed_directory_version;
     if (std.mem.startsWith(u8, prefix, directory_magic)) return 4;
     if (std.mem.startsWith(u8, prefix, legacy_directory_magic)) return 3;
@@ -37,13 +42,17 @@ pub fn version(prefix: []const u8) u32 {
     return 1;
 }
 
+pub fn isManagedVersion(value: u32) bool {
+    return value == managed_directory_version or value == managed_aes_version;
+}
+
 fn writeMagic(scope: *const Protection) []const u8 {
-    if (scope.managed) return managed_directory_magic;
+    if (scope.managed) return if (scope.write_suite == .aes256_gcm) managed_aes_magic else managed_directory_magic;
     return if (scope.runs != null) directory_magic else magic;
 }
 fn accepts(scope: *const Protection, prefix: []const u8) bool {
     const v = version(prefix);
-    if (scope.managed) return v == managed_directory_version;
+    if (scope.managed) return isManagedVersion(v);
     return if (scope.runs != null) v == 3 or v == 4 else v == 2;
 }
 
@@ -52,6 +61,7 @@ const nonce_end = magic.len + Aead.nonce_length;
 const header_len = nonce_end + 32;
 const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
+const aes_nonce: [Aes.nonce_length]u8 = @splat(0);
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
     if (scope.index_format == .paged_vector_metadata) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-paged-vector-metadata/v1", &scope.runs.?.key);
@@ -69,6 +79,13 @@ fn checkpointKey(scope: *const Protection) [32]u8 {
     return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");
 }
 
+fn deriveAesKey(base: *[32]u8, salt: []const u8) void {
+    var extracted = Hkdf.extract(salt, base);
+    defer std.crypto.secureZero(u8, &extracted);
+    // One message per derived key, with a fresh full-width salt per cut.
+    Hkdf.expand(base, "antfly/directory/standalone-checkpoint/aes256-gcm/v1", extracted);
+}
+
 pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []const u8) ![]u8 {
     if (plain.len > max_manifest_bytes - overhead) return error.FileTooBig;
     const bytes = try allocator.alloc(u8, overhead + plain.len);
@@ -79,7 +96,14 @@ pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []con
     bytes[nonce_end..header_len].* = scope.controlTag(header_domain, bytes[0..nonce_end]);
     var key = checkpointKey(scope);
     defer std.crypto.secureZero(u8, &key);
-    Aead.encrypt(bytes[header_len..][0..plain.len], bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length], plain, bytes[0..header_len], nonce.*, key);
+    const body = bytes[header_len..][0..plain.len];
+    const tag = bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length];
+    if (version(bytes) == managed_aes_version) {
+        deriveAesKey(&key, nonce);
+        Aes.encrypt(body, tag, plain, bytes[0..header_len], aes_nonce, key);
+    } else {
+        Aead.encrypt(body, tag, plain, bytes[0..header_len], nonce.*, key);
+    }
     return bytes;
 }
 
@@ -96,7 +120,7 @@ pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes:
 /// Authenticate a transported pair before admitting its immutable run frames.
 /// The trusted owner and provider come from the recipient's policy.
 pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !void {
-    if (version(manifest) != managed_directory_version or manifest.len > max_manifest_bytes) return error.InvalidManifest;
+    if (!isManagedVersion(version(manifest)) or manifest.len > max_manifest_bytes) return error.InvalidManifest;
     var material = try directory_key.open(alloc, managed, envelope);
     defer material.deinit();
     var scope = Protection.initForManaged(managed.io, &material);
@@ -109,7 +133,16 @@ pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Ma
 fn decrypt(scope: *const Protection, bytes: []const u8, plain: []u8) !void {
     var key = checkpointKey(scope);
     defer std.crypto.secureZero(u8, &key);
-    try Aead.decrypt(plain, bytes[header_len..][0..plain.len], bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length].*, bytes[0..header_len], bytes[magic.len..][0..Aead.nonce_length].*, key);
+    errdefer std.crypto.secureZero(u8, plain);
+    const body = bytes[header_len..][0..plain.len];
+    const salt = bytes[magic.len..][0..Aead.nonce_length];
+    const tag = bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length].*;
+    if (version(bytes) == managed_aes_version) {
+        deriveAesKey(&key, salt);
+        try Aes.decrypt(plain, body, tag, bytes[0..header_len], aes_nonce, key);
+    } else {
+        try Aead.decrypt(plain, body, tag, bytes[0..header_len], salt.*, key);
+    }
 }
 
 /// A restored standalone cut has no mutable log. Verify the retained bytes
