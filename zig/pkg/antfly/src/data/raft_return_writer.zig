@@ -46,7 +46,10 @@ fn projectionApplication(store: anytype, comptime format: returned.Format) retur
         fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?write_contract.CommandResult {
             const projection: *Store = @ptrCast(@alignCast(ptr));
             const receipt = (try projection.raftReturnReceiptMatching(alloc, group, plan, request_id, switch (invocation) {
-                .admitted => |bytes| .{ .encoded = qp.commandDigest(request_id, bytes) },
+                .admitted => |bytes| .{ .encoded = if (try request_identity.RaftRequest.decode(bytes)) |request| blk: {
+                    if (request.id != request_id) return error.InvalidRequestIdentity;
+                    break :blk request_identity.RaftRequest.commandDigest(bytes);
+                } else qp.commandDigest(request_id, bytes) },
                 .canonical => |batch| .{ .logical = request_identity.digest(batch) },
             })) orelse return null;
             defer receipt.deinit(alloc);

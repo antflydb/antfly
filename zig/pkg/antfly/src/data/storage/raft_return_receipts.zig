@@ -70,6 +70,27 @@ pub fn keyFor(request: u128) Key {
     return key;
 }
 
+// Fresh Raft results extend the returned history without changing the signed
+// QuePaxa manifest or its immutable receipt digest.
+pub const raft_receipt_prefix = "\x00\x00__metadata__:raft_return_local_receipt_v1:";
+pub const RaftKey = [raft_receipt_prefix.len + 16]u8;
+
+pub fn raftKeyFor(request: u128) RaftKey {
+    var key: RaftKey = undefined;
+    key[0..raft_receipt_prefix.len].* = raft_receipt_prefix.*;
+    std.mem.writeInt(u128, key[raft_receipt_prefix.len..], request, .big);
+    return key;
+}
+
+pub fn decodeRaftRecord(key: []const u8, value: []const u8, cut: u64, through: u64) !Record {
+    if (key.len != @sizeOf(RaftKey) or !std.mem.startsWith(u8, key, raft_receipt_prefix)) return error.InvalidGroupStateSnapshot;
+    if (std.mem.readInt(u128, key[raft_receipt_prefix.len..][0..16], .big) == 0) return error.InvalidGroupStateSnapshot;
+    const record = try Record.decode(value);
+    if (record.index <= cut or record.index > through or record.request_digest == null)
+        return error.InvalidGroupStateSnapshot;
+    return record;
+}
+
 pub const NativeFloor = struct {
     namespace: [24]u8,
     index: u64,

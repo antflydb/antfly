@@ -133,6 +133,9 @@ pub const Guard = struct {
                 .conf_change, .conf_change_v2 => return error.MembershipChangeFenced,
                 .normal => if (entry.data.len == 0) continue,
             }
+            // A fresh envelope requires the ordered native journal path.
+            if (try request_identity.RaftRequest.decode(entry.data) != null)
+                return error.IdentifiedBatchUnsupported;
             if (self.application.format == .native and context.origin != .local)
                 return error.ReturnRequestIdentityRequired;
             if (context.request_id) |id| {

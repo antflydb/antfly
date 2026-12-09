@@ -406,6 +406,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data raft apply store orders independent groups through separate shards",
         "data raft apply store admits one writable owner per root",
         "data raft apply store rejects conflicting and malformed advancing overlap",
+        "data raft fresh return receipt survives reopen",
         "data raft resolved row projection records rejects with the original position across reopen",
         "data raft apply store skips persisted split commands in overlapping replay",
         "data raft apply store recovers committed split start after projection generation gap",

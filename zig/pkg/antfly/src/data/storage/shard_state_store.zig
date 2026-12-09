@@ -1170,6 +1170,7 @@ fn validateGroupStateSnapshotEntryBounds(
     var protocol_version: u16 = 0;
     var return_manifest: ?return_receipts.Manifest = null;
     var receipt_stream = return_receipts.Stream.init();
+    var prior_raft_receipt: ?[]const u8 = null;
     var controls = controls_iterator;
     while (try controls.next()) |control| {
         try validateGroupControlEntry(alloc, group_id, control);
@@ -1188,9 +1189,10 @@ fn validateGroupStateSnapshotEntryBounds(
             .merge_spool_slot, .merge_spool_manifest => 10,
             .return_manifest => 11,
             .return_receipt => 12,
+            .return_raft_receipt => 13,
         };
         if (previous_control_order) |previous| {
-            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10 and control_order != 12))
+            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10 and control_order != 12 and control_order != 13))
                 return error.InvalidGroupStateSnapshot;
         }
         previous_control_order = control_order;
@@ -1206,6 +1208,15 @@ fn validateGroupStateSnapshotEntryBounds(
                 control.key,
                 control.value,
             ),
+            .return_raft_receipt => {
+                const manifest = return_manifest orelse return error.InvalidGroupStateSnapshot;
+                if (manifest.native_floor == null) return error.InvalidGroupStateSnapshot;
+                if (prior_raft_receipt) |key| {
+                    if (std.mem.order(u8, key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
+                }
+                _ = try return_receipts.decodeRaftRecord(control.key, control.value, manifest.cut, std.math.maxInt(u64));
+                prior_raft_receipt = control.key;
+            },
             .merge_source => {},
             .merge_receiver => {},
             .online_topology => if (protocol_version < data_raft_protocol.batch_native_snapshot_protocol_version) return error.InvalidGroupStateSnapshot,
@@ -1338,12 +1349,14 @@ const GroupControlKind = union(enum) {
     merge_spool_manifest,
     return_manifest,
     return_receipt,
+    return_raft_receipt,
     delta: u64,
 };
 
 fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
     if (std.mem.eql(u8, key, return_receipts.manifest_key)) return .return_manifest;
     if (key.len == @sizeOf(return_receipts.Key) and std.mem.startsWith(u8, key, return_receipts.receipt_prefix)) return .return_receipt;
+    if (key.len == @sizeOf(return_receipts.RaftKey) and std.mem.startsWith(u8, key, return_receipts.raft_receipt_prefix)) return .return_raft_receipt;
     var buf: [160]u8 = undefined;
     const protocol_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id}) catch return null;
     if (std.mem.eql(u8, protocol_key, key)) return .raft_batch_protocol;
@@ -1377,7 +1390,7 @@ fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
 fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: AppliedDataKV) !void {
     const kind = groupControlKind(group_id, entry.key) orelse return error.InvalidGroupStateSnapshot;
     switch (kind) {
-        .return_manifest, .return_receipt => {}, // The snapshot validator checks the set together.
+        .return_manifest, .return_receipt, .return_raft_receipt => {}, // The snapshot validator checks the set together.
         .online_topology => {
             const reservation = @import("online_topology_arbitration.zig").Reservation.decode(entry.value) catch return error.InvalidGroupStateSnapshot;
             if (reservation.scope.fence.owner_group_id != group_id) return error.InvalidGroupStateSnapshot;
@@ -1602,6 +1615,7 @@ fn visitGroupControlsTxn(
         try sink.append(.{ .key = return_receipts.manifest_key, .value = bytes });
     }
     try visitGroupControlPrefixTxn(txn, return_receipts.receipt_prefix, cancelled, sink);
+    try visitGroupControlPrefixTxn(txn, return_receipts.raft_receipt_prefix, cancelled, sink);
 }
 
 fn visitGroupControlPrefixTxn(
@@ -1630,6 +1644,56 @@ fn visitGroupControlPrefixTxn(
         if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
         entry = try cursor.next();
     }
+}
+
+/// A replacement snapshot may add results, but it must carry every receipt
+/// already retained by this replica. Both streams are in request-ID order.
+pub fn verifyRetainedRaftReceipts(store: *docstore.DocStore, snapshot: GroupStateSnapshotStream) !void {
+    const Compare = struct {
+        controls: GroupStateSnapshotStream.Iterator,
+
+        fn append(self: *@This(), retained: AppliedDataKV) !void {
+            while (try self.controls.next()) |incoming| {
+                if (!std.mem.startsWith(u8, incoming.key, return_receipts.raft_receipt_prefix)) continue;
+                switch (std.mem.order(u8, incoming.key, retained.key)) {
+                    .lt => continue,
+                    .gt => return error.ConflictingHandoff,
+                    .eq => {
+                        if (!std.mem.eql(u8, incoming.value, retained.value)) return error.ConflictingHandoff;
+                        return;
+                    },
+                }
+            }
+            return error.ConflictingHandoff;
+        }
+    };
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var compare: Compare = .{ .controls = snapshot.controls() };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.raft_receipt_prefix, null, &compare);
+}
+
+pub fn verifyRaftReceiptJournal(store: *docstore.DocStore, manifest: return_receipts.Manifest, through: u64) !void {
+    const Check = struct {
+        txn: *docstore.DocStore.Txn,
+        manifest: return_receipts.Manifest,
+        through: u64,
+
+        fn append(self: *@This(), entry: AppliedDataKV) !void {
+            if (self.manifest.native_floor == null) return error.ConflictingHandoff;
+            _ = try return_receipts.decodeRaftRecord(entry.key, entry.value, self.manifest.cut, self.through);
+            const id = std.mem.readInt(u128, entry.key[return_receipts.raft_receipt_prefix.len..][0..16], .big);
+            _ = self.txn.get(&return_receipts.keyFor(id)) catch |err| switch (err) {
+                error.NotFound => return,
+                else => return err,
+            };
+            return error.ConflictingHandoff;
+        }
+    };
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    var check: Check = .{ .txn = &txn, .manifest = manifest, .through = through };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.raft_receipt_prefix, null, &check);
 }
 
 pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !return_receipts.Manifest {
