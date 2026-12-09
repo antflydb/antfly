@@ -47831,6 +47831,43 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
         defer alloc.free(ids);
         try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
     }
+
+    // Exercise the production bulk lookup from concurrent requests on a cold
+    // index, including the reverse lookup used for ranked result visibility.
+    entry.ordinal_vector_ids.clearRetainingCapacity();
+    entry.vector_ordinals.clearRetainingCapacity();
+    const Concurrent = struct {
+        fn run(m: *IndexManager, db: *docstore_mod.DocStore, gate: *std.Io.Event, ok: *bool) void {
+            gate.waitUncancelable(std.testing.io);
+            check(m, db) catch return;
+            ok.* = true;
+        }
+        fn check(m: *IndexManager, db: *docstore_mod.DocStore) !void {
+            const allocator = std.testing.allocator;
+            const ids = try m.lookupDenseVectorIdsForOrdinalsAlloc(allocator, db, "dv_v1", &.{ 1, 2, 3 });
+            defer allocator.free(ids);
+            const expected = [_]u64{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") };
+            // Partially populated caches may return hits before storage misses.
+            if (ids.len != expected.len) return error.InvalidDenseVectorMetadata;
+            for (expected) |id| if (std.mem.indexOfScalar(u64, ids, id) == null) return error.InvalidDenseVectorMetadata;
+            const reverse = try m.lookupDenseOrdinalsForVectorIdsAlloc(allocator, db, "dv_v1", &expected);
+            defer allocator.free(reverse);
+            try std.testing.expectEqualSlices(?doc_identity.DocOrdinal, &.{ 1, 2, 3 }, reverse);
+        }
+    };
+    var gate: std.Io.Event = .unset;
+    var ok: [4]bool = @splat(false);
+    var threads: [ok.len]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        defer gate.set(std.testing.io);
+        for (&threads, &ok) |*thread, *result| {
+            thread.* = try std.Thread.spawn(.{}, Concurrent.run, .{ &manager, &store, &gate, result });
+            started += 1;
+        }
+    }
+    for (ok) |result| try std.testing.expect(result);
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {

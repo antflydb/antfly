@@ -5315,6 +5315,14 @@ test "cold mapped vector blocks validate every shard before admission" {
     for (&inputs, 0..) |*input, i| {
         var writer = try vector_block.Writer.init(alloc, 1, @intCast(i), inputs.len, 0);
         defer writer.deinit();
+        // Use live rows so admission traverses both key bytes and the index.
+        var k: u64 = 0;
+        var key: [8]u8 = undefined;
+        while (true) : (k += 1) {
+            std.mem.writeInt(u64, &key, k, .little);
+            if (try vector_block.shardForKey(&key, inputs.len) == i) break;
+        }
+        try writer.appendVector(&key, 0, 1, &.{ 1.0, 2.0 });
         input.* = .{ .shard_id = @intCast(i), .bytes = try writer.build() };
         count += 1;
     }
@@ -5328,6 +5336,13 @@ test "cold mapped vector blocks validate every shard before admission" {
     defer alloc.free(path);
     const corrupt = try alloc.dupe(u8, inputs[63].bytes);
     defer alloc.free(corrupt);
+    // Corrupt a key while preserving the header, footer and index checksum.
+    const key = (try (try vector_block.Reader.init(inputs[63].bytes)).entryAt(0)).key;
+    const offset = @intFromPtr(key.ptr) - @intFromPtr(inputs[63].bytes.ptr);
+    corrupt[offset] ^= 1;
+    try atomicReplace(alloc, storage, path, corrupt);
+    try std.testing.expectError(error.VectorBlockKeyChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
+    corrupt[offset] ^= 1;
     corrupt[36] ^= 1;
     try atomicReplace(alloc, storage, path, corrupt);
     try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
