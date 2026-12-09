@@ -94,7 +94,10 @@ environment overrides, and disallowed buckets fail closed.
 Set `ANTFLY_S3_TLS_KEY_EXCHANGE=require_hybrid` on each native process that
 reads or writes S3 objects to require TLS 1.3 with X25519MLKEM768 or
 SecP384r1MLKEM1024. Set `require_mlkem1024` when the endpoint supports
-SecP384r1MLKEM1024 and the deployment requires that group. The default,
+SecP384r1MLKEM1024 and the deployment requires that group. For endpoints
+whose server certificate is issued directly by a locally trusted ML-DSA-87
+CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
+authentication. The default,
 `compatible`, offers hybrid groups and accepts classical handshakes.
 Restart existing processes after changing the policy. Qualify both
 backup and restore with the configured endpoint and verify the negotiated

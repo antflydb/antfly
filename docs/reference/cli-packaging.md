@@ -90,6 +90,7 @@ remote `standby` administration.
 | `compatible` (default) | Permits HTTP, classical TLS key exchange, and TLS 1.2. |
 | `require_hybrid` | Requires HTTPS and TLS 1.3 with X25519MLKEM768 or SecP384r1MLKEM1024. |
 | `require_mlkem1024` | Requires HTTPS and TLS 1.3 with SecP384r1MLKEM1024. |
+| `require_mlkem1024_mldsa87` | Also requires ML-DSA-87 server authentication. Install the directly issuing ML-DSA-87 CA in the local trust bundle. |
 
 This command requires SecP384r1MLKEM1024 for a SQL request.
 

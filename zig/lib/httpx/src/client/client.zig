@@ -6281,6 +6281,90 @@ test "TLS PQ policy enforces the selected group against OpenSSL" {
     }
 }
 
+test "TLS requires ML-DSA-87 authentication and ML-KEM-1024 against OpenSSL" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const available = std.process.run(alloc, io, .{ .argv = &.{ "openssl", "list", "-tls1_3", "-tls-signature-algorithms" } }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.free(available.stdout);
+    defer alloc.free(available.stderr);
+    if (std.mem.indexOf(u8, available.stdout, "mldsa87") == null) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.pem", .data = test_tls_cert_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "classical.key", .data = test_tls_key_pem });
+    try tmp.dir.writeFile(io, .{ .sub_path = "leaf.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "client-only.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=IP:127.0.0.1\n" });
+    const commands: []const []const []const u8 = &.{
+        &.{ "openssl", "req", "-new", "-x509", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly PQ Test CA", "-days", "2", "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "pq-ca.key", "-out", "pq-ca.pem" },
+        &.{ "openssl", "req", "-new", "-newkey", "ML-DSA-87", "-noenc", "-subj", "/CN=Antfly Test Server", "-keyout", "leaf.key", "-out", "leaf.csr" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "1", "-days", "1", "-extfile", "leaf.ext", "-out", "leaf.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "classical.pem", "-CAkey", "classical.key", "-set_serial", "2", "-days", "1", "-extfile", "leaf.ext", "-out", "classical-issued.pem" },
+        &.{ "openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "pq-ca.pem", "-CAkey", "pq-ca.key", "-set_serial", "3", "-days", "1", "-extfile", "client-only.ext", "-out", "client-only.pem" },
+    };
+    for (commands) |argv| {
+        const result = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir } });
+        defer alloc.free(result.stdout);
+        defer alloc.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) {
+            std.debug.print("OpenSSL certificate generation failed: {s}\n", .{result.stderr});
+            return error.CertificateGenerationFailed;
+        }
+    }
+
+    const Case = struct {
+        group: []const u8 = "SecP384r1MLKEM1024",
+        leaf: []const u8 = "leaf.pem",
+        key: []const u8 = "leaf.key",
+        trust: []const u8 = "pq-ca.pem",
+        failure: ?anyerror = null,
+        verify_ssl: bool = true,
+    };
+    for ([_]Case{
+        .{},
+        .{ .group = "X25519MLKEM768", .failure = error.TlsAlert },
+        .{ .leaf = "classical.pem", .key = "classical.key", .trust = "classical.pem", .failure = error.TlsAlert },
+        .{ .leaf = "classical-issued.pem", .trust = "classical.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .trust = "classical.pem", .failure = error.TlsCertificateNotVerified },
+        .{ .leaf = "client-only.pem", .failure = error.TlsAuthenticationPolicyMismatch },
+        .{ .verify_ssl = false, .failure = error.TlsAuthenticationPolicyMismatch },
+    }) |case| {
+        const ca_path = try tmp.dir.realPathFileAlloc(io, case.trust, alloc);
+        defer alloc.free(ca_path);
+        const port = try reserveEphemeralPort(io);
+        var address_buf: [32]u8 = undefined;
+        const address = try std.fmt.bufPrint(&address_buf, "127.0.0.1:{d}", .{port});
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "openssl", "s_server", "-accept", address, "-tls1_3", "-groups", case.group, "-cert", case.leaf, "-key", case.key, "-www", "-quiet" },
+            .cwd = .{ .dir = tmp.dir },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var client = Client.initWithConfig(alloc, io, .{
+            .tls_key_exchange = .require_mlkem1024_mldsa87,
+            .tls_ca_file = ca_path,
+            .verify_ssl = case.verify_ssl,
+            .retry_policy = .{ .max_retries = 0 },
+            .timeouts = .{ .request_ms = 3000 },
+        });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://{s}/", .{address});
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, getWithRetry(&client, io, url, 20));
+        } else {
+            var response = try getWithRetry(&client, io, url, 20);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        }
+    }
+}
+
 test "HTTPS verified round trip preserves separate bounded transport and body ownership" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

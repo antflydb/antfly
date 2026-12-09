@@ -360,7 +360,9 @@ and trust bundle. The configured service receives plaintext envelope keys.
 Set `"tls_key_exchange": "require_hybrid"` inside each `aws_kms` entry
 to require a hybrid TLS 1.3 handshake before a wrapping or unwrapping
 request. Use `require_mlkem1024` only where the endpoint negotiates
-SecP384r1MLKEM1024. Check real KMS calls in CloudTrail under
+SecP384r1MLKEM1024. For a private endpoint whose server certificate is
+issued directly by a trusted ML-DSA-87 CA, use
+`require_mlkem1024_mldsa87`. Check real KMS calls in CloudTrail under
 `tlsDetails.keyExchange` on both writer and recovery hosts. Credential
 discovery and an endpoint's certificate chain require their own
 qualification. [AWS KMS hybrid TLS](https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html)
@@ -431,7 +433,8 @@ Set the native CLI policy separately for administration and SQL.
 For native Raft peer requests, including snapshots and managed cohorts,
 set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
 `ANTFLY_STANDBY_TLS_KEY_EXCHANGE=require_hybrid` for the native standby's
-upstream WAL fetches. Both settings also accept `require_mlkem1024`.
+upstream WAL fetches. Both settings also accept `require_mlkem1024` and
+`require_mlkem1024_mldsa87`.
 Configure the peer URLs and replication upstream with HTTPS addresses
 that terminate TLS at a trusted proxy with the required group. Data
 servers register their peer address with `--raft-advertise-url`.
@@ -543,11 +546,16 @@ with both an ML-DSA-87 leaf and an ML-DSA-87 CA. It rejects an RSA-issued
 leaf even when the leaf key uses ML-DSA-87.
 [Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
 
-The native Zig HTTP client currently supports hybrid ML-KEM key
-exchange with classical certificate signatures. Keep a separately
-qualified endpoint for that client until it can verify the
-post-quantum chain.
-[OpenSSL post-quantum TLS](https://openssl-corporation.org/post/2026-04-22-icmc26-day-2/)
+Set `require_mlkem1024_mldsa87` in the native HTTP client's TLS policy
+to require SecP384r1MLKEM1024 and ML-DSA-87 authentication on the same
+TLS 1.3 connection. Install the directly issuing ML-DSA-87 CA in the
+client's trust bundle. The server leaf must carry a subject alternative
+name matching the endpoint. If it has key usage or extended key usage
+restrictions, they must permit digital signatures and TLS server
+authentication. The client accepts issuing CAs from its local trust
+bundle. A server-supplied intermediate requires separate enrollment in
+that bundle. Qualify this policy against each deployed endpoint.
+[RFC 9881 certificate identifiers](https://www.rfc-editor.org/rfc/rfc9881.html) · [IETF ML-DSA TLS specification](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/)
 
 The separate store-root migration adds an ML-DSA-87
 verifier for initial foreign-key retirement proofs.
