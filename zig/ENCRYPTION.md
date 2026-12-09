@@ -1155,6 +1155,13 @@ storage owners together before depending on authenticated impact results.
 Older manifests can carry table and row identities without a row-image
 commitment.
 
+A service-only owner read can capture the rows consumed to produce the
+exact upstream artifact payload from the same storage snapshot. It
+returns row evidence for fully bound direct document sources. Row evidence
+is unavailable for incomplete audiences, legacy manifests without row
+commitments, query membership, or conflicting versions of a source row. Carrying these row
+commitments through downstream publication and restore is still pending.
+
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the

@@ -208,21 +208,30 @@ pub fn artifactValuesJsonAlloc(alloc: Allocator, primary: *docstore_mod.DocStore
 
 /// Both point reads and prefix scans run on the same storage transaction.
 /// The caller owns the arena used for the response and its source identities.
-pub fn captureArtifactInputs(a: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64) !@import("context_host_wire.zig").CapturedArtifactInputs {
+pub fn captureArtifactInputs(a: Allocator, primary: *docstore_mod.DocStore, manager: anytype, doc_key: []const u8, names: []const []const u8, own_table_id: u64, include_rows: bool) !@import("context_host_wire.zig").CapturedArtifactRowEvidence {
     var snapshot = try primary.beginReadTxnWithBlockCacheAdmission(.transient);
     defer snapshot.abort();
     var reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
-    var audience: InputAudience = .{ .own_table_id = own_table_id };
+    var audience: InputAudience = .{ .own_table_id = own_table_id, .rows_complete = include_rows };
     const values = try artifactValuesFromReaderAlloc(a, reader.reader(), manager, doc_key, names, @as(?*InputAudience, &audience));
     std.mem.sort([]const u8, audience.identities.keys(), {}, struct {
         fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
             return std.mem.lessThan(u8, lhs, rhs);
         }
     }.lessThan);
+    const Row = @import("context_host_wire.zig").CapturedArtifactRowEvidence.Row;
+    const wire_rows = if (audience.qualifiedRows()) |rows| blk: {
+        const wire = try a.alloc(Row, rows.len);
+        for (rows, wire) |row, *dst| dst.* = .fromBound(row);
+        break :blk wire;
+    } else null;
     return .{
-        .values_json = values,
-        .inherited_source_table_ids = audience.identities.keys(),
-        .complete = audience.complete,
+        .capture = .{
+            .values_json = values,
+            .inherited_source_table_ids = audience.identities.keys(),
+            .complete = audience.complete,
+        },
+        .rows = wire_rows,
     };
 }
 
@@ -230,6 +239,55 @@ const InputAudience = struct {
     own_table_id: u64,
     identities: std.StringArrayHashMapUnmanaged(void) = .empty,
     complete: bool = true,
+    rows_complete: bool = false,
+    rows: std.ArrayListUnmanaged(store.BoundSourceRow) = .empty,
+    row_key_bytes: usize = 0,
+
+    fn qualifiedRows(self: *InputAudience) ?[]const store.BoundSourceRow {
+        if (!self.complete or !self.rows_complete or self.rows.items.len == 0) return null;
+        std.mem.sort(store.BoundSourceRow, self.rows.items, {}, store.BoundSourceRow.lessThan);
+        var count: usize = 0;
+        for (self.rows.items) |row| {
+            if (count != 0 and row.sameKey(self.rows.items[count - 1])) {
+                if (!std.crypto.timing_safe.eql(store.Digest, row.row_digest, self.rows.items[count - 1].row_digest)) return null;
+                continue;
+            }
+            self.rows.items[count] = row;
+            count += 1;
+        }
+        self.rows.items.len = count;
+        return self.rows.items;
+    }
+
+    fn addRows(self: *InputAudience, a: Allocator, fields: std.json.ObjectMap, declaration: *const ctx.Config, frontier: std.json.ObjectMap) !void {
+        if (!self.rows_complete or !self.complete) return;
+        var rows: [ctx.max_sources]store.BoundSourceRow = undefined;
+        const proven_rows = (try store.directDocumentRows(fields, declaration, self.own_table_id, &rows)) orelse {
+            self.rows_complete = false;
+            return;
+        };
+        for (frontier.keys()) |identity| {
+            for (proven_rows) |row| {
+                if (std.mem.eql(u8, row.table_id, identity)) break;
+            } else {
+                self.rows_complete = false;
+                return;
+            }
+        }
+        for (proven_rows) |row| {
+            // Bounds aggregate evidence independently of the artifact payloads.
+            self.row_key_bytes +|= row.key.len;
+            if (self.row_key_bytes > 1024 * 1024) {
+                self.rows_complete = false;
+                return;
+            }
+            try self.rows.append(a, .{
+                .table_id = try a.dupe(u8, row.table_id),
+                .key = try a.dupe(u8, row.key),
+                .row_digest = row.row_digest,
+            });
+        }
+    }
 
     fn add(self: *InputAudience, a: Allocator, raw_identity: []const u8) !void {
         var buffer: [store.max_server_table_identity_len]u8 = undefined;
@@ -264,6 +322,7 @@ const InputAudience = struct {
         }
         if (fields.get("inherited_source_table_ids")) |inherited| {
             for (inherited.array.items) |identity| try self.add(a, identity.string);
+            self.rows_complete = false;
             return;
         }
         // A legacy capture can prove a direct context only when the current
@@ -284,6 +343,7 @@ const InputAudience = struct {
             if (src.artifact_names.len != 0 or src.kind == .search or
                 (src.kind == .graph and src.graph.include_generated)) self.complete = false;
         }
+        try self.addRows(a, fields, &declaration, sources.value.object);
     }
 };
 
@@ -322,30 +382,59 @@ test "artifact input capture qualifies the source audience of the exact bytes" {
     var digest: store.Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(payload, &digest, .{});
     try fixture.entries.put(a, try store.stateKeyAlloc(a, "row", config.name), try store.encodeStateAlloc(a, .{ .published_version = 1 }));
-    try fixture.entries.put(a, try store.historyKeyAlloc(a, "row", config.name, 1), try store.encodeManifestAlloc(a, .{
+    const history_key = try store.historyKeyAlloc(a, "row", config.name, 1);
+    var manifest: store.Manifest = .{
         .version = 1,
         .generation = 1,
         .input_fingerprint = @splat(0),
         .config_digest = declaration.digest(),
         .frontier = "{\"srv:10\":\"position\"}",
         .output_digest = digest,
-    }));
+    };
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
     const prefix = try store.publicationAudiencePrefixAlloc(a, config.name);
     try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, "srv:10" }), "");
 
-    var capture: InputAudience = .{ .own_table_id = 20 };
+    var legacy: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
+    try legacy.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(legacy.complete);
+    try std.testing.expectEqualStrings("srv:10", legacy.identities.keys()[0]);
+    try std.testing.expect(legacy.qualifiedRows() == null);
+
+    var row: store.ManifestInput = .{
+        .source = "peer",
+        .table_id = "srv:10",
+        .key = "peer:1",
+        .revision = @splat(1),
+        .row_digest = store.sourceRowDigest("{\"title\":\"from source\"}"),
+    };
+    manifest.inputs = (&row)[0..1];
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    var capture: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
     try capture.captureAsset(a, reader, "row", config, payload);
-    try std.testing.expect(capture.complete);
-    try std.testing.expectEqualStrings("srv:10", capture.identities.keys()[0]);
-    var replacement: InputAudience = .{ .own_table_id = 20 };
+    try capture.captureAsset(a, reader, "row", config, payload);
+    const qualified = capture.qualifiedRows().?;
+    try std.testing.expectEqual(@as(usize, 1), qualified.len);
+    try std.testing.expectEqualStrings("srv:10", qualified[0].table_id);
+    try std.testing.expectEqualStrings("peer:1", qualified[0].key);
+    try std.testing.expectEqual(row.row_digest.?, qualified[0].row_digest);
+
+    row.row_digest = store.sourceRowDigest("{\"title\":\"different capture\"}");
+    try fixture.entries.put(a, history_key, try store.encodeManifestAlloc(a, manifest));
+    try capture.captureAsset(a, reader, "row", config, payload);
+    try std.testing.expect(capture.qualifiedRows() == null);
+
+    var replacement: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
     try replacement.captureAsset(a, reader, "row", config, "replacement");
     try std.testing.expect(!replacement.complete);
     try std.testing.expectEqual(@as(usize, 0), replacement.identities.count());
+    try std.testing.expect(replacement.qualifiedRows() == null);
 
     try fixture.entries.put(a, try std.mem.concat(a, u8, &.{ prefix, store.missing_restored_audience }), "");
-    var restored: InputAudience = .{ .own_table_id = 20 };
+    var restored: InputAudience = .{ .own_table_id = 20, .rows_complete = true };
     try restored.captureAsset(a, reader, "row", config, payload);
     try std.testing.expect(!restored.complete);
+    try std.testing.expect(restored.qualifiedRows() == null);
 }
 
 fn appendPayloadValue(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), raw: []const u8) !void {

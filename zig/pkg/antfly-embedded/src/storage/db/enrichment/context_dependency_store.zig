@@ -662,6 +662,64 @@ pub fn hasRowDigests(inputs: []const ManifestInput) bool {
     return false;
 }
 
+/// Exact primary row consumed by an output-bound publication.
+pub const BoundSourceRow = struct {
+    table_id: []const u8,
+    key: []const u8,
+    row_digest: Digest,
+
+    pub fn lessThan(_: void, lhs: BoundSourceRow, rhs: BoundSourceRow) bool {
+        return switch (std.mem.order(u8, lhs.table_id, rhs.table_id)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.lessThan(u8, lhs.key, rhs.key),
+        };
+    }
+
+    pub fn sameKey(lhs: BoundSourceRow, rhs: BoundSourceRow) bool {
+        return std.mem.eql(u8, lhs.table_id, rhs.table_id) and std.mem.eql(u8, lhs.key, rhs.key);
+    }
+};
+
+/// Borrow the row keys from a verified manifest for a direct document
+/// declaration. The caller has already matched the manifest to the output,
+/// declaration digest and publication audience. Queries, missing documents
+/// and inherited producers need their own evidence before narrowing scope.
+pub fn directDocumentRows(manifest: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64, out: *[ctx.max_sources]BoundSourceRow) !?[]const BoundSourceRow {
+    if (manifest.contains("inherited_source_table_ids")) return null;
+    inline for (.{ "absent", "queries" }) |field| {
+        const entries = manifest.get(field) orelse return error.InvalidDependencyState;
+        if (entries != .array) return error.InvalidDependencyState;
+        if (entries.array.items.len != 0) return null;
+    }
+    const inputs = manifest.get("inputs") orelse return error.InvalidDependencyState;
+    if (inputs != .array) return error.InvalidDependencyState;
+    if (inputs.array.items.len == 0 or inputs.array.items.len != declaration.sources.len) return null;
+    if (declaration.sources.len > out.len) return error.InvalidDependencyState;
+    var seen: std.StaticBitSet(ctx.max_sources) = .empty;
+    for (inputs.array.items, 0..) |input, i| {
+        const digest = (try manifestRowDigest(input)) orelse return null;
+        const name = input.object.get("source") orelse return error.InvalidDependencyState;
+        const table = input.object.get("table_id") orelse return error.InvalidDependencyState;
+        const key = input.object.get("key") orelse return error.InvalidDependencyState;
+        if (name != .string or table != .string or key != .string or key.string.len == 0)
+            return error.InvalidDependencyState;
+        for (declaration.sources, 0..) |source, source_index| {
+            if (!std.mem.eql(u8, source.name, name.string)) continue;
+            if (seen.isSet(source_index)) return error.InvalidDependencyState;
+            if (source.kind != .document or source.artifact_names.len != 0) return null;
+            var own_buf: [max_server_table_identity_len]u8 = undefined;
+            const expected = if (source.table_id.len != 0) source.table_id else formatServerTableIdentity(&own_buf, own_table_id);
+            if (parseServerTableIdentity(expected) == null or !std.mem.eql(u8, expected, table.string))
+                return error.InvalidDependencyState;
+            out[i] = .{ .table_id = table.string, .key = key.string, .row_digest = digest };
+            seen.set(source_index);
+            break;
+        } else return error.InvalidDependencyState;
+    }
+    return out[0..inputs.array.items.len];
+}
+
 pub const ManifestQuery = struct {
     source: []const u8,
     table_id: []const u8,

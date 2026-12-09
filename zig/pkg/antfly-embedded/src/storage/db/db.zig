@@ -37057,7 +37057,7 @@ pub const DB = struct {
                         try stream.writer.writeAll(values);
                         stream.endWriteRaw();
                     },
-                    .artifact_inputs => {
+                    .artifact_inputs, .artifact_input_row_evidence => {
                         const wire = @import("context_host_wire.zig");
                         if (read.key.len == 0 or read.names.len == 0 or read.names.len > wire.max_artifact_publication_audience_names)
                             return error.InvalidArgument;
@@ -37074,8 +37074,12 @@ pub const DB = struct {
                             read.key,
                             read.names,
                             self.core.identity_namespace.table_id,
+                            read.op == .artifact_input_row_evidence,
                         );
-                        try stream.write(capture);
+                        if (read.op == .artifact_input_row_evidence)
+                            try stream.write(capture)
+                        else
+                            try stream.write(capture.capture);
                     },
                     .artifact_projection_evidence => try self.writeArtifactProjectionEvidence(alloc, read, &stream),
                     .artifact_publication_audience => {

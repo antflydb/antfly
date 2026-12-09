@@ -664,6 +664,47 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     assert internal.json()["has_row_evidence"]
     assert internal.json()["report"]["versions"][0] == original
 
+    def capture_params(op, key="out:1"):
+        return {
+            "read_consistency": "read_index",
+            "_relational_topology": json.dumps(
+                {
+                    "mode": "context_read",
+                    "context": {"op": op, "key": key, "names": ["brief"]},
+                },
+                separators=(",", ":"),
+            ),
+        }
+
+    capture_op = "artifact_input_row_evidence"
+    params = capture_params(capture_op)
+    unsigned_rows = requests.get(owner_url, params=params, timeout=5)
+    assert unsigned_rows.status_code == 401, unsigned_rows.text
+    headers = internal_service_headers()
+    row_response = requests.get(owner_url, headers=headers, params=params, timeout=5)
+    assert row_response.status_code == 200, row_response.text
+    captured = row_response.json()
+    assert captured["capture"]["complete"]
+    assert {
+        (row["table_id"], row["key"]): row["row_digest"] for row in captured["rows"]
+    } == {
+        (item["table_id"], item["key"]): item["row_digest"]
+        for item in original["inputs"]
+    }
+    ordinary = requests.get(
+        owner_url, headers=headers, params=capture_params("artifact_inputs"), timeout=5
+    )
+    assert ordinary.status_code == 200, ordinary.text
+    assert ordinary.json() == captured["capture"]
+    missing = requests.get(
+        owner_url,
+        headers=headers,
+        params=capture_params(capture_op, "out:missing"),
+        timeout=5,
+    )
+    assert missing.status_code == 200, missing.text
+    assert missing.json()["rows"] is None
+
     impact_path = "/tables/row_sources/dependencies/impact"
     _as(api, "row_impact_reader", "row_impact_reader")
     hidden_impact = api.post(impact_path, {"key": "source:1"})
