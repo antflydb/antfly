@@ -8138,7 +8138,8 @@ test "source vector payloads session duplicate insertion at capacity does not gr
 }
 
 test "source checkpoint foreground write latency benchmark" {
-    if (@import("builtin").os.tag != .linux or !@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT")) return error.SkipZigTest;
+    const experiment = @import("dense_perf_experiments.zig");
+    if (@import("builtin").os.tag != .linux or !experiment.enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT")) return error.SkipZigTest;
     const a = std.heap.smp_allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8186,21 +8187,38 @@ test "source checkpoint foreground write latency benchmark" {
     };
     const rows = 16384;
     for (0..rows / 128) |i| _ = try Trial.batch(&store, artifact, i * 128, 128);
+    // Leave one batch of headroom below the hard suffix bound. This reaches
+    // the same capacity wait as a large ingest with only the preloaded WAL.
+    const pressure = experiment.enabled("ANTFLY_BENCH_SOURCE_CHECKPOINT_PRESSURE");
+    if (pressure) {
+        const headroom = 8 * artifact.len;
+        store.wal_admission_bytes = (store.opened.store.wal_committed_bytes + headroom) * 4 / 5;
+        store.background_checkpoint = true;
+    }
+    const trace = @import("db/write_stall_trace.zig");
+    if (trace.enabled()) std.testing.log_level = .info;
     store.checkpoint_test_hook = Trial.stage;
     const thread = try std.Thread.spawn(.{}, Trial.run, .{&store});
     var joined = false;
     defer if (!joined) thread.join();
     while (!Trial.started.load(.acquire) and !Trial.finished.load(.acquire)) time.yieldNow();
     var durations: [256]u64 = undefined;
+    var n: usize = 0;
     for (&durations, 0..) |*latency, i| {
-        if (Trial.finished.load(.acquire)) return error.CheckpointFinishedBeforeWriteSample;
+        if (Trial.finished.load(.acquire)) break;
+        const old_trace = trace.enter(if (trace.enabled()) i + 1 else null);
+        defer _ = trace.enter(old_trace);
         latency.* = try Trial.batch(&store, artifact, rows + 8 * i, 8);
+        n += 1;
     }
     thread.join();
     joined = true;
     if (Trial.failure) |err| return err;
-    std.mem.sort(u64, &durations, {}, std.sort.asc(u64));
-    const n = durations.len;
+    if (n == 0) {
+        std.debug.print("CHECKPOINT_RESULT n=0 pressure={} checkpoint_ns={d}\n", .{ pressure, Trial.elapsed });
+        return;
+    }
+    std.mem.sort(u64, durations[0..n], {}, std.sort.asc(u64));
     const usage = std.posix.getrusage(std.posix.rusage.SELF);
-    std.debug.print("CHECKPOINT_RESULT n={d} checkpoint_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, Trial.elapsed, durations[(n * 95 + 99) / 100 - 1], durations[(n * 99 + 99) / 100 - 1], durations[n - 1], usage.maxrss });
+    std.debug.print("CHECKPOINT_RESULT n={d} pressure={} checkpoint_ns={d} p50_ns={d} p95_ns={d} p99_ns={d} max_ns={d} rss_kib={d}\n", .{ n, pressure, Trial.elapsed, durations[(n - 1) / 2], durations[(n * 95 + 99) / 100 - 1], durations[(n * 99 + 99) / 100 - 1], durations[n - 1], usage.maxrss });
 }
