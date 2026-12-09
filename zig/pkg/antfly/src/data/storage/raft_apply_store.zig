@@ -1694,7 +1694,7 @@ pub const RaftApplyStore = struct {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
         if (self.managed_keys) |managed| {
             if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
-            const prepared = (try self.prepareSnapshotAt(group_id, null)) orelse return error.AppliedDataRangeNotFound;
+            const prepared = (try self.prepareSnapshotAt(group_id, null, .prune_applied)) orelse return error.AppliedDataRangeNotFound;
             defer prepared.destroy();
             if (prepared.requires_native) return error.NativeSnapshotRequired;
             var output: std.Io.Writer.Allocating = .init(alloc);
@@ -1888,11 +1888,24 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn prepareSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        if (self.managed_keys) |managed| if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
-        return self.prepareSnapshotAt(group_id, applied_index);
+        return self.prepareSnapshotWithRetention(group_id, applied_index, .prune_applied);
     }
 
-    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64) !?*PreparedSnapshot {
+    /// Pin a projection for pairing with a separate primary image. The
+    /// primary or publication can fail after this point, so leave entry
+    /// identities available to recovery and in-flight committed-row reads.
+    pub fn pinSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
+        return self.prepareSnapshotWithRetention(group_id, applied_index, .preserve);
+    }
+
+    const SnapshotRetention = enum { prune_applied, preserve };
+
+    fn prepareSnapshotWithRetention(self: *RaftApplyStore, group_id: u64, applied_index: u64, retention: SnapshotRetention) !?*PreparedSnapshot {
+        if (self.managed_keys) |managed| if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+        return self.prepareSnapshotAt(group_id, applied_index, retention);
+    }
+
+    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64, retention: SnapshotRetention) !?*PreparedSnapshot {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1909,7 +1922,8 @@ pub const RaftApplyStore = struct {
         if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
         const applied_index = std.mem.readInt(u64, value[0..8], .little);
         if (expected) |index| if (index != applied_index) return error.AppliedSnapshotIndexMismatch;
-        try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
+        if (retention == .prune_applied)
+            try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
 
         var txn = try group_store.store.beginReadTxn();
         errdefer txn.abort();
@@ -4167,6 +4181,12 @@ test "data raft apply store accepts restart replay split below the durable water
         const retained = try group_store.store.get(std.testing.allocator, identity_key);
         defer std.testing.allocator.free(retained);
     }
+
+    const pinned = (try store.pinSnapshotHandle(35, 3)) orelse return error.MissingDataSnapshotSource;
+    pinned.destroy();
+    const retained = try store.committedNormalEntry(std.testing.allocator, 35, 4, 3, 64);
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings("put:pruned=1", retained);
 
     const snapshot = (try store.snapshotBuilder().prepareSnapshot(35, 3)) orelse return error.MissingDataSnapshotSource;
     snapshot.deinit();
