@@ -37,3 +37,30 @@ pub fn decode(bytes: []const u8) !?anyerror {
     };
     return null;
 }
+
+/// Per-slot resolution. A key conflict consumes the slot while the keyed
+/// receipt continues to describe the original command.
+pub const RowResult = struct {
+    bytes: [5]u8,
+
+    pub const success: RowResult = .{ .bytes = @splat(0) };
+    pub const conflict: RowResult = .{ .bytes = .{ 1, 0, 0, 0, 0 } };
+
+    pub fn fromRejection(failure_code: ?anyerror) !RowResult {
+        if (failure_code == @as(?anyerror, error.RequestConflict)) return conflict;
+        return .{ .bytes = .{0} ++ (try encode(failure_code)) };
+    }
+
+    pub fn rejection(self: RowResult) !?anyerror {
+        if (std.mem.eql(u8, &self.bytes, &conflict.bytes)) return @as(?anyerror, error.RequestConflict);
+        if (self.bytes[0] != 0) return error.UnsupportedReturnOutcome;
+        return decode(self.bytes[1..]);
+    }
+};
+
+pub const RowDecision = union(enum) {
+    execute,
+    reject: RowResult,
+    replay: RowResult,
+    durable: RowResult,
+};

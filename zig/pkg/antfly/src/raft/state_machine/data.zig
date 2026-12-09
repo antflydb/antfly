@@ -64,6 +64,15 @@ pub const DataStateMachine = struct {
         if (self.delegate == null and (snapshot != null or committed_entries.len != 0)) {
             if (self.snapshot_builder) |builder| if (builder.requiresApplyDelegate()) return error.StorageKernelOwnerUnavailable;
         }
+        const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
+        const apply_owned_projection = for (committed_entries) |entry| {
+            if (entry.entry_type == .normal and RaftRequest.isEnvelope(entry.data)) break true;
+        } else false;
+        const ordered_apply = if (apply_owned_projection)
+            (self.delegate orelse return error.StorageKernelOwnerUnavailable).vtable.apply_ready_with_projection orelse
+                return error.StorageKernelOwnerUnavailable
+        else
+            null;
         if (snapshot) |value| {
             if (self.snapshot_builder) |snapshot_builder| {
                 const installed = snapshot_builder.installSnapshot(
@@ -77,7 +86,7 @@ pub const DataStateMachine = struct {
                 }
             }
         }
-        if (committed_entries.len > 0) {
+        if (!apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
                 const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
@@ -89,7 +98,11 @@ pub const DataStateMachine = struct {
             }
         }
         if (self.delegate) |delegate| {
-            try delegate.applyReady(group_id, snapshot, committed_entries, read_states);
+            if (ordered_apply) |apply| {
+                try apply(delegate.ptr, group_id, snapshot, committed_entries, read_states);
+            } else {
+                try delegate.applyReady(group_id, snapshot, committed_entries, read_states);
+            }
         }
         const applied_index = if (committed_entries.len > 0)
             committed_entries[committed_entries.len - 1].index

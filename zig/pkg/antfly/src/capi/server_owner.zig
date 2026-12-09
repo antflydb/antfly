@@ -3896,6 +3896,51 @@ pub fn dataApplyStoreApplyBatch(
     return .ok;
 }
 
+pub fn dataApplyStoreIdentifiedEntry(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.DataApplyIdentifiedRequest,
+    out_result: *kernel_owner_abi.DataApplyIdentifiedResult,
+) callconv(.c) kernel_owner_abi.Status {
+    out_result.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    if (request.group_id == 0 or request.term == 0 or request.index == 0 or
+        request.entry.ptr == null or request.entry.len == 0 or
+        request.entry.len > data_raft_projection_wire.max_committed_entry_bytes or
+        !std.mem.allEqual(u8, &request._reserved, 0)) return .invalid_argument;
+    const handle = asDataApplyStore(store_ptr) orelse return .invalid_argument;
+    const entry: raft_engine.core.Entry = .{
+        .term = request.term,
+        .index = request.index,
+        .data = @constCast(request.entry.slice()),
+    };
+    switch (request.operation) {
+        0 => {
+            if (!std.mem.allEqual(u8, &request.result, 0)) return .invalid_argument;
+            const decision = handle.store.inspectIdentifiedRows(request.group_id, entry) catch |err|
+                return storageOwnerStatusFromError(err);
+            switch (decision) {
+                .execute => {},
+                .replay => |value| {
+                    out_result.decision = 1;
+                    out_result.result = value.bytes;
+                },
+                .durable => |value| {
+                    out_result.decision = 2;
+                    out_result.result = value.bytes;
+                },
+                .reject => |value| {
+                    out_result.decision = 3;
+                    out_result.result = value.bytes;
+                },
+            }
+        },
+        1 => handle.store.completeIdentifiedRows(request.group_id, entry, .{ .bytes = request.result }) catch |err|
+            return storageOwnerStatusFromError(err),
+        else => return .invalid_argument,
+    }
+    return .ok;
+}
+
 pub fn dataApplyStoreBuildSnapshot(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.DataApplyGroupRequest,

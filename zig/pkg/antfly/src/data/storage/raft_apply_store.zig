@@ -35,6 +35,8 @@ const consensus_handoff = @import("../../replication/handoff.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
 const shard_work = @import("../quepaxa_work.zig");
+const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
+const return_outcome = @import("../../replication/return_outcome.zig");
 const batch_shard_count: usize = 64;
 const default_cached_group_stores_per_shard: usize = 4;
 const group_store_owner_accounting_bytes: u64 = 64 * 1024;
@@ -2054,24 +2056,104 @@ pub const RaftApplyStore = struct {
     /// A rejection advances the projection and preserves the original entry
     /// identity in the same transaction, without applying the row operations.
     pub fn projectResolvedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome) !void {
+        if (RaftRequest.isEnvelope(entry.data)) return error.InvalidRequestIdentity;
         try self.projectRows(group_id, entry, outcome, null);
     }
 
-    /// Persist a fresh receipt together with the resolved projection and its
-    /// position. The native owner must have resolved this exact entry first.
-    pub fn projectIdentifiedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, outcome: RowProjectionOutcome, rejection: ?anyerror) !void {
-        if ((outcome.bytes[0] > 1) != (rejection != null)) return error.InvalidResolvedRowProjection;
-        const request = (try @import("../../replication/request_identity.zig").RaftRequest.decode(entry.data)) orelse
-            return error.InvalidRequestIdentity;
-        try self.projectRows(group_id, entry, outcome, .{
-            .id = request.id,
-            .record = .{
+    /// Examine the journal before the native delegate opens a row mutation.
+    /// The group apply lane serializes this decision through publication.
+    pub fn inspectIdentifiedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry) !return_outcome.RowDecision {
+        if (group_id == 0 or entry.index == 0 or entry.term == 0 or entry.entry_type != .normal or !self.native_source_delegate or self.no_sync)
+            return error.InvalidResolvedRowProjection;
+        const request = (try RaftRequest.decode(entry.data)) orelse return error.InvalidRequestIdentity;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.requireTransitionReadyLocked(shard, group_id);
+        const progress = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        if (progress.commit_index >= entry.index) {
+            const resolved = try self.readResolvedRowOutcome(&owner.store, group_id, .{
+                .term = entry.term,
                 .index = entry.index,
-                .value = @import("../../replication/request_identity.zig").RaftRequest.commandDigest(entry.data),
-                .request_digest = request.fingerprint,
-                .outcome = try @import("../../replication/return_outcome.zig").encode(rejection),
+                .entry_type = entry.entry_type,
+                .data = entry.data,
+            });
+            const result = if (resolved.rejection()) |encoded| blk: {
+                if (encoded.len != @sizeOf(@FieldType(return_outcome.RowResult, "bytes"))) return error.ConflictingDataApplyBatch;
+                break :blk return_outcome.RowResult{ .bytes = encoded[0..5].* };
+            } else return_outcome.RowResult.success;
+            _ = try result.rejection();
+            return .{ .durable = result };
+        }
+        if (progress.commit_index != entry.index - 1) return error.ConflictingDataApplyBatch;
+
+        {
+            var txn = try owner.store.beginReadTxn();
+            defer txn.abort();
+            const manifest = try return_receipts.Manifest.decode(try txn.get(return_receipts.manifest_key));
+            if (manifest.native_floor == null or manifest.cut > progress.commit_index) return error.WrongHandoffApplication;
+            const imported_key = return_receipts.keyFor(request.id);
+            if (txn.get(&imported_key)) |bytes| {
+                const record = try return_receipts.Record.decode(bytes);
+                if (record.index == 0 or record.index >= manifest.cut or (!manifest.identified and record.request_digest != null))
+                    return error.ConflictingHandoff;
+                return .{ .replay = try checkIdentifiedReplay(request, record) };
+            } else |err| if (err != error.NotFound) return err;
+            const key = return_receipts.raftKeyFor(request.id);
+            if (txn.get(&key)) |bytes| {
+                return .{ .replay = try checkIdentifiedReplay(request, try return_receipts.decodeRaftRecord(&key, bytes, manifest.cut, progress.commit_index)) };
+            } else |err| if (err != error.NotFound) return err;
+        }
+
+        var applying = try data_raft_batch.decodeForApply(self.alloc, request.admitted);
+        defer applying.deinit(self.alloc);
+        if (applying != .batch or applying.batch.protocol_barrier_version != null or
+            applying.batch.history_commit_time_ns != null or !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+            return error.InvalidResolvedRowProjection;
+        self.validateRowsBeforeNative(&owner.store, group_id, applying.batch.batch.req) catch |err| switch (err) {
+            error.TopologyChanged, error.KeyOutOfRange, error.SplitInProgress => return .{ .reject = try return_outcome.RowResult.fromRejection(error.IntegrityTopologyChanged) },
+            else => return err,
+        };
+        return .execute;
+    }
+
+    fn checkIdentifiedReplay(request: RaftRequest, record: return_receipts.Record) !return_outcome.RowResult {
+        if (!record.matches(.{ .logical = request.fingerprint })) return return_outcome.RowResult.conflict;
+        _ = try return_outcome.decode(&record.outcome);
+        return .{ .bytes = .{0} ++ record.outcome };
+    }
+
+    /// Store the result with the projection and its position. Replays consume
+    /// their own log slot without repeating effects or replacing the receipt.
+    pub fn completeIdentifiedRows(self: *RaftApplyStore, group_id: u64, entry: raft_engine.core.Entry, result: return_outcome.RowResult) !void {
+        const failure = try result.rejection();
+        const decision = try self.inspectIdentifiedRows(group_id, entry);
+        switch (decision) {
+            .execute, .reject => {
+                if (decision == .reject and !std.mem.eql(u8, &decision.reject.bytes, &result.bytes))
+                    return error.ConflictingDataApplyBatch;
+                if (failure == @as(?anyerror, error.RequestConflict)) return error.InvalidResolvedRowProjection;
+                const request = (try RaftRequest.decode(entry.data)).?;
+                try self.projectRows(group_id, entry, if (failure == null) .applied else try .rejected(&result.bytes), .{
+                    .id = request.id,
+                    .record = .{
+                        .index = entry.index,
+                        .value = RaftRequest.commandDigest(entry.data),
+                        .request_digest = request.fingerprint,
+                        .outcome = result.bytes[1..].*,
+                    },
+                });
             },
-        });
+            .replay => |known| {
+                if (!std.mem.eql(u8, &known.bytes, &result.bytes)) return error.ConflictingDataApplyBatch;
+                try self.projectRows(group_id, entry, try .rejected(&known.bytes), null);
+            },
+            .durable => |known| {
+                if (!std.mem.eql(u8, &known.bytes, &result.bytes)) return error.ConflictingDataApplyBatch;
+            },
+        }
     }
 
     const FreshRaftReceipt = struct { id: u128, record: return_receipts.Record };
@@ -2111,18 +2193,7 @@ pub const RaftApplyStore = struct {
             if (before_native) |rows| {
                 if (prior != entry.index - 1) return error.ConflictingDataApplyBatch;
                 if (try self.readableGroupStoreLocked(shard, group_id)) |group_store| {
-                    var arena = std.heap.ArenaAllocator.init(self.alloc);
-                    defer arena.deinit();
-                    const temp = arena.allocator();
-                    if ((try shard_state_store.currentSplitState(&group_store.store, temp, group_id)) != null or
-                        (try shard_state_store.currentMergeSourceState(&group_store.store, temp, group_id)) != null or
-                        (try shard_state_store.currentMergeReceiverState(&group_store.store, temp, group_id)) != null)
-                        return error.TopologyChanged;
-                    if (rows.writes.len != 0 or rows.deletes.len != 0) {
-                        const range = try shard_state_store.currentRange(&group_store.store, temp, group_id);
-                        for (rows.writes) |row| try shard_mod.validateSplitAwareOwnership(range, null, row.key);
-                        for (rows.deletes) |key| try shard_mod.validateSplitAwareOwnership(range, null, key);
-                    }
+                    try self.validateRowsBeforeNative(&group_store.store, group_id, rows);
                 }
             }
             return null;
@@ -2134,6 +2205,21 @@ pub const RaftApplyStore = struct {
             .entry_type = entry.entry_type,
             .data = entry.data,
         });
+    }
+
+    fn validateRowsBeforeNative(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, rows: db_types.BatchRequest) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const temp = arena.allocator();
+        if ((try shard_state_store.currentSplitState(store, temp, group_id)) != null or
+            (try shard_state_store.currentMergeSourceState(store, temp, group_id)) != null or
+            (try shard_state_store.currentMergeReceiverState(store, temp, group_id)) != null)
+            return error.TopologyChanged;
+        if (rows.writes.len != 0 or rows.deletes.len != 0) {
+            const range = try shard_state_store.currentRange(store, temp, group_id);
+            for (rows.writes) |row| try shard_mod.validateSplitAwareOwnership(range, null, row.key);
+            for (rows.deletes) |key| try shard_mod.validateSplitAwareOwnership(range, null, key);
+        }
     }
 
     fn readResolvedRowOutcome(self: *RaftApplyStore, store: *docstore.DocStore, group_id: u64, entry: replication_apply.DecodedCommittedEntry) !RowProjectionOutcome {
@@ -2291,7 +2377,6 @@ pub const RaftApplyStore = struct {
             if (existing_batch) |existing| existing.last_entry_index else 0,
             self.native_source_delegate,
             row_outcome,
-            receipt != null,
         );
         defer freeEntryMetadata(self.alloc, metadata);
         var writes = std.ArrayListUnmanaged(docstore.OwnedKVPair).empty;
@@ -2614,7 +2699,7 @@ pub const RaftApplyStore = struct {
     fn describeEntries(alloc: std.mem.Allocator, entries_bytes: []const u8, after_index: u64) !EntryMetadata {
         const decoded = try replication_apply.decodeCommittedEntries(alloc, entries_bytes);
         defer alloc.free(decoded);
-        return try describeDecodedEntries(alloc, decoded, after_index, false, null, false);
+        return try describeDecodedEntries(alloc, decoded, after_index, false, null);
     }
 
     fn describeDecodedEntries(
@@ -2623,7 +2708,6 @@ pub const RaftApplyStore = struct {
         after_index: u64,
         native_source_delegate: bool,
         row_outcome: ?RowProjectionOutcome,
-        identified: bool,
     ) !EntryMetadata {
         var normal_entry_count: usize = 0;
         var admin_entry_count: usize = 0;
@@ -2673,8 +2757,8 @@ pub const RaftApplyStore = struct {
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
-                    const data = if (identified)
-                        ((try @import("../../replication/request_identity.zig").RaftRequest.decode(entry.data)) orelse return error.InvalidRequestIdentity).admitted
+                    const data = if (row_outcome != null)
+                        if (try RaftRequest.decode(entry.data)) |request| request.admitted else entry.data
                     else
                         entry.data;
                     try appendDataOperations(alloc, entry.index, data, &operations, native_source_delegate, row_outcome);
@@ -3540,7 +3624,7 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
     const encoded = try identity.RaftRequest.encode(a, id, fingerprint, admitted);
     defer a.free(encoded);
     const entry: raft_engine.core.Entry = .{ .term = 1, .index = 2, .data = encoded };
-    const conflict = try RowProjectionOutcome.rejected("intent_conflict");
+    const rejection = try return_outcome.RowResult.fromRejection(error.IntentConflict);
     const old_snapshot = blk: {
         var store = try RaftApplyStore.init(a, cfg);
         defer store.deinit();
@@ -3565,7 +3649,7 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
         defer a.free(plain);
         try std.testing.expectError(error.InvalidReplicatedBatch, store.writeBatch(group, entry.index, plain));
         try std.testing.expectEqual(@as(u64, 1), (try store.latestBatch(group)).?.commit_index);
-        try store.projectIdentifiedRows(group, entry, conflict, error.IntentConflict);
+        try store.completeIdentifiedRows(group, entry, rejection);
         try std.testing.expectEqual(@as(u64, entry.index), (try store.latestBatch(group)).?.commit_index);
         break :blk previous;
     };
@@ -3573,12 +3657,14 @@ test "data raft fresh return receipt survives reopen and cannot disappear from s
 
     var store = try RaftApplyStore.init(a, cfg);
     defer store.deinit();
-    try store.projectIdentifiedRows(group, entry, conflict, error.IntentConflict);
-    try std.testing.expectError(error.ConflictingDataApplyBatch, store.projectIdentifiedRows(group, entry, .applied, null));
+    try store.completeIdentifiedRows(group, entry, rejection);
+    try std.testing.expectError(error.ConflictingDataApplyBatch, store.completeIdentifiedRows(group, entry, .success));
     var later = entry;
     later.index += 1;
-    try std.testing.expectError(error.ReturnRequestAlreadyApplied, store.projectIdentifiedRows(group, later, .applied, null));
-    try std.testing.expectEqual(@as(u64, entry.index), (try store.latestBatch(group)).?.commit_index);
+    try std.testing.expectEqualDeep(return_outcome.RowDecision{ .replay = rejection }, try store.inspectIdentifiedRows(group, later));
+    try store.completeIdentifiedRows(group, later, rejection);
+    try std.testing.expectEqual(@as(u64, later.index), (try store.latestBatch(group)).?.commit_index);
+    try std.testing.expectEqualDeep(return_outcome.RowDecision{ .durable = rejection }, try store.inspectIdentifiedRows(group, later));
     const receipt = (try store.raftReturnReceiptMatching(a, group, plan, id, .{ .logical = fingerprint })).?;
     defer receipt.deinit(a);
     try std.testing.expectEqual(entry.index, receipt.index);

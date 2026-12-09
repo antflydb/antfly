@@ -207,6 +207,8 @@ pub const ReturnPlan = struct {
     /// Voter responsible for reproducing the approved physical image. A null
     /// source requires every signer to reproduce the same bytes.
     image_source: ?u64 = null,
+    /// The operator stages this same capability-bound plan on every target voter.
+    identified_rows: bool = false,
 
     pub fn digest(self: ReturnPlan) ![32]u8 {
         if (self.migration == 0 or self.source_group == 0 or self.source_epoch == 0 or
@@ -218,10 +220,14 @@ pub const ReturnPlan = struct {
         try validateReturnRoster(self.source_voters, false);
         try validateReturnRoster(self.target_voters, true);
 
+        if (self.identified_rows and self.image_source == null) return error.InvalidHandoffPlan;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         if (self.image_source) |node| {
             if (std.mem.indexOfScalar(u64, self.source_voters, node) == null) return error.InvalidHandoffPlan;
-            hash.update("Antfly QuePaxa to Raft cold handoff v2");
+            hash.update(if (self.identified_rows)
+                "Antfly QuePaxa to Raft cold handoff v3"
+            else
+                "Antfly QuePaxa to Raft cold handoff v2");
             hashInt(&hash, node);
         } else {
             hash.update("Antfly QuePaxa to Raft cold handoff v1");
@@ -346,6 +352,8 @@ pub const ReturnPlan = struct {
     }
 
     fn verifyImageDigest(self: ReturnPlan, snapshot: return_image.Image, rows: []const ReplayReceipt) ![32]u8 {
+        if (self.identified_rows and !@import("native_snapshot_delegate.zig").isNative(snapshot.bytes))
+            return error.WrongHandoffApplication;
         const hash = try self.digest();
         const image_hash = try snapshot.digest();
         if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256) or

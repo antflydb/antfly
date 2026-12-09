@@ -187,9 +187,10 @@ pub const WalReplicaProvider = struct {
         if (self.returnBinding(record.group_id)) |binding| {
             const downstream = self.cfg.data_proposal_admission orelse desc.group.raft_config.proposal_admission;
             if (state.return_admission) |guard| {
-                if (!std.meta.eql(guard.downstream, downstream)) return error.ReturnAdmissionChanged;
+                if (!std.meta.eql(guard.downstream, downstream) or guard.identified_rows != binding.plan.identified_rows)
+                    return error.ReturnAdmissionChanged;
             } else {
-                state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream };
+                state.return_admission = .{ .alloc = self.alloc, .group = record.group_id, .plan = binding.authorized, .application = binding.application, .downstream = downstream, .identified_rows = binding.plan.identified_rows };
             }
             desc.group.raft_config.proposal_admission = state.return_admission.?.admission();
             desc.group.raft_config.disable_proposal_forwarding = true;

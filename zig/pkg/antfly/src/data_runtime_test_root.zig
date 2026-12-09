@@ -1710,6 +1710,7 @@ const QuePaxaWorkHandoff = struct {
             .incarnation = "22222222222222222222222222222222".*,
             .voters = &target_voters,
             .image_source = members[1].node_id,
+            .identified_rows = true,
         }, .{ .entries = 64, .snapshot_bytes = 4 << 20 });
         defer draft.deinit();
         try std.testing.expect(@import("replication/native_snapshot_delegate.zig").isNative(draft.snapshot));
@@ -1746,8 +1747,23 @@ const QuePaxaWorkHandoff = struct {
         try connectReturned(&returned);
         try electReturned(&returned, 0);
         try returned[0].expectReplay(command, draft.plan.cut - 1);
-        const first = try returned[0].propose(io, "{\"count\":3}");
-        try applyReturned(&returned, first);
+        const delta: app.db.types.BatchRequest = .{
+            .transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "1" }} }},
+            .sync_level = .write,
+            .source_producer = .ordinary,
+        };
+        var crossed = delta;
+        crossed.transforms = &.{.{ .key = "doc", .operations = &.{.{ .op = .inc, .path = "count", .value_json = "100" }} }};
+        const fresh_id = return_request + 1;
+        _ = try returned[0].propose(io, "{\"count\":2}");
+        const first = (try returned[0].proposeIdentified(io, fresh_id, delta)).accepted.accepted_index;
+        const duplicate = (try returned[0].proposeIdentified(io, fresh_id, delta)).accepted.accepted_index;
+        const conflict = (try returned[0].proposeIdentified(io, fresh_id, crossed)).accepted.accepted_index;
+        try std.testing.expect(first < duplicate and duplicate < conflict);
+        returned[0].machine.test_faults.identified_result_interrupted_once_at_index = first;
+        try applyReturned(&returned, conflict);
+        try std.testing.expectEqual(null, returned[0].machine.test_faults.identified_result_interrupted_once_at_index);
+        for (&returned) |*voter| try voter.expectRow("{\"count\":3}");
 
         // Cold-start only the other two disks and elect a new leader.
         for (&returned) |*voter| voter.close();
@@ -1758,6 +1774,9 @@ const QuePaxaWorkHandoff = struct {
         try connectReturned(&returned);
         try electReturned(&returned, 1);
         try returned[1].expectReplay(command, draft.plan.cut - 1);
+        const replay = try returned[1].proposeIdentified(io, fresh_id, delta);
+        try std.testing.expectEqual(first, try replay.replayed.requireSuccess());
+        try std.testing.expectError(error.RequestConflict, returned[1].proposeIdentified(io, fresh_id, crossed));
         const second = try returned[1].propose(io, "{\"count\":4}");
         try applyReturned(&returned, second);
         for (returned[1..]) |*voter| try voter.expectRow("{\"count\":4}");
@@ -1900,15 +1919,30 @@ const QuePaxaWorkHandoff = struct {
             try std.testing.expectEqual(before, try self.durable().storage().lastIndex());
         }
 
+        fn proposeIdentified(self: *@This(), io: std.Io, id: u128, req: app.db.types.BatchRequest) !app.raft.Host.IdentifiedProposal {
+            const identity = @import("replication/request_identity.zig");
+            const canonical = try raft_batch.encodeIdentifiedRows(a, binding.table, req);
+            defer a.free(canonical);
+            const admitted = try self.encodeRows(io, req);
+            defer a.free(admitted);
+            const entry = try identity.RaftRequest.encode(a, id, identity.digest(canonical), admitted);
+            defer a.free(entry);
+            return self.host().proposeIdentified(group, .{ .request_id = id, .bytes = entry });
+        }
+
         fn propose(self: *@This(), io: std.Io, json: []const u8) !u64 {
+            var write: [1]app.db.types.BatchWrite = undefined;
+            const entry = try self.encodeRows(io, batch(json, &write));
+            defer a.free(entry);
+            return (try self.host().proposeAccepted(group, entry)).accepted_index;
+        }
+
+        fn encodeRows(self: *@This(), io: std.Io, req: app.db.types.BatchRequest) ![]u8 {
             const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(io).nanoseconds));
             var descriptor = try self.owner.owner.loadDescriptorWithDeadline(a, group, binding.table, self.machine.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s);
             defer descriptor.deinit(a);
-            var write: [1]app.db.types.BatchWrite = undefined;
-            const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(batch(json, &write), mounted.row_protocol, now);
-            const entry = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, request, mounted.row_protocol, now, descriptor.view());
-            defer a.free(entry);
-            return (try self.host().proposeAccepted(group, entry)).accepted_index;
+            const request = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, mounted.row_protocol, now);
+            return runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, request, mounted.row_protocol, now, descriptor.view());
         }
     };
 

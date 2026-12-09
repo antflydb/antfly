@@ -26,6 +26,7 @@ pub const Destination = struct {
     incarnation: [32]u8,
     voters: []const u64,
     image_source: ?u64 = null,
+    identified_rows: bool = false,
 };
 
 pub const Limits = struct {
@@ -81,6 +82,8 @@ pub const Capture = struct {
                 if (draft.snapshot.len != artifact.len()) return error.ConflictingHandoff;
             },
         }
+        if (draft.plan.identified_rows and !@import("native_snapshot_delegate.zig").isNative(draft.snapshot))
+            return error.WrongHandoffApplication;
         draft.plan.snapshot_sha256 = try draft.image().digest();
         return draft;
     }
@@ -114,6 +117,7 @@ pub fn pin(alloc: std.mem.Allocator, log: anytype, application: anytype, destina
         .source_voters = &log.config.members,
         .target_voters = destination.voters,
         .image_source = destination.image_source,
+        .identified_rows = destination.identified_rows,
         .snapshot_sha256 = @splat(0),
         .receipts_sha256 = @splat(0),
     };

@@ -89,6 +89,7 @@ pub const Binding = struct {
 
 pub fn validateBindings(bindings: []const Binding) !void {
     for (bindings, 0..) |binding, i| {
+        if (binding.plan.identified_rows and binding.application.format != .native) return error.WrongHandoffApplication;
         if (!std.mem.eql(u8, &try binding.plan.digest(), &binding.authorized)) return error.ConflictingHandoff;
         for (bindings[0..i]) |previous| {
             if (previous.plan.target_group == binding.plan.target_group) return error.ConflictingHandoff;
@@ -104,6 +105,7 @@ pub const Guard = struct {
     plan: [32]u8,
     application: Application,
     downstream: ?raft.core.ProposalAdmission,
+    identified_rows: bool = false,
 
     pub fn admission(self: *Guard) raft.core.ProposalAdmission {
         return .{ .ptr = self, .check = check };
@@ -133,17 +135,22 @@ pub const Guard = struct {
                 .conf_change, .conf_change_v2 => return error.MembershipChangeFenced,
                 .normal => if (entry.data.len == 0) continue,
             }
-            // A fresh envelope requires the ordered native journal path.
-            if (try request_identity.RaftRequest.decode(entry.data) != null)
-                return error.IdentifiedBatchUnsupported;
             if (self.application.format == .native and context.origin != .local)
                 return error.ReturnRequestIdentityRequired;
+            if (try request_identity.RaftRequest.decode(entry.data)) |request| {
+                if (self.application.format != .native or !self.identified_rows) return error.IdentifiedBatchUnsupported;
+                if (context.request_id != request.id or context.proposed_entries.len != 1)
+                    return error.ReturnRequestIdentityRequired;
+                var rows = try @import("../data/raft_batch.zig").decodeReturnedRows(self.alloc, request.admitted);
+                defer rows.deinit(self.alloc);
+                if (try self.outcome(.{ .request_id = request.id, .bytes = entry.data }) != null)
+                    return error.ReturnRequestAlreadyApplied;
+                continue;
+            }
             if (context.request_id) |id| {
                 if (context.proposed_entries.len != 1) return error.ReturnRequestIdentityRequired;
                 if (try self.outcome(.{ .request_id = id, .bytes = entry.data }) != null)
                     return error.ReturnRequestAlreadyApplied;
-                // A fresh client key needs a Raft-side durable result. Until
-                // then, identified native requests can only replay imports.
                 if (self.application.format == .native) return error.IdentifiedBatchUnsupported;
             } else {
                 if (self.application.format != .native or try request_identity.fromAdmitted(entry.data) != null)

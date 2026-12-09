@@ -71,8 +71,12 @@ pub const RaftRequest = struct {
         return std.mem.readInt(u256, &digest(bytes), .big);
     }
 
+    pub fn isEnvelope(bytes: []const u8) bool {
+        return std.mem.startsWith(u8, bytes, prefix);
+    }
+
     pub fn decode(bytes: []const u8) !?RaftRequest {
-        if (!std.mem.startsWith(u8, bytes, prefix)) return null;
+        if (!isEnvelope(bytes)) return null;
         const id_end = prefix.len + 32;
         const digest_start = id_end + digest_prefix.len;
         const digest_end = digest_start + 64;

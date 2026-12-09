@@ -710,6 +710,26 @@ pub const DataApplyBatchRequest = extern struct {
     entries: BorrowedBytes = .{},
 };
 
+/// Inspect or publish one committed identified data entry. The serialized
+/// Raft apply lane owns the entry between these two calls.
+pub const DataApplyIdentifiedRequest = extern struct {
+    version: u32 = abi_version,
+    operation: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [6]u8 = @splat(0),
+    group_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    entry: BorrowedBytes = .{},
+};
+
+pub const DataApplyIdentifiedResult = extern struct {
+    version: u32 = abi_version,
+    decision: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [2]u8 = @splat(0),
+};
+
 pub const DataApplySnapshotRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -2365,6 +2385,12 @@ pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) voi
 pub extern fn antfly_data_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const DataApplyBatchRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_identified_entry(
+    store: ?*anyopaque,
+    request: *const DataApplyIdentifiedRequest,
+    out_result: *DataApplyIdentifiedResult,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_build_snapshot(

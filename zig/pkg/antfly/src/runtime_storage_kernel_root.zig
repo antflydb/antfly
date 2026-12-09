@@ -148,6 +148,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyStoreOpen, "antfly_data_apply_store_open");
     exportInternal(&storage_kernel_exports.dataApplyStoreClose, "antfly_data_apply_store_close");
     exportInternal(&storage_kernel_exports.dataApplyStoreApplyBatch, "antfly_data_apply_store_apply_batch");
+    exportInternal(&storage_kernel_exports.dataApplyStoreIdentifiedEntry, "antfly_data_apply_store_identified_entry");
     exportInternal(&storage_kernel_exports.dataApplyStoreBuildSnapshot, "antfly_data_apply_store_build_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyStoreInstallSnapshot, "antfly_data_apply_store_install_snapshot");
     exportInternal(&storage_kernel_exports.dataApplyStorePrepareSnapshot, "antfly_data_apply_store_prepare_snapshot");

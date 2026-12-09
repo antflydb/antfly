@@ -19,6 +19,8 @@ const std = @import("std");
 const abi = @import("kernel_owner_abi");
 const error_identity = @import("kernel_error_identity");
 pub const projection_wire = @import("data_raft_projection_wire.zig");
+const raft = @import("raft_engine");
+const return_outcome = @import("../replication/return_outcome.zig");
 
 pub const RaftApplyStoreConfig = struct {
     root_dir: []const u8,
@@ -72,6 +74,39 @@ pub const RaftApplyStore = struct {
             .commit_index = commit_index,
             .entries = .fromSlice(entries),
         }));
+    }
+
+    pub fn inspectIdentifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry) !return_outcome.RowDecision {
+        const result = try self.identifiedRows(group, entry, null);
+        const value: return_outcome.RowResult = .{ .bytes = result.result };
+        _ = try value.rejection();
+        return switch (result.decision) {
+            0 => if (std.mem.eql(u8, &value.bytes, &return_outcome.RowResult.success.bytes)) .execute else error.InvalidProjectionWire,
+            1 => .{ .replay = value },
+            2 => .{ .durable = value },
+            3 => .{ .reject = value },
+            else => error.InvalidProjectionWire,
+        };
+    }
+
+    pub fn completeIdentifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry, result: return_outcome.RowResult) !void {
+        _ = try self.identifiedRows(group, entry, result);
+    }
+
+    fn identifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry, outcome: ?return_outcome.RowResult) !abi.DataApplyIdentifiedResult {
+        if (entry.entry_type != .normal) return error.InvalidProjectionWire;
+        var result: abi.DataApplyIdentifiedResult = .{};
+        try statusToError(abi.antfly_data_apply_store_identified_entry(self.handle, &.{
+            .operation = @intFromBool(outcome != null),
+            .result = if (outcome) |value| value.bytes else @splat(0),
+            .group_id = group,
+            .term = entry.term,
+            .index = entry.index,
+            .entry = .fromSlice(entry.data),
+        }, &result));
+        if (result.version != abi.abi_version) return error.InvalidAbiVersion;
+        if (!std.mem.allEqual(u8, &result._reserved, 0)) return error.InvalidProjectionWire;
+        return result;
     }
 
     pub fn buildSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]u8 {

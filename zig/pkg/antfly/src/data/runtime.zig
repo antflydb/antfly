@@ -1310,6 +1310,7 @@ pub const RaftTableApplyStateMachine = struct {
         source_scope_reply_lost_once_at_index: ?u64 = null,
         source_retirement_reply_lost_once_at_index: ?u64 = null,
         source_producer_closure_reply_lost_once_at_index: ?u64 = null,
+        identified_result_interrupted_once_at_index: ?u64 = null,
         legacy_terminal_reply_lost_once_at_index: ?u64 = null,
     } else struct {};
 
@@ -1319,6 +1320,7 @@ pub const RaftTableApplyStateMachine = struct {
     };
 
     const ExpectedApplyFailure = enum {
+        request_conflict,
         RetainedEffectsFull,
         RetainedEffectsConsumerLimit,
         RetainedEffectsNamespaceMismatch,
@@ -1479,6 +1481,7 @@ pub const RaftTableApplyStateMachine = struct {
                 if (err == @field(@import("../api/relational_integrity_errors.zig").Error, field)) return @field(ExpectedApplyFailure, field);
             }
             return switch (err) {
+                error.RequestConflict => .request_conflict,
                 error.InvalidHistoryAdmission => .InvalidHistoryAdmission,
                 error.HistoryResynchronizationRequired => .HistoryResynchronizationRequired,
                 error.HistoryConsumerConflict => .HistoryConsumerConflict,
@@ -1559,6 +1562,7 @@ pub const RaftTableApplyStateMachine = struct {
                 if (self == @field(ExpectedApplyFailure, field)) return @field(@import("../api/dag_errors.zig").Error, field);
             }
             return switch (self) {
+                .request_conflict => error.RequestConflict,
                 .InvalidHistoryAdmission => error.InvalidHistoryAdmission,
                 .HistoryResynchronizationRequired => error.HistoryResynchronizationRequired,
                 .HistoryConsumerConflict => error.HistoryConsumerConflict,
@@ -2849,6 +2853,7 @@ pub const RaftTableApplyStateMachine = struct {
             .ptr = self,
             .vtable = &.{
                 .apply_ready = applyReady,
+                .apply_ready_with_projection = applyReadyWithProjection,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -2867,6 +2872,66 @@ pub const RaftTableApplyStateMachine = struct {
         read_states: []const raft_engine.core.ReadState,
     ) !void {
         const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+        try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, false);
+    }
+
+    fn applyReadyWithProjection(
+        ptr: *anyopaque,
+        group_id: u64,
+        snapshot: ?raft_engine.core.types.Snapshot,
+        committed_entries: []const raft_engine.core.Entry,
+        read_states: []const raft_engine.core.ReadState,
+    ) !void {
+        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+        try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, true);
+    }
+
+    fn projectOrdinaryEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry) !void {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        const entries = try @import("../replication/application.zig").encodeCommittedEntries(self.alloc, &.{entry});
+        defer self.alloc.free(entries);
+        projection.applyBatch(group_id, entry.index, entries) catch |err| return QuePaxaResults.normalizeProjectionRetry(err);
+    }
+
+    fn applyIdentifiedRows(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, admitted: []const u8) !void {
+        if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
+        const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
+        const outcome = @import("../replication/return_outcome.zig");
+        const decision = projection.inspectIdentifiedRows(group_id, entry) catch |err| return QuePaxaResults.normalizeProjectionRetry(err);
+        const result: outcome.RowResult = switch (decision) {
+            .replay, .durable, .reject => |known| known,
+            .execute => blk: {
+                var batch = try data_raft_batch.decodeReturnedRows(self.alloc, admitted);
+                defer batch.deinit(self.alloc);
+                self.applyDocumentBatchForEntry(group_id, entry.index, entry.term, batch.table_name, batch.batch.req, batch.storage_owner_descriptor.?.view(), null, false, null) catch |err| {
+                    const rejection = ExpectedApplyFailure.forRequest(err, batch.batch.req) orelse
+                        return QuePaxaResults.normalizeProjectionRetry(err);
+                    break :blk try outcome.RowResult.fromRejection(rejection.toError());
+                };
+                if (@import("builtin").is_test) if (self.test_faults.identified_result_interrupted_once_at_index == entry.index) {
+                    self.test_faults.identified_result_interrupted_once_at_index = null;
+                    return error.RaftApplyWriterUnavailable;
+                };
+                break :blk .success;
+            },
+        };
+        if (decision != .durable) projection.completeIdentifiedRows(group_id, entry, result) catch |err|
+            return QuePaxaResults.normalizeProjectionRetry(err);
+        if (try result.rejection()) |rejection| {
+            const failure = ExpectedApplyFailure.fromError(rejection) orelse return error.UnsupportedReturnOutcome;
+            self.recordApplyFailure(group_id, entry.index, entry.term, failure);
+        }
+    }
+
+    fn applyReadyInternal(
+        self: *RaftTableApplyStateMachine,
+        group_id: u64,
+        snapshot: ?raft_engine.core.types.Snapshot,
+        committed_entries: []const raft_engine.core.Entry,
+        read_states: []const raft_engine.core.ReadState,
+        own_projection: bool,
+    ) !void {
         // Publish only the quorum observation before apply. Ordinary strong
         // readers still require noteApplied; frozen readers can now reject a
         // target beyond their snapshot without waiting on their own apply lock.
@@ -2899,6 +2964,16 @@ pub const RaftTableApplyStateMachine = struct {
         for (committed_entries) |entry| {
             if (entry.index > last_index) last_index = entry.index;
             if (entry.index <= completed_index) continue;
+            if (entry.entry_type == .normal) {
+                if (try @import("../replication/request_identity.zig").RaftRequest.decode(entry.data)) |request| {
+                    if (!own_projection) return error.InvalidRequestIdentity;
+                    try self.applyIdentifiedRows(group_id, entry, request.admitted);
+                    completed_index = entry.index;
+                    self.advanceRetryApplyCheckpoint(group_id, entry.index, entry.term, true);
+                    continue;
+                }
+            }
+            if (own_projection) try self.projectOrdinaryEntry(group_id, entry);
             if (entry.entry_type == .normal and @import("schema_control_log.zig").looksLikeEnvelope(entry.data)) {
                 const schema_protocol = @import("../common/data_raft_protocol.zig");
                 // Preparation/dispatch alone is not all-member activation.
