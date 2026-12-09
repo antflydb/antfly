@@ -93,6 +93,30 @@ fn trial(skew: bool) !void {
     std.debug.print("striped={} skew={} fill_ms={d:.2} read_p99_us={d:.2} read_max_us={d:.2}\n", .{ striped, skew, @as(f64, @floatFromInt(fill_ns)) / 1e6, @as(f64, @floatFromInt(samples[samples.len * 99 / 100])) / 1e3, @as(f64, @floatFromInt(samples[samples.len - 1])) / 1e3 });
 }
 
+// Reverse probes use scattered IDs and commonly run with a warm cache.
+fn reverseTrial() !void {
+    const maps = @import("db/catalog/dense_ordinal_cache.zig");
+    const Reverse = if (@hasDecl(maps, "ReverseCache")) maps.ReverseCache(u64, u32) else maps.Cache(u64, u32);
+    var cache: Reverse = .{};
+    defer cache.deinit(alloc);
+    const factor: u64 = 0x9e3779b97f4a7c15;
+    for (0..warm_rows) |i| try cache.put(alloc, @as(u64, i) *% factor, @intCast(i));
+    for ([_]usize{ 1, 10, 64, 128 }) |count| {
+        var keys: [128]u64 = undefined;
+        var checksum: u64 = 0;
+        const begin = now();
+        for (0..40000) |batch| {
+            for (keys[0..count], 0..) |*key, i| key.* = @as(u64, (batch * 11 + i * 3117) % warm_rows) *% factor;
+            const part = if (@hasDecl(maps, "ReverseCache")) &cache.stripes[0] else &cache;
+            part.gate.lockShared();
+            defer part.gate.unlockShared();
+            for (keys[0..count]) |key| checksum += part.values.get(key).?;
+        }
+        std.debug.print("reverse_batch={} ns_batch={} checksum={}\n", .{ count, (now() - begin) / 40000, checksum });
+    }
+}
+
 pub fn main() !void {
+    try reverseTrial();
     for ([_]bool{ false, true }) |skew| try trial(skew);
 }

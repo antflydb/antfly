@@ -2558,7 +2558,7 @@ pub const IndexManager = struct {
         index: *hbc_mod.HBCIndex,
         vector_loader_context: ?*DenseVectorLoadContext = null,
         ordinal_vector_ids: @import("dense_ordinal_cache.zig").Cache(doc_identity.DocOrdinal, u64) = .{},
-        vector_ordinals: @import("dense_ordinal_cache.zig").Cache(u64, doc_identity.DocOrdinal) = .{},
+        vector_ordinals: @import("dense_ordinal_cache.zig").ReverseCache(u64, doc_identity.DocOrdinal) = .{},
 
         fn matchesVerifiedServingCertificate(self: *const DenseIndex, checkpoint: apply_state.ProjectionCheckpoint, certified_count: u64) bool {
             const verified = self.verified_serving_certificate orelse return false;
@@ -33074,27 +33074,26 @@ pub const IndexManager = struct {
         if (updates.len == 0) return;
         publish: {
             var forward: u16 = 0;
-            var reverse: u16 = 0;
             for (updates) |update| {
                 forward |= @TypeOf(entry.ordinal_vector_ids).stripeBit(update.ordinal);
-                reverse |= @TypeOf(entry.vector_ordinals).stripeBit(update.vector_id);
-                if (forward == 0xffff and reverse == 0xffff) break;
+                if (forward == 0xffff) break;
             }
             entry.ordinal_vector_ids.lockMask(forward, true);
             defer entry.ordinal_vector_ids.unlockMask(forward, true);
-            entry.vector_ordinals.lockMask(reverse, true);
-            defer entry.vector_ordinals.unlockMask(reverse, true);
+            const reverse = &entry.vector_ordinals.stripes[0];
+            reverse.gate.lockExclusive();
+            defer reverse.gate.unlockExclusive();
             entry.ordinal_vector_ids.invalidate();
             entry.vector_ordinals.invalidate();
             for (updates) |update| {
                 entry.ordinal_vector_ids.stripe(update.ordinal).values.put(alloc, update.ordinal, update.vector_id) catch break;
-                entry.vector_ordinals.stripe(update.vector_id).values.put(alloc, update.vector_id, update.ordinal) catch break;
+                reverse.values.put(alloc, update.vector_id, update.ordinal) catch break;
             } else break :publish;
             // The transaction committed. Invalidate every affected key before
             // releasing either direction, including entries after the failure.
             for (updates) |update| {
                 _ = entry.ordinal_vector_ids.stripe(update.ordinal).values.remove(update.ordinal);
-                _ = entry.vector_ordinals.stripe(update.vector_id).values.remove(update.vector_id);
+                _ = reverse.values.remove(update.vector_id);
             }
             return;
         }
@@ -37124,12 +37123,11 @@ pub const IndexManager = struct {
         var pos: usize = 0;
         while (pos < vector_ids.len) {
             const end = pos + @min(vector_ids.len - pos, 128);
-            var mask: u16 = 0;
-            for (vector_ids[pos..end]) |id| mask |= @TypeOf(entry.vector_ordinals).stripeBit(id);
-            entry.vector_ordinals.lockMask(mask, false);
-            defer entry.vector_ordinals.unlockMask(mask, false);
+            const reverse = &entry.vector_ordinals.stripes[0];
+            reverse.gate.lockShared();
+            defer reverse.gate.unlockShared();
             for (vector_ids[pos..end], out[pos..end]) |id, *slot| {
-                slot.* = entry.vector_ordinals.stripe(id).values.get(id);
+                slot.* = reverse.values.get(id);
                 if (slot.* == null) complete = false;
             }
             pos = end;
