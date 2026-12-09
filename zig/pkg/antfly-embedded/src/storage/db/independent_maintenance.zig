@@ -20,7 +20,7 @@ const runtime_mod = @import("../background_runtime.zig");
 /// data preparation and publication fences; server upload policy is already
 /// supplied through its separate dispatcher.
 pub const Owner = struct {
-    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority, row_heap, replay_retirement, source_consolidation };
+    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority, row_heap, replay_retirement, source_checkpoint, source_consolidation };
     pub const Activity = struct {
         artifacts: bool = false,
         producers: bool = false,
@@ -45,6 +45,7 @@ pub const Owner = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     retirement: runtime_mod.MaintenanceScheduler.Retirement = .{},
     repair_retry_after_ns: u64 = 0,
+    source_checkpoint_retry_after_ns: u64 = 0,
     source_consolidation_retry_after_ns: u64 = 0,
     pub const idle_poll_ns: u64 = 5 * std.time.ns_per_s;
     pub const active_poll_ns: u64 = 100 * std.time.ns_per_ms;
@@ -92,11 +93,22 @@ pub const Owner = struct {
     }
     pub fn delayMs(self: *const Owner, now_ns: u64, activity: Activity) u64 {
         const active = (now_ns >= self.repair_retry_after_ns and activity.artifacts) or activity.producers or activity.indexes or activity.columns or activity.row_heap;
-        if (activity.background_checkpoint and activity.scan_pause_ns == null and !active) return 50;
+        if (activity.background_checkpoint and now_ns >= self.source_checkpoint_retry_after_ns and activity.scan_pause_ns == null and !active) return 50;
         return std.math.divCeil(u64, activity.scan_pause_ns orelse if (active) active_poll_ns else idle_poll_ns, std.time.ns_per_ms) catch unreachable;
     }
     pub fn run(self: *Owner, port: Port) void {
         if (!port.ready(port.ptr)) return;
+        if (self.stopping.load(.acquire)) return;
+        if (port.now(port.ptr) >= self.source_checkpoint_retry_after_ns) {
+            _ = port.run(port.ptr, .source_checkpoint) catch |err| failed: {
+                self.source_checkpoint_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
+                switch (err) {
+                    error.Canceled, error.NotLeader, error.ResourceBudgetExceeded => {},
+                    else => std.log.warn("source vector checkpoint failed: {s}", .{@errorName(err)}),
+                }
+                break :failed false;
+            };
+        }
         if (self.stopping.load(.acquire)) return;
         _ = port.run(port.ptr, .upload) catch |err| switch (err) {
             error.NotLeader, error.Canceled, error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ArtifactCatalogDrift => {},
@@ -224,12 +236,13 @@ test "independent maintenance gates all work and yields activation contention" {
     try std.testing.expectEqual(@as(usize, 0), fixture.calls.items.len);
     fixture.admitted = true;
     owner.run(port);
-    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .row_heap, .baseline, .producer, .footprint, .source_consolidation, .repair }, fixture.calls.items);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .source_checkpoint, .upload, .authority, .row_heap, .baseline, .producer, .footprint, .source_consolidation, .repair }, fixture.calls.items);
     try std.testing.expectEqual(@as(u64, 10) + Owner.idle_poll_ns, owner.source_consolidation_retry_after_ns);
     try std.testing.expectEqual(@as(u64, 0), owner.repair_retry_after_ns);
     fixture.calls.clearRetainingCapacity();
+    owner.repair_retry_after_ns = 20;
     owner.run(port);
-    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .row_heap, .baseline, .producer, .footprint, .repair }, fixture.calls.items);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .source_checkpoint, .upload, .authority, .row_heap, .baseline, .producer, .footprint, .column, .index, .replay_retirement }, fixture.calls.items);
 }
 
 test "independent maintenance joins callbacks outside its lifecycle lock" {

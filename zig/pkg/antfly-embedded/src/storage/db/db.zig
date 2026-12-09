@@ -5752,6 +5752,7 @@ pub const DB = struct {
         source.* = try vector_payload_store_mod.Store.openManagedWithPolicy(self.alloc, self.core.index_manager.resource_manager, storage, root, openModeRequiresReadOnlyBackends(self.open_mode), source_policy);
         errdefer source.deinit();
         source.capacity_source = self.capacity_source;
+        source.checkpoint_wake = .{ .ptr = self.local_execution, .notify = wakeSourceCheckpoint };
         if (!external_read) source.enableBackgroundCollection();
         source.ann_reference_root = try std.fs.path.join(source.alloc, &.{ self.core.index_manager.base_path, "vector-blocks" });
         self.source_vector_storage = native;
@@ -5937,6 +5938,7 @@ pub const DB = struct {
         if (self.local_execution.replication_async_effect_mirror != null) self.publication_recovery.watch(self.publicationOutboxRecoveryPort());
         self.scheduleDurableReplicationOutboxRecovery();
         self.startArtifactRepairMetadataWorkerIfNeeded();
+        self.local_execution.source_checkpoint_owner.store(&self.independent_maintenance, .release);
         self.startQuarantineRetryWorkerIfNeeded();
         self.startGraphEndpointCleanupWorker();
         if (self.open_mode == .writer and self.async_context.native_projection_owner.enabled and
@@ -44305,7 +44307,13 @@ pub const DB = struct {
         self.independent_maintenance.start(self.independentMaintenancePort());
     }
 
+    fn wakeSourceCheckpoint(ptr: *anyopaque) void {
+        const execution: *LocalExecutionState = @ptrCast(@alignCast(ptr));
+        if (execution.source_checkpoint_owner.load(.acquire)) |owner| owner.notify();
+    }
+
     fn stopArtifactRepairMetadataWorker(self: *DB) void {
+        self.local_execution.source_checkpoint_owner.store(null, .release);
         self.independent_maintenance.stop(self.backend_runtime);
     }
 
@@ -44334,6 +44342,11 @@ pub const DB = struct {
             },
             .producer => return self.advanceArtifactProducerWorkPage(),
             .footprint => return self.advanceArtifactFootprintPage(),
+            .source_checkpoint => {
+                if (independentSourceRecoveryCancelled(self)) return false;
+                if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
+                return false;
+            },
             .source_consolidation => {
                 if (!independentSourceRecoveryCancelled(self)) try self.runSourceVectorConsolidation();
                 return false;
@@ -44441,7 +44454,7 @@ pub const DB = struct {
             .columns = self.relational_column_maintenance.pending.load(.acquire) and !self.relational_column_maintenance.backing_off.load(.acquire),
             .row_heap = self.core.store.row_heap_collection_pending.load(.acquire),
             .scan_pause_ns = if (source) |value| value.activeScanPauseNs() else null,
-            .background_checkpoint = if (source) |value| value.checkpointApproaching() else false,
+            .background_checkpoint = if (source) |value| !independentSourceRecoveryCancelled(self) and value.checkpointPending() else false,
         };
     }
 
@@ -45306,7 +45319,6 @@ pub const DB = struct {
     }
 
     fn runArtifactRepairMaintenanceTurn(self: *DB) !void {
-        if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
         const independent = if (self.local_execution.source_vectors.load(.acquire)) |source| source.independent_scan else false;
         const now = self.independentMaintenanceNowNs();
         if (!independent or now >= self.artifact_repair_metadata_due_ns)
