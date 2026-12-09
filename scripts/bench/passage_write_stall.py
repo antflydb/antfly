@@ -22,6 +22,7 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from http.client import HTTPException
 from pathlib import Path
 import random
 import re
@@ -260,15 +261,22 @@ def probe_restart(server, key, query, receipts):
             try:
                 result = server.request(path, body, timeout=min(remaining, 5))
                 if valid(result):
-                    record["first_success_ms"] = (
-                        time.monotonic() - server.started_at
-                    ) * 1000
-                    return
-                error = "response missing expected data"
-            except (OSError, RuntimeError) as exc:
+                    observed_at = time.monotonic()
+                    if observed_at <= deadline:
+                        record["first_success_ms"] = (
+                            observed_at - server.started_at
+                        ) * 1000
+                        return
+                    error = "response arrived after the restart deadline"
+                else:
+                    error = "response missing expected data"
+            except (OSError, RuntimeError, HTTPException, ValueError) as exc:
                 error = str(exc)
             record["errors"][error] = record["errors"].get(error, 0) + 1
-            time.sleep(0.1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.1))
         raise TimeoutError(f"restart {name} probe failed")
 
     with ThreadPoolExecutor(len(probes)) as pool:
