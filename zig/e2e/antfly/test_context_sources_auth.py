@@ -746,12 +746,17 @@ def test_artifact_row_filter_checks_bound_source_image(
     assert row_response.status_code == 200, row_response.text
     captured = row_response.json()
     assert captured["capture"]["complete"]
-    assert {
-        (row["table_id"], row["key"]): row["row_digest"] for row in captured["rows"]
-    } == {
-        (item["table_id"], item["key"]): item["row_digest"]
-        for item in original["inputs"]
-    }
+    if source_kind == "document":
+        assert {
+            (row["table_id"], row["key"]): row["row_digest"] for row in captured["rows"]
+        } == {
+            (item["table_id"], item["key"]): item["row_digest"]
+            for item in original["inputs"]
+        }
+    else:
+        # An exact member image alone does not establish the transitive
+        # membership proof needed to reuse graph or query results.
+        assert captured["rows"] is None
     ordinary = requests.get(
         owner_url, headers=headers, params=capture_params("artifact_inputs"), timeout=5
     )
@@ -852,6 +857,10 @@ def test_artifact_row_filter_checks_bound_source_image(
                 "sync_level": "enrichments",
             },
         )
+        assert _wait_until(
+            lambda: body in (_statement(api, "row_descendants", key, "digest") or ""),
+            timeout=15,
+        ), api._server.debug_logs()
         return _artifact_row_manifest(descendant_owner, key, "digest")
 
     # Activate on a different document. The document used for access checks
