@@ -448,11 +448,12 @@ standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
 
 The standby qualification exercises WAL fetch, replay and acknowledgment
-over the ML-KEM-1024 hybrid group. It checks that the standby refuses a
-classical-only proxy and a hybrid proxy whose certificate it cannot
-verify. The packaged macOS case passed with HAProxy 3.2.28 and
-OpenSSL 3.5.9. Run it with the same proxy and OpenSSL binaries used for
-ingress qualification.
+over the ML-KEM-1024 hybrid group with both the hybrid-only and strict
+ML-DSA-87 profiles. Both profiles reject classical key exchange and an
+untrusted certificate. The strict profile also rejects a classical
+server identity on a hybrid connection. Both passed with the packaged
+Antfly server on macOS, HAProxy 3.2.28, and OpenSSL 3.5.9. Run the tests
+with the same proxy and OpenSSL binaries used for ingress qualification.
 
 ```sh
 uv run --project zig/e2e/antfly pytest -q \

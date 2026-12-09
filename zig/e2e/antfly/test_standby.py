@@ -1374,8 +1374,14 @@ def test_primary_migrates_legacy_ha_layout_to_canonical_standby_on_restart():
             canonical_node.close()
 
 
+@pytest.mark.parametrize(
+    "pq_authentication", (False, True), ids=("hybrid", "hybrid-mldsa87")
+)
 def test_standby_requires_hybrid_tls_with_private_ca(
-    ha_cluster: HACluster, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ha_cluster: HACluster,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pq_authentication: bool,
 ):
     haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
@@ -1418,6 +1424,83 @@ def test_standby_requires_hybrid_tls_with_private_ca(
     )
     pem = tmp_path / "proxy.pem"
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
+    trusted_ca = cert
+    trusted_pem = pem
+    if pq_authentication:
+        signatures = subprocess.run(
+            [openssl, "list", "-tls-signature-algorithms"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if signatures.returncode or "mldsa87" not in signatures.stdout.strip().split(
+            ":"
+        ):
+            pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
+        trusted_ca = tmp_path / "pq-ca.pem"
+        ca_key = tmp_path / "pq-ca-key.pem"
+        leaf_request = tmp_path / "pq-leaf-request.pem"
+        leaf_cert = tmp_path / "pq-leaf.pem"
+        leaf_key = tmp_path / "pq-leaf-key.pem"
+        commands = (
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "ML-DSA-87",
+                "-nodes",
+                "-subj",
+                "/CN=Antfly standby test CA",
+                "-days",
+                "1",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+                str(ca_key),
+                "-out",
+                str(trusted_ca),
+            ],
+            [
+                "req",
+                "-new",
+                "-newkey",
+                "ML-DSA-87",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-keyout",
+                str(leaf_key),
+                "-out",
+                str(leaf_request),
+            ],
+            [
+                "x509",
+                "-req",
+                "-in",
+                str(leaf_request),
+                "-CA",
+                str(trusted_ca),
+                "-CAkey",
+                str(ca_key),
+                "-set_serial",
+                "2",
+                "-days",
+                "1",
+                "-copy_extensions",
+                "copy",
+                "-out",
+                str(leaf_cert),
+            ],
+        )
+        for command in commands:
+            subprocess.run(
+                [openssl, *command], check=True, capture_output=True, timeout=15
+            )
+        trusted_pem = tmp_path / "pq-proxy.pem"
+        trusted_pem.write_bytes(leaf_cert.read_bytes() + leaf_key.read_bytes())
+
     proxy_config = tmp_path / "haproxy.cfg"
 
     table_name = "standby_pq_transport"
@@ -1438,17 +1521,23 @@ def test_standby_requires_hybrid_tls_with_private_ca(
         },
     )
     ha_cluster.activate_seeded_slot(seed, bootstrapped)
-    monkeypatch.setenv("ANTFLY_STANDBY_TLS_KEY_EXCHANGE", "require_mlkem1024")
+    monkeypatch.setenv(
+        "ANTFLY_STANDBY_TLS_KEY_EXCHANGE",
+        "require_mlkem1024_mldsa87" if pq_authentication else "require_mlkem1024",
+    )
 
-    for case, proxy_group in (
-        ("classical", "X25519"),
-        ("untrusted_ca", group),
-        ("trusted_hybrid", group),
-    ):
+    cases = [
+        ("classical_group", "X25519", trusted_ca, trusted_pem, "TlsAlert"),
+        ("untrusted_ca", group, trusted_ca, trusted_pem, "TlsCertificateNotVerified"),
+    ]
+    if pq_authentication:
+        cases.append(("classical_identity", group, cert, pem, "TlsAlert"))
+    cases.append(("trusted", group, trusted_ca, trusted_pem, None))
+    for case, proxy_group, control_ca, proxy_pem, expected_failure in cases:
         if case == "untrusted_ca":
             monkeypatch.delenv("ANTFLY_STANDBY_TLS_CA_FILE", raising=False)
         else:
-            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(cert))
+            monkeypatch.setenv("ANTFLY_STANDBY_TLS_CA_FILE", str(trusted_ca))
         with LoopbackPortReservations("127.0.0.1") as ports:
             port = ports.reserve()
             proxy_config.write_text(
@@ -1459,7 +1548,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                 "    timeout server 30s\n"
                 "listen wal\n"
                 f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
-                f"crt {pem} curves {proxy_group} alpn http/1.1\n"
+                f"crt {proxy_pem} curves {proxy_group} alpn http/1.1\n"
                 f"    server primary 127.0.0.1:{ha_cluster.primary.port}\n",
                 encoding="utf-8",
             )
@@ -1490,7 +1579,7 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                             "-verify_hostname",
                             "localhost",
                             "-CAfile",
-                            str(cert),
+                            str(control_ca),
                         ],
                         input="GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                         capture_output=True,
@@ -1499,13 +1588,10 @@ def test_standby_requires_hybrid_tls_with_private_ca(
                     )
                     assert control.stdout.startswith("HTTP/1.1 200 "), control.stderr
                     ha_cluster.standby.upstream_url = f"https://localhost:{port}"
-                    if case != "trusted_hybrid":
-                        error_name = (
-                            "TlsAlert"
-                            if case == "classical"
-                            else "TlsCertificateNotVerified"
-                        )
-                        with pytest.raises(RuntimeError, match=f"error\\.{error_name}"):
+                    if expected_failure is not None:
+                        with pytest.raises(
+                            RuntimeError, match=f"error\\.{expected_failure}"
+                        ):
                             ha_cluster.standby.restart()
                         continue
 
