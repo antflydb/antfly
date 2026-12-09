@@ -13384,9 +13384,37 @@ test "relational index system standby preserves committed context dependency eff
     const store = @import("../../enrichment/context_dependency_store.zig");
     const command_mod = @import("../../enrichment/context_dependency_command.zig");
     const replication_effects = @import("../../replication_effects.zig");
-    const selected =
-        \\{"inputs":[{"row_digest":"abababababababababababababababababababababababababababababababab"}]}
-    ;
+    const output = "published asset bytes";
+    var output_digest: store.Digest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(output, &output_digest, .{});
+    const row_digest = store.sourceRowDigest("{\"title\":\"same projection\",\"layout\":2}");
+    const fingerprint: store.Digest = @splat(0x23);
+    const prior_fingerprint: store.Digest = @splat(0x13);
+    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
+    defer alloc.free(key);
+    var expected = store.MemoryStore{ .alloc = alloc };
+    defer expected.deinit();
+    var bootstrap = store.Plan.init(alloc);
+    defer bootstrap.deinit();
+    const capture = try store.planRegister(alloc, expected.reader(), &bootstrap, "doc", "summary", &.{}, @splat(1));
+    try bootstrap.put(key, "{}");
+    try expected.apply(&bootstrap);
+    var recorder = command_mod.Recorder.init(alloc, expected.reader());
+    defer recorder.deinit();
+    const prior = (try recorder.reader().get(alloc, key)).?;
+    defer alloc.free(prior);
+    try std.testing.expectEqualStrings("{}", prior);
+    var update = store.Plan.init(alloc);
+    defer update.deinit();
+    try store.planPublishIntent(alloc, recorder.reader(), &update, "doc", "summary", output_digest, .{
+        .capture = capture,
+        .tuples = &.{},
+        .input_fingerprint = fingerprint,
+        .frontier = "{\"srv:20\":\"43\"}",
+        .inputs = &.{.{ .source = "source", .table_id = "srv:20", .key = "row:1", .revision = @splat(0x03), .row_digest = row_digest }},
+        .record_publication_audience = true,
+    });
+    const selected = update.pending(key).put;
     const options: db_mod.OpenOptions = .{
         .start_optional_runtimes = false,
         .primary_backend = .{ .lsm = .{} },
@@ -13404,25 +13432,13 @@ test "relational index system standby preserves committed context dependency eff
     {
         var standby = try db_mod.DB.open(alloc, standby_dir.path(), options);
         defer standby.close();
-        const key = try store.intentKeyAlloc(alloc, "doc", "summary");
-        defer alloc.free(key);
-        const previous = "{}";
-        try primary.core.store.putBatch(&.{.{ .key = key, .value = previous }}, &.{});
+        for ([_]*db_mod.DB{ &primary, &standby }) |owner| {
+            var txn = try owner.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try store.applyPlanToTxn(&txn, &bootstrap);
+            try txn.commit();
+        }
         try standby.core.store.putBatch(&.{.{ .key = key, .value = "{\"different\":true}" }}, &.{});
-        var expected = store.MemoryStore{ .alloc = alloc };
-        defer expected.deinit();
-        var plan = store.Plan.init(alloc);
-        defer plan.deinit();
-        try plan.put(key, previous);
-        try expected.apply(&plan);
-        var recorder = command_mod.Recorder.init(alloc, expected.reader());
-        defer recorder.deinit();
-        const prior = (try recorder.reader().get(alloc, key)).?;
-        defer alloc.free(prior);
-        try std.testing.expectEqualStrings(previous, prior);
-        var update = store.Plan.init(alloc);
-        defer update.deinit();
-        try update.put(key, selected);
         const command = try recorder.commandAlloc(&update);
         try std.testing.expect(command.carries_row_digests);
         try std.testing.expect(!command.carries_inherited_audience);
@@ -13461,11 +13477,31 @@ test "relational index system standby preserves committed context dependency eff
     defer reopened.close();
     try std.testing.expectEqual(publisher.lsn, try reopened.replicationAppliedSequence());
     try std.testing.expectEqual(db_mod.OrderedApplyReceipt{ .term = 3, .index = 9 }, (try reopened.orderedApplyReceipt()).?);
-    const key = try store.intentKeyAlloc(alloc, "doc", "summary");
-    defer alloc.free(key);
     const received = (try reopened.core.getStoreValue(alloc, key)).?;
     defer alloc.free(received);
     try std.testing.expectEqualStrings(selected, received);
+
+    var txn = try reopened.core.store.beginWriteTxn();
+    errdefer txn.abort();
+    var reader = store.TxnReader(@TypeOf(txn)){ .txn = &txn };
+    var promotion = store.Plan.init(alloc);
+    defer promotion.deinit();
+    try std.testing.expectError(error.EnrichmentSourceChanged, store.planPromoteIntent(alloc, reader.reader(), &promotion, "doc", "summary", output_digest, true, true, store.contextExecutionIdentity(&prior_fingerprint)));
+    try std.testing.expect((try store.loadBoundManifest(alloc, reader.reader(), "doc", "summary", output)) == null);
+    try std.testing.expectEqual(store.Promotion.inherited, try store.planPromoteIntent(alloc, reader.reader(), &promotion, "doc", "summary", output_digest, true, true, store.contextExecutionIdentity(&fingerprint)));
+    try store.applyPlanToTxn(&txn, &promotion);
+    const asset_key = try internal.artifactNamedPrefixAlloc(alloc, "doc", "asset", "summary");
+    defer alloc.free(asset_key);
+    try txn.put(asset_key, output);
+    try txn.commit();
+    const bound = (try reopened.readContextArtifactPublication(alloc, "doc", "summary")).?;
+    defer bound.deinit(alloc);
+    try std.testing.expectEqualStrings(output, bound.payload);
+    var manifest = try store.decodeManifestAlloc(alloc, bound.manifest);
+    defer manifest.deinit();
+    const inputs = manifest.value().object.get("inputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), inputs.len);
+    try std.testing.expectEqual(@as(?store.Digest, row_digest), try store.manifestRowDigest(inputs[0]));
 }
 
 test "relational index system standby replays marked upload stages in order" {

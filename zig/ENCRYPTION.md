@@ -1154,7 +1154,11 @@ artifact. Standby format 52 carries the exact committed intent effects.
 Format 53 identifies a row-evidence intent encoded as a batch. Promotion
 and replay use the existing accepted-publication and upload-finalization
 receipts, which require a matching intent. Readers below the active
-journal version cannot fetch the new intent records.
+journal version cannot fetch the new intent records. A native storage
+regression replays a committed intent, reopens the standby, and verifies
+that the bound artifact carries the recovered row digest. It also checks
+that an execution for an older capture cannot consume the intent.
+[Standby replay test](pkg/antfly-embedded/src/storage/db/relational/indexes/system_test.zig)
 
 To qualify an upgrade, publish an artifact that reads one document by key
 and selects only some of its fields. Check that a caller with a matching
