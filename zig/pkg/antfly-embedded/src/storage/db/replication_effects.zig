@@ -130,7 +130,8 @@ pub const committed_context_row_evidence_version: u32 = 52;
 pub const context_row_evidence_intent_version: u32 = 53;
 pub const committed_context_inherited_rows_version: u32 = 54;
 pub const context_inherited_rows_intent_version: u32 = 55;
-pub const artifact_journal_format = context_inherited_rows_intent_version;
+pub const restore_artifact_lineage_version: u32 = 56;
+pub const artifact_journal_format = restore_artifact_lineage_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -320,6 +321,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
     if (payload.schema_version != merge_context_audience_version and payload.schema_version != merge_context_audience_tail_version and
         payload.schema_version != restore_context_audience_version and payload.schema_version != restore_owner_audience_version and
         payload.schema_version != restore_missing_audience_version and
+        payload.schema_version != restore_artifact_lineage_version and
         payload.schema_version != inherited_context_audience_intent_version and
         payload.schema_version != context_row_evidence_intent_version and
         payload.schema_version != context_inherited_rows_intent_version and
@@ -397,6 +399,7 @@ fn batchMutationVersion(request: db_types.BatchRequest) u32 {
         return if (page.phase == .tail) merge_context_audience_tail_version else merge_context_audience_version;
     };
     if (request.restore_staging) |command| {
+        if (command.carriesArtifactLineage()) return restore_artifact_lineage_version;
         if (command.qualifiesMissingArtifactAudiences()) return restore_missing_audience_version;
         if (command.bindsArtifactAudiences()) return restore_owner_audience_version;
         if (command.carriesArtifactAudiences()) return restore_context_audience_version;
@@ -1673,7 +1676,7 @@ pub fn decodeRestoreFinishForReplay(
             restore_staging: ?struct {
                 finish: ?Finish = null,
                 begin: ?struct { audience_bindings: []const struct {} = &.{} } = null,
-                import_page: ?struct { artifact_audience_page: bool = false, artifact_owner_audience_page: bool = false, artifact_missing_audience_page: bool = false } = null,
+                import_page: ?struct { artifact_audience_page: bool = false, artifact_owner_audience_page: bool = false, artifact_missing_audience_page: bool = false, artifact_lineage_page: bool = false } = null,
             } = null,
             online_source: ?struct {} = null,
             merge_page: ?struct { source: struct { retention: ?struct {} = null, integrity: ?struct {} = null }, chunk: ?struct {} = null, next_snapshot_position: ?struct {} = null } = null,
@@ -1730,6 +1733,16 @@ pub fn decodeRestoreFinishForReplay(
         null;
     if (context_version != null or parsed.value.schema_version == inherited_context_audience_intent_version or parsed.value.schema_version == context_row_evidence_intent_version or parsed.value.schema_version == context_inherited_rows_intent_version) {
         if (context_version != parsed.value.schema_version) return error.UnsupportedBatchMutationPayloadVersion;
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
+    const restore_lineage = if (parsed.value.request.restore_staging) |staging|
+        if (staging.import_page) |page| page.artifact_lineage_page else false
+    else
+        false;
+    if (restore_lineage or parsed.value.schema_version == restore_artifact_lineage_version) {
+        if (!restore_lineage or parsed.value.schema_version != restore_artifact_lineage_version) return error.UnsupportedBatchMutationPayloadVersion;
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

@@ -179,7 +179,7 @@ pub fn requireMutableScope(alloc: Allocator, txn: anytype, expected: ?Digest) !v
 }
 
 /// Internal PreparedRow import admission, consumed under the DB apply fence.
-pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
+pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, artifact_lineage_page: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
 pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission, row_count: usize, delete_count: usize, original_writes: []const @import("types.zig").BatchWrite) !void {
     const raw = (try optional(txn)) orelse return error.RestoreStagingScopeChanged;
     if (!std.mem.eql(u8, &digest(raw), &admission.expected)) return error.RestoreStagingProgressChanged;
@@ -199,14 +199,14 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     // Ordinary source import cannot advance a query producer's receipt.
     if ((before.value.scope.population != null) != (admission.population != null)) return error.InvalidRestoreStagingCommand;
     if (admission.population) |delivery| {
-        if (admission.rewrite or admission.artifact_page or admission.projection_page or admission.source_generation_proof_page or
+        if (admission.rewrite or admission.artifact_page or admission.artifact_lineage_page or admission.projection_page or admission.source_generation_proof_page or
             admission.source_effects != 0 or row_count != original_writes.len) return error.InvalidRestoreStagingCommand;
         try @import("relational/schema_change/population_staging.zig").validate(before.value, after.value, delivery, original_writes, delete_count);
         return;
     }
     if (admission.rewrite != (before.value.scope.rewrite != null)) return error.InvalidRestoreStagingCommand;
     if (admission.source_generation_proof_page) {
-        if (admission.rewrite or admission.artifact_page or admission.projection_page or
+        if (admission.rewrite or admission.artifact_page or admission.artifact_lineage_page or admission.projection_page or
             before.value.source_generation_proofs_complete or !after.value.source_generation_proofs_complete or
             before.value.phase != .importing or after.value.phase != .importing or
             row_count != 0 or delete_count != 0 or admission.source_effects != 0 or
@@ -225,6 +225,29 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     if (!before.value.source_generation_proofs_complete) return error.InvalidRestoreStagingCommand;
     if (before.value.source_generation_proofs_complete != after.value.source_generation_proofs_complete)
         return error.InvalidRestoreStagingCommand;
+    if (admission.artifact_lineage_page) {
+        if (admission.artifact_page or admission.projection_page or admission.rewrite or
+            !before.value.scope.preserve_artifacts or before.value.scope.audience_bindings.len == 0 or
+            !before.value.artifacts_complete or !after.value.artifacts_complete or
+            !before.value.rows_complete or !after.value.rows_complete or
+            before.value.projection_cursor.len != 0 or after.value.projection_cursor.len != 0 or
+            row_count != 0 or delete_count != 0 or admission.source_effects != 0 or after.value.phase != .importing or
+            !std.mem.eql(u8, before.value.cursor, after.value.cursor) or
+            !std.mem.eql(u8, before.value.artifact_cursor, after.value.artifact_cursor) or
+            !std.mem.eql(u8, &before.value.logical_digest, &after.value.logical_digest)) return error.InvalidRestoreStagingCommand;
+        const cursor = after.value.lineage_cursor orelse return error.InvalidRestoreStagingCommand;
+        if (before.value.lineage_cursor) |previous| {
+            if (previous.len == 0 or (cursor.len != 0 and std.mem.order(u8, previous, cursor) != .lt))
+                return error.InvalidRestoreStagingCommand;
+        }
+        if (cursor.len != 0 and !std.mem.startsWith(u8, cursor, &@import("enrichment/context_dependency_store.zig").archived_lineage_prefix))
+            return error.InvalidRestoreStagingCommand;
+        return;
+    }
+    if (after.value.lineage_cursor != null) return error.InvalidRestoreStagingCommand;
+    if (before.value.lineage_cursor) |cursor| {
+        if (cursor.len != 0 or !admission.projection_page) return error.InvalidRestoreStagingCommand;
+    }
     if (admission.projection_page) {
         if (admission.artifact_page or admission.rewrite or !before.value.scope.preserve_artifacts or !before.value.artifacts_complete or
             !before.value.rows_complete or !after.value.rows_complete or !after.value.artifacts_complete or
