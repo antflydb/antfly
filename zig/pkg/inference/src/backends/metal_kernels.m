@@ -18951,7 +18951,10 @@ static NSString *antfly_metal_shader_source(void) {
            "        }\n"
            "        bool range_hit = tile_lo < k0 + nk && tile_hi > k0;\n"
            "        bool window_hit = p.window == 0xffffffffu || (key_pmin - int(p.window) <= qpmax && key_pmax + int(p.window) >= qpmin);\n"
-           "        if (!range_hit || !window_hit) continue;\n"
+           // A skipped tile must not let one simdgroup start the next tile and
+           // overwrite rg/qp/lrow/drow while another is still scanning them.
+           // The decision is uniform; processed tiles meet the closing barrier.
+           "        if (!range_hit || !window_hit) { threadgroup_barrier(mem_flags::mem_threadgroup); continue; }\n"
            "        for (uint i = t; i < BQT * D; i += 128u) { uint r = i / D, d = i % D; bool in = r < nqt; qst[r * DM + d] = in ? qkv[(q0t + r) * hidden + h * D + d] : 0.0f; dost[r * DM + d] = in ? dout[(q0t + r) * hidden + h * D + d] : 0.0f; }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            ANTFLY_MSL_SEGMENT_BACKWARD_SCORE("km","vm","qst","dost","BQT")
