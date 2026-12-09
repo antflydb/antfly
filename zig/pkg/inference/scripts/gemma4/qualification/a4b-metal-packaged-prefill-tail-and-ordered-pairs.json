@@ -175,7 +175,81 @@
         "second_prefill_ms": 145,
         "second_decode_ms": 6186
       }
-    ]
+    ],
+    "automatic_package": {
+      "binary": "Wolfspider Nix Zig ReleaseFast inference CLI with fresh-KV qualification hook; single runs leave the hook disabled. Resident eager text, no kernel overrides except in rollback. Process RSS excludes separate GPU accounting.",
+      "runs": [
+        {
+          "arm": "auto-on",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 410583040,
+          "active_compilers_after_run": [],
+          "elapsed_s": 2.9135,
+          "first_prefill_ms": 972,
+          "first_decode_ms": 449,
+          "second_prefill_ms": 847,
+          "second_decode_ms": 396
+        },
+        {
+          "arm": "auto-on512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 411500544,
+          "active_compilers_after_run": [],
+          "elapsed_s": 15.2967,
+          "first_prefill_ms": 942,
+          "first_decode_ms": 6667,
+          "second_prefill_ms": 848,
+          "second_decode_ms": 6587
+        },
+        {
+          "arm": "auto-rollback",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 32,
+          "process_peak_rss_bytes": 412762112,
+          "active_compilers_after_run": [],
+          "elapsed_s": 8.5793,
+          "first_prefill_ms": 1257,
+          "first_decode_ms": 465,
+          "second_prefill_ms": 1153,
+          "second_decode_ms": 409
+        },
+        {
+          "arm": "auto-rollback512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 404111360,
+          "active_compilers_after_run": [],
+          "elapsed_s": 16.3369,
+          "first_prefill_ms": 1253,
+          "first_decode_ms": 6880,
+          "second_prefill_ms": 1153,
+          "second_decode_ms": 6799
+        },
+        {
+          "arm": "auto-single-512",
+          "length": 870,
+          "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+          "verified_output_ids": 512,
+          "process_peak_rss_bytes": 404258816,
+          "active_compilers_after_run": [],
+          "elapsed_s": 7.8502,
+          "first_prefill_ms": 943,
+          "first_decode_ms": 6662
+        }
+      ],
+      "cli_sha256": "d67d3d5f419ac211338fd6efb138ebcb3adb11d19f3b887f1e006e6d822d6df1",
+      "untimed_32_output_dispatch_counts": {
+        "antfly_rms_norm_rows_f32_packed4_ordered": 211,
+        "antfly_paged_prefill_f16_hd256_ordered_query_pair": 25,
+        "antfly_q4_0_qkv_mmv_2q1k1v": 775
+      }
+    }
   },
   "wolfspider": {
     "cli_sha256": "2b8fe7590aebbf0697443a08257a0248396aecc78a7951cdaba552152e2b3454",
