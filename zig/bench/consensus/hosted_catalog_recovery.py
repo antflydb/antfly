@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -102,6 +103,115 @@ def json_response(uri, method, body=None, *, headers=None, timeout=8):
             return res.status, res.read(), res.headers
     except urllib.error.HTTPError as err:
         return err.code, err.read(), err.headers
+
+
+def measure_public_mixed_rows(writer, reader, protocol, clients, iterations):
+    table_path = "/db/v1/tables/placed"
+    batch_url = writer + table_path + "/batch"
+    keys = [f"mixed-{index:06d}" for index in range(clients)]
+
+    def write(payload):
+        status, body = json_request(
+            batch_url, "POST", {"sync_level": "write", **payload}, timeout=35
+        )
+        assert status == 201, (status, body)
+        result = json.loads(body)
+        assert result["status"] == "committed", result
+        return result
+
+    def read(key, count):
+        deadline = time.monotonic() + 8
+        retries = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, (key, count, retries)
+            status, body = json_request(
+                reader + table_path + f"/documents/{key}?consistency=read_index",
+                "GET",
+                timeout=remaining,
+            )
+            if status != 503:
+                assert status == 200 and json.loads(body)["count"] == count, (
+                    status,
+                    body,
+                )
+                return retries
+            problem = json.loads(body)
+            assert (
+                problem.get("code") == "storage_read_temporarily_unavailable"
+                and problem.get("retryable") is True
+            ), (status, problem)
+            retries += 1
+            time.sleep(0.01)
+
+    for key in keys:
+        result = write({"inserts": {key: {"count": 0}}})
+        assert result["inserted"] == 1, result
+        read(key, 0)
+
+    ready = Barrier(clients + 1)
+
+    def run_client(key):
+        increment = {
+            "transforms": [
+                {
+                    "key": key,
+                    "operations": [{"op": "$inc", "path": "count", "value": 1}],
+                }
+            ]
+        }
+        writes = []
+        reads = []
+        read_retries = 0
+        ready.wait()
+        for count in range(1, iterations + 1):
+            begin = time.monotonic_ns()
+            result = write(increment)
+            writes.append(time.monotonic_ns() - begin)
+            assert result["transformed"] == 1, result
+            begin = time.monotonic_ns()
+            read_retries += read(key, count)
+            reads.append(time.monotonic_ns() - begin)
+        return writes, reads, read_retries
+
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        futures = [pool.submit(run_client, key) for key in keys]
+        begin = time.monotonic_ns()
+        ready.wait()
+        results = [future.result() for future in futures]
+        elapsed = time.monotonic_ns() - begin
+
+    def summarize(samples):
+        samples = sorted(samples)
+        return {
+            "count": len(samples),
+            "p50_ms": round(samples[math.ceil(len(samples) * 0.50) - 1] / 1e6, 3),
+            "p99_ms": round(samples[math.ceil(len(samples) * 0.99) - 1] / 1e6, 3),
+        }
+
+    for key in keys:
+        read(key, iterations)
+        result = write({"deletes": [key]})
+        assert result["deleted"] == 1, result
+    print(
+        json.dumps(
+            {
+                "data_backend": protocol,
+                "metadata_backend": "quepaxa",
+                "clients": clients,
+                "pairs_per_client": iterations,
+                "operations_per_s": round(2 * clients * iterations * 1e9 / elapsed, 2),
+                "updates": summarize(
+                    sample for writes, _, _ in results for sample in writes
+                ),
+                "strong_reads": summarize(
+                    sample for _, reads, _ in results for sample in reads
+                ),
+                "strong_read_retries": sum(retries for _, _, retries in results),
+            }
+        ),
+        flush=True,
+    )
 
 
 def await_ready(cluster, nodes, expected=200):
@@ -788,6 +898,7 @@ def assert_initial_placement(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    mixed_rows=None,
 ):
     processes = {}
     logs = {}
@@ -1199,6 +1310,10 @@ def assert_initial_placement(
                             status == 201 and json.loads(body)["status"] == "committed"
                         ), (status, body)
                         peer = stores[101]["api_url"]
+                        if mixed_rows is not None:
+                            measure_public_mixed_rows(
+                                writer, peer, "quepaxa", *mixed_rows
+                            )
                         read_path = "/db/v1/tables/placed/documents/first?consistency=read_index"
                         status, body = json_request(peer + read_path, "GET")
                         assert status == 200 and json.loads(body)["count"] == 1, (
@@ -1340,6 +1455,13 @@ def assert_initial_placement(
                         body,
                     )
                     follower = next(i for i in ids if i != leader)
+                    if mixed_rows is not None:
+                        measure_public_mixed_rows(
+                            stores[leader]["api_url"],
+                            stores[follower]["api_url"],
+                            "raft",
+                            *mixed_rows,
+                        )
                     status, body = json_request(
                         stores[follower]["api_url"]
                         + "/db/v1/tables/placed/documents/first?consistency=read_index",
@@ -1400,6 +1522,7 @@ def exercise(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    mixed_rows=None,
 ):
     with MetadataCluster(str(binary), root) as cluster:
         cluster.credentials.update(
@@ -1579,6 +1702,7 @@ def exercise(
                 quepaxa_data,
                 worker_probe,
                 sql_ddl=sql_ddl,
+                mixed_rows=mixed_rows,
             )
             if sql_ddl:
                 return
@@ -1668,27 +1792,34 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
     parser.add_argument("--quepaxa-data", action="store_true")
-    sql = parser.add_mutually_exclusive_group()
-    sql.add_argument(
+    qualification = parser.add_mutually_exclusive_group()
+    qualification.add_argument(
         "--sql-ddl",
         action="store_true",
         help="Verify SQL table creation, cold metadata recovery and row writes after voter loss",
     )
-    sql.add_argument(
+    qualification.add_argument(
         "--sql-drop",
         action="store_true",
         help="Verify SQL table retirement across cold metadata restarts",
     )
-    sql.add_argument(
+    qualification.add_argument(
         "--sql-fk",
         type=Path,
         metavar="ANTFLY_CLI",
         help="Enroll local roots using this CLI, then verify foreign-key publication, enforcement and cold recovery",
     )
-    sql.add_argument(
+    qualification.add_argument(
         "--sql-sequence",
         action="store_true",
         help="Verify public SQL sequence lifecycle and allocations across cold metadata recovery",
+    )
+    qualification.add_argument(
+        "--mixed-rows",
+        type=int,
+        nargs=2,
+        metavar=("CLIENTS", "PAIRS_PER_CLIENT"),
+        help="Measure concurrent durable updates and strong point reads on the placed shard",
     )
     args = parser.parse_args()
     if (
@@ -1697,6 +1828,8 @@ if __name__ == "__main__":
         parser.error("The SQL qualification options require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
+    if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
+        parser.error("--mixed-rows requires --data-binary and two positive counts")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
         exercise(
             args.binary.resolve(),
@@ -1707,6 +1840,7 @@ if __name__ == "__main__":
             sql_drop=args.sql_drop,
             sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
             sql_sequence=args.sql_sequence,
+            mixed_rows=args.mixed_rows,
         )
         if not (args.sql_drop or args.sql_fk or args.sql_sequence):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")

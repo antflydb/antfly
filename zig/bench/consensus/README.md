@@ -91,6 +91,20 @@ Use `--sql-drop` with `--quepaxa-data` to retire a populated SQL table with
 no foreign-key parents. Both metadata voters must report the relation absent
 and still report it absent after a cold restart.
 
+### Mixed reads and writes through the public API
+
+Run the same catalog harness with `--mixed-rows 8 24`. Run once with
+`--quepaxa-data` and once without it. Both runs use QuePaxa metadata and three
+data voters. Each client increments its own counter through the public batch
+API with `sync_level: write`, then verifies the returned state through a
+strong point read on a different voter. The timed workload emits operations
+per second and separate update and read latency percentiles as JSON. Initial
+seeding, final verification, cleanup, and the rest of the recovery suite are
+outside the timed interval. The client retries explicitly unavailable strong
+reads within an eight-second limit and includes the retries in latency and
+throughput. The JSON report counts those retries. A failed write, exhausted
+read deadline, unexpected response, or mismatched value fails the run.
+
 ## Measured results
 
 | Protocol | Fault | p99 latency (ms) | Longest gap (ms) | Peer messages/write |
