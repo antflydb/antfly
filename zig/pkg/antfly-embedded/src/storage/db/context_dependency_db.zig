@@ -253,18 +253,10 @@ const InputAudience = struct {
     fn addRows(self: *InputAudience, a: Allocator, fields: std.json.ObjectMap, declaration: *const ctx.Config, frontier: std.json.ObjectMap) !void {
         if (!self.rows_complete or !self.complete) return;
         var rows: [ctx.max_sources]store.BoundSourceRow = undefined;
-        const proven_rows = (try store.directDocumentRows(fields, declaration, self.own_table_id, &rows)) orelse {
+        const proven_rows = (try store.directDocumentRows(fields, frontier, declaration, self.own_table_id, &rows)) orelse {
             self.rows_complete = false;
             return;
         };
-        for (frontier.keys()) |identity| {
-            for (proven_rows) |row| {
-                if (std.mem.eql(u8, row.table_id, identity)) break;
-            } else {
-                self.rows_complete = false;
-                return;
-            }
-        }
         try self.appendRows(a, proven_rows);
         if (self.rows_complete) try self.appendRows(a, try store.manifestInheritedRowsAlloc(a, fields));
     }

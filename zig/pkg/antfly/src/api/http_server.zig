@@ -22316,6 +22316,9 @@ pub const ApiHttpServer = struct {
         tables: Tables = .empty,
         sources: Sources = .empty,
         incomplete_reasons: bool = false,
+        legacy_manifest: bool = false,
+        exact_manifests: std.ArrayListUnmanaged(std.json.ObjectMap) = .empty,
+        inherited_tables: std.StringHashMapUnmanaged(void) = .empty,
 
         fn init(a: std.mem.Allocator, tables: []const @import("context_host.zig").TableInfo, sources: []const []const u8) !ArtifactLineage {
             var lineage: ArtifactLineage = .{};
@@ -22377,18 +22380,59 @@ pub const ApiHttpServer = struct {
         fn addManifest(self: *ArtifactLineage, a: std.mem.Allocator, version: std.json.Value) !void {
             if (version != .object) return error.InvalidDependencyState;
             const store = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
-            _ = try store.manifestEvidence(a, version.object);
-            const inherited = version.object.get("inherited_source_table_ids");
-            if (inherited) |identities| {
-                for (identities.array.items) |identity| {
-                    if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
-                    try self.add(a, identity.string, "", null);
+            const evidence = try store.manifestEvidence(a, version.object);
+            if (evidence.inherited_rows) {
+                try self.exact_manifests.append(a, version.object);
+                for (try store.manifestInheritedRowsAlloc(a, version.object)) |row| {
+                    const id = store.parseServerTableIdentity(row.table_id) orelse return error.InvalidDependencyState;
+                    const physical = self.tables.get(id) orelse return error.NotFound;
+                    try self.inherited_tables.put(a, physical, {});
+                    try self.add(a, row.table_id, row.key, row.row_digest);
+                }
+            } else {
+                self.legacy_manifest = true;
+                if (version.object.get("inherited_source_table_ids")) |identities| {
+                    for (identities.array.items) |identity| {
+                        if (store.isUnqualifiedRestoredAudience(identity.string)) return error.NotFound;
+                        try self.add(a, identity.string, "", null);
+                    }
                 }
             }
             try self.addEntries(a, version.object, "inputs", true);
             try self.addEntries(a, version.object, "absent", true);
             try self.addEntries(a, version.object, "queries", false);
             try self.addFrontier(a, version.object, "frontier");
+        }
+
+        fn qualifiesExactProducer(self: *const ArtifactLineage, a: std.mem.Allocator, owner: @import("context_host.zig").TableInfo, artifact: []const u8) !bool {
+            if (self.legacy_manifest or self.exact_manifests.items.len == 0) return false;
+            const configs = try collectContextEnrichments(a, owner.indexes_json);
+            const cfg = for (configs) |config| {
+                if (std.mem.eql(u8, artifact, config.name)) break config;
+            } else return false;
+            if (cfg.context_sources_json.len == 0 or cfg.source_artifact_name.len != 0 or
+                cfg.neighbor_context_json.len != 0 or cfg.prior_context_json.len != 0)
+                return false;
+            const local = @import("antfly_local_sources");
+            const sources = local.storage_db_enrichment_context_sources;
+            const store = local.storage_db_enrichment_context_dependency_store;
+            var declaration = try sources.parseStoredJson(a, cfg.context_sources_json);
+            defer declaration.deinit();
+            const current = declaration.digest();
+            for (self.exact_manifests.items) |manifest| {
+                const encoded = manifest.get("config_digest") orelse return error.InvalidDependencyState;
+                if (encoded != .string) return error.InvalidDependencyState;
+                const recorded = store.parseRevision(encoded.string) orelse return error.InvalidDependencyState;
+                if (!std.mem.eql(u8, &recorded, &current)) return false;
+                const raw_frontier = manifest.get("frontier") orelse return error.InvalidDependencyState;
+                if (raw_frontier != .string) return error.InvalidDependencyState;
+                const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, raw_frontier.string, .{});
+                if (frontier != .object) return error.InvalidDependencyState;
+                var rows: [sources.max_sources]store.BoundSourceRow = undefined;
+                if ((try store.directDocumentRows(manifest, frontier.object, &declaration, owner.table_id, &rows)) == null)
+                    return false;
+            }
+            return true;
         }
 
         fn addReport(self: *ArtifactLineage, a: std.mem.Allocator, report: std.json.Value) !void {
@@ -22597,6 +22641,17 @@ pub const ApiHttpServer = struct {
         const scope = @import("context_index_access.zig");
         const owner = @import("context_host.zig").findByName(tables, table) orelse return error.NotFound;
         const producers = try scope.producerScopeAlloc(a, tables, owner, &.{artifact});
+        if (try lineage.qualifiesExactProducer(a, owner, artifact)) {
+            // These manifests describe the exact outputs under review. A
+            // current declaration can still name an additional source that
+            // the retained row evidence does not cover.
+            for (producers.upstream_source_tables) |physical| {
+                if (!lineage.inherited_tables.contains(physical)) try lineage.addUnscoped(a, physical);
+            }
+            return;
+        }
+        var inherited = lineage.inherited_tables.keyIterator();
+        while (inherited.next()) |physical| try lineage.addUnscoped(a, physical.*);
         if (producers.upstream.len != 0 or producers.owner_artifacts.len > 1) {
             const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
             var audience_request = try request.platformDeadline();

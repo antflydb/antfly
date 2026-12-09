@@ -779,23 +779,26 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     )
     descendant_id = api.get("/tables/row_descendants")["table_id"]
     descendant_owner = _artifact_owner_url(api, descendant_id, "descendant:1")
-    descendant = None
-    for attempt in range(1, 9):
+
+    def publish_descendant(key, body):
         api.batch_write(
             "row_descendants",
             {
-                "inserts": {
-                    "descendant:1": {
-                        "body": f"descendant publication {attempt}",
-                        "upstream": "out:1",
-                    }
-                },
+                "inserts": {key: {"body": body, "upstream": "out:1"}},
                 "sync_level": "enrichments",
             },
         )
-        descendant = _artifact_row_manifest(descendant_owner, "descendant:1", "digest")
-        if descendant and descendant["format"] == 4:
+        return _artifact_row_manifest(descendant_owner, key, "digest")
+
+    # Activate on a different document. The document used for access checks
+    # needs its entire retained history to carry the qualified proof.
+    warmup = None
+    for attempt in range(1, 9):
+        warmup = publish_descendant("warmup:1", f"descendant warmup {attempt}")
+        if warmup and warmup["format"] == 4:
             break
+    assert warmup and warmup["format"] == 4, warmup
+    descendant = publish_descendant("descendant:1", "scoped descendant")
     assert descendant and descendant["format"] == 4, descendant
     assert {
         (item["table_id"], item["key"]): item["row_digest"]
@@ -804,12 +807,70 @@ def test_document_artifact_row_filter_checks_bound_source_image(
         (item["table_id"], item["key"]): item["row_digest"]
         for item in refreshed["inputs"]
     }
-    descendant_report = api.get(
-        "/tables/row_descendants/documents/descendant%3A1/artifacts/digest/dependencies"
+    descendant_path = "/tables/row_descendants/documents/descendant%3A1"
+    descendant_report_path = descendant_path + "/artifacts/digest/dependencies"
+    descendant_projection = descendant_path + "?fields=body,_artifacts"
+    descendant_impact = "/tables/row_outputs/dependencies/impact"
+
+    _create_user(
+        api,
+        "row_downstream_reader",
+        [
+            (table, "read")
+            for table in (
+                "row_sources",
+                "row_other_sources",
+                "row_outputs",
+                "row_descendants",
+            )
+        ],
     )
-    public_descendant = json.dumps(descendant_report)
+    _create_user(
+        api,
+        "row_downstream_without_origin",
+        [
+            (table, "read")
+            for table in ("row_other_sources", "row_outputs", "row_descendants")
+        ],
+    )
+    api.put(
+        "/auth/v1/users/row_downstream_reader/row-filters/row_sources",
+        {"term": {"org": "one"}},
+    )
+
+    _as(api, "row_downstream_reader", "row_downstream_reader")
+    visible_descendant = api.get(descendant_projection)
+    assert "digest" in visible_descendant["_artifacts"]
+    public_descendant = json.dumps(api.get(descendant_report_path))
     assert "inherited_rows" not in public_descendant
     assert "row_digest" not in public_descendant
+    assert any(
+        row["key"] == "descendant:1" and row["artifact"] == "digest"
+        for row in api.post(descendant_impact, {"key": "out:1"})["dependents"]
+    )
+
+    _as(api, "row_downstream_without_origin", "row_downstream_without_origin")
+    assert "digest" not in api.get(descendant_projection).get("_artifacts", {})
+    missing_grant = api.request_raw("GET", descendant_report_path)
+    assert missing_grant.status_code in (403, 404), missing_grant.text
+
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.batch_write(
+        "row_sources",
+        {"inserts": {"source:1": {**source, "layout": "third"}}},
+    )
+    assert (
+        _artifact_row_manifest(descendant_owner, "descendant:1", "digest") == descendant
+    )
+    _as(api, "row_downstream_reader", "row_downstream_reader")
+    stale_descendant = api.get(descendant_projection)
+    assert stale_descendant["body"] == visible_descendant["body"]
+    assert "digest" not in stale_descendant.get("_artifacts", {})
+    stale_report = api.request_raw("GET", descendant_report_path)
+    assert stale_report.status_code == 404, stale_report.text
+    stale_impact = api.post(descendant_impact, {"key": "out:1"})
+    assert not stale_impact["complete"]
+    assert all(row["key"] != "descendant:1" for row in stale_impact["dependents"])
 
 
 @pytest.mark.e2e_resource("antfly_process")

@@ -64,13 +64,21 @@ pub fn dependencyReportAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
             if (std.mem.indexOf(u8, manifest, "\"row_digest\":") != null) {
                 var decoded = try store.decodeManifestAlloc(alloc, manifest);
                 defer decoded.deinit();
-                if (!try redactManifestRowDigests(alloc, &decoded.parsed.value)) return error.InvalidDependencyState;
                 has_row_evidence = true;
                 if (view == .public) {
+                    if (!try redactManifestRowDigests(alloc, &decoded.parsed.value)) return error.InvalidDependencyState;
                     const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
                     defer alloc.free(public);
                     try out.appendSlice(alloc, public);
-                } else try out.appendSlice(alloc, manifest);
+                } else {
+                    const fields = decoded.value().object;
+                    const evidence = try store.manifestEvidence(alloc, fields);
+                    if (!evidence.hasRows()) return error.InvalidDependencyState;
+                    if (evidence.inherited_rows and
+                        !try store.manifestAudienceQualified(alloc, reader, artifact, fields, evidence))
+                        return error.NotFound;
+                    try out.appendSlice(alloc, manifest);
+                }
             } else try out.appendSlice(alloc, manifest);
             emitted += 1;
         }

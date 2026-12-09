@@ -751,7 +751,7 @@ pub fn decodeInheritedRows(a: Allocator, rows: []const BoundSourceRow.Wire, iden
 /// declaration. The caller has already matched the manifest to the output,
 /// declaration digest and publication audience. A manifest with inherited
 /// rows can also prove document inputs that projected generated values.
-pub fn directDocumentRows(manifest: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64, out: *[ctx.max_sources]BoundSourceRow) !?[]const BoundSourceRow {
+pub fn directDocumentRows(manifest: std.json.ObjectMap, frontier: std.json.ObjectMap, declaration: *const ctx.Config, own_table_id: u64, out: *[ctx.max_sources]BoundSourceRow) !?[]const BoundSourceRow {
     const exact_inheritance = manifest.contains("inherited_rows");
     if (manifest.contains("inherited_source_table_ids") and !exact_inheritance) return null;
     inline for (.{ "absent", "queries" }) |field| {
@@ -784,7 +784,14 @@ pub fn directDocumentRows(manifest: std.json.ObjectMap, declaration: *const ctx.
             break;
         } else return error.InvalidDependencyState;
     }
-    return out[0..inputs.array.items.len];
+    const rows = out[0..inputs.array.items.len];
+    for (frontier.keys(), frontier.values()) |identity, position| {
+        if (position != .string) return error.InvalidDependencyState;
+        for (rows) |row| {
+            if (std.mem.eql(u8, identity, row.table_id)) break;
+        } else return null;
+    }
+    return rows;
 }
 
 pub const ManifestQuery = struct {
@@ -959,20 +966,29 @@ pub fn loadBoundManifest(
     if (manifest.version != state.published_version) return error.InvalidDependencyState;
     const object = manifest.value().object;
     const evidence = try manifestEvidence(alloc, object);
-    const inherited = object.get("inherited_source_table_ids");
     const encoded = object.get("output_digest") orelse return null;
     if (encoded != .string or !std.mem.startsWith(u8, encoded.string, "sha256:")) return error.InvalidDependencyState;
     const expected = parseRevision(encoded.string) orelse return error.InvalidDependencyState;
     var actual: Digest = undefined;
     Sha256.hash(output, &actual, .{});
     if (!std.crypto.timing_safe.eql(Digest, expected, actual)) return null;
+    if (!try manifestAudienceQualified(alloc, reader, artifact, object, evidence)) return null;
+    transfer = true;
+    return raw;
+}
+
+/// Qualify the manifest identities in the same storage snapshot that
+/// supplied its bytes. Restored or otherwise unresolved identities cannot
+/// authorize access by matching a numerical ID in the current catalog.
+pub fn manifestAudienceQualified(alloc: Allocator, reader: Reader, artifact: []const u8, object: std.json.ObjectMap, evidence: ManifestEvidence) !bool {
+    const inherited = object.get("inherited_source_table_ids");
     if (inherited) |identities| {
         // Restore can rename or quarantine a source identity. A manifest
         // copied from an older namespace does not itself qualify its IDs.
         const ids = try alloc.alloc([]const u8, identities.array.items.len);
         defer alloc.free(ids);
         for (ids, identities.array.items) |*id, identity| id.* = identity.string;
-        if (!try publicationAudienceQualified(alloc, reader, artifact, ids)) return null;
+        if (!try publicationAudienceQualified(alloc, reader, artifact, ids)) return false;
     }
     if (evidence.direct_rows or evidence.inherited_rows) {
         const frontier = object.get("frontier") orelse return error.InvalidDependencyState;
@@ -980,15 +996,14 @@ pub fn loadBoundManifest(
         var sources = try std.json.parseFromSlice(std.json.Value, alloc, frontier.string, .{});
         defer sources.deinit();
         if (sources.value != .object or sources.value.object.count() == 0) return error.InvalidDependencyState;
-        if (!try publicationAudienceQualified(alloc, reader, artifact, sources.value.object.keys())) return null;
+        if (!try publicationAudienceQualified(alloc, reader, artifact, sources.value.object.keys())) return false;
         for (object.get("inputs").?.array.items) |input| {
             if (try manifestRowDigest(input) == null) continue;
             const identity = input.object.get("table_id") orelse return error.InvalidDependencyState;
             if (identity != .string or !sources.value.object.contains(identity.string)) return error.InvalidDependencyState;
         }
     }
-    transfer = true;
-    return raw;
+    return true;
 }
 
 /// Check the listed identities against the durable audience in the same cut.
@@ -2131,6 +2146,14 @@ pub fn queryImpactWithEvidence(
         defer manifest.deinit();
         if (!manifest.consumed(table_id, input_key, hint.revision)) continue;
         if (remaining) |*bytes| {
+            const object = manifest.value().object;
+            if (object.contains("inherited_rows")) {
+                const evidence = try manifestEvidence(alloc, object);
+                if (!try manifestAudienceQualified(alloc, reader, hint.artifact, object, evidence)) {
+                    page.evidence_truncated = true;
+                    continue;
+                }
+            }
             if (raw.len > bytes.*) {
                 page.evidence_truncated = true;
                 break;
@@ -3313,6 +3336,13 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
         .input_fingerprint = @splat(3),
         .frontier = "{\"srv:20\":\"43\"}",
         .inherited_source_table_ids = &.{ "srv:10", "srv:11" },
+        .inputs = &.{.{
+            .source = "parent",
+            .table_id = "srv:20",
+            .key = "parent:1",
+            .revision = @splat(4),
+            .row_digest = sourceRowDigest("{}"),
+        }},
         .record_publication_audience = true,
     };
     input.inherited_rows = &.{row};
@@ -3332,7 +3362,7 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
     const intent_evidence = try intentEvidence(alloc, intent_key, intent);
     try testing.expect(intent_evidence.inherited_audience);
     try testing.expect(intent_evidence.inherited_rows);
-    try testing.expect(!intent_evidence.row_digests);
+    try testing.expect(intent_evidence.row_digests);
     try testing.expectError(error.EnrichmentSourceChanged, planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, contextExecutionIdentity(&@as(Digest, @splat(2)))));
     try testing.expectEqual(@as(usize, 0), plan.deletes.items.len);
     try testing.expectEqual(Promotion.inherited, try planPromoteIntent(alloc, source.reader(), &plan, "doc", "summary", output_digest, true, true, contextExecutionIdentity(&input.input_fingerprint)));
@@ -3345,18 +3375,27 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
     const object = manifest.value().object;
     const evidence = try manifestEvidence(alloc, object);
     try testing.expect(evidence.inherited_rows);
-    try testing.expect(!evidence.direct_rows);
+    try testing.expect(evidence.direct_rows);
     try testing.expectEqual(@as(i64, manifest_format_with_inherited_rows), object.get("format").?.integer);
     const rows = object.get("inherited_rows").?.array.items;
     try testing.expectEqual(@as(usize, 2), rows.len);
     try testing.expectEqual(row.row_digest, (try manifestRowDigest(rows[0])).?);
     try testing.expectEqual(another.row_digest, (try manifestRowDigest(rows[1])).?);
     try testing.expect((try loadBoundManifest(alloc, source.reader(), "doc", "summary", "different output")) == null);
+    var impact = try queryImpactWithEvidence(alloc, source.reader(), "srv:20", "parent:1", null, "", 8, "", "", 4096);
+    defer impact.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), impact.rows.items.len);
+    try testing.expectEqualStrings(raw, impact.rows.items[0].manifest.?);
+    try testing.expect(!impact.evidence_truncated);
     const prefix = try publicationAudiencePrefixAlloc(alloc, "summary");
     defer alloc.free(prefix);
     try planAudienceIdentity(alloc, source.reader(), &plan, prefix, missing_restored_audience);
     try commit(&source, &plan);
     try testing.expect((try loadBoundManifest(alloc, source.reader(), "doc", "summary", output)) == null);
+    var quarantined = try queryImpactWithEvidence(alloc, source.reader(), "srv:20", "parent:1", null, "", 8, "", "", 4096);
+    defer quarantined.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), quarantined.rows.items.len);
+    try testing.expect(quarantined.evidence_truncated);
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

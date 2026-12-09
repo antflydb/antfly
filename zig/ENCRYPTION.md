@@ -1169,9 +1169,12 @@ and its attached standby readers support format 55. Older source owners
 can still supply the table audience. Changes to inherited row images change
 the downstream execution fingerprint even when the upstream artifact bytes
 match. An owner can pass these commitments through another producer when
-the bound declaration and direct document inputs still qualify. Downstream
-row-filtered authorization and cross-namespace restore
-remain pending.
+the bound declaration and direct document inputs still qualify. Point
+reads and retained dependency reports can then check every inherited row
+against the caller's current row filter. Histories with unqualified
+entries and index-wide queries still require table-wide grants. Restored
+manifests need qualified identities before they can authorize reads.
+Remapping those proofs to a new namespace remains pending.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
