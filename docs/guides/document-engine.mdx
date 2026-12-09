@@ -237,7 +237,7 @@ Each stage produces a relation that later parts of the request can name, the way
 }
 ```
 
-A field aggregation reads `$matches` unless it names another relation; an aggregation over `_computed.<name>` reads `$candidates`, the only relation computed values exist in. `post_filter` narrows `$candidates` into `$hits` without changing what `$candidates` aggregations count, as an Elasticsearch post filter does. Every aggregation type works over every relation.
+A field aggregation reads `$matches` by default. An aggregation over `_computed.<name>` reads `$candidates`, where computed values are available. `post_filter` narrows `$candidates` into `$hits` without changing what `$candidates` aggregations count. Managed table queries support the named sources above. PostgreSQL foreign queries and published serverless searches use `$matches`.
 
 ## Scoring Order Versus Exact Order
 

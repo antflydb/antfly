@@ -1397,6 +1397,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "global lists rebuild",
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
+            "union requests keep the coordinator window",
             "distributed reachable collects",
             "retained read owner",
             "retained read RPC",
