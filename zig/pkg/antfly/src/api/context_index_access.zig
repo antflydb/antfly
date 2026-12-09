@@ -103,6 +103,7 @@ pub const ProducerArtifacts = struct {
 
 pub const ProducerScope = struct {
     source_tables: []const []const u8,
+    upstream_source_tables: []const []const u8,
     owner_artifacts: []const []const u8,
     upstream: []const ProducerArtifacts,
 };
@@ -139,12 +140,16 @@ pub fn producerScopeAlloc(
     };
     var walk: Walk = .{ .alloc = a };
     var source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var upstream_source_tables: std.StringArrayHashMapUnmanaged(void) = .empty;
     var by_id: std.AutoHashMapUnmanaged(u64, context_host.TableInfo) = .empty;
     for (tables) |table| try by_id.put(a, table.table_id, table);
     for (roots) |name| try walk.push(owner.table_id, name);
 
     while (walk.pending.pop()) |node| {
         const table = by_id.get(node.table) orelse return error.ContextSourceTableUnavailable;
+        const is_root = node.table == owner.table_id and for (roots) |name| {
+            if (same(name, node.name)) break true;
+        } else false;
         for (try walk.declarations(table)) |config| {
             if (!same(config.name, node.name)) continue;
             if (config.source_artifact_name.len != 0) try walk.push(node.table, config.source_artifact_name);
@@ -155,6 +160,7 @@ pub fn producerScopeAlloc(
                 const target_id = if (source.table_id.len == 0) node.table else context_host.parseIdentity(source.table_id) orelse return error.ContextSourceTableUnavailable;
                 const target = by_id.get(target_id) orelse return error.ContextSourceTableUnavailable;
                 try source_tables.put(a, target.name, {});
+                if (!is_root) try upstream_source_tables.put(a, target.name, {});
                 for (source.artifact_names) |artifact| try walk.push(target_id, try a.dupe(u8, artifact));
                 if (source.kind == .search or (source.kind == .graph and source.graph.include_generated)) {
                     // Ranked and generated-edge contexts can read through an
@@ -179,7 +185,7 @@ pub fn producerScopeAlloc(
             owner_artifacts = artifacts;
         } else try upstream.append(a, .{ .table = table, .artifacts = artifacts });
     }
-    return .{ .source_tables = source_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
+    return .{ .source_tables = source_tables.keys(), .upstream_source_tables = upstream_source_tables.keys(), .owner_artifacts = owner_artifacts, .upstream = upstream.items };
 }
 
 pub fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {

@@ -22387,11 +22387,14 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
         tables: []const @import("context_host.zig").TableInfo,
         sources: []const []const u8,
+        table: []const u8,
+        artifact: []const u8,
         report: std.json.Value,
     ) !void {
         if (!self.cfg.auth_enabled and request.principal == null) return;
         var lineage = try ArtifactLineage.init(a, tables, sources);
         try lineage.addReport(a, report);
+        try self.addArtifactProducerAudience(a, request, tables, table, artifact, &lineage);
         try self.requireLineageSourceReads(a, request, &lineage);
     }
 
@@ -22531,19 +22534,36 @@ pub const ApiHttpServer = struct {
             error.NotFound => return false,
             else => return err,
         };
-        const scope = @import("context_index_access.zig");
-        const owner = host.findByName(tables, table) orelse return false;
-        const producers = scope.producerScopeAlloc(a, tables, owner, &.{artifact}) catch |err| switch (err) {
-            error.ContextSourceTableUnavailable => return false,
+        self.addArtifactProducerAudience(a, request, tables, table, artifact, &lineage) catch |err| switch (err) {
+            error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return false,
             else => return err,
         };
+        self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
+            error.Forbidden, error.NotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
+    fn addArtifactProducerAudience(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        tables: []const @import("context_host.zig").TableInfo,
+        table: []const u8,
+        artifact: []const u8,
+        lineage: *ArtifactLineage,
+    ) !void {
+        const scope = @import("context_index_access.zig");
+        const owner = @import("context_host.zig").findByName(tables, table) orelse return error.NotFound;
+        const producers = try scope.producerScopeAlloc(a, tables, owner, &.{artifact});
         if (producers.upstream.len != 0 or producers.owner_artifacts.len > 1) {
-            const reads = self.table_reads orelse return false;
+            const reads = self.table_reads orelse return error.StorageReadTemporarilyUnavailable;
             var audience_request = try request.platformDeadline();
             audience_request.deadline_ns = @min(audience_request.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
             // A transitive audience names tables, without the consumed
             // source row keys needed to evaluate a row-filtered grant.
-            for (producers.source_tables) |physical| try lineage.addUnscoped(a, physical);
+            for (producers.upstream_source_tables) |physical| try lineage.addUnscoped(a, physical);
             var upstream_sets: std.ArrayListUnmanaged(scope.ProducerArtifacts) = .empty;
             try upstream_sets.appendSlice(a, producers.upstream);
             if (producers.owner_artifacts.len > 1) {
@@ -22556,17 +22576,9 @@ pub const ApiHttpServer = struct {
             }
             var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (upstream_sets.items) |upstream| {
-                self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &checked) catch |err| switch (err) {
-                    error.Forbidden, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return false,
-                    else => return err,
-                };
+                try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, lineage, &checked);
             }
         }
-        self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
-            error.Forbidden, error.NotFound => return false,
-            else => return err,
-        };
-        return true;
     }
 
     /// What still keeps `artifact` of `key` from being current: every group
@@ -22623,7 +22635,7 @@ pub const ApiHttpServer = struct {
             defer initial.deinit();
             const scratch = initial.allocator();
             const read = try self.readArtifactDependencies(scratch, table, key, artifact);
-            try self.requireArtifactLineageReads(scratch, request, tables, sources, read.report);
+            try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, read.report);
             if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, read.report, .{}), .json = true };
         }
         const owner = context_host.findByName(tables, table) orelse return error.TableNotFound;
@@ -22635,7 +22647,7 @@ pub const ApiHttpServer = struct {
             defer poll.deinit();
             const scratch = poll.allocator();
             const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact);
-            try self.requireArtifactLineageReads(scratch, request, tables, sources, outcome.read.report);
+            try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, outcome.read.report);
             if (outcome.pending.len == 0) {
                 var report = outcome.read.report;
                 if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });

@@ -487,13 +487,21 @@ def test_context_asset_point_projection_requires_source_access(
     report_path = (
         "/tables/proof_reports/documents/report%3A1?fields=body,_artifacts.digest"
     )
+    dependencies_path = (
+        "/tables/proof_reports/documents/report%3A1/artifacts/digest/dependencies"
+    )
     report = api.get(report_path)
     assert report["body"] == "public report", report
     assert "digest" not in report.get("_artifacts", {}), report
+    for query in ("", "?freshness=require_current&wait_timeout_ms=0"):
+        response = api.request_raw("GET", dependencies_path + query)
+        assert response.status_code == 403, response.text
+        assert "versions" not in response.text
     _as(api, "proof_report_history_reader", "proof_report_history_reader")
     assert _wait_until(report_visible, timeout=60)
     report = api.get(report_path)
     assert "digest" in report.get("_artifacts", {}), report
+    assert api.get(dependencies_path)["versions"]
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.put(
         "/auth/v1/users/proof_report_history_reader/row-filters/proof_sources",
@@ -503,6 +511,9 @@ def test_context_asset_point_projection_requires_source_access(
     report = api.get(report_path)
     assert report["body"] == "public report", report
     assert "digest" not in report.get("_artifacts", {}), report
+    response = api.request_raw("GET", dependencies_path)
+    assert response.status_code == 404, response.text
+    assert "versions" not in response.text
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -683,9 +694,6 @@ def test_context_sources_honor_auth_and_row_policies(
     assert "Acme Silver" not in rows, rows
     assert not echo_generator.errors, echo_generator.errors
 
-    # Dependency state and impact are readable under auth.
-    _as(api, "writer", "writer")
-
     def current_deps():
         response = api.request_raw(
             "GET",
@@ -695,7 +703,12 @@ def test_context_sources_honor_auth_and_row_policies(
         assert response.status_code in (200, 409), response.text
         return response.json() if response.status_code == 200 else None
 
-    deps = _wait_until(current_deps, timeout=60)
+    # Wait for the freshness barrier with unrestricted source visibility.
+    # An in-flight query invalidation can have only table-level evidence,
+    # which the row-filtered writer is not allowed to inspect.
+    assert _wait_until(current_deps, timeout=60) is not None
+    _as(api, "writer", "writer")
+    deps = current_deps()
     assert deps is not None and deps["current"] is True, deps
     assert any(
         item["key"] == "org:gold"
