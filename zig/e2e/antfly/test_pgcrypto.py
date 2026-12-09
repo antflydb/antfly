@@ -117,6 +117,22 @@ def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
                             ).fetchone()[0]
                             == data
                         )
+                    for payload_cipher, wrapping_cipher, packet_size in (
+                        ("aes128", "aes256", 30),
+                        ("aes256", "aes128", 46),
+                    ):
+                        options = (
+                            f"cipher-algo={payload_cipher},sess-key=1,"
+                            f"s2k-cipher-algo={wrapping_cipher}"
+                        )
+                        msg = src.execute(
+                            encrypt, (data, password, options)
+                        ).fetchone()[0]
+                        assert msg[:2] == bytes((0xC3, packet_size))
+                        assert (
+                            dst.execute(decrypt, (msg, password, "")).fetchone()[0]
+                            == data
+                        )
                     for count, code in ((1024, 0), (1025, 1), (12345, 57)):
                         msg = src.execute(
                             encrypt, (data, password, f"s2k-count={count}")
