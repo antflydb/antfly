@@ -157597,6 +157597,19 @@ test "db grouped retirement graph repair ignores orphaned artifacts" {
     const live = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
     defer freeOwnedKeySlice(alloc, live);
     try std.testing.expectEqual(@as(usize, 1), live.len);
+
+    const incomplete_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:incomplete", "asset", "relations_v1");
+    defer alloc.free(incomplete_key);
+    try db.core.store.put(incomplete_key, "{");
+    try std.testing.expectError(error.UnexpectedEndOfInput, materializeGraphSourceArtifactsForIndex(
+        alloc,
+        db.core.store,
+        db.core.index_manager,
+        &.{ artifact_key, incomplete_key },
+        index_name,
+        .{},
+    ));
+
     // Older standalone owners could finish retirement with the artifact intact.
     try db.core.store.putBatch(&.{}, &.{source_key});
     const removed = try materializeGraphSourceArtifactsForIndex(alloc, db.core.store, db.core.index_manager, &.{artifact_key}, index_name, .{});
