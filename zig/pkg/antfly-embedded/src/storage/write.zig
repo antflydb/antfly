@@ -2054,6 +2054,15 @@ pub fn reconcileStorageKernelOwnerDb(
     installed: ?*OwnerManagedConfig,
 ) !StorageKernelReconcileResult {
     if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed });
+    const trace = db_mod.types.write_stall_trace;
+    const reconcile_id = if (trace.enabled()) trace.nextId() else null;
+    const report = struct {
+        fn phase(id: ?u64, database: *db_mod.DB, name: []const u8) void {
+            if (id) |n| std.log.info("antfly_stall_reconcile id={d} path={s} phase={s}", .{ n, database.core.path, name });
+        }
+    }.phase;
+    defer report(reconcile_id, db, "returned");
+    report(reconcile_id, db, "child_fences");
     // A scheduler hint cannot repair or mutate this protected catalog, even
     // if the visible descriptor happens to equal the newly installed schema.
     if (try db.schemaOwnerCatalogPolicy("", true) != .unprotected)
@@ -2062,7 +2071,9 @@ pub fn reconcileStorageKernelOwnerDb(
         return .{ .state = .busy };
     if (try db.childGenerationSourceDefersOwnerCatalog())
         return .{ .state = .busy };
+    report(reconcile_id, db, "schema");
     if (target_index_name == null and schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
+    report(reconcile_id, db, "privacy");
     try persistPrivacyExecution(alloc, db, indexes_json);
     const installed_matches = if (installed) |state| state.matches(indexes_json) else false;
     const replace = indexes_json.len > 0 and backend_runtime != null and !installed_matches;
@@ -2080,6 +2091,7 @@ pub fn reconcileStorageKernelOwnerDb(
         null,
         inference.connections,
     );
+    report(reconcile_id, db, "indexes");
     const provisioned = if (indexes_json.len > 0) blk: {
         const options: metadata_table_provisioner.ReconcileDbIndexOptions = .{
             .drain_resolver_backfill = false,
@@ -2117,6 +2129,7 @@ pub fn reconcileStorageKernelOwnerDb(
     // structural pass so graph/artifact reconstruction remains bounded and
     // observable through the same compiled owner that serves the generation.
     // This work is independent of operator-controlled index-repair scheduling.
+    report(reconcile_id, db, "restore");
     if (try db.restoreRuntimeRepairNeeded()) {
         result.restore_repair_attempted = 1;
         const progressed = db.repairRestoreRuntimeStateStepIfNeeded(alloc) catch |err| switch (err) {
@@ -2142,6 +2155,7 @@ pub fn reconcileStorageKernelOwnerDb(
         }
     }
 
+    report(reconcile_id, db, "repair");
     const repair = try repairStorageKernelOwnerDb(alloc, db, target_index_name, advance_index_repair, .{});
     result.repair_discovered = repair.repair_discovered;
     result.repair_attempted = repair.repair_attempted;
