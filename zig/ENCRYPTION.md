@@ -1183,7 +1183,9 @@ manifests need qualified identities before they can authorize reads.
 Cohort portable backups can carry output-bound document lineage as
 passive records. This requires AFB reader 12. Managed restore processes
 those records in bounded pages after artifact, audience and primary row
-import. It requires data Raft protocol 96 and standby journal reader 56.
+import. It requires data Raft protocol 96 and standby journal reader 57.
+The ordered journal retains the Raft receipt for both the audience and
+lineage pages.
 Each restored manifest needs an injective, verified common-cut mapping,
 matching producer declarations, the exact archived output, and recorded
 destination audiences. The new owner records stale lineage and requires

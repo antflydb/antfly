@@ -22636,9 +22636,9 @@ pub const DataServer = struct {
         const authority_terminal = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_authority_terminal_journal else false;
         const receipt_release = if (req.transaction) |txn| txn == .acknowledge_many and txn.acknowledge_many.dag_receipt_release != null else false;
         const graph_begin = if (req.artifact_publication_transport) |upload| upload.graph_journal else false;
-        const restored_lineage = if (req.restore_staging) |command| command.carriesArtifactLineage() else false;
-        const format = if (restored_lineage)
-            api.restore_artifact_lineage_reader
+        const restored_artifact_page = if (req.restore_staging) |command| command.carriesArtifactJournalPage() else false;
+        const format = if (restored_artifact_page)
+            api.ordered_restore_artifact_page_reader
         else if (inherited_rows)
             api.context_inherited_rows_reader
         else if (row_evidence)

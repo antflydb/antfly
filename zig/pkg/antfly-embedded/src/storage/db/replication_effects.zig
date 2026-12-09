@@ -131,7 +131,8 @@ pub const context_row_evidence_intent_version: u32 = 53;
 pub const committed_context_inherited_rows_version: u32 = 54;
 pub const context_inherited_rows_intent_version: u32 = 55;
 pub const restore_artifact_lineage_version: u32 = 56;
-pub const artifact_journal_format = restore_artifact_lineage_version;
+pub const ordered_restore_artifact_page_version: u32 = 57;
+pub const artifact_journal_format = ordered_restore_artifact_page_version;
 
 /// Inspect the outer batch version without allocating row or artifact data.
 pub fn batchMutationEnvelopeVersion(alloc: Allocator, payload: []const u8) !u32 {
@@ -322,6 +323,7 @@ fn encodeBatchPayloadAlloc(alloc: Allocator, input: BatchMutationPayload) ![]u8 
         payload.schema_version != restore_context_audience_version and payload.schema_version != restore_owner_audience_version and
         payload.schema_version != restore_missing_audience_version and
         payload.schema_version != restore_artifact_lineage_version and
+        payload.schema_version != ordered_restore_artifact_page_version and
         payload.schema_version != inherited_context_audience_intent_version and
         payload.schema_version != context_row_evidence_intent_version and
         payload.schema_version != context_inherited_rows_intent_version and
@@ -1104,7 +1106,18 @@ test "storage.hot_standby ordered artifact inventory merge adoption requires a v
 }
 
 pub fn encodeRaftBatchMutationRequestAlloc(alloc: Allocator, request: db_types.BatchRequest, entry: db_types.OrderedApplyReceipt) ![]u8 {
-    const payload: BatchMutationPayload = .{ .schema_version = if (hasSqlLocks(request)) 25 else if (request.resolver_review != null) 23 else if (request.graph_endpoint_cleanup) 19 else 15, .request = request, .ordinary_raft_entry = entry };
+    const restore_artifact_page = if (request.restore_staging) |control| control.carriesArtifactJournalPage() else false;
+    const version: u32 = if (restore_artifact_page)
+        ordered_restore_artifact_page_version
+    else if (hasSqlLocks(request))
+        25
+    else if (request.resolver_review != null)
+        23
+    else if (request.graph_endpoint_cleanup)
+        19
+    else
+        15;
+    const payload: BatchMutationPayload = .{ .schema_version = version, .request = request, .ordinary_raft_entry = entry };
     try validateOrdinaryRaftPayload(payload);
     return encodeBatchPayloadAlloc(alloc, payload);
 }
@@ -1366,13 +1379,21 @@ test "storage.hot_standby ordered artifact inventory standby transport marker ca
 
 fn validateOrdinaryRaftPayload(payload: BatchMutationPayload) !void {
     const entry = payload.ordinary_raft_entry orelse return error.InvalidBatchRequest;
-    if ((payload.schema_version != 15 and payload.schema_version != 19 and payload.schema_version != 23 and payload.schema_version != 25) or entry.term == 0 or entry.index == 0 or
+    if ((payload.schema_version != 15 and payload.schema_version != 19 and payload.schema_version != 23 and payload.schema_version != 25 and
+        payload.schema_version != ordered_restore_artifact_page_version) or entry.term == 0 or entry.index == 0 or
         payload.native_topology_position != null or payload.artifact_publication_raft_entry != null or payload.artifact_publication_transport_raft_entry != null or payload.merge_proof_adoption_raft_entry != null or payload.artifact_catalog_raft_entry != null or
         payload.initial_child_raft_entry != null or payload.graph_retirement_raft_entry != null or payload.restore_generation_admission_raft_entry != null or
         payload.online_source_applied_index != null or payload.restore_staging_bootstrap != null or payload.request.online_source != null)
         return error.InvalidBatchRequest;
     const base = batchMutationVersion(payload.request);
-    if (payload.schema_version == 25) {
+    if (payload.schema_version == ordered_restore_artifact_page_version) {
+        const command = payload.request.restore_staging orelse return error.InvalidBatchRequest;
+        if (!command.carriesArtifactJournalPage()) return error.InvalidBatchRequest;
+        switch (base) {
+            restore_context_audience_version, restore_owner_audience_version, restore_missing_audience_version, restore_artifact_lineage_version => {},
+            else => return error.InvalidBatchRequest,
+        }
+    } else if (payload.schema_version == 25) {
         if (base != 24) return error.InvalidBatchRequest;
         if (payload.request.sql_lock != null) try @import("../pessimistic_lock/control.zig").validateBatch(payload.request);
     } else if (payload.schema_version == 23) {
@@ -1543,7 +1564,9 @@ pub fn decodeBatchMutationRequest(
     }
     try unwrapGraphApplyEnvelope(&parsed.value);
     try db_types.validateContextArtifactOutputBinding(parsed.value.request);
-    if (parsed.value.schema_version == 15 or parsed.value.schema_version == 19 or parsed.value.schema_version == 23 or parsed.value.schema_version == 25) {
+    if (parsed.value.schema_version == 15 or parsed.value.schema_version == 19 or parsed.value.schema_version == 23 or parsed.value.schema_version == 25 or
+        parsed.value.schema_version == ordered_restore_artifact_page_version)
+    {
         try validateOrdinaryRaftPayload(parsed.value);
         return parsed;
     }
@@ -1733,6 +1756,11 @@ pub fn decodeRestoreFinishForReplay(
         null;
     if (context_version != null or parsed.value.schema_version == inherited_context_audience_intent_version or parsed.value.schema_version == context_row_evidence_intent_version or parsed.value.schema_version == context_inherited_rows_intent_version) {
         if (context_version != parsed.value.schema_version) return error.UnsupportedBatchMutationPayloadVersion;
+        var control = try decodeBatchMutationRequest(alloc, record);
+        defer control.deinit();
+        return null;
+    }
+    if (parsed.value.schema_version == ordered_restore_artifact_page_version) {
         var control = try decodeBatchMutationRequest(alloc, record);
         defer control.deinit();
         return null;

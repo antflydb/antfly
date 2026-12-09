@@ -455,6 +455,10 @@ pub const Control = union(enum) {
         return self == .import_page and self.import_page.artifact_lineage_page;
     }
 
+    pub fn carriesArtifactJournalPage(self: Control) bool {
+        return self.carriesArtifactAudiences() or self.carriesArtifactLineage();
+    }
+
     pub fn qualifiesMissingArtifactAudiences(self: Control) bool {
         return self == .import_page and self.import_page.artifact_missing_audience_page;
     }

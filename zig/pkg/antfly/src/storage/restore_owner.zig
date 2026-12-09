@@ -719,6 +719,12 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
     defer alloc.free(source_path);
     const target_path = try std.fmt.allocPrint(alloc, "{s}/target", .{root});
     defer alloc.free(target_path);
+    const standby_path = try std.fmt.allocPrint(alloc, "{s}/standby", .{root});
+    defer alloc.free(standby_path);
+    const log_path = try std.fmt.allocPrintSentinel(alloc, "{s}/log", .{root}, 0);
+    defer alloc.free(log_path);
+    const slots_path = try std.fmt.allocPrintSentinel(alloc, "{s}/slots", .{root}, 0);
+    defer alloc.free(slots_path);
     const decoder_path = try std.fmt.allocPrint(alloc, "{s}/decoder", .{root});
     defer alloc.free(decoder_path);
     const source_file_path = try std.fmt.allocPrint(alloc, "{s}/source.afb", .{root});
@@ -735,6 +741,8 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
     defer source.close();
     var target = try db.DB.open(alloc, target_path, target_options);
     defer target.close();
+    var standby = try db.DB.open(alloc, standby_path, target_options);
+    defer standby.close();
 
     var declaration = try contexts.parsePublicJson(alloc,
         \\{"tone":{"document":{"key_from":"/tone"},"fields":["voice"]}}
@@ -754,6 +762,7 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
     };
     try source.addEnrichment(producer);
     try target.addEnrichment(producer);
+    try standby.addEnrichment(producer);
 
     const tone =
         \\{"voice":"warm"}
@@ -871,6 +880,20 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         .proposer = .{ .ptr = &apply, .propose = Apply.propose },
     };
     try target.reserveRestoreStagingScoped(alloc, scope);
+    try standby.reserveRestoreStagingScoped(alloc, scope);
+    const primary_mod = @import("hot_standby/primary.zig");
+    var journal = try primary_mod.Primary.open(alloc, log_path, slots_path, .{
+        .cluster_id = 1,
+        .timeline_id = 1,
+        .epoch = 1,
+        .table_id = target_namespace.table_id,
+        .shard_id = target_namespace.shard_id,
+    }, .{});
+    defer {
+        target.local_execution.replication_async_batch_mirror = null;
+        journal.close();
+    }
+    target.local_execution.replication_async_batch_mirror = @import("hot_standby/db_commit.zig").bindMirror(&journal, .{});
     _ = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .begin }, .{});
     for (0..256) |_| {
         const page = try executeResident(alloc, &target, env, .{
@@ -887,8 +910,33 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
     try std.testing.expectEqual(staging.Phase.validated, validated.phase);
     const published = try executeResident(alloc, &target, env, .{ .scope = scope, .action = .publish }, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
-    for ([_][]const u8{ "article:1", "article:2" }) |doc| {
-        var restored = (try target.readContextArtifactPublication(alloc, doc, producer.name)) orelse return error.TestUnexpectedResult;
+    const effects = local.storage_db_replication_effects;
+    const ingress = local.storage_db_replication_ingress;
+    var replayed_lineage_pages: usize = 0;
+    var replayed_audience_pages: usize = 0;
+    for (1..journal.lastLsn() + 1) |lsn| {
+        var entry = (try journal.log.entryAt(alloc, lsn)) orelse return error.TestUnexpectedResult;
+        defer entry.deinit(alloc);
+        var decoded = try effects.decodeBatchMutationRequest(alloc, entry.record);
+        defer decoded.deinit();
+        const control = decoded.value.request.restore_staging orelse return error.TestUnexpectedResult;
+        if (control.carriesArtifactJournalPage()) {
+            try std.testing.expectEqual(effects.ordered_restore_artifact_page_version, decoded.value.schema_version);
+            try std.testing.expect(decoded.value.ordinary_raft_entry != null);
+            if (control.carriesArtifactLineage()) replayed_lineage_pages += 1;
+            if (control.carriesArtifactAudiences()) replayed_audience_pages += 1;
+        }
+        try ingress.applyRecord(&standby, entry.record);
+        try ingress.applyRecord(&standby, entry.record);
+    }
+    try std.testing.expectEqual(apply.lineage_pages, replayed_lineage_pages);
+    try std.testing.expect(replayed_audience_pages != 0);
+    var standby_progress = (try standby.restoreStagingStatus(alloc)) orelse return error.TestUnexpectedResult;
+    defer standby_progress.deinit();
+    try std.testing.expectEqual(published.phase, standby_progress.value.phase);
+    try std.testing.expectEqual(published.receipt, standby_progress.value.receipt());
+    for ([_]*db.DB{ &target, &standby }) |owner| for ([_][]const u8{ "article:1", "article:2" }) |doc| {
+        var restored = (try owner.readContextArtifactPublication(alloc, doc, producer.name)) orelse return error.TestUnexpectedResult;
         defer restored.deinit(alloc);
         try std.testing.expectEqualStrings(output, restored.payload);
         try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "srv:12") != null);
@@ -896,8 +944,8 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         try std.testing.expect(std.mem.indexOf(u8, restored.manifest, "archive cut") == null);
         const passive = try lineage.archivedLineageKeyAlloc(alloc, doc, producer.name);
         defer alloc.free(passive);
-        try std.testing.expectError(error.NotFound, target.core.store.get(alloc, passive));
-    }
+        try std.testing.expectError(error.NotFound, owner.core.store.get(alloc, passive));
+    };
 }
 
 test "restore owner verified decoder portable range binding is immutable and durable" {
