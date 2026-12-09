@@ -38252,13 +38252,16 @@ const RemoteMetadataSource = struct {
             self.invalidateCache();
         (self.withMetadataMutationApiClient(void, struct {
             fn call(
-                _: *RemoteMetadataSource,
+                source: *RemoteMetadataSource,
                 client: *antfly.metadata_http_client.MetadataHttpClient,
                 base_uri: []const u8,
-                _: antfly.public_api.raft_mutation_forwarding.Context,
+                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
                 ctx: anytype,
             ) !void {
-                try client.replaceTableDefinition(base_uri, ctx.table_name, ctx.body);
+                try client.replaceTableDefinitionWithBudget(base_uri, ctx.table_name, ctx.body, .{
+                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
+                    .io = source.io,
+                });
             }
         }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -38283,13 +38286,16 @@ const RemoteMetadataSource = struct {
             self.invalidateCache();
         const stamp = (self.withMetadataMutationApiClient(?antfly.metadata_api.CatalogMutationStamp, struct {
             fn call(
-                _: *RemoteMetadataSource,
+                source: *RemoteMetadataSource,
                 client: *antfly.metadata_http_client.MetadataHttpClient,
                 base_uri: []const u8,
-                _: antfly.public_api.raft_mutation_forwarding.Context,
+                forwarding: antfly.public_api.raft_mutation_forwarding.Context,
                 ctx: anytype,
             ) !?antfly.metadata_api.CatalogMutationStamp {
-                return try client.tryReplaceTableDefinitionStamped(base_uri, ctx.table_name, ctx.body);
+                return try client.tryReplaceTableDefinitionStampedWithBudget(base_uri, ctx.table_name, ctx.body, .{
+                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
+                    .io = source.io,
+                });
             }
         }.call, .{ .table_name = replacement.name, .body = body }) catch |zig017_err| {
             zig017_return_error = zig017_err;

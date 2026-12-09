@@ -51,6 +51,8 @@ const RetryPolicy = enum {
     replay_safe,
     /// Retry only failures that prove the server did not admit the mutation.
     at_most_once,
+    /// Repeat the same expected/replacement pair after a definite loss.
+    pinned_table_definition,
 };
 
 /// One monotonic budget shared by every transport and not-leader retry in a
@@ -2210,24 +2212,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.replaceTableDefinitionWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn replaceTableDefinitionWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !void {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_suffix, body, budget);
         defer resp.deinit(self.alloc);
         mapResponseStatus(
             resp,
@@ -2261,24 +2256,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !?metadata_api.CatalogMutationStamp {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_stamped_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.tryReplaceTableDefinitionStampedWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn tryReplaceTableDefinitionStampedWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !?metadata_api.CatalogMutationStamp {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_stamped_suffix, body, budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 404 or resp.status == 405) {
             // Capability handlers reject before mutation admission. The
@@ -2300,6 +2288,36 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         return parsed.value;
+    }
+
+    fn requestTableDefinitionReplacement(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, suffix: []const u8, body: []const u8, caller_budget: ?RequestBudget) !http_common.HttpResponse {
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
+            routes.Routes.internal_tables_prefix,
+            table_name,
+            suffix,
+        });
+        defer self.alloc.free(path);
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        const default_clock: RequestBudget = .{ .deadline_ns = 0 };
+        const budget = caller_budget orelse RequestBudget{
+            .deadline_ns = default_clock.nowNs() +| @as(u64, default_request_timeout_ms) * std.time.ns_per_ms,
+        };
+        var response = self.executeWithRetryPolicy(.{
+            .method = .PUT,
+            .uri = uri,
+            .body = body,
+            .content_type = "application/json",
+            .timeout_ms = default_request_timeout_ms,
+        }, budget, .pinned_table_definition) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        if (mutationWasNotApplied(response)) {
+            response.deinit(self.alloc);
+            return error.MetadataMutationNotApplied;
+        }
+        return response;
     }
 
     pub fn restoreTable(
@@ -2383,8 +2401,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer response.deinit(self.alloc);
-        if (responseHasHeaderValue(response, routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_applied))
-            return error.MetadataMutationNotApplied;
+        if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
         mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,
@@ -2628,8 +2645,10 @@ pub const MetadataHttpClient = struct {
     ) !http_common.HttpResponse {
         var transport_attempt: usize = 0;
         var not_leader_attempt: usize = 0;
+        var previous_not_applied = false;
         while (true) {
-            const controlled_req = try applyRequestBudget(req, budget);
+            const controlled_req = applyRequestBudget(req, budget) catch |err|
+                return if (previous_not_applied) error.MetadataMutationNotApplied else err;
             var resp = internal_service_auth.executeRequest(
                 self.alloc,
                 self.executor,
@@ -2668,26 +2687,36 @@ pub const MetadataHttpClient = struct {
                     return err,
                 else => return err,
             };
+            const not_applied = retry_policy == .pinned_table_definition and mutationWasNotApplied(resp);
             const retryable_authority_response = switch (retry_policy) {
                 .replay_safe => isMetadataNotLeaderResponse(resp),
-                .at_most_once => isMetadataMutationNotAdmittedResponse(resp),
+                .at_most_once, .pinned_table_definition => isMetadataMutationNotAdmittedResponse(resp),
             };
-            if (!retryable_authority_response) return resp;
+            if (!retryable_authority_response and !not_applied) return resp;
             if (not_leader_attempt >= max_metadata_not_leader_retries) {
+                if (not_applied) return resp;
                 resp.deinit(self.alloc);
                 return error.NotLeader;
             }
-            not_leader_attempt += 1;
             const retry_delay_ns = if (retry_policy != .replay_safe)
                 metadataAuthorityRetryDelayNs(resp)
             else
                 0;
+            if (not_applied) {
+                if (budget) |value| {
+                    if (retry_delay_ns >= value.deadline_ns -| value.nowNs()) return resp;
+                }
+                if (controlled_req.cancellation) |signal| {
+                    if (signal.isCancelled()) return resp;
+                }
+            }
+            previous_not_applied = not_applied;
+            not_leader_attempt += 1;
             resp.deinit(self.alloc);
-            if (retry_delay_ns != 0) try waitBeforeMetadataMutationRetry(
-                retry_delay_ns,
-                budget,
-                controlled_req.cancellation,
-            );
+            if (retry_delay_ns != 0) {
+                waitBeforeMetadataMutationRetry(retry_delay_ns, budget, controlled_req.cancellation) catch |err|
+                    return if (not_applied) error.MetadataMutationNotApplied else err;
+            }
         }
     }
 
@@ -2705,6 +2734,17 @@ pub const MetadataHttpClient = struct {
             http_common.metadata_mutation_not_admitted_header,
             http_common.metadata_mutation_not_admitted_value,
         );
+    }
+
+    fn mutationWasNotApplied(resp: http_common.HttpResponse) bool {
+        if (resp.status != 503) return false;
+        var outcome: ?[]const u8 = null;
+        for (resp.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, routes.Routes.raft_mutation_outcome_header)) continue;
+            if (outcome != null) return false;
+            outcome = std.mem.trim(u8, header.value, " \t\r\n");
+        }
+        return std.mem.eql(u8, outcome orelse return false, routes.Routes.raft_mutation_outcome_not_applied);
     }
 
     fn responseHasHeaderValue(resp: http_common.HttpResponse, name: []const u8, value: []const u8) bool {
@@ -6878,5 +6918,57 @@ test "index alias definition conflicts remain definite across metadata forwardin
         try std.testing.expectError(expected, client.replaceTableDefinition("http://metadata.invalid", "docs", "{}"));
         try std.testing.expectError(expected, client.replaceTableDefinitionStamped("http://metadata.invalid", "docs", "{}"));
         try std.testing.expectEqual(before + 2, executor.calls);
+    }
+}
+
+test "index alias and table definition replacements retry only proved non-application" {
+    const Reply = struct {
+        const Helpers = @import("../api/http_route_helpers.zig");
+        const Mode = enum { replay, always_loses, no_proof, conflicting_proof, wrong_status };
+        mode: Mode = .replay,
+        calls: usize = 0,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.PUT, request.method);
+            try std.testing.expectEqualStrings("pinned-definition", request.body);
+            const name = routes.Routes.raft_mutation_outcome_header;
+            const not_applied = routes.Routes.raft_mutation_outcome_not_applied;
+            if (self.mode == .replay and self.calls == 2) return Helpers.textResponse(alloc, 202,
+                \\{"metadata_group_id":1,"metadata_incarnation":"11111111111111111111111111111111","term":1,"index":42}
+            );
+            return switch (self.mode) {
+                .replay, .always_loses => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = "Retry-After", .value = "0" },
+                }),
+                .no_proof => Helpers.textResponse(alloc, 503, ""),
+                .conflicting_proof => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = name, .value = routes.Routes.raft_mutation_outcome_unknown },
+                }),
+                .wrong_status => Helpers.textResponseWithHeaders(alloc, 500, "", &.{.{ .name = name, .value = not_applied }}),
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var executor: Reply = .{};
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Reply.execute } });
+    const uri = "http://metadata.invalid";
+
+    const stamp = (try client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition")).?;
+    try std.testing.expectEqual(@as(u64, 42), stamp.index);
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.calls = 0;
+    try client.replaceTableDefinition(uri, "docs", "pinned-definition");
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor = .{ .mode = .always_loses };
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+    try std.testing.expectEqual(max_metadata_not_leader_retries + 1, executor.calls);
+    for ([_]Reply.Mode{ .no_proof, .conflicting_proof, .wrong_status }) |mode| {
+        executor = .{ .mode = mode };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+        try std.testing.expectEqual(@as(usize, 1), executor.calls);
     }
 }

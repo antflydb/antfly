@@ -20852,6 +20852,7 @@ pub const ApiHttpServer = struct {
         // create-index mutation uses whole-definition compare-and-swap.
         const mutation_stamp = self.source.replaceTableDefinitionStamped(table_before, replacement) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
             error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -21299,10 +21300,11 @@ pub const ApiHttpServer = struct {
         before: metadata_table_manager.TableRecord,
         replacement: metadata_table_manager.TableRecord,
         request: api_operation.RequestContext,
-    ) error{ Canceled, DeadlineExceeded, MetadataMutationOutcomeUnknown, NotLeader, NotFound, Conflict, MethodNotAllowed, InternalFailure }!void {
+    ) error{ Canceled, DeadlineExceeded, MetadataMutationOutcomeUnknown, MetadataMutationNotApplied, NotLeader, NotFound, Conflict, MethodNotAllowed, InternalFailure }!void {
         try ensureTableOperationActive(request);
         _ = self.source.replaceTableDefinitionStamped(before, replacement) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            error.MetadataMutationNotApplied => return error.MetadataMutationNotApplied,
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.TableNotFound => return error.NotFound,
             error.IndexAliasGraphConflict, error.IndexReferencedByAlias, error.TableTransitionActive, error.TableGenerationChanged, error.ObjectTableDefinitionConflict, error.ImmutableTableStorageSettings => return error.Conflict,
@@ -53191,6 +53193,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
             .placement_role = "data",
         },
         create_calls: usize = 0,
+        create_failure: anyerror = error.MetadataMutationOutcomeUnknown,
         drop_calls: usize = 0,
         drop_failure: anyerror = error.MetadataMutationOutcomeUnknown,
 
@@ -53230,7 +53233,7 @@ test "api http server exposes ambiguous index mutations without a replay signal"
         ) !?metadata_api.CatalogMutationStamp {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.create_calls += 1;
-            return error.MetadataMutationOutcomeUnknown;
+            return self.create_failure;
         }
 
         fn dropIndexStamped(
@@ -53284,6 +53287,19 @@ test "api http server exposes ambiguous index mutations without a replay signal"
     try ant_json.testing.expectEqualJsonText(alloc, expected_body, drop_response.body);
     try std.testing.expectEqual(@as(usize, 1), source.create_calls);
     try std.testing.expectEqual(@as(usize, 1), source.drop_calls);
+
+    source.create_failure = error.MetadataMutationNotApplied;
+    var create_superseded = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = "/tables/docs/indexes/search",
+        .content_type = "application/json",
+        .body = "{\"type\":\"full_text\",\"field\":\"body\"}",
+    });
+    defer create_superseded.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 503), create_superseded.status);
+    try std.testing.expectEqualStrings(metadata_http_routes.Routes.raft_mutation_outcome_not_applied, create_superseded.header(metadata_http_routes.Routes.raft_mutation_outcome_header).?);
+    try std.testing.expectEqualStrings("1", create_superseded.header("Retry-After").?);
+    try std.testing.expectEqual(@as(usize, 2), source.create_calls);
 
     source.drop_failure = error.MetadataMutationNotApplied;
     var superseded = try executeHttpxTestRequest(&server, .{

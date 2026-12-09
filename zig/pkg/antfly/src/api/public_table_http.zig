@@ -337,6 +337,7 @@ pub const TableApi = struct {
         Canceled,
         DeadlineExceeded,
         MetadataMutationOutcomeUnknown,
+        MetadataMutationNotApplied,
         NotLeader,
         NotFound,
         Conflict,
@@ -863,6 +864,20 @@ fn indexMutationOutcomeUnknownResponse(alloc: std.mem.Allocator) !OwnedResponse 
         .body = try alloc.dupe(u8, index_mutation_outcome_unknown_json),
         .json = true,
         .metadata_mutation_outcome = .unknown,
+    };
+}
+
+fn indexMutationNotAppliedResponse(alloc: std.mem.Allocator, message: []const u8) !OwnedResponse {
+    return .{
+        .status = 503,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .@"error" = "metadata_mutation_not_applied",
+            .message = message,
+            .retryable = true,
+        }, .{}),
+        .json = true,
+        .retry_after_seconds = 1,
+        .metadata_mutation_outcome = .not_applied,
     };
 }
 
@@ -2604,6 +2619,7 @@ pub fn handleTableCreateIndex(
     const response_body = api.executeTableCreateIndex(alloc, table_name, index_name, body) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index creation was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
@@ -2652,13 +2668,7 @@ pub fn handleTableDeleteIndex(
     api.executeTableDeleteIndex(alloc, table_name, index_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.MetadataMutationOutcomeUnknown => return try indexMutationOutcomeUnknownResponse(alloc),
-        error.MetadataMutationNotApplied => return .{
-            .status = 503,
-            .body = try alloc.dupe(u8, "{\"error\":\"metadata_mutation_not_applied\",\"message\":\"index deletion was superseded before application\",\"retryable\":true}"),
-            .json = true,
-            .retry_after_seconds = 1,
-            .metadata_mutation_outcome = .not_applied,
-        },
+        error.MetadataMutationNotApplied => return try indexMutationNotAppliedResponse(alloc, "index deletion was superseded before application"),
         error.NotLeader => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"not_found\",\"message\":\"not found\",\"retryable\":false}"), .json = true },
         error.Conflict => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"table_mutation_conflict\",\"message\":\"table mutation conflict; retry request\",\"retryable\":true}"), .json = true },
