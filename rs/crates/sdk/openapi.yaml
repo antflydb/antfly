@@ -9917,7 +9917,7 @@ paths:
         '409':
           $ref: '#/components/responses/QueryConflict'
         '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/QueryNotFound'
         '500':
           $ref: '#/components/responses/InternalServerError'
         '501':

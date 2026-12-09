@@ -12006,11 +12006,7 @@ pub const ApiHttpServer = struct {
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
         tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
-            error.IndexNotFound => {
-                // A named text list whose index the table lacks.
-                try (MissingIndexLifecycle{ .resolve = self }).rejectMissing(table_name, query_req.*);
-                return error.InvalidQueryRequest;
-            },
+            error.IndexNotFound => return error.QueryIndexNotFound,
             else => return err,
         };
         query_req.prepared_read_table_id = table.table_id;
@@ -18847,21 +18843,19 @@ pub const ApiHttpServer = struct {
     };
 
     fn tableConfigContainsCompatibleIndex(
-        alloc: std.mem.Allocator,
-        indexes_json: []const u8,
+        indexes: std.json.ObjectMap,
         index_name: []const u8,
         use: CatalogIndexUse,
-    ) !bool {
+    ) bool {
         if (index_name.len == 0) return false;
-        var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, indexes_json, index_name)) orelse return false;
-        defer lookup.deinit();
-        const index_type = indexes_api.inferIndexType(index_name, lookup.config) orelse return false;
+        const config = indexes.get(index_name) orelse return false;
+        const index_type = indexes_api.inferIndexType(index_name, config) orelse return false;
         return switch (use) {
             .full_text => index_type == .full_text,
             .graph => index_type == .graph,
             .dense, .sparse => blk: {
-                if (index_type != .embeddings or lookup.config != .object) break :blk false;
-                const sparse = if (lookup.config.object.get("sparse")) |value|
+                if (index_type != .embeddings or config != .object) break :blk false;
+                const sparse = if (config.object.get("sparse")) |value|
                     value == .bool and value.bool
                 else
                     false;
@@ -18874,24 +18868,17 @@ pub const ApiHttpServer = struct {
     /// first, then the root index if it is text, then the implicit text index
     /// only when the catalog contains exactly one text index.
     fn tableConfigResolvesFilterTextIndex(
-        alloc: std.mem.Allocator,
-        indexes_json: []const u8,
+        indexes: std.json.ObjectMap,
         primary_text_index_name: ?[]const u8,
         root_index_name: ?[]const u8,
-    ) !bool {
+    ) bool {
         if (primary_text_index_name) |name| {
-            if (try tableConfigContainsCompatibleIndex(alloc, indexes_json, name, .full_text)) return true;
+            if (tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return true;
         }
         if (root_index_name) |name| {
-            if (try tableConfigContainsCompatibleIndex(alloc, indexes_json, name, .full_text)) return true;
+            if (tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return true;
         }
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
-        defer parsed.deinit();
-        const indexes = switch (parsed.value) {
-            .object => |value| value,
-            else => return error.InvalidTableIndexMetadata,
-        };
         var text_count: usize = 0;
         var it = indexes.iterator();
         while (it.next()) |entry| {
@@ -18922,14 +18909,28 @@ pub const ApiHttpServer = struct {
         unattributed,
     };
 
+    fn unavailableCatalogIndex(indexes: std.json.ObjectMap, name: []const u8) QueryIndexCatalogState {
+        return if (indexes.contains(name)) .unattributed else .{ .missing = name };
+    }
+
     fn queryIndexCatalogState(
         self: *ApiHttpServer,
         table_name: []const u8,
         req: db_mod.types.SearchRequest,
     ) !QueryIndexCatalogState {
-        var snapshot = (try self.source.adminSnapshot()) orelse return .unattributed;
-        defer self.source.freeAdminSnapshot(&snapshot);
-        const table = tables_api.findTableByName(&snapshot, table_name) orelse return .unattributed;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const table = (self.queryTableDefinition(arena.allocator(), null, table_name, .{
+            .deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation orelse .none,
+        }) catch |err| switch (err) {
+            error.TableNotFound => return .unattributed,
+            else => return err,
+        }) orelse return .unattributed;
+
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), @import("antfly_local_sources").api_local_indexes.indexesJsonSource(table.indexes_json), .{});
+        if (parsed != .object) return error.InvalidTableIndexMetadata;
+        const indexes = parsed.object;
 
         // Validate every explicit index first. If any name is absent from the
         // catalog, IndexNotFound belongs to the request rather than an online
@@ -18938,71 +18939,70 @@ pub const ApiHttpServer = struct {
         if (req.index_name) |name| {
             if (db_query_search.requestBindsRootTextIndex(req)) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .full_text)) return .{ .missing = name };
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .full_text)) return unavailableCatalogIndex(indexes, name);
             }
             if (req.dense != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return .{ .missing = name };
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .dense)) return unavailableCatalogIndex(indexes, name);
             }
             if (req.sparse != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return .{ .missing = name };
+                if (!tableConfigContainsCompatibleIndex(indexes, name, .sparse)) return unavailableCatalogIndex(indexes, name);
             }
             switch (req.query) {
                 .dense_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return .{ .missing = name };
+                    if (!tableConfigContainsCompatibleIndex(indexes, name, .dense)) return unavailableCatalogIndex(indexes, name);
                 },
                 .sparse_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return .{ .missing = name };
+                    if (!tableConfigContainsCompatibleIndex(indexes, name, .sparse)) return unavailableCatalogIndex(indexes, name);
                 },
                 else => {},
             }
         }
         if (db_query_search.requestBindsFilterTextIndex(req)) {
             referenced = true;
-            if (!try tableConfigResolvesFilterTextIndex(
-                self.alloc,
-                table.indexes_json,
+            if (!tableConfigResolvesFilterTextIndex(
+                indexes,
                 req.primary_text_index_name,
                 req.index_name,
-            )) return if (req.primary_text_index_name orelse req.index_name) |name| .{ .missing = name } else .unattributed;
+            )) return if (req.primary_text_index_name orelse req.index_name) |name| unavailableCatalogIndex(indexes, name) else .unattributed;
         }
         for (req.full_text_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .full_text)) return .{ .missing = query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .full_text)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         for (req.dense_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .dense)) return .{ .missing = query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .dense)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         for (req.sparse_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .sparse)) return .{ .missing = query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .sparse)) return unavailableCatalogIndex(indexes, query.index_name);
         }
         switch (req.query) {
             .graph => |query| {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .graph)) return .{ .missing = query.index_name };
+                if (!tableConfigContainsCompatibleIndex(indexes, query.index_name, .graph)) return unavailableCatalogIndex(indexes, query.index_name);
             },
             else => {},
         }
         for (req.graph_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.query.index_name, .graph)) return .{ .missing = query.query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, query.query.index_name, .graph)) return unavailableCatalogIndex(indexes, query.query.index_name);
         }
         for (req.graph_retrievers) |retriever| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, retriever.query.index_name, .graph)) return .{ .missing = retriever.query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, retriever.query.index_name, .graph)) return unavailableCatalogIndex(indexes, retriever.query.index_name);
         }
         for (req.graph_metric_queries) |named| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, named.query.index_name, .graph)) return .{ .missing = named.query.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, named.query.index_name, .graph)) return unavailableCatalogIndex(indexes, named.query.index_name);
         }
         if (req.graph_metric_rerank) |rerank| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, rerank.index_name, .graph)) return .{ .missing = rerank.index_name };
+            if (!tableConfigContainsCompatibleIndex(indexes, rerank.index_name, .graph)) return unavailableCatalogIndex(indexes, rerank.index_name);
         }
         if (!referenced) return .unattributed;
 
@@ -38740,12 +38740,14 @@ test "api http classifies catalog-to-serving index convergence without runtime s
     ));
 
     const indexes_json = "{\"semantic_idx\":{\"type\":\"embeddings\",\"dimension\":3},\"sparse_idx\":{\"type\":\"embeddings\",\"sparse\":true},\"full_text_index_v0\":{},\"graph_idx\":{\"type\":\"graph\",\"edge_types\":[]}}";
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "semantic_idx", .dense));
-    try std.testing.expect(!try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "semantic_idx", .sparse));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "sparse_idx", .sparse));
-    try std.testing.expect(!try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "sparse_idx", .dense));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "full_text_index_v0", .full_text));
-    try std.testing.expect(try ApiHttpServer.tableConfigContainsCompatibleIndex(alloc, indexes_json, "graph_idx", .graph));
+    const parsed_indexes = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    defer parsed_indexes.deinit();
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .dense));
+    try std.testing.expect(!ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "semantic_idx", .sparse));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "sparse_idx", .sparse));
+    try std.testing.expect(!ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "sparse_idx", .dense));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "full_text_index_v0", .full_text));
+    try std.testing.expect(ApiHttpServer.tableConfigContainsCompatibleIndex(parsed_indexes.value.object, "graph_idx", .graph));
 
     const mismatched_request: db_mod.types.SearchRequest = .{
         .full_text_queries = &.{.{

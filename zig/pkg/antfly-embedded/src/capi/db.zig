@@ -7165,10 +7165,7 @@ fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, 
             }
         } else if (result.relationMembers(from)) |members| {
             for (members) |id| try ids.append(arena, id);
-        } else {
-            // One list is the result itself; nothing was fused.
-            for (result.hits) |hit| try ids.append(arena, hit.id);
-        }
+        } else return error.UnsupportedQueryRequest;
         var member_req: db_mod.types.SearchRequest = .{
             .query = if (ids.items.len == 0) .{ .match_none = {} } else .match_all,
             .filter_doc_ids = ids.items,

@@ -139,8 +139,13 @@ pub fn applyHitPostProcessing(
                 var window = req;
                 window.offset = 0;
                 window.limit = @intCast(@min(result.hits.len, std.math.maxInt(u32)));
-                try query_eval.apply(alloc, window, result, meta, runtime_cfg);
-                candidate_count = result.hits.len;
+                return query_eval.applyWithFinalizer(alloc, window, result, meta, runtime_cfg, RemainingHitStages{
+                    .alloc = alloc,
+                    .req = req,
+                    .meta = meta,
+                    .config = runtime_cfg,
+                    .stages = stages[position + 1 ..],
+                });
             },
         }
     }
@@ -148,6 +153,31 @@ pub fn applyHitPostProcessing(
     const pruned_count = pruneSearchHitPrefix(req, result.hits[0..@min(candidate_count, result.hits.len)]).len;
     try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
 }
+
+const RemainingHitStages = struct {
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    meta: *query_api.QueryResponseMeta,
+    config: ManagedReadRuntimeConfig,
+    stages: []const db_mod.types.RerankStage,
+
+    pub fn apply(self: @This(), result: *db_mod.types.SearchResult) !void {
+        var count = result.hits.len;
+        for (self.stages) |stage| {
+            if (result.hits.len == 0) break;
+            switch (stage) {
+                .model => count = try applyReranker(self.alloc, self.req, result, self.meta, self.config),
+                .graph_metric => {
+                    try applyGraphMetricStage(self.alloc, self.req, result, self.config);
+                    count = result.hits.len;
+                },
+                .evaluate => unreachable,
+            }
+        }
+        const kept = pruneSearchHitPrefix(self.req, result.hits[0..count]).len;
+        try pageSearchHitsAfterScoreTransforms(self.alloc, result, kept, self.req.offset, self.req.limit);
+    }
+};
 
 /// The graph metric blend at the coordinator: published metric scores for
 /// the current window, blended exactly as retrieval blends them, reordered

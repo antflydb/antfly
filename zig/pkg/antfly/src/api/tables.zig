@@ -2380,7 +2380,10 @@ fn validateNamedFullTextQueryIndexes(
         if (query.index_name.len == 0) return error.InvalidQueryRequest;
         // An absent name is the request's missing index, which callers
         // report by name; a present index of another type is malformed.
-        const config = indexes.get(query.index_name) orelse return error.IndexNotFound;
+        const config = indexes.get(query.index_name) orelse {
+            try @import("query_request_diagnostics.zig").recordMissingIndex(alloc, query.index_name);
+            return error.IndexNotFound;
+        };
         const index_type = inferIndexType(query.index_name, config) orelse return error.InvalidQueryRequest;
         if (index_type != .full_text) return error.InvalidQueryRequest;
     }

@@ -1376,6 +1376,7 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
+    try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
     const window = if (capture) base.hits[0..@min(base.hits.len, shared_req.limit)] else base.hits;
     const skip = if (capture) @min(window.len, req.offset) else 0;
     const page = window[skip..];
@@ -1409,8 +1410,6 @@ pub fn searchComposed(
     if (skip != 0) page_set.resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, page);
     try named_sets.append(alloc, page_set);
 
-    try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
-
     if (shared_req.graph_queries.len > 0) {
         const graph_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         try executor.attach_graph_results(executor.ctx, alloc, shared_req, &base, named_sets.items);
@@ -1443,7 +1442,7 @@ pub fn searchComposed(
 }
 
 /// Move the selected page after graph consumers release their window slices.
-fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
     const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
     for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
         for (discarded) |*hit| {
@@ -1570,7 +1569,11 @@ fn appendEmbeddingsResultAlias(
     owned_results: *std.ArrayListUnmanaged(types.SearchResult),
     owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
 ) !void {
-    if (req.graph_queries.len == 0) return;
+    if (req.graph_queries.len == 0) {
+        for (req.captured_relations) |name| {
+            if (std.mem.eql(u8, name, "$embeddings_results")) break;
+        } else return;
+    }
     if (findComposedNamedSet(named_sets.items, "$embeddings_results") != null) return;
 
     var embedding_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;

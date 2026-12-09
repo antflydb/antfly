@@ -35,14 +35,20 @@ fn publicExpressionDocument(a: std.mem.Allocator, bytes: []const u8) !Json {
 }
 
 pub fn apply(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype) !void {
+    return applyWithFinalizer(a, req, result, meta, options, {});
+}
+
+/// A subsequent rerank stage can reorder and page the evaluated hits while
+/// their expression bindings are still available for page-scoped aggregates.
+pub fn applyWithFinalizer(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, finalizer: anytype) !void {
     var budget: @import("../sql/memory_budget.zig") = .{ .backing = a, .limit = 64 * 1024 * 1024 };
-    return applyBounded(a, req, result, meta, options, budget.allocator()) catch |err| {
+    return applyBounded(a, req, result, meta, options, budget.allocator(), finalizer) catch |err| {
         if (budget.exhausted) return error.DecisionLimitExceeded;
         return err;
     };
 }
 
-fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, temporary: std.mem.Allocator) !void {
+fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.SearchResult, meta: anytype, options: anytype, temporary: std.mem.Allocator, finalizer: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(temporary);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -164,13 +170,14 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     const accepted = indexes.items.len;
     const start = @min(req.offset, accepted);
     const end = @min(start + req.limit, accepted);
-    // `$hits` aggregations read the returned page.
-    const page_aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, indexes.items[start..end], limits, true);
-    for (page_aggregations.object.keys(), page_aggregations.object.values()) |name, value| try d.put(scratch, &aggregations, name, value);
-    const selected = try a.alloc(types.SearchHit, end - start);
-    errdefer a.free(selected);
+    var page_indices = indexes.items[start..end];
+    const selected = try a.alloc(types.SearchHit, page_indices.len);
+    var transferred = false;
     var initialized: usize = 0;
-    errdefer for (selected[0..initialized]) |*hit| hit.deinit(a);
+    errdefer if (!transferred) {
+        for (selected[0..initialized]) |*hit| hit.deinit(a);
+        a.free(selected);
+    };
     for (indexes.items[start..end], selected) |index, *hit| {
         // Clone so any allocation failure leaves the original result intact.
         hit.* = try result.hits[index].clone(a);
@@ -181,6 +188,33 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         hit.computed_receipt = null;
         hit.computed_json = try std.json.Stringify.valueAlloc(a, computed[index], .{});
     }
+    // Rerankers move owned hits. Track each computed payload by its address
+    // so equal keys from different sources still resolve to their own row.
+    var rows_by_payload: std.AutoHashMapUnmanaged(usize, usize) = .empty;
+    const has_page_aggregations = for (compiled.aggregations) |agg| {
+        if (agg.page) break true;
+    } else false;
+    if (@TypeOf(finalizer) != void and has_page_aggregations) {
+        for (selected, page_indices) |hit, index| try rows_by_payload.put(scratch, @intFromPtr(hit.computed_json.?.ptr), index);
+    }
+    const original_hits = result.hits;
+    defer {
+        for (original_hits) |*hit| hit.deinit(a);
+        a.free(original_hits);
+    }
+    result.hits = selected;
+    transferred = true;
+    result.total_hits = @intCast(accepted);
+    result.total_hits_relation = .exact;
+    if (@TypeOf(finalizer) != void) {
+        try finalizer.apply(result);
+        if (has_page_aggregations) {
+            page_indices = page_indices[0..result.hits.len];
+            for (result.hits, page_indices) |hit, *index| index.* = rows_by_payload.get(@intFromPtr(hit.computed_json.?.ptr)).?;
+        }
+    }
+    const page_aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, page_indices, limits, true);
+    for (page_aggregations.object.keys(), page_aggregations.object.values()) |name, value| try d.put(scratch, &aggregations, name, value);
     const summary = try std.json.Stringify.valueAlloc(a, .{
         .scope = @tagName(plan.scope),
         .evaluated_rows = count,
@@ -196,11 +230,6 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         .usage = .{ .input_tokens = execution.input_tokens, .output_tokens = execution.output_tokens },
         .aggregations = aggregations,
     }, .{});
-    for (result.hits) |*hit| hit.deinit(a);
-    if (result.hits.len > 0) a.free(result.hits);
-    result.hits = selected;
-    result.total_hits = @intCast(accepted);
-    result.total_hits_relation = .exact;
     if (meta.evaluation_json) |bytes| a.free(bytes);
     meta.evaluation_json = summary;
 }
@@ -254,7 +283,7 @@ fn applyGraph(a: std.mem.Allocator, scratch: std.mem.Allocator, req: types.Searc
     for (req.graph_queries) |query| if (std.mem.eql(u8, query.name, name)) {
         if (query.query.evaluation_output_limit) |limit| stage_req.limit = @min(stage_req.limit, limit);
     };
-    try applyBounded(a, stage_req, &relation, meta, options, scratch);
+    try applyBounded(a, stage_req, &relation, meta, options, scratch, {});
     const matches = try a.alloc(types.GraphPatternMatch, relation.hits.len);
     errdefer a.free(matches);
     const kept = try scratch.alloc(bool, graph.matches.len);
@@ -509,7 +538,7 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
 
     // Direct calls in each stage form one wave, independent of row count.
     const direct_hits = try a.alloc(types.SearchHit, 4);
-    for (direct_hits, 0..) |*hit, i| hit.* = .{ .id = try std.fmt.allocPrint(a, "direct{d}", .{i}), .stored_data = try a.dupe(u8, "{\"body\":\"refund\"}") };
+    for (direct_hits, 0..) |*hit, i| hit.* = .{ .id = try std.fmt.allocPrint(a, "direct{d}", .{i}), .stored_data = try std.fmt.allocPrint(a, "{{\"body\":\"refund\",\"ordinal\":{d}}}", .{i}) };
     var direct_result: types.SearchResult = .{ .alloc = a, .hits = direct_hits, .total_hits = 4 };
     defer direct_result.deinit();
     const direct_stage =
@@ -518,11 +547,31 @@ test "decision functions candidate filtering sorting and aggregates reuse a name
     try apply(a, .{ .evaluation_json = direct_stage, .evaluation_limit = 4, .limit = 4 }, &direct_result, &meta, options);
     const direct_summary = try std.json.parseFromSlice(Json, a, meta.evaluation_json.?, .{});
     defer direct_summary.deinit();
-    try std.testing.expectEqual(@as(f64, 1e308), direct_summary.value.object.get("aggregations").?.object.get("largest").?.float);
+    const largest = try std.json.parseFromValue(f64, a, direct_summary.value.object.get("aggregations").?.object.get("largest").?, .{});
+    defer largest.deinit();
+    try std.testing.expectEqual(@as(f64, 1e308), largest.value);
     try std.testing.expectEqual(@as(i64, 3), direct_summary.value.object.get("batches").?.integer);
     try std.testing.expectApproxEqAbs(@as(f64, 0.9), direct_summary.value.object.get("aggregations").?.object.get("literal").?.float, 0.001);
     try std.testing.expectEqual(@as(usize, 4), direct_result.hits.len);
 
+    const LastHit = struct {
+        pub fn apply(_: @This(), window: *types.SearchResult) !void {
+            const page = try window.alloc.alloc(types.SearchHit, 1);
+            page[0] = window.hits[window.hits.len - 1];
+            for (window.hits[0 .. window.hits.len - 1]) |*hit| hit.deinit(window.alloc);
+            window.alloc.free(window.hits);
+            window.hits = page;
+        }
+    };
+    const page_stage =
+        \\{"scope":"candidates","candidate_count":4,"compute":{"row":{"field":"ordinal"}},"aggregations":{"page":{"scope":"hits","type":"sum","expression":{"ref":"row"}}}}
+    ;
+    try applyWithFinalizer(a, .{ .evaluation_json = page_stage, .evaluation_limit = 4, .limit = 4 }, &direct_result, &meta, options, LastHit{});
+    const page_summary = try std.json.parseFromSlice(Json, a, meta.evaluation_json.?, .{});
+    defer page_summary.deinit();
+    const page_sum = try std.json.parseFromValue(f64, a, page_summary.value.object.get("aggregations").?.object.get("page").?, .{});
+    defer page_sum.deinit();
+    try std.testing.expectEqual(@as(f64, 3), page_sum.value);
     var local_options = options;
     local_options.decision_registry = null;
     local_options.antfly_provider = null;

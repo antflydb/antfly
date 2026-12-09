@@ -426,6 +426,7 @@ const Lowering = struct {
         var it = aggs_ptr.object.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* != .object) continue;
+            if (computedPath(entry.value_ptr.*) != null and entry.value_ptr.object.contains("scope")) return error.UnsupportedQueryRequest;
             const from = entry.value_ptr.object.get("from") orelse continue;
             if (from != .string or !std.mem.startsWith(u8, from.string, "$")) return error.InvalidQueryRequest;
             _ = entry.value_ptr.object.orderedRemove("from");

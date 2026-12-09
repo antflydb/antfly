@@ -5715,6 +5715,7 @@ test "capi search json computes aggregations over named relations" {
         \\ "fusion":{"window_size":3},
         \\ "aggregations":{"all":{"type":"terms","field":"tag"},
         \\   "page":{"type":"terms","field":"tag","from":"$hits"},
+        \\   "semantic":{"type":"terms","field":"tag","from":"$retrievers.vec"},
         \\   "lexical":{"type":"terms","field":"tag","from":"$retrievers.text"}},
         \\ "limit":1}
     ;
@@ -5733,6 +5734,7 @@ test "capi search json computes aggregations over named relations" {
         }
     };
     try std.testing.expectEqual(@as(i64, 1), Count.total(aggregations.get("page").?));
+    try std.testing.expectEqual(@as(i64, 3), Count.total(aggregations.get("semantic").?));
     // Each list keeps the fusion window, so the text list holds both "alpha"
     // documents while the page holds one.
     try std.testing.expectEqual(@as(i64, 2), Count.total(aggregations.get("lexical").?));

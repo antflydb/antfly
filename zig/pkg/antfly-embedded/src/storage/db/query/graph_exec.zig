@@ -44,6 +44,8 @@ const graph_document_hydration_batch_size: usize = 4096;
 pub const NamedResultSet = struct {
     name: []const u8,
     hits: []const types.SearchHit,
+    /// A captured pre-rerank list whose hit bodies have already been released.
+    member_ids: ?[]const []const u8 = null,
     total_hits: u32,
     total_hits_relation: types.TotalHitsRelation = .exact,
     resolved_doc_set: ?*const doc_set.ResolvedDocSet = null,
@@ -241,13 +243,14 @@ pub const DocSetDocIdResolver = struct {
     /// Enumerates a complete `.all` relation (a MATCH over the whole table),
     /// bounded by the request's remaining anchor allowance.
     enumerate_visible: ?VisibleDocIdEnumerator = null,
+    request: ?*const types.SearchRequest = null,
     budget: ?*graph_pattern_mod.WorkBudget = null,
 };
 
 pub const VisibleDocIdEnumerator = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
-    generation: ?u64,
+    req: *const types.SearchRequest,
     budget: *graph_pattern_mod.WorkBudget,
 ) anyerror![][]u8;
 
@@ -1050,6 +1053,7 @@ pub fn executeSinglePatternQueryWithSets(
         .func = executor.resolve_doc_set_doc_ids,
         .identity_read_generation = req.identity_read_generation,
         .enumerate_visible = executor.enumerate_visible_doc_ids,
+        .request = &req,
         .budget = budgets.work,
     });
     defer freeOwnedKeySlice(alloc, start_keys);
@@ -1096,6 +1100,7 @@ pub fn executeSinglePatternQueryWithSets(
             .func = executor.resolve_doc_set_doc_ids,
             .identity_read_generation = req.identity_read_generation,
             .enumerate_visible = executor.enumerate_visible_doc_ids,
+            .request = &req,
             .budget = budgets.work,
         })
     else
@@ -5244,6 +5249,10 @@ pub fn resolveGraphSelectorFromSets(
                     return error.UnsupportedQueryRequest;
                 break :blk try resolveMatchBindingKeys(alloc, graph_result.matches, binding, result_ref.limit);
             }
+            if (set.member_ids) |ids| {
+                const count = if (result_ref.limit == 0) ids.len else @min(result_ref.limit, ids.len);
+                break :blk try cloneOwnedStringSlice(alloc, ids[0..count]);
+            }
             if (set.graph_result) |graph_result| {
                 if (graph_result.aggregates.len > 0) return error.InvalidQueryRequest;
                 // Non-pattern graph operations expose their composable output
@@ -5263,7 +5272,7 @@ pub fn resolveGraphSelectorFromSets(
             if (result_ref.limit == 0) {
                 if (set.resolved_doc_set_complete) if (set.resolved_doc_set) |resolved_doc_set| {
                     if (resolved_doc_set.* == .all) if (doc_set_resolver.enumerate_visible) |enumerate| if (doc_set_resolver.budget) |budget| {
-                        break :blk try enumerate(doc_set_resolver.ctx, alloc, doc_set_resolver.identity_read_generation, budget);
+                        break :blk try enumerate(doc_set_resolver.ctx, alloc, doc_set_resolver.request orelse return error.InvalidArgument, budget);
                     };
                     const resolve = doc_set_resolver.func orelse return error.UnsupportedQueryRequest;
                     const doc_ids = (try resolve(
