@@ -1186,9 +1186,10 @@ those records in bounded pages after artifact, audience and primary row
 import. It requires data Raft protocol 96 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
-Each restored manifest needs an injective, verified common-cut mapping,
-matching producer declarations, the exact archived output, and recorded
-destination audiences. The new owner records stale lineage and requires
+The verified cohort plan rebinds stored document-source declarations by
+table identity. Each restored manifest needs an injective common-cut
+mapping, matching producer declarations, the exact archived output, and
+recorded destination audiences. The new owner records stale lineage and requires
 fresh execution to establish subscriptions and freshness. Unmapped
 records and independent restores retain the existing audience checks.
 A deployed recovery drill still needs to qualify the signed archive,

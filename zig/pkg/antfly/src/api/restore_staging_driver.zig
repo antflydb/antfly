@@ -42,6 +42,79 @@ pub const SourceTable = struct {
 };
 pub const Selection = struct { plan: ?staging.Plan, skipped: []const []const u8 };
 
+const local_sources = @import("antfly_local_sources");
+const context_sources = local_sources.storage_db_enrichment_context_sources;
+const lineage = local_sources.storage_db_enrichment_context_dependency_store;
+const AudienceBinding = local_sources.storage_db_restore_staging_contract.AudienceBinding;
+
+/// The caller has verified the aggregate proof and bound the selected tables.
+/// Rebind by immutable identity so a same-named live table cannot become an
+/// input to a restored producer. Source names remain the admitted labels.
+pub fn rebindCohortDocumentSources(arena: std.mem.Allocator, plan: *staging.Plan) !void {
+    if (plan.audience_bindings.len == 0) return;
+    for (@constCast(plan.targets)) |*target| {
+        if (target.empty_generation or target.table.indexes_json.len == 0) continue;
+        var scratch = std.heap.ArenaAllocator.init(arena);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var indexes = try std.json.parseFromSliceLeaky(std.json.Value, a, target.table.indexes_json, .{});
+        if (try rebindDocumentSourcesInIndexes(a, &indexes, plan.audience_bindings)) {
+            target.table.indexes_json = try std.json.Stringify.valueAlloc(arena, indexes, .{});
+        }
+    }
+}
+
+fn rebindDocumentSourcesInIndexes(a: std.mem.Allocator, value: *std.json.Value, bindings: []const AudienceBinding) anyerror!bool {
+    var changed = false;
+    switch (value.*) {
+        .object => |*object| {
+            if (object.getPtr("enrichments")) |items| {
+                if (items.* == .array) for (items.array.items) |*item| {
+                    if (item.* != .object) continue;
+                    const stored = item.object.getPtr("context_sources_json") orelse continue;
+                    if (stored.* != .string or stored.string.len == 0) continue;
+                    if (try rebindDocumentDeclaration(a, stored.string, bindings)) |declaration| {
+                        stored.* = .{ .string = declaration };
+                        changed = true;
+                    }
+                };
+            }
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "enrichments") or
+                    local_sources.api_index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
+                if (try rebindDocumentSourcesInIndexes(a, entry.value_ptr, bindings)) changed = true;
+            }
+        },
+        .array => |array| for (array.items) |*entry| {
+            if (try rebindDocumentSourcesInIndexes(a, entry, bindings)) changed = true;
+        },
+        else => {},
+    }
+    return changed;
+}
+
+fn rebindDocumentDeclaration(a: std.mem.Allocator, raw: []const u8, bindings: []const AudienceBinding) !?[]const u8 {
+    var config = try context_sources.parseStoredJson(a, raw);
+    defer config.deinit();
+    var changed = false;
+    for (@constCast(config.sources)) |*source| {
+        // Query, graph and statement-backed sources require their own
+        // membership and authorization evidence before they can be rebound.
+        if (source.kind != .document) return null;
+        if (source.table_id.len == 0) {
+            if (source.table.len != 0) return null;
+            continue;
+        }
+        const id = lineage.parseServerTableIdentity(source.table_id) orelse return null;
+        const target = AudienceBinding.lookup(bindings, id) orelse return null;
+        var identity: [lineage.max_server_table_identity_len]u8 = undefined;
+        source.table_id = try config.arena.allocator().dupe(u8, lineage.formatServerTableIdentity(&identity, target));
+        changed = true;
+    }
+    return if (changed) try config.canonicalJsonAlloc(a) else null;
+}
+
 /// Explicit selections are closed over outgoing dependencies in both schema
 /// generations. Never silently enlarge authorization scope, and never satisfy
 /// a missing parent with an unrelated live table or another backup cut.
@@ -438,6 +511,46 @@ test "restore staging repository companion carries context producers to the hidd
     const restored = try std.json.parseFromSliceLeaky(std.json.Value, a, bootstrap.indexes_json, .{});
     const producers = restored.object.get("enrichments") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(declarations, try std.json.Stringify.valueAlloc(a, producers, .{}));
+}
+
+test "restore staging driver remaps document producers only through adopted cohort identities" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owned =
+        \\{"sources":{"peer":{"document":{"table":"source","table_id":"srv:9","key_from":"/peer"},"fields":["title"]},"own":{"document":{"key_from":"/local"},"fields":["title"]}}}
+    ;
+    const outside =
+        \\{"sources":{"peer":{"document":{"table":"source","table_id":"srv:9","key_from":"/peer"},"fields":["title"]},"outside":{"document":{"table":"other","table_id":"srv:7","key_from":"/other"},"fields":["title"]}}}
+    ;
+    const payload = try std.json.Stringify.valueAlloc(a, .{
+        .index = .{ .enrichments = &.{
+            .{ .context_sources_json = owned },
+            .{ .context_sources_json = outside },
+        } },
+        ._privacy = .{ .enrichments = &.{.{ .context_sources_json = owned }} },
+    }, .{});
+    const bindings = [_]AudienceBinding{ .{ .source_table = 9, .target_table = 19 }, .{ .source_table = 11, .target_table = 21 } };
+    var targets = [_]staging.Target{
+        .{ .source_table_id = 9, .table = .{ .table_id = 19, .name = "restored_source" }, .ranges = &.{} },
+        .{ .source_table_id = 11, .table = .{ .table_id = 21, .name = "docs", .indexes_json = payload }, .ranges = &.{} },
+    };
+    var plan: staging.Plan = .{ .id = @splat(1), .cohort_digest = @splat(2), .targets = &targets };
+    try rebindCohortDocumentSources(a, &plan);
+    try std.testing.expectEqualStrings(payload, plan.targets[1].table.indexes_json);
+    plan.audience_bindings = &bindings;
+    try rebindCohortDocumentSources(a, &plan);
+
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, a, plan.targets[1].table.indexes_json, .{});
+    const producers = root.object.get("index").?.object.get("enrichments").?.array.items;
+    const remapped = producers[0].object.get("context_sources_json").?.string;
+    var config = try context_sources.parseStoredJson(a, remapped);
+    defer config.deinit();
+    try std.testing.expectEqualStrings("", config.sources[0].table_id);
+    try std.testing.expectEqualStrings("srv:19", config.sources[1].table_id);
+    try std.testing.expectEqualStrings(outside, producers[1].object.get("context_sources_json").?.string);
+    const privacy = root.object.get("_privacy").?.object.get("enrichments").?.array.items;
+    try std.testing.expectEqualStrings(owned, privacy[0].object.get("context_sources_json").?.string);
 }
 
 test "restore staging driver retains migration pair without source coverage" {

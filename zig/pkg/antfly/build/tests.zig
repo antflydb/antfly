@@ -1742,6 +1742,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "restore job store rejects oversized request state",
             "restore staging driver retains migration pair without source coverage",
             "restore staging repository companion carries context producers to the hidden owner",
+            "restore staging driver remaps document producers only through adopted cohort identities",
         },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),

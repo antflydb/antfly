@@ -806,6 +806,13 @@ test "restore owner verified decoder restores bound lineage from a sealed cohort
         try source.core.store.putBatch(writes, plan.deletes.items);
     }
 
+    // The fixture materialized the complete producer output and its lineage
+    // above. Record the drained replay position before the real cohort seal.
+    try local.storage_db_enrichment_enrichment_state.saveAppliedSequence(
+        source.core.store,
+        local.storage_db_enrichment_enrichment_runtime.scope_name,
+        source.core.nextDerivedSequence(),
+    );
     const identity = try source.relationalTopologyIdentity();
     const fence: local.storage_db_relational_integrity_topology.Fence = .{
         .role = .backup_snapshot,
