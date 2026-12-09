@@ -160423,6 +160423,35 @@ test "optional numeric range reconciles witnessed text coverage with primary ide
     try std.testing.expectEqual(@as(usize, 0), excluded.result.hits.len);
 }
 
+test "bounded stored residual charges a logical row policy during numeric exclusion" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("logical-policy-numeric-exclusion");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{});
+    defer db.close();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"tenant\":\"allowed\",\"rank\":1}" },
+        .{ .key = "b", .value = "{\"tenant\":\"allowed\",\"rank\":2}" },
+        .{ .key = "c", .value = "{\"tenant\":\"other\",\"rank\":1}" },
+    } });
+    const policy =
+        \\{"value":{"kind":"equals","field":"tenant","text":"allowed"}}
+    ;
+    var req: types.SearchRequest = .{
+        .filter_query_json = policy,
+        .exclusion_query_json = "{\"range\":{\"rank\":{\"gte\":2}}}",
+        .authorization_filter_query_json = policy,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 5 },
+    };
+    var result = try db.search(a, req);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+    try std.testing.expectEqualStrings("a", result.hits[0].id);
+    req.value_search_execution.max_documents = 4;
+    try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+}
+
 test "optional numeric range prefilters dense search without a text index" {
     const a = std.testing.allocator;
     var tmp = try TestDirectory.init("dense-primary-range");
