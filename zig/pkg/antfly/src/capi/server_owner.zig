@@ -3923,6 +3923,8 @@ pub fn storageOwnerOpen(
         .remote_content = if (owner_context) |context| context.remoteContent() else null,
         .start_optional_runtimes = restore_bootstrap == null and initial_child_bootstrap == null,
         .start_index_workers = restore_bootstrap == null and initial_child_bootstrap == null,
+        .background_derived_replay_on_open = owner_context != null and owner_context.?.lite_backend == null and
+            restore_bootstrap == null and initial_child_bootstrap == null and request.historical_raft_apply == 0,
     };
     if (request.initial_range_control.version != kernel_owner_abi.query_abi_version) return .invalid_abi;
     if (request.has_initial_range > 1 or request.initial_range_control.has_execution_deadline > 1) return .invalid_argument;

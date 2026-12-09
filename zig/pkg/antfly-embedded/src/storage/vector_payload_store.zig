@@ -2019,6 +2019,7 @@ pub const Store = struct {
         defer if (wake) |target| target.notify(target.ptr);
         self.lock();
         defer self.mutex.unlock();
+        @import("db/write_stall_trace.zig").sourcePhase("source_locked");
         // Checkpoint publication preserves all durable identities. A retry
         // whose references already exist consumes no suffix capacity. GC
         // and migration still require the normal rescue/admission protocol.
@@ -2034,6 +2035,7 @@ pub const Store = struct {
                 return;
             }
         }
+        @import("db/write_stall_trace.zig").sourcePhase("source_checkpoint_admission");
         self.waitWriteAdmissionLocked();
         @import("db/write_stall_trace.zig").sourcePhase("source_prepare");
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
@@ -2564,6 +2566,21 @@ pub const Store = struct {
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
             if (wal_build == null) return;
         }
+        // The staged files are immutable. Check their contents before closing
+        // write admission. Publication below still binds the current WAL suffix
+        // and verifies each descriptor against its retained reader.
+        const build = if (base_build) |*value| value else &wal_build.?.build;
+        const validated = try self.alloc.alloc(native.ValidatedBlock, build.staged.len);
+        var validated_count: usize = 0;
+        defer {
+            for (validated[0..validated_count]) |*block| block.deinit(self.alloc);
+            self.alloc.free(validated);
+        }
+        for (build.staged, validated) |block, *reader| {
+            if (stage.cancelled()) return error.Canceled;
+            reader.* = try native.validateStagedBlock(&input.store, block);
+            validated_count += 1;
+        }
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;
@@ -2579,12 +2596,12 @@ pub const Store = struct {
         self.mutex.unlock();
         locked = false;
         if (@import("builtin").is_test) if (self.checkpoint_test_hook) |hook| try hook(self, .publication);
-        var prepared = if (base_build) |*build|
+        var prepared = if (base_build != null)
             try latest.store.prepareStagedBaseBuild(build, .{ .flatten_prefix = cut })
         else
             try latest.store.prepareStagedWalCheckpoint(&wal_build.?);
         defer prepared.deinit();
-        var next = try prepared.openReaders(self.alloc, &latest);
+        var next = try prepared.openReadersValidated(self.alloc, &latest, validated);
         var next_owned = true;
         defer if (next_owned) next.deinit();
         const publication = try self.prepareReadPublication(&next);
@@ -2596,7 +2613,6 @@ pub const Store = struct {
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         try self.prepareOpened(&next);
         errdefer if (self.incremental_inventory) self.inventory.deinit(self.alloc);
-        const build = if (base_build) |*value| value else &wal_build.?.build;
         self.opened.store.commitPrepared(&prepared) catch |err| {
             if (self.opened.store.poisoned) {
                 build.disarmCleanup();
