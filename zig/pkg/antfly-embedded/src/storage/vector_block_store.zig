@@ -5038,17 +5038,13 @@ test "vector block store reclaims crash orphans from CURRENT" {
 }
 
 fn reusableBlockIndex(previous: *const Opened, descriptor: vector_manifest.Segment) ?usize {
-    for (previous.readers, 0..) |reader, index| {
-        if (reader.generation == descriptor.generation and
-            reader.covered_source_sequence == descriptor.covered_source_sequence and
-            reader.shard_id == descriptor.shard_id and
-            previous.blocks[index].bytes().len == descriptor.bytes and
-            reader.admissionChecksum() == descriptor.admission_checksum)
-        {
-            return index;
-        }
-    }
-    return null;
+    if (previous.readers.len == 0) return null;
+    const index = previous.readerIndexForGenerationShard(descriptor.generation, descriptor.shard_id) orelse return null;
+    const reader = previous.readers[index];
+    if (reader.covered_source_sequence != descriptor.covered_source_sequence or
+        previous.blocks[index].bytes().len != descriptor.bytes or
+        reader.admissionChecksum() != descriptor.admission_checksum) return null;
+    return index;
 }
 
 fn walRecordLessThan(replay: *vector_wal.Replay, lhs_index: usize, rhs_index: usize) bool {

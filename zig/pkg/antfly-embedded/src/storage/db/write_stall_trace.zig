@@ -21,14 +21,17 @@ const platform = @import("antfly_platform");
 var enabled_cache = std.atomic.Value(u8).init(0);
 threadlocal var current: ?u64 = null;
 
-pub fn batch(writes: anytype) ?u64 {
-    if (writes.len == 0) return null;
-    var enabled = enabled_cache.load(.monotonic);
-    if (enabled == 0) {
-        enabled = if (platform.env.getenvBool("ANTFLY_BENCH_WRITE_STALL_TRACE")) 2 else 1;
-        enabled_cache.store(enabled, .monotonic);
+pub fn enabled() bool {
+    var cached = enabled_cache.load(.monotonic);
+    if (cached == 0) {
+        cached = if (platform.env.getenvBool("ANTFLY_BENCH_WRITE_STALL_TRACE")) 2 else 1;
+        enabled_cache.store(cached, .monotonic);
     }
-    if (enabled != 2) return null;
+    return cached == 2;
+}
+
+pub fn batch(writes: anytype) ?u64 {
+    if (writes.len == 0 or !enabled()) return null;
     var first = writes[0].key;
     for (writes[1..]) |write| if (std.mem.order(u8, write.key, first) == .lt) {
         first = write.key;

@@ -13638,7 +13638,10 @@ pub const HBCIndex = struct {
         if (self.experimentalPostingCheckpointBuildPresent()) return false;
         if (self.experimental_posting_write_store == null) self.experimental_posting_write_store = try self.openExperimentalPostingStore();
         const requested = try self.startExperimentalPostingCheckpointBuild(&self.experimental_posting_write_store.?, null);
-        _ = self.forceExperimentalPostingCheckpointBuild(false);
+        // The current base is already searchable. Let acceleration catch up
+        // in bounded slices during foreground traffic; WAL capacity recovery
+        // can independently promote this same builder if it becomes mandatory.
+        if (requested) _ = self.paceActiveServingCheckpoint();
         return requested;
     }
 
@@ -29015,6 +29018,8 @@ test "native posting initial acceleration is distinct from later consolidation" 
         try std.testing.expect(idx.experimental_posting_checkpoint_build == null);
     }
     try std.testing.expect(try idx.requestNativePostingAcceleration());
+    try std.testing.expect(idx.experimental_posting_checkpoint_build.?.pacing.serving_debt.load(.acquire));
+    try std.testing.expect(!idx.experimental_posting_checkpoint_build.?.pacing.forced.load(.acquire));
     idx.experimental_posting_checkpoint_build.?.awaitCompletion();
     try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
     try std.testing.expect(!idx.nativePostingAccelerationPending());

@@ -7208,6 +7208,10 @@ pub const ProvisionedTableWriteSource = struct {
         // so continuous polling cannot extend the drain.
         structural_waiters: usize = 0,
         operation_active: bool = false,
+        operation_name: []const u8 = "",
+        operation_start_ms: u64 = 0,
+        operation_traced_waiter: bool = false,
+
         merge_finalize_handoff: ?db_mod.types.MergeSourceTransitionMutation = null,
         // Ordinary startup catch-up observed this exact shard while another
         // lifecycle owner held admission. Keep the entry alive until catch-up
@@ -7263,6 +7267,15 @@ pub const ProvisionedTableWriteSource = struct {
         publication_handoffs: std.ArrayListUnmanaged(PublicationHandoff) = .empty,
         restore_preparations: usize = 0,
         generation_preparation_active: bool = false,
+
+        fn startOperation(entry: *TableActivity, name: []const u8) void {
+            entry.operation_active = true;
+            if (db_mod.types.write_stall_trace.enabled()) {
+                entry.operation_name = name;
+                entry.operation_start_ms = startupCatchUpMonotonicMs();
+                entry.operation_traced_waiter = false;
+            }
+        }
 
         fn structuralReconcileReserved(self: TableActivity) bool {
             return self.structural_reconcile_active or
@@ -10722,7 +10735,7 @@ pub const ProvisionedTableWriteSource = struct {
         std.log.info("antfly_stall_admission batch={d} group={d} blocker={s}", .{ batch_id, group_id, @tagName(blocker) });
     }
 
-    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64) !void {
+    fn beginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken, admission: GroupReadAdmission, trace_id: ?u64, operation_name: []const u8) !void {
         const io = self.tableActivityIo();
         var last_blocker: ?GroupAdmissionBlocker = null;
         while (self.retiring_replica_groups.contains(group_id)) {
@@ -10748,6 +10761,12 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.findTableActivityLocked(table_name, group_id)) |index| {
                 const entry = self.active_table_activities.items[index];
                 if (entry.operation_active or entry.transition_waiters > 0 or entry.generation_preparation_active) {
+                    if (entry.operation_active and trace_id != null and !entry.operation_traced_waiter) {
+                        self.active_table_activities.items[index].operation_traced_waiter = true;
+                        std.log.info("antfly_stall_group_holder batch={d} group={d} holder={s} age_ms={d}", .{
+                            trace_id.?, group_id, entry.operation_name, startupCatchUpMonotonicMs() -| entry.operation_start_ms,
+                        });
+                    }
                     reportGroupBlocker(trace_id, group_id, &last_blocker, if (entry.operation_active) .group_operation else if (entry.transition_waiters > 0) .transition else .generation);
                     try self.waitForGroupOperation(io, cancellation);
                     continue;
@@ -10756,7 +10775,7 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.operation_waiters > 0);
             entry.operation_waiters -= 1;
-            entry.operation_active = true;
+            entry.startOperation(operation_name);
             entry.operation_allows_reads = admission == .shared_owner;
             return;
         }
@@ -10771,7 +10790,7 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_ready.broadcast(io);
     }
 
-    fn tryBeginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         if (self.retiring_replica_groups.contains(group_id)) return false;
         if (self.findTableActivityLocked(table_name, null)) |index| {
@@ -10803,13 +10822,13 @@ pub const ProvisionedTableWriteSource = struct {
             }
             std.debug.assert(entry.operation_waiters == 1);
             entry.operation_waiters = 0;
-            entry.operation_active = true;
+            entry.startOperation(operation_name);
             entry.operation_allows_reads = false;
             return true;
         }
     }
 
-    fn tryBeginReadCompatibleGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, respect_waiters: bool) bool {
+    fn tryBeginReadCompatibleGroupOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, respect_waiters: bool, operation_name: []const u8) bool {
         if (self.retiring_replica_groups.contains(group_id)) return false;
         if (self.findTableActivityLocked(table_name, null)) |index| {
             const entry = self.active_table_activities.items[index];
@@ -10823,14 +10842,14 @@ pub const ProvisionedTableWriteSource = struct {
                 (respect_waiters and (entry.operation_waiters > 0 or entry.transition_waiters > 0))) return false;
         }
         const entry = self.activityEntryLocked(table_name, group_id);
-        entry.operation_active = true;
+        entry.startOperation(operation_name);
         entry.operation_allows_reads = true;
         return true;
     }
 
     fn beginReplicatedApplyOperationLocked(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
         const io = self.tableActivityIo();
-        while (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false)) {
+        while (!self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false, @src().fn_name)) {
             self.table_activity_ready.waitUncancelable(io, &self.table_activity_mutex);
         }
     }
@@ -10863,7 +10882,7 @@ pub const ProvisionedTableWriteSource = struct {
             const entry = self.activityEntryLocked(table_name, group_id);
             std.debug.assert(entry.transition_waiters > 0);
             entry.transition_waiters -= 1;
-            entry.operation_active = true;
+            entry.startOperation(@src().fn_name);
             entry.operation_allows_reads = false;
             return;
         }
@@ -10873,6 +10892,13 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         const index = self.findTableActivityLocked(table_name, group_id) orelse unreachable;
         std.debug.assert(self.active_table_activities.items[index].operation_active);
+        const finished = &self.active_table_activities.items[index];
+        if (finished.operation_traced_waiter) {
+            std.log.info("antfly_stall_group_release group={d} holder={s} held_ms={d}", .{
+                group_id, finished.operation_name, startupCatchUpMonotonicMs() -| finished.operation_start_ms,
+            });
+            finished.operation_traced_waiter = false;
+        }
         self.active_table_activities.items[index].operation_active = false;
         self.active_table_activities.items[index].operation_allows_reads = false;
         const wake_startup_catch_up = self.active_table_activities.items[index].startup_catch_up_deferred and
@@ -11142,11 +11168,11 @@ pub const ProvisionedTableWriteSource = struct {
         self.endReadRequestLocked(table_name);
     }
 
-    fn beginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
+    fn beginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) void {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null) catch unreachable;
+        self.beginGroupOperationLocked(table_name, group_id, .none, .exclusive, null, operation_name) catch unreachable;
     }
 
     fn beginDecisionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, cancellation: db_mod.types.CancellationToken) !void {
@@ -11158,7 +11184,7 @@ pub const ProvisionedTableWriteSource = struct {
         const io = self.tableActivityIo();
         try self.table_activity_mutex.lock(io);
         defer self.table_activity_mutex.unlock(io);
-        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id);
+        try self.beginGroupOperationLocked(table_name, group_id, cancellation, admission, trace_id, @src().fn_name);
     }
 
     pub fn testingMarkTableRequestActive(self: *ProvisionedTableWriteSource, table_name: []const u8) void {
@@ -11198,18 +11224,18 @@ pub const ProvisionedTableWriteSource = struct {
         return self.active_table_activities.items[index].operation_waiters;
     }
 
-    fn tryBeginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        return self.tryBeginGroupOperationLocked(table_name, group_id);
+        return self.tryBeginGroupOperationLocked(table_name, group_id, operation_name);
     }
 
-    fn tryBeginReadCompatibleGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) bool {
+    fn tryBeginReadCompatibleGroupOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64, operation_name: []const u8) bool {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
-        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true);
+        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, operation_name);
     }
 
     fn tryBeginStartupCatchUpGroupOperation(
@@ -11227,9 +11253,9 @@ pub const ProvisionedTableWriteSource = struct {
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
         const admitted = if (advance_index_repairs)
-            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true)
+            self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, true, @src().fn_name)
         else
-            self.tryBeginGroupOperationLocked(table_name, group_id);
+            self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name);
         if (!advance_index_repairs) {
             // Registration and admission share one lock, so the conflicting
             // owner's release cannot race between a failed try and the keyed
@@ -11329,7 +11355,7 @@ pub const ProvisionedTableWriteSource = struct {
                 }
             }
         }
-        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false);
+        return self.tryBeginReadCompatibleGroupOperationLocked(table_name, group_id, false, @src().fn_name);
     }
 
     fn beginGroupTransitionOperation(self: *ProvisionedTableWriteSource, table_name: []const u8, group_id: u64) void {
@@ -11435,7 +11461,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (self.findTableActivityLocked(table_name, null)) |index| {
             if (self.active_table_activities.items[index].structuralReconcileReserved()) return null;
         }
-        if (!self.tryBeginGroupOperationLocked(table_name, group_id)) return null;
+        if (!self.tryBeginGroupOperationLocked(table_name, group_id, @src().fn_name)) return null;
         return .{
             .source = self,
             .table_name = table_name,
@@ -11625,7 +11651,7 @@ pub const ProvisionedTableWriteSource = struct {
             deadline_ns;
         while (true) {
             if (self.tryBeginTableRequest(table_name)) {
-                if (!decision or self.tryBeginReadCompatibleGroupOperation(table_name, fence.route.group_id)) break;
+                if (!decision or self.tryBeginReadCompatibleGroupOperation(table_name, fence.route.group_id, @src().fn_name)) break;
                 self.endTableRequest(table_name);
             }
             try cancellation.check();
@@ -14025,7 +14051,7 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
 
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (self.write_cache) |cache| {
@@ -14344,7 +14370,7 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
 
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         // Startup catch-up and Raft apply intentionally use separate caches,
@@ -14548,7 +14574,7 @@ pub const ProvisionedTableWriteSource = struct {
             // pass is safe and avoids another fairness-sensitive transition.
             self.local_db_mutex.unlock();
             self.endGroupOperation(table_name, group_id);
-            if (!self.tryBeginGroupOperation(table_name, group_id)) {
+            if (!self.tryBeginGroupOperation(table_name, group_id, @src().fn_name)) {
                 std.log.debug("managed catch-up admission deferred table={s} group_id={} phase=cold_group_operation", .{ table_name, group_id });
                 return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
             }
@@ -14905,7 +14931,7 @@ pub const ProvisionedTableWriteSource = struct {
                 // the DB lease so its root cannot be retired in the handoff.
                 self.endGroupOperation(table_name, group_id);
                 group_operation_active = false;
-                if (!self.tryBeginGroupOperation(table_name, group_id)) return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
+                if (!self.tryBeginGroupOperation(table_name, group_id, @src().fn_name)) return self.deferredStartupCatchUpResult(table_name, group_id, metadata.advance_index_repairs, busy_result);
                 group_operation_active = true;
             } else {
                 // The repair lease keeps the authoritative DB/root alive,
@@ -15011,7 +15037,7 @@ pub const ProvisionedTableWriteSource = struct {
         // arrival, since a concurrent operator repair cannot enter this
         // boundary.
         if (!group_operation_active) {
-            if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id)) {
+            if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id, @src().fn_name)) {
                 result.had_debt = true;
                 result.busy = true;
                 result.index_repair_pending = true;
@@ -19500,7 +19526,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The target generation is unpublished until catch-up and sync finish.
         // Queries are routed to the retained read generation, so do not turn a
         // corpus-sized backfill into a table-wide read outage.
-        if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id)) return .busy;
+        if (!self.tryBeginReadCompatibleGroupOperation(table_name, group_id, @src().fn_name)) return .busy;
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20539,7 +20565,7 @@ pub const ProvisionedTableWriteSource = struct {
         fn acquire(self: *@This()) !Lease {
             try self.qualify();
             const owner = self.storage_owner;
-            owner.beginGroupOperation(self.table_name, self.group_id);
+            owner.beginGroupOperation(self.table_name, self.group_id, @src().fn_name);
             errdefer owner.endGroupOperation(self.table_name, self.group_id);
             try self.validateCatalog();
             const path = try metadata_mod.groupDbPathFromReplicaRoot(self.alloc, owner.replica_root_dir, self.group_id);
@@ -20713,7 +20739,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20745,7 +20771,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20777,7 +20803,7 @@ pub const ProvisionedTableWriteSource = struct {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -20832,7 +20858,7 @@ pub const ProvisionedTableWriteSource = struct {
             if (cancellation.isCancelled()) return error.Canceled;
             const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
             defer alloc.free(path);
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             defer self.endGroupOperation(table_name, group_id);
             var shard_status = if (comptime control_only_storage_sources) blk: {
                 const local_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
@@ -22309,7 +22335,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
             if (self.writeCoalescerActive(table_name, group.group_id)) {
                 try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id) else self.tryBeginGroupOperation(table_name, group.group_id)) {
+            } else if (if (admission == .shared_owner) self.tryBeginReadCompatibleGroupOperation(table_name, group.group_id, @src().fn_name) else self.tryBeginGroupOperation(table_name, group.group_id, @src().fn_name)) {
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             } else {
@@ -22347,7 +22373,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         if (self.localWriteOwnerSource()) |owner| return owner.backupPinControl(alloc, table_name, group_id, request, control);
         if (request != .seal) return try reclaimBackupPinAtGroup(alloc, self.backend_runtime, self.replica_root_dir, group_id, request, control);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
@@ -22377,7 +22403,7 @@ pub const ProvisionedTableWriteSource = struct {
             plan.fence,
             plan.target_group_id,
         )) orelse return null;
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer {
             self.endGroupOperation(table_name, group_id);
         }
@@ -23277,7 +23303,7 @@ pub const ProvisionedTableWriteSource = struct {
             const cache = self.write_cache orelse return error.RowPolicyUnsupported;
             const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
             defer alloc.free(path);
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             defer self.endGroupOperation(table_name, group_id);
             var cached = try self.getOrOpenCachedDbMode(alloc, cache, path, group_id, table_name, .default_async, null, null);
             defer cached.deinit(alloc);
@@ -23866,7 +23892,7 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         record: db_mod.ReplicationRecordView,
     ) !void {
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
@@ -23968,7 +23994,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (self.write_cache) |cache| {
@@ -24054,7 +24080,7 @@ pub const ProvisionedTableWriteSource = struct {
         // admission window. Otherwise a split can publish after validation
         // but before this transaction becomes visible to the pending-txn
         // transition fence.
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (context.restore_staging_scope) |scope| {
@@ -24202,7 +24228,7 @@ pub const ProvisionedTableWriteSource = struct {
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         try ensurePreDecisionContextActive(context);
         if (req.restore_staging_scope != null) {
@@ -24442,7 +24468,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         if (comptime control_only_storage_sources) {
             const owner = self.groupLocalWriteSource() orelse
@@ -24544,7 +24570,7 @@ pub const ProvisionedTableWriteSource = struct {
             });
             return {};
         }
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         if (comptime control_only_storage_sources) {
             const owner = self.groupLocalWriteSource() orelse
@@ -24867,7 +24893,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (group_ids.len == 0) return null;
 
         for (group_ids) |group_id| {
-            self.beginGroupOperation(table_name, group_id);
+            self.beginGroupOperation(table_name, group_id, @src().fn_name);
             {
                 defer self.endGroupOperation(table_name, group_id);
                 const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
@@ -24915,7 +24941,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         if (comptime control_only_storage_sources) {
@@ -25279,7 +25305,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25358,7 +25384,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25438,7 +25464,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25517,7 +25543,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         lockAtomic(&self.local_db_mutex);
@@ -25588,7 +25614,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
         const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
         return try owner_source.vectorMigrationGroupLocal(alloc, group_id, table_name, request_json);
@@ -25607,7 +25633,7 @@ pub const ProvisionedTableWriteSource = struct {
         }
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         return if (comptime control_only_storage_sources) owner_blk: {
@@ -25709,7 +25735,7 @@ pub const ProvisionedTableWriteSource = struct {
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         self.beginTableRequest(table_name);
         defer self.endTableRequest(table_name);
-        self.beginGroupOperation(table_name, group_id);
+        self.beginGroupOperation(table_name, group_id, @src().fn_name);
         defer self.endGroupOperation(table_name, group_id);
 
         var result = if (comptime control_only_storage_sources) owner_blk: {
@@ -34331,7 +34357,7 @@ test "cold serving write admission with a pinned reader and queued transition" {
     var probe: Probe = .{};
     const token: db_mod.types.CancellationToken = .{ .ptr = &probe, .check_fn = Probe.check };
     try source.beginBatchGroupOperation("docs", 7001, token, .shared_owner, null);
-    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+    try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
     source.endGroupOperation("docs", 7001);
     probe.calls = 0;
     try std.testing.expectError(error.Canceled, source.beginBatchGroupOperation("docs", 7001, token, .exclusive, null));
@@ -34958,7 +34984,7 @@ fn consumerTests() type {
                 ));
                 // Failed dispatch must release admission so a structural
                 // operation can retry once the owner becomes available.
-                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
                 source.endGroupOperation("docs", 7001);
             }
         }
@@ -36458,7 +36484,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-runtime-snapshot-active", NoCatalog.iface());
             source.runtime_status_cache = &snapshot_cache;
 
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             var statuses = (try source.source().localRuntimeStatuses(alloc, "docs")).?;
@@ -36597,7 +36623,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-runtime-snapshot-active-sibling", NoCatalog.iface());
             source.runtime_status_cache = &snapshot_cache;
 
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             var statuses = (try source.source().localRuntimeStatuses(alloc, "docs")).?;
@@ -37018,10 +37044,10 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-table-activity", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
         }
 
         test "provisioned table transition activity excludes writers but preserves reads" {
@@ -37041,7 +37067,7 @@ fn consumerTests() type {
             var transition = source.beginGroupTransitionActivity("docs", 7001);
             defer transition.deinit();
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.hasReadBlockingActivityBestEffort("docs", 7001));
             transition.allowReads();
             try std.testing.expect(!source.hasReadBlockingActivityBestEffort("docs", 7001));
@@ -37157,11 +37183,11 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-restore-lifecycle-activity", NoCatalog.iface());
             source.beginRestoreLifecycleActivity("docs");
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(!source.tryBeginStructuralTableActivity("docs"));
 
             source.endRestoreLifecycleActivity("docs");
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
         }
 
@@ -37348,14 +37374,14 @@ fn consumerTests() type {
             const claimed = try caller.source().beginRestoreLifecycle("docs");
             try std.testing.expect(claimed);
 
-            try std.testing.expect(!caller.tryBeginGroupOperation("docs", 7001));
-            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!caller.tryBeginGroupOperation("docs", 7001, @src().fn_name));
+            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             caller.source().finishRestoreLifecycle("docs");
 
-            try std.testing.expect(caller.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(caller.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             caller.endGroupOperation("docs", 7001);
-            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             owner.endGroupOperation("docs", 7001);
         }
 
@@ -37415,7 +37441,7 @@ fn consumerTests() type {
             var activity = source.readPreparation().beginRead("docs", .general).?;
             defer activity.deinit();
 
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.hasReadBlockingActivityBestEffort("docs", 7001));
         }
 
@@ -37461,7 +37487,7 @@ fn consumerTests() type {
             // A queued transition waits for this read; the read can itself
             // be waiting for a committed entry. Preserve ordinary queue
             // priority without fencing that entry behind its own reader.
-            try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
             defer source.endGroupOperation("docs", 7001);
             try std.testing.expect(!source.tryBeginReplicatedApplyOperation("docs", 7001, null));
@@ -37510,7 +37536,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-structural-reconcile-maintenance", NoCatalog.iface());
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.reserveStructuralReconcileActivity("docs");
             // Work admitted before the reservation must be able to drain; the
             // reconcile worker waits for that request at its table-level handoff.
@@ -37521,11 +37547,11 @@ fn consumerTests() type {
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
             // The reconcile owner uses the explicitly read-compatible path to advance
             // one bounded shard quantum while its table reservation remains active.
-            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
             source.endStructuralReconcileActivity("docs");
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             source.endGroupOperation("docs", 7001);
             var refresh = source.tryBeginGroupRefreshActivity("docs", 7001) orelse return error.TestUnexpectedResult;
             refresh.deinit();
@@ -38936,7 +38962,7 @@ fn consumerTests() type {
             );
             defer source.deinit();
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             defer source.endGroupOperation("docs", 7001);
             var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
                 .table_name = try alloc.dupe(u8, "docs"),
@@ -39191,7 +39217,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-blocks-read-request", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var group_active = true;
             errdefer if (group_active) source.endGroupOperation("docs", 7001);
 
@@ -39223,7 +39249,7 @@ fn consumerTests() type {
             try std.testing.expect(!source.tryBeginStructuralTableActivity("docs"));
             try std.testing.expect(source.tryBeginStructuralTableActivity("unrelated"));
             source.endStructuralTableActivity("unrelated");
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
         }
 
         test "provisioned runtime status inspection remains available during structural transition" {
@@ -39282,10 +39308,10 @@ fn consumerTests() type {
             _ = forwarding.withLocalWriteOwner(&owner);
 
             var activity = forwarding.readPreparation().beginRead("docs", .general).?;
-            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             activity.deinit();
 
-            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(owner.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             owner.endGroupOperation("docs", 7001);
         }
 
@@ -39348,10 +39374,10 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-table-activity-different-groups", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
-            try std.testing.expect(source.tryBeginGroupOperation("docs", 7002));
+            try std.testing.expect(source.tryBeginGroupOperation("docs", 7002, @src().fn_name));
             source.endGroupOperation("docs", 7002);
         }
 
@@ -39378,7 +39404,7 @@ fn consumerTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-activity", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             defer source.endGroupOperation("docs", 7001);
 
             try std.testing.expect(source.hasGroupActivityBestEffort("docs", 7001));
@@ -40348,7 +40374,7 @@ fn consumerTests() type {
 
             // Model a repair slice that already owns the group. Drop must publish its
             // cancellation fence before it waits for this activity to drain.
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var group_operation_active = true;
 
             var worker = DropWorker{ .source = &source };
@@ -43660,7 +43686,7 @@ fn implementationTests() type {
             source.beginStructuralReconcileActivity("docs");
             defer source.endStructuralReconcileActivity("docs");
 
-            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001));
+            try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
             defer source.endGroupOperation("docs", 7001);
             try std.testing.expect(!source.hasReadBlockingActivityBestEffort("docs", 7001));
 
@@ -54904,7 +54930,7 @@ fn implementationTests() type {
                 release: std.atomic.Value(bool) = .init(false),
 
                 fn run(self: *@This()) void {
-                    self.source.beginGroupOperation("docs", 7001);
+                    self.source.beginGroupOperation("docs", 7001, @src().fn_name);
                     defer self.source.endGroupOperation("docs", 7001);
                     self.entered.store(true, .release);
                     while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
@@ -54912,7 +54938,7 @@ fn implementationTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-resident-write-read-liveness", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var operation_active = true;
             defer if (operation_active) source.endGroupOperation("docs", 7001);
 
@@ -54944,7 +54970,7 @@ fn implementationTests() type {
             // until the queued writer acquires the group.
             source.allowGroupOperationReads("docs", 7001);
             while (!worker.entered.load(.acquire)) std.atomic.spinLoopHint();
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             worker.release.store(true, .release);
             source.endGroupOperation("docs", 7001);
@@ -54978,7 +55004,7 @@ fn implementationTests() type {
             };
 
             var source = ProvisionedTableWriteSource.init("/tmp/unused-antfly-group-transition-fairness", NoCatalog.iface());
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var operation_active = true;
             defer if (operation_active) source.endGroupOperation("docs", 7001);
 
@@ -54992,7 +55018,7 @@ fn implementationTests() type {
 
             source.endGroupOperation("docs", 7001);
             operation_active = false;
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
             while (!worker.entered.load(.acquire)) std.atomic.spinLoopHint();
         }
 
@@ -55276,7 +55302,7 @@ fn implementationTests() type {
             // work ends. Exercise the exact production predicate synchronously: a
             // thread-based reproduction of the old cycle cannot be canceled because
             // admission waits are deliberately uninterruptible.
-            source.beginGroupOperation("docs", 7001);
+            source.beginGroupOperation("docs", 7001, @src().fn_name);
             var synthetic_waiter_active = false;
             defer {
                 const activity_io = source.tableActivityIo();
@@ -55427,7 +55453,7 @@ fn implementationTests() type {
                 release: std.atomic.Value(bool) = .init(false),
 
                 fn run(self: *@This()) void {
-                    self.source.beginGroupOperation("docs", 7001);
+                    self.source.beginGroupOperation("docs", 7001, @src().fn_name);
                     defer self.source.endGroupOperation("docs", 7001);
                     self.entered.store(true, .release);
                     while (!self.release.load(.acquire)) std.atomic.spinLoopHint();
@@ -55777,7 +55803,7 @@ fn implementationTests() type {
                     if (!clear_observed) return;
 
                     self.final_publications += 1;
-                    if (self.source.tryBeginGroupOperation("docs", 7001)) {
+                    if (self.source.tryBeginGroupOperation("docs", 7001, @src().fn_name)) {
                         self.competing_admissions += 1;
                         self.source.endGroupOperation("docs", 7001);
                     }
@@ -65589,7 +65615,7 @@ fn implementationTests() type {
 
             var read_activity = source.readPreparation().beginRead("docs", .general).?;
             defer read_activity.deinit();
-            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001));
+            try std.testing.expect(!source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
 
             startup_cache.lockOpenMutex();
             defer startup_cache.unlockOpenMutex();

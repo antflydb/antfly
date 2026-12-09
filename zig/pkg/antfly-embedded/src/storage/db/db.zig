@@ -763,6 +763,9 @@ pub const OpenOptions = struct {
     /// Captured native handles leave replay to their independent maintenance
     /// owner; opening a namespace must not rebuild an unrelated projection.
     defer_derived_replay_on_open: bool = false,
+    /// A resident server owner may let its threaded index workers resume from
+    /// their durable applied sequences. Workerless opens still drain inline.
+    background_derived_replay_on_open: bool = false,
     table_storage: ?table_storage_mod.Settings = null,
     sql_persistence: ?@import("../../common/relation_persistence.zig").Descriptor = null,
     sql_persistence_context: ?@import("../../common/relation_persistence.zig").Context = null,
@@ -5022,7 +5025,9 @@ pub const DB = struct {
                     try db.core.store.delete(graph_edge_ttl_due_rebuild_marker);
                 }
             }
-            if (opts.open_mode.allowsReplay() and !opts.defer_derived_replay_on_open and !opts.defer_index_backfill_on_open) {
+            const replay_with_workers = opts.background_derived_replay_on_open and db.start_index_workers and
+                effective_executor.backend == .io_threaded;
+            if (opts.open_mode.allowsReplay() and !opts.defer_derived_replay_on_open and !opts.defer_index_backfill_on_open and !replay_with_workers) {
                 const replay_started_ns = monotonicTimeNs();
                 replayPendingDerivedBatches(&db, null, null, .{}) catch |err| switch (err) {
                     error.ArtifactRepairRequired => {},
@@ -122048,6 +122053,14 @@ test "db io_threaded executor stress applies explicit dense embeddings on lsm ba
 }
 
 test "db reopen replays pending derived embeddings from durable log" {
+    try checkReopenedDerivedEmbeddings(false);
+}
+
+test "resident writer resumes derived embeddings from durable log with workers" {
+    try checkReopenedDerivedEmbeddings(true);
+}
+
+fn checkReopenedDerivedEmbeddings(background: bool) !void {
     const alloc = std.testing.allocator;
 
     var path_tmp = try TestDirectory.init("db");
@@ -122092,8 +122105,9 @@ test "db reopen replays pending derived embeddings from durable log" {
         appended_sequence = try appendDerivedBatchRecord(&db, derived_batch);
     }
 
-    var reopened = try DB.open(alloc, std.mem.span(path), .{});
+    var reopened = try DB.open(alloc, std.mem.span(path), .{ .background_derived_replay_on_open = background });
     defer reopened.close();
+    if (background) try waitForDerivedReplayTarget(&reopened);
 
     var result = try reopened.search(alloc, .{
         .index_name = "dv_v1",
