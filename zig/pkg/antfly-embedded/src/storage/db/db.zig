@@ -146101,7 +146101,7 @@ test "document write progresses while vector writer waits for WAL capacity" {
                 if (document) |thread| thread.join();
             }
             try Fixture.awaitChange(&Fixture.staged, false);
-            writer = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "vector", "{\"_embeddings\":{\"vec\":[0,1]}}", &vector_done, &vector_error });
+            writer = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "vector", "{\"title\":\"passage\",\"_embeddings\":{\"vec\":[0,1]}}", &vector_done, &vector_error });
             try Fixture.awaitChange(&source.checkpoint_write_waiters, 0);
             document = try std.Thread.spawn(.{}, Fixture.batch, .{ &db, "plain", "{\"title\":\"ack\"}", &document_done, &document_error });
             Fixture.awaitChange(&document_done, false) catch return error.DocumentWriteBlockedByVectorCapacity;
@@ -146114,9 +146114,21 @@ test "document write progresses while vector writer waits for WAL capacity" {
     var reopened = try DB.open(alloc, path, options);
     defer reopened.close();
     for ([_][]const u8{ "plain", "vector" }) |key| {
-        var found = (try reopened.lookup(alloc, key, .{})) orelse return error.MissingAcknowledgedWrite;
+        var found = (try reopened.lookup(alloc, key, .{ .fields = &.{"title"} })) orelse {
+            std.log.err("missing acknowledged document {s}", .{key});
+            return error.MissingAcknowledgedWrite;
+        };
         found.deinit(alloc);
     }
+    try reopened.runUntilIdle();
+    var hits = try reopened.search(alloc, .{
+        .index_name = "vec",
+        .dense = .{ .vector = &.{ 0, 1 }, .k = 1 },
+        .limit = 1,
+    });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, 1), hits.hits.len);
+    try std.testing.expectEqualStrings("vector", hits.hits[0].id);
 }
 
 test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {

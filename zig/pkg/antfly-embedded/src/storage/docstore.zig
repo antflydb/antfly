@@ -1164,6 +1164,10 @@ pub const DocStore = struct {
         }
 
         pub fn commit(self: *Batch) !void {
+            try self.commitWithSourceAdmission(null);
+        }
+
+        fn commitWithSourceAdmission(self: *Batch, deferred_source: ?*?*artifact_payload.Session) !void {
             if (self.columnar_owner) |owner| _ = owner.query_generation_revision.fetchAdd(1, .release);
             errdefer self.retained.poisoned = true;
             errdefer if (self.columnar_owner) |owner| owner.committed_replay_next_cached.store(0, .release);
@@ -1181,7 +1185,7 @@ pub const DocStore = struct {
             defer if (source_owner) |owner| owner.source_certificates.end();
             const payload_session = self.payload_session;
             if (payload_session) |session| try session.stageReferenceEpoch(self);
-            if (payload_session) |session| try session.prepareCommit();
+            if (payload_session) |session| try session.prepareCommitWithAdmission(deferred_source);
             if (payload_session) |session| session.primary_commit_attempted = true;
             if (self.runtime) |*runtime| {
                 @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
@@ -2385,7 +2389,7 @@ pub const DocStore = struct {
         replay: ?ReplayAppend,
         options: backend_types.BatchOptions,
     ) !void {
-        return self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, null);
+        return self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, null, null);
     }
 
     fn putBatchWithReplayOnceAndParticipant(
@@ -2395,6 +2399,7 @@ pub const DocStore = struct {
         replay: ?ReplayAppend,
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
+        deferred_source: ?*?*artifact_payload.Session,
     ) !void {
         const has_owner_job = blk: {
             for (writes) |write| if (internal_keys.isGraphOwnerReplayJobKey(write.key)) break :blk true;
@@ -2439,7 +2444,7 @@ pub const DocStore = struct {
         if (replay) |entry| {
             try batch.setReplayOpaque(entry.sequence, entry.payload);
         }
-        try batch.commit();
+        try batch.commitWithSourceAdmission(deferred_source);
     }
 
     fn putBatchWithReplayOnce(self: *DocStore, writes: []const KVPair, deletes: []const []const u8, replay: ?ReplayAppend) !void {
@@ -2466,9 +2471,22 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
     ) !void {
+        return self.putBatchWithSourceAdmission(io, writes, deletes, replay, options, participant, null);
+    }
+
+    pub fn putBatchWithSourceAdmission(
+        self: *DocStore,
+        io: ?std.Io,
+        writes: []const KVPair,
+        deletes: []const []const u8,
+        replay: ?ReplayAppend,
+        options: backend_types.BatchOptions,
+        participant: ?@import("commit_participant.zig").Participant,
+        deferred_source: ?*?*artifact_payload.Session,
+    ) !void {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, participant) catch |err| switch (err) {
+            self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, participant, deferred_source) catch |err| switch (err) {
                 error.WriterLocked => {
                     if (attempt >= writer_locked_retry_count) return err;
                     backoffWriterLockRetry(io);

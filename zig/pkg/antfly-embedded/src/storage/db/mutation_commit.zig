@@ -3348,14 +3348,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             } else blk: {
                 if (durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null)
                     S.ownerField(self, "local_execution").*.durable_replication_outbox_maybe.store(true, .release);
-                try S.ownerField(self, "core").*.store.putBatchWithReplayAndParticipant(
+                S.ownerField(self, "core").*.store.putBatchWithSourceAdmission(
                     S.ownerField(self, "backend_runtime").*.io(),
                     write_buffers.store_writes.items,
                     write_buffers.delete_keys.items,
                     replay_append,
                     store_batch_options,
                     commit_participant,
-                );
+                    if (opts.prepared_commit_disposition) |d| &d.deferred_source else null,
+                ) catch |err| {
+                    if (opts.prepared_commit_disposition) |d| {
+                        if (d.deferred_source != null) d.source_mutation = snapshot_mutation.retain();
+                    }
+                    return err;
+                };
                 schedule_replication_recovery_on_exit = durable_replication_batch_outbox_key != null or durable_replication_replay_outbox_key != null;
                 break :blk transactions_mod.ResolutionOutcome{ .applied = true, .replay_sequence = sequence };
             };
@@ -3593,6 +3599,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var attempt_options = opts;
                 attempt_options.prepared_commit_disposition = &disposition;
                 self.batchInternalPrepared(req, profile, attempt_options, &generated_memo, allocator_guard) catch |err| {
+                    if (disposition.deferred_source) |session| {
+                        defer disposition.source_mutation.?.release();
+                        defer session.release();
+                        if (err != error.VectorPayloadAdmissionPending or disposition.state != .preparing) return err;
+                        try opts.visibility_cancellation.check();
+                        // The DB apply guard and backend writer have unwound.
+                        // Stage the immutable inputs, then reauthorize and rebuild
+                        // the primary transaction against its current generation.
+                        try session.store.vtable.prepare(session.store.ptr, session.prepared.keys());
+                        continue;
+                    }
                     if (!disposition.permitsPreparationRetry(err) or retry_count >= max_prepared_generation_retries) return err;
                     retry_count += 1;
                     continue;
