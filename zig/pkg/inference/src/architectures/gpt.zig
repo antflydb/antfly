@@ -11784,77 +11784,12 @@ const GroupedExpertBatch = struct {
     rows: []u32,
     expert_ids: []u32,
     route_weights: []f32,
-    expert_tile_ids: []u32,
-    tile_row_starts: []u32,
-    tile_row_counts: []u32,
+    expert_tile_ids: []const u32,
+    tile_row_starts: []const u32,
+    tile_row_counts: []const u32,
 };
 
-const GroupedExpertTiles = struct {
-    expert_tile_ids: []u32,
-    tile_row_starts: []u32,
-    tile_row_counts: []u32,
-
-    pub fn deinit(self: GroupedExpertTiles, allocator: std.mem.Allocator) void {
-        allocator.free(self.expert_tile_ids);
-        allocator.free(self.tile_row_starts);
-        allocator.free(self.tile_row_counts);
-    }
-};
-
-fn buildGroupedExpertTiles(
-    allocator: std.mem.Allocator,
-    expert_ids: []const u32,
-    row_tile_size: usize,
-) !GroupedExpertTiles {
-    if (expert_ids.len == 0) {
-        return .{
-            .expert_tile_ids = &.{},
-            .tile_row_starts = &.{},
-            .tile_row_counts = &.{},
-        };
-    }
-
-    var tile_count: usize = 0;
-    var segment_start: usize = 0;
-    while (segment_start < expert_ids.len) {
-        const expert_id = expert_ids[segment_start];
-        var segment_end = segment_start + 1;
-        while (segment_end < expert_ids.len and expert_ids[segment_end] == expert_id) : (segment_end += 1) {}
-        const segment_len = segment_end - segment_start;
-        tile_count += (segment_len + row_tile_size - 1) / row_tile_size;
-        segment_start = segment_end;
-    }
-
-    const expert_tile_ids = try allocator.alloc(u32, tile_count);
-    errdefer allocator.free(expert_tile_ids);
-    const tile_row_starts = try allocator.alloc(u32, tile_count);
-    errdefer allocator.free(tile_row_starts);
-    const tile_row_counts = try allocator.alloc(u32, tile_count);
-    errdefer allocator.free(tile_row_counts);
-
-    var tile_index: usize = 0;
-    segment_start = 0;
-    while (segment_start < expert_ids.len) {
-        const expert_id = expert_ids[segment_start];
-        var segment_end = segment_start + 1;
-        while (segment_end < expert_ids.len and expert_ids[segment_end] == expert_id) : (segment_end += 1) {}
-        var row_cursor = segment_start;
-        while (row_cursor < segment_end) : (row_cursor += row_tile_size) {
-            const remaining = segment_end - row_cursor;
-            expert_tile_ids[tile_index] = expert_id;
-            tile_row_starts[tile_index] = @intCast(row_cursor);
-            tile_row_counts[tile_index] = @intCast(@min(remaining, row_tile_size));
-            tile_index += 1;
-        }
-        segment_start = segment_end;
-    }
-
-    return .{
-        .expert_tile_ids = expert_tile_ids,
-        .tile_row_starts = tile_row_starts,
-        .tile_row_counts = tile_row_counts,
-    };
-}
+const GroupedRowTiles = @import("antfly_tile").native_projection.GroupedRowTiles;
 
 pub const DebugTimingStats = struct {
     attention_nanos: u128 = 0,
@@ -12241,8 +12176,11 @@ fn runMoeWithLocalBatches(
         }
     }
     const representative_expert = grouped_expert_ids[0];
-    const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
-    defer grouped_tiles.deinit(allocator);
+    const grouped_tiles: ?GroupedRowTiles = if (cb.vtable.moeLinearNoBias != null)
+        try GroupedRowTiles.init(allocator, grouped_expert_ids, 4)
+    else
+        null;
+    defer if (grouped_tiles) |tiles| tiles.deinit(allocator);
 
     if (try runGroupedExpertBatchTensor(
         cb,
@@ -12256,9 +12194,9 @@ fn runMoeWithLocalBatches(
             .rows = grouped_rows,
             .expert_ids = grouped_expert_ids,
             .route_weights = grouped_route_weights,
-            .expert_tile_ids = grouped_tiles.expert_tile_ids,
-            .tile_row_starts = grouped_tiles.tile_row_starts,
-            .tile_row_counts = grouped_tiles.tile_row_counts,
+            .expert_tile_ids = if (grouped_tiles) |tiles| tiles.expert_ids else &.{},
+            .tile_row_starts = if (grouped_tiles) |tiles| tiles.row_starts else &.{},
+            .tile_row_counts = if (grouped_tiles) |tiles| tiles.row_counts else &.{},
         },
         hidden_size,
         inter_size,
@@ -12284,9 +12222,9 @@ fn runMoeWithLocalBatches(
             .rows = grouped_rows,
             .expert_ids = grouped_expert_ids,
             .route_weights = grouped_route_weights,
-            .expert_tile_ids = grouped_tiles.expert_tile_ids,
-            .tile_row_starts = grouped_tiles.tile_row_starts,
-            .tile_row_counts = grouped_tiles.tile_row_counts,
+            .expert_tile_ids = if (grouped_tiles) |tiles| tiles.expert_ids else &.{},
+            .tile_row_starts = if (grouped_tiles) |tiles| tiles.row_starts else &.{},
+            .tile_row_counts = if (grouped_tiles) |tiles| tiles.row_counts else &.{},
         },
         hidden_size,
         inter_size,
@@ -12347,8 +12285,11 @@ fn runMoeWithRuntimeBatches(
         }
         cursor += batch.rows.len;
     }
-    const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
-    defer grouped_tiles.deinit(allocator);
+    const grouped_tiles: ?GroupedRowTiles = if (cb.vtable.moeLinearNoBias != null)
+        try GroupedRowTiles.init(allocator, grouped_expert_ids, 4)
+    else
+        null;
+    defer if (grouped_tiles) |tiles| tiles.deinit(allocator);
 
     if (try runGroupedExpertBatchTensor(
         cb,
@@ -12362,9 +12303,9 @@ fn runMoeWithRuntimeBatches(
             .rows = grouped,
             .expert_ids = grouped_expert_ids,
             .route_weights = grouped_route_weights,
-            .expert_tile_ids = grouped_tiles.expert_tile_ids,
-            .tile_row_starts = grouped_tiles.tile_row_starts,
-            .tile_row_counts = grouped_tiles.tile_row_counts,
+            .expert_tile_ids = if (grouped_tiles) |tiles| tiles.expert_ids else &.{},
+            .tile_row_starts = if (grouped_tiles) |tiles| tiles.row_starts else &.{},
+            .tile_row_counts = if (grouped_tiles) |tiles| tiles.row_counts else &.{},
         },
         hidden_size,
         inter_size,
@@ -12391,9 +12332,9 @@ fn runMoeWithRuntimeBatches(
             .rows = grouped,
             .expert_ids = grouped_expert_ids,
             .route_weights = grouped_route_weights,
-            .expert_tile_ids = grouped_tiles.expert_tile_ids,
-            .tile_row_starts = grouped_tiles.tile_row_starts,
-            .tile_row_counts = grouped_tiles.tile_row_counts,
+            .expert_tile_ids = if (grouped_tiles) |tiles| tiles.expert_ids else &.{},
+            .tile_row_starts = if (grouped_tiles) |tiles| tiles.row_starts else &.{},
+            .tile_row_counts = if (grouped_tiles) |tiles| tiles.row_counts else &.{},
         },
         hidden_size,
         inter_size,

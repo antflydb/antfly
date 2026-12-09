@@ -36803,6 +36803,8 @@ fn allowsFutureAttention(attn_or_mask: ?[]const u8, total_sequence_len: usize, q
     return mask[idx] != 0;
 }
 
+const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
+
 fn allowsPastAttention(sliding_window: usize, query_pos: usize, key_pos: usize) bool {
     // Future-key permission is checked independently by the causal/block mask.
     if (key_pos > query_pos) return true;
@@ -37054,12 +37056,10 @@ fn tryGqaTiledPagedPrefill(
         attention.kv_position_offset > attention.total_sequence_len or live_keys > attention.total_sequence_len - attention.kv_position_offset or
         (pool.config.dtype != .f16 and pool.config.dtype != .f32)) return false;
     const query_offset = attention.total_sequence_len - queries;
-    // Visibility overrides may reveal future keys. The earliest query's local
-    // window still excludes the same older keys for every query in the batch.
-    const skipped = if (attention.sliding_window == 0) 0 else (query_offset -| (attention.sliding_window - 1)) -| attention.kv_position_offset;
-    if (skipped >= live_keys) return false;
-    const keys = live_keys - skipped;
-    const key_offset = attention.kv_position_offset + skipped;
+    const span = CausalWindow.keySpan(query_offset, attention.total_sequence_len - 1, attention.kv_position_offset, live_keys, attention.sliding_window, attention.attn_or_mask != null);
+    if (span.begin == span.end) return false;
+    const keys = span.end - span.begin;
+    const key_offset = attention.kv_position_offset + span.begin;
 
     const width = try std.math.mul(usize, kv_heads, head_dim);
     const key_values = try std.math.mul(usize, keys, width);
@@ -37082,7 +37082,7 @@ fn tryGqaTiledPagedPrefill(
     // Read each compressed KV row once. The storage view is valid only
     // until the next read, so copy both slices before advancing the page.
     for (0..keys) |index| {
-        const source_index = skipped + index;
+        const source_index = span.begin + index;
         const page = source_index / pool.config.page_size_tokens;
         if (page >= block_ids.len) return error.InvalidPagedKvState;
         const row = try pool.readToken(block_ids[page], layer_index, source_index % pool.config.page_size_tokens);
@@ -37137,9 +37137,10 @@ fn gqaPagedAttentionDirectInto(
             };
             const query_pos = query_position_offset + qi;
 
-            for (0..kv_seq_len) |token_idx| {
+            const span = CausalWindow.keySpan(query_pos, query_pos, kv_position_offset, kv_seq_len, attention.sliding_window, attention.attn_or_mask != null);
+            for (span.begin..span.end) |token_idx| {
                 const key_pos = kv_position_offset + token_idx;
-                if ((key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) or !allowsPastAttention(attention.sliding_window, query_pos, key_pos)) continue;
+                if (key_pos > query_pos and !allowsFutureAttention(attention.attn_or_mask, attention.total_sequence_len, query_pos, key_pos)) continue;
                 const block_idx = token_idx / pool.config.page_size_tokens;
                 const token_offset = token_idx % pool.config.page_size_tokens;
                 if (block_idx >= block_ids.len) return error.InvalidPagedKvState;

@@ -32,6 +32,7 @@ const compiler = @import("quant_kernel_compiler.zig");
 const quant_kernel_op = @import("quant_kernel_op.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const attention_phases = @import("quant_kernel_metal_attention_phases.zig");
+const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
 const param_abi = @import("quant_kernel_metal_param_abi.zig");
 
 const Epilogue = compiler.Epilogue;
@@ -578,10 +579,10 @@ fn renderPrefillFlashBody(
     // are biased or permuted. The boundary chunk remains in the loop so the
     // existing per-key mask removes its expired prefix exactly as before.
     try out.appendSlice(allocator, "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n");
-    try appendFmt(allocator, out, "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) {{ const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) {{ const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / {d}u) * {d}u; }} }}\n", .{ kc, kc });
+    try appendFmt(allocator, out, CausalWindow.metal_tile_start_fmt, .{ kc, kc });
     try appendFmt(allocator, out, "    for (uint kc = kc_start; kc < p.kv_tokens; kc += {d}u) {{\n", .{kc});
-    try out.appendSlice(allocator, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     try appendFmt(allocator, out, "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + {d}u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n", .{kc - 1});
+    try out.appendSlice(allocator, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     try appendFmt(allocator, out, "        if (tid < {d}u) {{ uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }}\n", .{kc});
     if (skip) try out.appendSlice(allocator, "        if (tid == 0u) atomic_store_explicit(schanged, 0u, memory_order_relaxed);\n");
     try out.appendSlice(allocator, "        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
@@ -699,8 +700,8 @@ fn renderPrefillFlashHd512Body(
         "    const uint dslice = uint(sgitg) * 64u; simdgroup_float8x8 mo[8]; for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n");
 
     try out.appendSlice(allocator, "    for (uint kc = 0u; kc < p.kv_tokens; kc += 64u) {\n" ++
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "        uint q_last = min(q0 + 7u, p.q_len - 1u); uint tile_first_q = p.query_position_offset + q0; uint tile_last_q = p.query_position_offset + q_last; uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 63u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n" ++
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "        if (tid < 64u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n" ++
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" ++
         "        uint ktile = uint(sgitg); uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < 512u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 512u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 64u, 0, false);\n" ++

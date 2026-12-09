@@ -17,6 +17,66 @@
 //! initialization, reduction/MMA schedule and epilogue publication.
 const render = @import("source_template.zig").render;
 
+/// Projection tiles over stable runs of routed rows. All three descriptor
+/// planes use the grouped output row order, including short expert runs.
+pub const GroupedRowTiles = struct {
+    storage: []u32,
+    expert_ids: []const u32,
+    row_starts: []const u32,
+    row_counts: []const u32,
+
+    pub fn init(allocator: @import("std").mem.Allocator, row_experts: []const u32, row_tile: u32) !GroupedRowTiles {
+        const std = @import("std");
+        if (row_tile == 0 or row_experts.len > std.math.maxInt(u32)) return error.InvalidShape;
+        var tiles: usize = 0;
+        var start: usize = 0;
+        while (start < row_experts.len) {
+            const end = expertRunEnd(row_experts, start);
+            tiles += std.math.divCeil(usize, end - start, row_tile) catch unreachable;
+            start = end;
+        }
+
+        const storage = try allocator.alloc(u32, try std.math.mul(usize, tiles, 3));
+        const experts = storage[0..tiles];
+        const starts = storage[tiles..][0..tiles];
+        const counts = storage[2 * tiles ..];
+        start = 0;
+        var tile: usize = 0;
+        while (start < row_experts.len) {
+            const end = expertRunEnd(row_experts, start);
+            const expert = row_experts[start];
+            while (start < end) : (tile += 1) {
+                const count = @min(end - start, row_tile);
+                experts[tile] = expert;
+                starts[tile] = @intCast(start);
+                counts[tile] = @intCast(count);
+                start += count;
+            }
+        }
+        return .{ .storage = storage, .expert_ids = experts, .row_starts = starts, .row_counts = counts };
+    }
+
+    pub fn deinit(self: GroupedRowTiles, allocator: @import("std").mem.Allocator) void {
+        allocator.free(self.storage);
+    }
+
+    fn expertRunEnd(row_experts: []const u32, start: usize) usize {
+        const expert = row_experts[start];
+        var end = start + 1;
+        while (end < row_experts.len and row_experts[end] == expert) : (end += 1) {}
+        return end;
+    }
+};
+
+test "grouped projection tiles preserve expert runs and tail rows" {
+    const testing = @import("std").testing;
+    const tiles = try GroupedRowTiles.init(testing.allocator, &.{ 7, 7, 7, 7, 7, 2, 7, 7 }, 4);
+    defer tiles.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 7, 7, 2, 7 }, tiles.expert_ids);
+    try testing.expectEqualSlices(u32, &.{ 0, 4, 5, 6 }, tiles.row_starts);
+    try testing.expectEqualSlices(u32, &.{ 4, 1, 1, 2 }, tiles.row_counts);
+}
+
 /// Row-major packed values with one scale per block. Providers may
 /// repack these planes after validating the original tensor extents.
 pub const BlockScaledFormat = enum {

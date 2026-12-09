@@ -59,8 +59,15 @@ pub fn metalSerialRms(comptime name: []const u8, comptime rows: bool, comptime p
         "    if (gid != 0) return;\n    if (p.hidden_size == 0) return;\n";
     // Packed loads preserve scalar accumulation order and accept four-byte buffer offsets.
     const packed_rows = if (rows)
+        \\#if defined(ANTFLY_PACKED_ROW_RMS) || defined(ANTFLY_PACKED_SINGLE_ROW_RMS)
+        \\    if (p.hidden_size == 2816u && (false
         \\#if defined(ANTFLY_PACKED_ROW_RMS)
-        \\    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {
+        \\        || (p.rows > 32u && p.rows <= 896u)
+        \\#endif
+        \\#if defined(ANTFLY_PACKED_SINGLE_ROW_RMS)
+        \\        || p.rows == 1u
+        \\#endif
+        \\    )) {
         \\        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);
         \\        device const packed_float4 *weights = (device const packed_float4 *)weight;
         \\        device packed_float4 *results = (device packed_float4 *)(output + row_base);
