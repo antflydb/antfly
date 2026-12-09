@@ -773,6 +773,7 @@ pub const DagPublicationActivation = struct {
 };
 
 pub const MutationExtraBatch = struct {
+    dag_authority_outbox: ?OrderedPublicationOutbox = null,
     dag_publication_activation: ?DagPublicationActivation = null,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
@@ -863,6 +864,25 @@ pub const DagPublicationPrepareImage = struct {
             .ordinary_producer = self.ordinary_producer,
             .document_revisions = self.document_revisions,
         };
+    }
+};
+
+pub const DagAuthorityBeginImage = struct {
+    begin_timestamp: u64,
+    created_at_ns: u64,
+    coordinator: bool,
+    participants: []const []const u8,
+
+    pub fn validate(self: DagAuthorityBeginImage) !void {
+        if (self.begin_timestamp == 0 or self.created_at_ns == 0 or
+            self.participants.len == 0 or self.participants.len > 64)
+            return error.InvalidTxnRecord;
+        for (self.participants, 0..) |participant, index| {
+            if (participant.len == 0 or participant.len > 1024) return error.InvalidTxnRecord;
+            for (self.participants[0..index]) |earlier| {
+                if (std.mem.eql(u8, participant, earlier)) return error.InvalidTxnRecord;
+            }
+        }
     }
 };
 
@@ -1761,6 +1781,10 @@ pub const TxnManager = struct {
         try self.requireNativeMutationPin(extra_batch.native_pin);
         if (extra_batch.document_revision_scope == null and extra_batch.document_revision_references.len != 0) return error.InvalidTxnRecord;
         if (extra_batch.index_span_digests.len > max_read_guards_per_transaction) return error.TransactionTooLarge;
+        if (extra_batch.dag_authority_outbox != null and (extra_batch.dag_prepare == null or
+            extra_batch.external_decision_owner == null or intents.len != 0 or predicates.len != 0 or
+            extra_batch.dag_source_provisional or extra_batch.publication_prepare_sink != null))
+            return error.InvalidTxnRecord;
         for (intents) |intent| {
             if (isDagAuthorityKey(intent.key)) return error.InvalidIntegrityOperation;
             if (intent.prepared_graph_effects) |effects| {
@@ -1819,6 +1843,7 @@ pub const TxnManager = struct {
                 .previous = 0,
                 .next = 0,
                 .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = vote } },
+                .ordered_publication_outbox = extra_batch.dag_authority_outbox,
             }, null);
 
             // Add the authority reservation to the existing sealed source
@@ -1835,6 +1860,7 @@ pub const TxnManager = struct {
                 .previous = 0,
                 .next = 0,
                 .dag_batch = .{ .attach_vote = .{ .id = txn_id, .payload = vote } },
+                .ordered_publication_outbox = extra_batch.dag_authority_outbox,
             }, null);
             try ticket.wait();
             return backend_erased.Ticket.alreadyDurable();
@@ -1862,9 +1888,12 @@ pub const TxnManager = struct {
             if (intents.len != 0 or predicates.len != 0 or extra_batch.graph_sources.len != 0 or
                 extra_batch.index_span_digests.len != 0 or extra_batch.prepared_enrichments_json != null or
                 try self.hasIntents(txn_id)) return error.GraphConstraintAttemptConflict;
-            return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{ .previous = 0, .next = 0, .dag_batch = .{
-                .repeat_vote = .{ .id = txn_id, .payload = replay },
-            } }, null);
+            return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = replay } },
+                .ordered_publication_outbox = extra_batch.dag_authority_outbox,
+            }, null);
         }
         if (!first_prepare and extra_batch.dag_prepare != null) return error.GraphConstraintAttemptConflict;
         record.dag_prepared = extra_batch.dag_prepare != null;
@@ -2216,6 +2245,7 @@ pub const TxnManager = struct {
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
             .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare, .source_provisional = extra_batch.dag_source_provisional } } else null,
+            .ordered_publication_outbox = extra_batch.dag_authority_outbox,
             .capture = if (extra_batch.publication_prepare_sink) |sink| .{ .id = txn_id, .sink = sink } else null,
             .publication = .{ .source = extra_batch.replication_prepare, .input = extra_batch.publication_capture, .id = txn_id, .revision = record.intent_revision, .intents = intents },
         }, null);
@@ -3197,6 +3227,71 @@ pub const TxnManager = struct {
         if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved)
             return null;
         return DagPreparedSource.readPacket(read, txn_id);
+    }
+
+    /// Capture a separately routed authority's BEGIN under the source apply
+    /// lock. Its PREPARE contains only graph votes, with no row intents.
+    pub fn captureDagAuthorityBegin(self: *TxnManager, a: Allocator, id: TxnId, owner: ExternalDecisionOwner) !DagAuthorityBeginImage {
+        var read = try self.store.beginProbe();
+        defer read.abort();
+        const raw = try read.get(&makeRecordKey(id));
+        const record = try decodeRecord(raw);
+        const expected = try self.encodeRecord(.{
+            .status = .pending,
+            .begin_timestamp = record.begin_timestamp,
+            .created_at = record.created_at,
+            .commit_version = 0,
+            .finalized_at = 0,
+            .coordinator = record.coordinator,
+            .prepared = record.dag_prepared,
+            .dag_prepared = record.dag_prepared,
+            .intent_revision = @intFromBool(record.dag_prepared),
+            .retain_terminal = true,
+            .external_decision_owner = owner,
+        });
+        defer self.alloc.free(expected);
+        if (!std.mem.eql(u8, raw, expected)) return error.ExternalTransactionDecisionChanged;
+        const roster = try read.get(&makeSidecarKey(participants_prefix, id));
+        if (roster.len < 4 or roster.len > 4 + 64 * (4 + 1024) or
+            std.mem.readInt(u32, roster[0..4], .little) > 64)
+            return error.InvalidTxnRecord;
+        const participants = try decodeParticipantList(a, roster);
+        errdefer freeParticipantList(a, participants);
+        const result: DagAuthorityBeginImage = .{
+            .begin_timestamp = record.begin_timestamp,
+            .created_at_ns = record.created_at,
+            .coordinator = record.coordinator,
+            .participants = participants,
+        };
+        try result.validate();
+        return result;
+    }
+
+    pub fn ensureDagAuthorityBegin(self: *TxnManager, id: TxnId, owner: ExternalDecisionOwner, begin: DagAuthorityBeginImage) !void {
+        try begin.validate();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const observed = self.captureDagAuthorityBegin(scratch.allocator(), id, owner) catch |err| switch (err) {
+            error.NotFound => {
+                if (try self.keyExists(&makeRecordKey(id))) return error.ExternalTransactionDecisionChanged;
+                // With no row intents, an interrupted replay can expose only
+                // this inert BEGIN. Keep the standby LSN at the prior frame
+                // until the exact authority vote and ordered receipt commit.
+                return self.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(
+                    id,
+                    begin.begin_timestamp,
+                    begin.created_at_ns,
+                    begin.participants,
+                    begin.coordinator,
+                    true,
+                    .{ .external_decision_owner = owner },
+                );
+            },
+            else => return err,
+        };
+        if (observed.begin_timestamp != begin.begin_timestamp or observed.created_at_ns != begin.created_at_ns or
+            observed.coordinator != begin.coordinator or !participantListsEqual(observed.participants, begin.participants))
+            return error.ExternalTransactionDecisionChanged;
     }
 
     /// Capture only an empty, provisional generated-publication participant.

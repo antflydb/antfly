@@ -1917,6 +1917,7 @@ const ExternalFanoutTask = struct {
                         intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
                     }
                     const domains = dag.domains;
+                    intent.dag_authority_journal = record.journalsGeneratedDagUpload();
                     try checkDagPort(port.plan(port.ptr, a, p, record.identity.txn_id, record.participants, &intent.dag_domains));
                     if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
                     for (intent.dag_domains, domains) |vote, domain| {
@@ -4590,6 +4591,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
         req.req.document_revision_handoff != null or req.req.trigger_receipts.len != 0 or req.req.commit_requires != null))
         return error.InvalidTxnRequest;
     const dag = req.req.dag_domains.len != 0;
+    if (req.req.dag_authority_journal and (!dag or req.req.external_decision_owner == null)) return error.InvalidTxnRequest;
     if (dag and (req.req.dag_domains.len > 64 or req.route_fence == null or
         req.req.restore_staging_scope != null or req.req.external_activation or req.req.dag_source_provisional or
         req.req.publication_capture != null or req.req.document_revision_handoff != null or
@@ -4620,7 +4622,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
     const domains = handoff.present(req.req.writes);
     try handoff.requireUniqueKeys(alloc, req.req.writes);
-    if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, if (req.req.external_decision_owner != null) "[\"external-dag-authority-prepare-v1\"," else "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
+    if (req.req.dag_authority_journal) try out.appendSlice(alloc, "[\"external-dag-authority-journal-prepare-v1\",") else if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, if (req.req.external_decision_owner != null) "[\"external-dag-authority-prepare-v1\"," else "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
     try out.appendSlice(alloc, "{\"txn_id\":\"");
     try out.appendSlice(alloc, &txn_hex);
     try out.appendSlice(alloc, "\",\"topology_epoch\":");
@@ -5132,11 +5134,13 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var gated = false;
     var dag = false;
     var dag_provisional = false;
+    var journaled_dag_authority = false;
     const root = if (wrapped) blk: {
         const entries = envelope.root.array.items;
         if (entries.len != 2 or entries[0] != .string) return error.InvalidTxnRequest;
         gated = std.mem.eql(u8, entries[0].string, "prepared-enrichments-prepare-v1");
-        const external_dag = std.mem.eql(u8, entries[0].string, "external-dag-authority-prepare-v1");
+        journaled_dag_authority = std.mem.eql(u8, entries[0].string, "external-dag-authority-journal-prepare-v1");
+        const external_dag = journaled_dag_authority or std.mem.eql(u8, entries[0].string, "external-dag-authority-prepare-v1");
         dag = external_dag or std.mem.eql(u8, entries[0].string, "dag-prepare-v1");
         dag_provisional = std.mem.eql(u8, entries[0].string, "external-dag-source-prepare-v1");
         external = external_dag or dag_provisional or std.mem.eql(u8, entries[0].string, "external-prepare-v1");
@@ -5271,6 +5275,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .topology_epoch = try optionalU64(obj, "topology_epoch"),
         .req = .{
             .dag_domains = ext.dag_domains,
+            .dag_authority_journal = journaled_dag_authority,
             .dag_source_provisional = dag_provisional,
             .completion_ordinary_producer = envelope.producer == .ordinary,
             .completion_legacy_producer = envelope.producer == .legacy_cdc,
@@ -10978,6 +10983,34 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer batch_parsed.deinit(alloc);
     try std.testing.expectEqualDeep(domains, batch_parsed.req.transaction.?.prepare.dag_domains);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, batch_wire));
+    const journaled: TxnPrepareRequest = .{
+        .txn_id = id,
+        .topology_epoch = 9,
+        .route_fence = fence,
+        .req = .{
+            .dag_domains = domains,
+            .dag_authority_journal = true,
+            .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+        },
+    };
+    const journal_wire = try encodeTxnPrepareRequest(alloc, journaled);
+    defer alloc.free(journal_wire);
+    var journal_parsed = try parseTxnPrepareRequest(alloc, journal_wire);
+    defer freeTxnPrepareRequest(alloc, &journal_parsed);
+    try std.testing.expect(journal_parsed.req.dag_authority_journal);
+    try std.testing.expectEqualDeep(domains, journal_parsed.req.dag_domains);
+    const journal_batch_wire = try batch.encodeBatchRequest(alloc, journal_parsed.req.asBatch(id, 9));
+    defer alloc.free(journal_batch_wire);
+    var journal_batch = try batch.parseInternalBatchRequest(alloc, journal_batch_wire);
+    defer journal_batch.deinit(alloc);
+    const journal_intents = try db_mod.types.TransactionIntentRequest.fromBatch(journal_batch.req);
+    try std.testing.expect(journal_intents.dag_authority_journal);
+    try std.testing.expectEqualDeep(domains, journal_intents.dag_domains);
+    try std.testing.expectEqual(
+        @import("../common/data_raft_protocol.zig").batch_graph_authority_journal_protocol_version,
+        @import("internal_batch_forwarding.zig").externalTransactionProtocol(journal_batch.req).?,
+    );
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, journal_batch_wire));
     const acceptances: []const db_mod.types.DagSourceAcceptance = &.{.{
         .vote = domains[0],
         .remote_receipt = .{ .domain = domains[0].domain, .attempt = domains[0].attempt, .revision = 4, .outcome = .accepted },

@@ -118,6 +118,43 @@ pub const DagPublicationPresealAbort = struct {
     }
 };
 
+pub const DagAuthorityVote = struct {
+    entry: types.OrderedApplyReceipt,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    namespace: @import("doc_identity_namespace.zig").Namespace,
+    transaction: types.TxnId,
+    participant: union(enum) {
+        separate: @import("../transactions.zig").DagAuthorityBeginImage,
+        source: @import("artifact_publication_transport.zig").DagSeal,
+    },
+    schema: @import("../transactions.zig").SchemaBinding,
+    votes: []const @import("../transactions.zig").DagDomainPrepare,
+
+    pub fn validate(self: DagAuthorityVote) !void {
+        const std = @import("std");
+        if (self.entry.term == 0 or self.entry.index == 0 or self.namespace.table_id == 0 or
+            std.mem.allEqual(u8, &self.transaction, 0) or self.votes.len == 0 or self.votes.len > 64)
+            return error.InvalidBatchRequest;
+        try self.owner.validate();
+        switch (self.participant) {
+            .separate => |begin| try begin.validate(),
+            .source => |seal| {
+                const upload = seal.upload;
+                if (std.mem.allEqual(u8, &seal.source_binding_digest, 0)) return error.InvalidBatchRequest;
+                if (upload.created_index == 0 or upload.created_index >= self.entry.index or
+                    !std.mem.eql(u8, &upload.transactionId(), &self.transaction) or
+                    !std.mem.eql(u8, &upload.namespace, &@import("online_source_contract.zig").namespaceBytes(self.namespace)))
+                    return error.InvalidBatchRequest;
+            },
+        }
+        for (self.votes, 0..) |vote, i| {
+            if (!std.mem.eql(u8, &vote.attempt.transaction, &self.transaction) or
+                (i != 0 and std.mem.order(u8, &self.votes[i - 1].domain, &vote.domain) != .lt))
+                return error.InvalidBatchRequest;
+        }
+    }
+};
+
 pub const JournaledFinalizeOutcome = union(enum) {
     accepted,
     rejected: @import("artifact_publication.zig").Rejection,
@@ -128,6 +165,7 @@ pub const Batch = struct {
     dag_publication_activation: ?DagPublicationActivation = null,
     dag_publication_resolution: ?DagPublicationResolution = null,
     dag_publication_preseal_abort: ?DagPublicationPresealAbort = null,
+    dag_authority_vote: ?DagAuthorityVote = null,
     journaled_finalize_outcome: ?JournaledFinalizeOutcome = null,
     accepted_inherited_publication: bool = false,
     index_owner_control: ?@import("relational/indexes/owner_control.zig").Frame = null,

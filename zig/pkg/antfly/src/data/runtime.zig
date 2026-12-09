@@ -10895,7 +10895,7 @@ pub const DataServer = struct {
         const bridge = antfly.public_api.kernel_bridge;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
         if (hint.standby_journal and !self.artifactJournalStandbysSupport(
-            @import("../storage/hot_standby/replication_api.zig").dag_publication_preseal_abort_journal_reader,
+            @import("../storage/hot_standby/replication_api.zig").dag_authority_vote_journal_reader,
         )) return error.TableTopologyProtocolUpgradeRequired;
         const upload = hint.custody();
         const transaction = upload.transactionId();
@@ -21177,7 +21177,10 @@ pub const DataServer = struct {
         const inherited_intent = if (req.context_dependency) |command| command.carries_inherited_audience else false;
         const api = @import("../storage/hot_standby/replication_api.zig");
         const preseal_abort = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_abort_upload != null else false;
-        const format = if (preseal_abort)
+        const authority_vote = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_authority_journal else false;
+        const format = if (authority_vote)
+            api.dag_authority_vote_journal_reader
+        else if (preseal_abort)
             api.dag_publication_preseal_abort_journal_reader
         else if (req.dag_source_fence != null)
             api.dag_source_fence_journal_reader
