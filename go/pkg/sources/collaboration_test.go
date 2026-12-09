@@ -157,6 +157,7 @@ func TestWorkspaceCalendarLinksRecurrenceAndRevocation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, eventReads)
 	require.Equal(t, inv.Objects[0].Revision, next.Objects[0].Revision)
+	require.Equal(t, inv.SourceRevision, next.SourceRevision)
 	_, err = c.Read(t.Context(), r, inv.Objects[0])
 	require.NoError(t, err)
 	etag = "v2"

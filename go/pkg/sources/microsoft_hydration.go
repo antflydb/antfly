@@ -286,7 +286,7 @@ func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Reque
 			continue
 		}
 		if found && !r.Preview && c.Cache != nil {
-			if err := c.Cache.Save(ctx, c.microsoftQuarantineKey(r, item), []byte("null")); err != nil {
+			if err := saveAcquisitionState(ctx, c.Cache, c.microsoftQuarantineKey(r, item), []byte("null")); err != nil {
 				return Inventory{}, fmt.Errorf("Microsoft quarantine recovery checkpoint save failed")
 			}
 		}

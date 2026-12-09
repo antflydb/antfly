@@ -112,15 +112,14 @@ func testHydrationResume(t *testing.T, direct bool) {
 }
 
 func TestSlackUsesBodiesFromHistoryPages(t *testing.T) {
-	for _, persistent := range []bool{true, false} {
-		name := "durable page cache"
-		if !persistent {
-			name = "attempt only cache"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, mode := range []string{"staged", "uncached", "direct"} {
+		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			c := &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", Cache: &FileAcquisitionCache{Directory: t.TempDir()}, ContentStore: &FileAcquisitionContentStore{Directory: t.TempDir()}}
-			if !persistent {
+			if mode == "direct" {
+				c.ContentStore = nil
+			}
+			if mode == "uncached" {
 				c.Cache = nil
 			}
 			c.HTTPClient = fixtureClient(t, func(r *http.Request) (int, any) {
@@ -144,6 +143,10 @@ func TestSlackUsesBodiesFromHistoryPages(t *testing.T) {
 			inv, err := c.Enumerate(t.Context(), r)
 			require.NoError(t, err)
 			require.Len(t, inv.Objects, 2)
+			require.Equal(t, 1, calls)
+			if mode == "direct" {
+				return
+			} // Direct delivery fetches the pinned message again.
 			for _, item := range inv.Objects {
 				_, err := c.Read(t.Context(), r, item)
 				require.NoError(t, err)

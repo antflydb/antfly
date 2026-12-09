@@ -43,6 +43,22 @@ type AcquisitionCache interface {
 	Load(context.Context, string) ([]byte, bool, error)
 	Save(context.Context, string, []byte) error
 }
+
+// AcquisitionStateCache lets a cache with immutable discovery pages replace
+// a run's mutable retry state. Its keys are separate from discovery pages.
+type AcquisitionStateCache interface {
+	AcquisitionCache
+	ReplaceState(context.Context, string, []byte) error
+}
+
+func saveAcquisitionState(ctx context.Context, cache AcquisitionCache, key string, data []byte) error {
+	if state, ok := cache.(AcquisitionStateCache); ok {
+		return state.ReplaceState(ctx, key, data)
+	}
+	// File and legacy caches implement replacement through Save.
+	return cache.Save(ctx, key, data)
+}
+
 type FileAcquisitionCache struct {
 	Directory string
 	maxBytes  int
@@ -190,6 +206,9 @@ func (c *scopedAcquisitionCache) Load(ctx context.Context, key string) ([]byte, 
 }
 func (c *scopedAcquisitionCache) Save(ctx context.Context, key string, data []byte) error {
 	return c.cache.Save(ctx, c.prefix+key, data)
+}
+func (c *scopedAcquisitionCache) ReplaceState(ctx context.Context, key string, data []byte) error {
+	return saveAcquisitionState(ctx, c.cache, c.prefix+key, data)
 }
 func (c *scopedAcquisitionCache) HasProgress() bool {
 	p, ok := c.cache.(interface{ HasProgress() bool })
