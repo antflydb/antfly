@@ -417,7 +417,7 @@ def catalog_call(cluster, voter, query, *, retryable=False):
     return json.loads(body)
 
 
-def restart_catalog_majority(cluster):
+def restart_catalog_majority(cluster, placement_backend="quepaxa"):
     for voter in (2, 3):
         cluster.stop(voter)
     for voter in (2, 3):
@@ -426,7 +426,7 @@ def restart_catalog_majority(cluster):
             "recover",
             catalog=True,
             initial_placement=True,
-            placement_backend="quepaxa",
+            placement_backend=placement_backend,
         )
     await_ready(cluster, (2, 3))
 
@@ -510,9 +510,11 @@ def assert_public_sql_recovery(
     *,
     sql_drop=False,
     sql_fk=False,
+    sql_validation_cli=None,
 ):
     name = "sql_qualification"
     api = apis[100] + "/db/v1/sql"
+    placement_backend = "raft" if sql_validation_cli else "quepaxa"
 
     def observe_operation(endpoint, receipt):
         status, body = json_request(
@@ -536,7 +538,8 @@ def assert_public_sql_recovery(
             assert time.monotonic() < deadline, recovered
             time.sleep(0.5)
 
-    statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score BIGINT NOT NULL)"
+    score_type = "BIGINT" if sql_validation_cli else "BIGINT NOT NULL"
+    statement = f"CREATE TABLE {name} (id TEXT PRIMARY KEY, score {score_type})"
     deadline = time.monotonic() + 25
     while True:
         status, body = json_request(api, "POST", {"statement": statement}, timeout=20)
@@ -567,7 +570,7 @@ def assert_public_sql_recovery(
     assert resolve(3) == original
     if sql_drop:
         cluster.stop(1)
-    restart_catalog_majority(cluster)
+    restart_catalog_majority(cluster, placement_backend)
     assert resolve(2) == original == resolve(3)
 
     deadline = time.monotonic() + 40
@@ -575,16 +578,35 @@ def assert_public_sql_recovery(
         status, body = request(
             cluster, 2, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
         )
+        if status == 503 and sql_validation_cli:
+            time.sleep(0.25)
+            continue
         assert status == 200, (status, body)
+        snapshot = json.loads(body)
         groups = {
-            row["group_id"]
-            for row in json.loads(body)["ranges"]
-            if row["table_id"] == table_id
+            row["group_id"] for row in snapshot["ranges"] if row["table_id"] == table_id
         }
         if len(groups) == 1:
-            marker = f"quepaxa-data-admitted-{next(iter(groups))}"
-            if all(any((cluster.root / f"data-{node}").rglob(marker)) for node in apis):
-                break
+            group = next(iter(groups))
+            if sql_validation_cli:
+                replicas = {
+                    store["store_id"]: replica
+                    for store in snapshot["stores"]
+                    for replica in store.get("group_statuses", [])
+                    if replica["group_id"] == group
+                }
+                if (
+                    replicas.keys() == apis.keys()
+                    and sum(replica["local_leader"] for replica in replicas.values())
+                    == 1
+                ):
+                    break
+            else:
+                marker = f"quepaxa-data-admitted-{group}"
+                if all(
+                    any((cluster.root / f"data-{node}").rglob(marker)) for node in apis
+                ):
+                    break
         time.sleep(0.25)
     else:
         raise AssertionError("SQL table did not enroll on every data voter")
@@ -614,7 +636,7 @@ def assert_public_sql_recovery(
                 and reply.get("transaction_status") == "idle"
             )
             if not (
-                sql_fk
+                (sql_fk or sql_validation_cli)
                 and (read_unavailable or not_yet_visible or busy_not_applied)
                 and time.monotonic() < deadline
             ):
@@ -626,7 +648,7 @@ def assert_public_sql_recovery(
         assert status == 200 and reply["rows_affected"] == 1, (status, reply)
 
     write(api, f"INSERT INTO {name} (id, score) VALUES ('a', 10)")
-    if not (sql_drop or sql_fk):
+    if not (sql_drop or sql_fk or sql_validation_cli):
         processes[100].kill()
         processes[100].wait(timeout=15)
     survivor = apis[101] + "/db/v1/sql"
@@ -653,7 +675,8 @@ def assert_public_sql_recovery(
             time.sleep(0.4)
 
     read([["a", "10"]])
-    if sql_fk:
+    root_cli = sql_fk or sql_validation_cli
+    if root_cli:
         status, body = request(
             cluster, 2, "POST", "/internal/v1/catalog/linearizable-snapshot", {}
         )
@@ -664,7 +687,7 @@ def assert_public_sql_recovery(
             proof = json.loads(
                 subprocess.check_output(
                     [
-                        str(sql_fk),
+                        str(root_cli),
                         "internal",
                         "store-root",
                         "proof",
@@ -690,6 +713,60 @@ def assert_public_sql_recovery(
                 == identity
             )
 
+    if sql_validation_cli:
+        statement = f"ALTER TABLE {name} ALTER COLUMN score SET NOT NULL"
+        deadline = time.monotonic() + 30
+        while True:
+            status, reply = mutate(api, statement)
+            if not (
+                status == 503
+                and reply.get("code") == "53300"
+                and "No schema change was admitted." in reply.get("message", "")
+                and time.monotonic() < deadline
+            ):
+                break
+            time.sleep(0.4)
+        assert status in (200, 202, 409) and reply.get("ddl_receipt"), (status, reply)
+        token = reply["ddl_receipt"]["schema_validation_token"]
+        assert token
+        publication = apis[101] + f"/db/v1/tables/{name}/schema/publication"
+
+        def wait_for_publication():
+            deadline = time.monotonic() + 60
+            while True:
+                status, body = json_request(
+                    publication,
+                    "GET",
+                    headers={"X-Antfly-Schema-Validation-Token": token},
+                    timeout=12,
+                )
+                if status == 200:
+                    result = json.loads(body)
+                    assert result["schema_validation_token"] == token
+                    if result["state"] == "succeeded":
+                        assert result["owner_count"] == result["installed"] == 1, result
+                        return result
+                    assert result["state"] == "pending", result
+                else:
+                    assert status == 503, (status, body)
+                assert time.monotonic() < deadline, (status, body)
+                time.sleep(0.4)
+
+        # Recover the admitted job before waiting for a terminal result.
+        cluster.stop(1)
+        restart_catalog_majority(cluster, placement_backend)
+        published = wait_for_publication()
+        restart_catalog_majority(cluster, placement_backend)
+        recovered = wait_for_publication()
+        assert recovered["active_schema_version"] == published["active_schema_version"]
+        read([["a", "10"]])
+        status, reply = mutate(
+            survivor, f"INSERT INTO {name} (id, score) VALUES ('null-score', NULL)"
+        )
+        assert status != 200 and reply.get("code") == "23502", (status, reply)
+        return
+
+    if sql_fk:
         child = "sql_fk_qualification"
         statement = (
             f"CREATE TABLE {child} (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, "
@@ -996,6 +1073,7 @@ def assert_initial_placement(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    sql_validation_cli=None,
     mixed_rows=None,
 ):
     processes = {}
@@ -1537,6 +1615,15 @@ def assert_initial_placement(
                     if report and report["local_leader"]
                 ]
                 if all(members.values()) and len(leaders) == 1:
+                    if sql_validation_cli:
+                        assert_public_sql_recovery(
+                            cluster,
+                            processes,
+                            {i: stores[i]["api_url"] for i in ids},
+                            start_data,
+                            sql_validation_cli=sql_validation_cli,
+                        )
+                        return intents
                     leader = leaders[0]
                     status, body = json_request(
                         stores[leader]["api_url"] + "/db/v1/tables/placed/batch",
@@ -1620,6 +1707,7 @@ def exercise(
     sql_drop=False,
     sql_fk=False,
     sql_sequence=False,
+    sql_validation_cli=None,
     mixed_rows=None,
 ):
     with MetadataCluster(str(binary), root) as cluster:
@@ -1629,14 +1717,18 @@ def exercise(
             ANTFLY_SETTING_AUTHORITY_ISSUER="quepaxa-qualification-settings",
         )
 
+        qualify_placement = bool(
+            sql_drop or sql_fk or sql_sequence or sql_validation_cli
+        )
+
         def provision(node):
             cluster.start(
                 node,
                 "provision",
                 catalog=True,
-                initial_placement=bool(sql_drop or sql_fk or sql_sequence),
+                initial_placement=qualify_placement,
                 placement_backend="quepaxa"
-                if sql_drop or sql_fk or sql_sequence
+                if qualify_placement and quepaxa_data
                 else "raft",
             )
 
@@ -1645,7 +1737,7 @@ def exercise(
         for node in (2, 3):
             provision(node)
         await_ready(cluster, (1, 2, 3))
-        if sql_drop or sql_fk or sql_sequence:
+        if qualify_placement:
             assert_initial_placement(
                 cluster,
                 data_binary,
@@ -1655,6 +1747,7 @@ def exercise(
                 sql_drop=sql_drop,
                 sql_fk=sql_fk,
                 sql_sequence=sql_sequence,
+                sql_validation_cli=sql_validation_cli,
             )
             return
 
@@ -1933,6 +2026,12 @@ if __name__ == "__main__":
         help="Verify public SQL sequence lifecycle and allocations across cold metadata recovery",
     )
     qualification.add_argument(
+        "--sql-schema-validation",
+        type=Path,
+        metavar="ANTFLY_CLI",
+        help="Enroll signed Raft data roots and verify SQL SET NOT NULL through QuePaxa metadata",
+    )
+    qualification.add_argument(
         "--mixed-rows",
         type=int,
         nargs=2,
@@ -1946,6 +2045,8 @@ if __name__ == "__main__":
         parser.error("The SQL qualification options require --quepaxa-data")
     if args.quepaxa_data and args.data_binary is None:
         parser.error("--quepaxa-data requires --data-binary")
+    if args.sql_schema_validation and (args.data_binary is None or args.quepaxa_data):
+        parser.error("--sql-schema-validation requires --data-binary with Raft data")
     if args.mixed_rows and (args.data_binary is None or min(args.mixed_rows) < 1):
         parser.error("--mixed-rows requires --data-binary and two positive counts")
     with tempfile.TemporaryDirectory(prefix="quepaxa-catalog-") as root:
@@ -1958,10 +2059,25 @@ if __name__ == "__main__":
             sql_drop=args.sql_drop,
             sql_fk=args.sql_fk.resolve() if args.sql_fk else False,
             sql_sequence=args.sql_sequence,
+            sql_validation_cli=args.sql_schema_validation.resolve()
+            if args.sql_schema_validation
+            else None,
             mixed_rows=args.mixed_rows,
         )
-        if not (args.sql_drop or args.sql_fk or args.sql_sequence):
+        if not (
+            args.sql_drop
+            or args.sql_fk
+            or args.sql_sequence
+            or args.sql_schema_validation
+        ):
             exercise_raft_definitions(args.binary.resolve(), Path(root) / "raft")
+    if args.sql_schema_validation:
+        print(
+            "SQL SET NOT NULL published through QuePaxa metadata with Raft data. "
+            "Cold metadata majorities recovered the admitted job and published schema, "
+            "and the data tier rejected NULL."
+        )
+        raise SystemExit(0)
     if args.sql_sequence:
         print(
             "SQL sequence allocations and retirement survived cold metadata majority restarts."

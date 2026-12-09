@@ -24,6 +24,7 @@ const routes = @import("http_server.zig");
 const lifecycle = @import("../common/runtime_lifecycle.zig");
 const hosted = @import("quepaxa_catalog_host.zig");
 const catalog_http = @import("quepaxa_catalog_http.zig");
+const schema_coordinator = @import("schema_validation/coordinator.zig");
 const replica_root = @import("../replication/replica_root.zig");
 
 /// Both metadata process modes hold the same lock for the configured root.
@@ -88,6 +89,7 @@ pub const ServiceAuth = struct {
 pub const Server = struct {
     pub const Host = hosted.Host(3);
     const Self = @This();
+    const SchemaScope = struct { metadata_incarnation: [32]u8 };
     pub const Address = struct { host: []const u8, port: u16 };
 
     alloc: std.mem.Allocator,
@@ -99,6 +101,7 @@ pub const Server = struct {
     peer_listener: transport.HttpxRuntime,
     service_auth: ServiceAuth,
     ready: std.atomic.Value(bool) = .init(false),
+    schema_reconciliation: schema_coordinator.Coordinator = .{},
 
     pub fn start(a: std.mem.Allocator, io: std.Io, host: *Host, peer: Address, admin: Address, credentials: ServiceAuth) !*Self {
         try auth.validateRuntimeConfig(credentials.primary.secret, credentials.verification_secret, credentials.primary.issuer);
@@ -160,6 +163,22 @@ pub const Server = struct {
 
     pub fn runtimeFailure(self: *Self) ?anyerror {
         return self.admin_listener.runtimeFailure() orelse self.peer_listener.listener.runtimeFailure();
+    }
+
+    pub fn reconcileSchema(self: *Self, now_ns: u64) !void {
+        // Every activated voter may compute a decision. Publication is
+        // admitted against the exact catalog cut and job revision.
+        _ = try self.schema_reconciliation.step(self.alloc, self.host.profile.group, self, now_ns);
+    }
+
+    pub fn currentAuthority(self: *const Self) !?SchemaScope {
+        if (!self.ready.load(.acquire)) return null;
+        return .{ .metadata_incarnation = self.host.profile.incarnation };
+    }
+
+    pub fn systemCatalog(self: *Self, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+        const source = self.admin.source;
+        return (source.vtable.system_catalog orelse return error.UnsupportedOperation)(source.ptr, a, context, call);
     }
 
     pub fn deinit(self: *Self, deadline: lifecycle.ShutdownDeadline) void {

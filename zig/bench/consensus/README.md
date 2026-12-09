@@ -96,6 +96,14 @@ Use `--sql-drop-cascade-views` to add two levels of ordinary views. The test
 executes a query through both views, verifies that RESTRICT refuses the drop,
 and checks that each catalog read sees the table and views disappear together.
 
+Use `--sql-schema-validation zig-out/bin/antfly-cli` with `--data-binary` and
+Raft data shards to check distributed `ALTER COLUMN … SET NOT NULL` through
+QuePaxa metadata. The harness enrolls the signed store roots, submits the schema
+change on a populated table, and cold-restarts a metadata majority immediately
+after admission. It waits for publication and restarts the majority again to
+verify the publication receipt. It then reads the original row and verifies
+that the published schema rejects a new NULL value.
+
 ### Mixed reads and writes through the public API
 
 Run the same catalog harness with `--mixed-rows 8 24`. Run once with
