@@ -310,9 +310,12 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     const a = arena.allocator();
     var reader = host;
     if (reader.artifact_inputs_ready_fn) |ready| {
+        reader.artifact_inputs_fn = null;
         for (bindings.items) |bound| {
-            if (bound.source.artifact_names.len == 0) continue;
-            if (!try ready(reader.ptr, a)) reader.artifact_inputs_fn = null;
+            const source = bound.source;
+            const reads_generated_edges = source.kind == .graph and source.graph.include_generated;
+            if (source.artifact_names.len == 0 and !reads_generated_edges) continue;
+            if (try ready(reader.ptr, a)) reader.artifact_inputs_fn = host.artifact_inputs_fn;
             break;
         }
     }
@@ -1142,6 +1145,24 @@ test "snapshot sources run a full bound QueryRequest through the host query engi
     defer r.deinit(alloc);
     try testing.expect(r.snapshot);
     try testing.expectEqualStrings("{\"hybrid\":{\"count\":1,\"members\":[{\"key\":\"n1\",\"rank\":1,\"value\":{\"title\":\"a solar\"}}],\"tracking\":\"snapshot\"}}", r.rendered.json);
+    // A remote reader offers audience capture for generated inputs. A ranked
+    // snapshot with ordinary projections must keep its original fingerprint
+    // and must not attach the unresolved generated-input audience marker.
+    const Capture = struct {
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return error.TestUnexpectedResult;
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!CapturedArtifactInputs {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var reader = tables.reader("");
+    reader.artifact_inputs_ready_fn = Capture.ready;
+    reader.artifact_inputs_fn = Capture.read;
+    var ordinary = try resolveAlloc(alloc, reader, &bindings, .{});
+    defer ordinary.deinit(alloc);
+    try testing.expectEqual(r.rendered.fingerprint, ordinary.rendered.fingerprint);
+    try testing.expectEqual(@as(usize, 0), ordinary.inherited_source_table_ids.len);
     // Every `$source` was substituted before the host saw the request.
     try testing.expect(std.mem.indexOf(u8, tables.last_request.?, "$source") == null);
     try testing.expect(std.mem.indexOf(u8, tables.last_request.?, "\"match\":\"solar\"") != null);
