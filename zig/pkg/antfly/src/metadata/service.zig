@@ -3819,6 +3819,15 @@ test "relation mutation admission projects naming capability without materializi
 
 const DecoderAdmissionError = std.mem.Allocator.Error || error{ManagedPrimaryKeyPolicyUnavailable};
 
+fn restoreAudienceBindingsDecoderVersion(bytes: []const u8) u16 {
+    const wire = @import("schema_reader_wire.zig");
+    if (!wire.requiresRestoreAudienceBindings(bytes)) return 0;
+    return if (wire.requiresRestoreSingleAudienceBinding(bytes))
+        metadata_topology_protocol.restore_single_audience_binding_version
+    else
+        metadata_topology_protocol.restore_audience_bindings_version;
+}
+
 /// Unsupported primary key policies and allocation failures abort admission.
 pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) DecoderAdmissionError!u16 {
     const wire = @import("schema_reader_wire.zig");
@@ -3832,8 +3841,8 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
     else
         0;
     const audience_version = switch (command) {
-        .apply_restore_staging => |bytes| if (wire.requiresRestoreAudienceBindings(bytes)) metadata_topology_protocol.restore_audience_bindings_version else 0,
-        .create_restore_job_with_staging => |request| if (wire.requiresRestoreAudienceBindings(request.plan_json)) metadata_topology_protocol.restore_audience_bindings_version else 0,
+        .apply_restore_staging => |bytes| restoreAudienceBindingsDecoderVersion(bytes),
+        .create_restore_job_with_staging => |request| restoreAudienceBindingsDecoderVersion(request.plan_json),
         else => 0,
     };
     const envelope_version = @max(index_proof_version, audience_version);
@@ -27442,12 +27451,17 @@ test "row-policy coupled schema metadata175 is selected before historical catalo
 test "metadata service restore audience bindings gate before reservation outcomes" {
     const a = std.testing.allocator;
     const floor = metadata_topology_protocol.restore_audience_bindings_version;
-    const bound = "{\"record_reservation_outcome\":true,\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}";
+    const bound = "{\"record_reservation_outcome\":true,\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17},{\"source_table\":8,\"target_table\":18}]}}";
     try std.testing.expectEqual(floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = bound }));
     const legacy = "{\"record_reservation_outcome\":true,\"plan\":{}}";
     try std.testing.expectEqual(metadata_topology_protocol.restore_reservation_outcome_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = legacy }));
     try std.testing.expectEqual(floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = bound }, true));
     try std.testing.expectEqual(floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = bound }, false));
+    const single = "{\"record_reservation_outcome\":true,\"plan\":{\"audience_bindings\":[{\"source_table\":7,\"target_table\":17}]}}";
+    const single_floor = metadata_topology_protocol.restore_single_audience_binding_version;
+    try std.testing.expectEqual(single_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_restore_staging = single }));
+    try std.testing.expectEqual(single_floor, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = single }, true));
+    try std.testing.expectEqual(single_floor, try transitionRequiredCoordinatedDecoderVersion(a, .{ .create_restore_job_with_staging = .{ .key = "job", .value = "{}", .plan_json = single } }));
     try std.testing.expectEqual(metadata_topology_protocol.source_restore_guard_version, try restoreReservationDecoderVersion(a, .{ .apply_restore_staging = legacy }, true));
 }
 

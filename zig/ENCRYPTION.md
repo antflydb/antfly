@@ -1187,7 +1187,8 @@ import. It requires data Raft protocol 96 and standby journal reader 57.
 The ordered journal retains the Raft receipt for both the audience and
 lineage pages.
 The verified cohort plan rebinds stored document-source declarations by
-table identity. Each restored manifest needs an injective common-cut
+table identity. Metadata protocol 287 permits a verified cohort restore
+to bind a single selected table. Each restored manifest needs an injective common-cut
 mapping, matching producer declarations, the exact archived output, and
 recorded destination audiences. The new owner records stale lineage and requires
 fresh execution to establish subscriptions and freshness. Unmapped

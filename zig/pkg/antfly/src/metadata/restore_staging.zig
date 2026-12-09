@@ -881,7 +881,7 @@ pub const Plan = struct {
         for (self.targets) |target| if (!target.empty_generation) {
             count += 1;
         };
-        if (count < 2) return;
+        if (count == 0) return;
         const bindings = try alloc.alloc(OwnerContract.AudienceBinding, count);
         errdefer alloc.free(bindings);
         var index: usize = 0;
@@ -897,7 +897,7 @@ pub const Plan = struct {
 
     fn validateCohortAudienceBindings(self: Plan, bindings: []const OwnerContract.AudienceBinding) !void {
         if (bindings.len == 0) return;
-        if (bindings.len < 2 or self.preparing_sources) return error.InvalidRestoreStaging;
+        if (self.preparing_sources) return error.InvalidRestoreStaging;
         try OwnerContract.AudienceBinding.validateList(bindings);
         var first: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence = null;
         var expected_count: usize = 0;
@@ -2776,6 +2776,18 @@ test "relational integrity restore staging binds audiences only across a verifie
     defer alloc.free(plan.audience_bindings);
     const expected = [_]OwnerContract.AudienceBinding{ .{ .source_table = 7, .target_table = 17 }, .{ .source_table = 9, .target_table = 19 } };
     try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, &expected), plan.audience_bindings);
+    var single: Plan = .{ .id = plan.id, .cohort_digest = plan.cohort_digest, .targets = targets[1..] };
+    try single.bindCohortAudiences(alloc);
+    defer alloc.free(single.audience_bindings);
+    try std.testing.expectEqualDeep(@as([]const OwnerContract.AudienceBinding, expected[0..1]), single.audience_bindings);
+    try std.testing.expectError(error.InvalidRestoreStaging, single.validateCohortAudienceBindings(expected[1..]));
+    var unsealed_artifact = first;
+    unsealed_artifact.cohort_seal = null;
+    var without_seal = targets[1];
+    without_seal.source_artifacts = &.{unsealed_artifact};
+    single.targets = &.{without_seal};
+    try std.testing.expectError(error.InvalidRestoreStaging, single.validateCohortAudienceBindings(single.audience_bindings));
+
     const changed = [_]OwnerContract.AudienceBinding{ expected[0], .{ .source_table = 9, .target_table = 21 } };
     try std.testing.expectError(error.InvalidRestoreStaging, plan.validateCohortAudienceBindings(&changed));
     other[0].cohort_seal.?.fence.attempt += 1;
