@@ -651,7 +651,8 @@ def test_document_artifact_row_filter_checks_bound_source_image(
                     "key": "out:1",
                     "names": ["brief"],
                 },
-            }
+            },
+            separators=(",", ":"),
         ),
     }
     unsigned = requests.get(owner_url, params=private_params, timeout=5)
