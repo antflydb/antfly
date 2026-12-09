@@ -4882,7 +4882,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const hot_standby_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{"storage.hot_standby"},
+        .filters = &.{ "storage.hot_standby", "replication.hot_standby" },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
@@ -4918,6 +4918,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const standby_cli_tests = b.addTest(.{
         .root_module = standby_cli_test_mod,
         .filters = &.{"standby cmd"},
+        .max_rss = if (target.result.os.tag == .macos) 14 * 1024 * 1024 * 1024 else 0,
     });
     const run_standby_cli_tests = b.addRunArtifact(standby_cli_tests);
     hot_standby_test_step.dependOn(&run_standby_cli_tests.step);

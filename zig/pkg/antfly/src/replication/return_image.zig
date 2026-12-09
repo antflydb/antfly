@@ -23,6 +23,18 @@ pub const Image = struct {
     bytes: []const u8,
     manifest: []const u8 = &.{},
 
+    pub fn len(self: Image) u64 {
+        return self.bytes.len;
+    }
+
+    pub fn writeTo(self: Image, writer: *std.Io.Writer) !void {
+        try writer.writeAll(self.bytes);
+    }
+
+    pub fn applicationManifest(self: Image) []const u8 {
+        return self.manifest;
+    }
+
     pub fn digest(self: Image) ![32]u8 {
         var hashing = try startHash(self.manifest);
         hashing.update(self.bytes);

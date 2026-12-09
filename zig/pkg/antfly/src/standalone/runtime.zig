@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
-const hot_standby_write_gate_adapter = @import("../storage/hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const std = @import("std");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;

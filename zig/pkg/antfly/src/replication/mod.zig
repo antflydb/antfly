@@ -21,3 +21,4 @@ pub const return_export = @import("return_export.zig");
 pub const return_image = @import("return_image.zig");
 pub const peer_resolver = @import("peer_resolver.zig");
 pub const applied_sink = @import("applied_sink.zig");
+pub const hot_standby = @import("hot_standby/mod.zig");

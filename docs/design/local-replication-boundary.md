@@ -30,7 +30,7 @@ A publication binding exposes three local requirements: synchronous completion,
 durable outbox retention, and preflight admission. The hot-standby adapter maps
 its policy to these requirements. Local storage never selects standbys or
 interprets acknowledgement policy. Publication and failure telemetry are
-callbacks into the adapter. `storage/hot_standby/durability_policy.zig` owns the
+callbacks into the adapter. `replication/hot_standby/durability_policy.zig` owns the
 server policy types.
 
 ## Binding lifetime

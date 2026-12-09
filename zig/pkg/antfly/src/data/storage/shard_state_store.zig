@@ -3897,9 +3897,9 @@ fn stripAnyGroupDocumentPrefixAlloc(alloc: std.mem.Allocator, logical_key: []con
     return try alloc.dupe(u8, logical_key[sep + 1 ..]);
 }
 
-const group_snapshot_magic = @import("../../raft/native_snapshot_delegate.zig").snapshot_magic;
+const group_snapshot_magic = @import("../../replication/native_snapshot_delegate.zig").snapshot_magic;
 const group_snapshot_version: u8 = 3;
-const group_native_snapshot_version = @import("../../raft/native_snapshot_delegate.zig").native_version;
+const group_native_snapshot_version = @import("../../replication/native_snapshot_delegate.zig").native_version;
 
 pub fn encodeGroupStateSnapshot(
     alloc: std.mem.Allocator,

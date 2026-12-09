@@ -18,7 +18,7 @@ const server_document_child_range = @import("../storage/server_document_child_ra
 const server_query_visibility = @import("../storage/server_query_visibility.zig");
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
-const hot_standby_write_gate_adapter = @import("../storage/hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
 const local_write_contract = @import("antfly_local_sources").api_local_write_contract;
 const physical_local_write = @import("antfly_local_sources").api_local_table_writes.physical_local_write;
 
@@ -65,7 +65,7 @@ const hbc_mod = @import("antfly_local_sources").storage_hbc_adapter;
 const lsm_backend = @import("antfly_local_sources").storage_lsm_backend_mod;
 const portable_backup = @import("antfly_local_sources").storage_portable_backup;
 const resource_manager_mod = @import("antfly_local_sources").storage_resource_manager;
-const hot_standby_primary_mod = @import("../storage/hot_standby/primary.zig");
+const hot_standby_primary_mod = @import("../replication/hot_standby/primary.zig");
 const replication_mutation_barrier_mod = @import("antfly_runtime_abi").mutation_barrier;
 const hot_standby_public_gate_state_mod = @import("../storage/hot_standby/public_gate_state.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;

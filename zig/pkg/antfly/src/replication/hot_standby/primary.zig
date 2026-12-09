@@ -23,12 +23,12 @@
 const std = @import("std");
 const replication_policy = @import("durability_policy.zig");
 const Allocator = std.mem.Allocator;
-const backup_manifest = @import("backup_manifest.zig");
-const replication_log = @import("replication_log.zig");
+const backup_manifest = @import("../../storage/hot_standby/backup_manifest.zig");
+const replication_log = @import("../../storage/hot_standby/replication_log.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const slot_store = @import("slot_store.zig");
+const slot_store = @import("../../storage/hot_standby/slot_store.zig");
 const standby_mod = @import("standby.zig");
-const validation = @import("validation.zig");
+const validation = @import("../../storage/hot_standby/validation.zig");
 
 var test_path_counter: u64 = 0;
 

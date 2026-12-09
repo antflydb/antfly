@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const hot_standby_write_gate_adapter = @import("../../storage/hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../../replication/hot_standby/write_gate.zig");
 const hot_standby_publisher_adapter = @import("../../storage/hot_standby/db_commit.zig");
 const restore_inputs = @import("../../api/restore_job_inputs.zig");
 const initial_placement = @import("../initial_placement.zig");
@@ -3823,8 +3823,8 @@ test "system catalog relation namespace transaction standby independently adopts
     const group: u64 = 41;
     const identity = "01010101010101010101010101010101".*;
     const activation: topology_protocol.Activation = .{ .version = topology_protocol.relation_publication_version, .incarnation = identity, .member_count = 3, .membership_fingerprint = @splat(7) };
-    const primary_mod = @import("../../storage/hot_standby/primary.zig");
-    const standby_mod = @import("../../storage/hot_standby/standby.zig");
+    const primary_mod = @import("../../replication/hot_standby/primary.zig");
+    const standby_mod = @import("../../replication/hot_standby/standby.zig");
     const Record = @import("antfly_local_sources").storage_db_replication_record.RecordView;
     const T = struct {
         const Fault = enum { missing_writer, marker_only, candidate, membership, source, local_candidate };
@@ -18681,7 +18681,7 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
     const checkpoint = try std.fs.path.join(scratch, &.{ root, "checkpoint.bin" });
     const log_path = try std.fmt.allocPrintSentinel(scratch, "{s}/ha.log", .{root}, 0);
     const slots_path = try std.fmt.allocPrintSentinel(scratch, "{s}/slots", .{root}, 0);
-    const primary_mod = @import("../../storage/hot_standby/primary.zig");
+    const primary_mod = @import("../../replication/hot_standby/primary.zig");
     var primary = try primary_mod.Primary.open(alloc, log_path.ptr, slots_path.ptr, .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var target = try RaftApplyStore.init(alloc, .{ .root_dir = target_root });
@@ -18791,7 +18791,7 @@ test "standalone metadata chunked HA resumes large effects through checkpoint wi
     const checkpoint = try std.fs.path.join(scratch, &.{ root, "checkpoint.bin" });
     const log_path = try std.fmt.allocPrintSentinel(scratch, "{s}/ha.log", .{root}, 0);
     const slots_path = try std.fmt.allocPrintSentinel(scratch, "{s}/slots", .{root}, 0);
-    const primary_mod = @import("../../storage/hot_standby/primary.zig");
+    const primary_mod = @import("../../replication/hot_standby/primary.zig");
     var primary = try primary_mod.Primary.open(alloc, log_path.ptr, slots_path.ptr, .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     const key = "\x00\x00__api_restore_jobs__:0000000000000009";
@@ -19540,7 +19540,7 @@ pub const RaftApplyStore = struct {
         transition_locked = false;
         if (hot_standby_publisher_adapter.options(mirror).sync_policy.mode != .async) {
             if (wait_for_apply) if (hot_standby_publisher_adapter.options(mirror).sync_wait_fn) |wait| try wait(hot_standby_publisher_adapter.options(mirror).sync_wait_ctx orelse return error.HASyncCommitWaitMissingContext, mirror.publisher.ptr, lsn, hot_standby_publisher_adapter.options(mirror).sync_policy);
-            const decision = try @import("../../storage/hot_standby/commit_gate.zig").evaluate(try hot_standby_publisher_adapter.runtimePrimary(mirror), lsn, hot_standby_publisher_adapter.options(mirror).sync_policy);
+            const decision = try @import("../../replication/hot_standby/commit_gate.zig").evaluate(try hot_standby_publisher_adapter.runtimePrimary(mirror), lsn, hot_standby_publisher_adapter.options(mirror).sync_policy);
             if (!decision.shouldAcknowledge()) return error.HASyncCommitWouldBlock;
         }
         // A remote acknowledgment can outlive the role generation that

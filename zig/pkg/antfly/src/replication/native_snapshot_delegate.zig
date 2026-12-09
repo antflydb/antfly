@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Trusted control-plane half of a native-authoritative Raft snapshot. Capture
+//! Control-plane delegate for native-authoritative shard snapshots. Capture
 //! returns an opaque compiled-owner handle retaining its owner lease. Install
-//! prepares both native state and its raw Raft projection from one checkpoint
+//! prepares both native state and its replicated projection from one checkpoint
 //! extraction before acknowledging the shared apply boundary.
 const std = @import("std");
 pub const snapshot_magic = "AFDS";

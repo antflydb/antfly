@@ -159,7 +159,7 @@ dependency layers move):
   the primary log, record matching, durability decisions, and metrics. Server
   integrations explicitly validate this adapter before accessing its concrete
   primary. It receives no DB or store handle.
-- `storage/hot_standby/sync_wait.zig` owns progress and session waits. Server
+- `replication/hot_standby/sync_wait.zig` owns progress and session waits. Server
   consumers import it directly; the DB/control public facades no longer expose
   runtime wait implementations. DB integration tests may still use them.
 

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-const hot_standby_write_gate_adapter = @import("hot_standby/write_gate.zig");
+const hot_standby_write_gate_adapter = @import("../replication/hot_standby/write_gate.zig");
 const hot_standby_publisher_adapter = @import("hot_standby/db_commit.zig");
 const std = @import("std");
 const abi = @import("kernel_owner_abi");
@@ -4105,7 +4105,7 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
     cleanup(root);
     defer cleanup(root);
     try std.Io.Dir.cwd().createDirPath(io, root);
-    const primary_mod = @import("hot_standby/primary.zig");
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
     var primary = try primary_mod.Primary.open(alloc, root ++ "/ha.log", root ++ "/slots", .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();
     var target = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = root ++ "/target" });
@@ -4185,7 +4185,7 @@ test "opaque metadata standby acknowledgement cannot retire an outbox across pro
     cleanup(root);
     defer cleanup(root);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, root);
-    const primary_mod = @import("hot_standby/primary.zig");
+    const primary_mod = @import("../replication/hot_standby/primary.zig");
     const gate_mod = @import("hot_standby/public_gate_state.zig");
     var primary = try primary_mod.Primary.open(alloc, root ++ "/standby.log", root ++ "/slots", .{ .cluster_id = 7, .shard_id = 0, .table_id = 0, .timeline_id = 1, .epoch = 1 }, .{});
     defer primary.close();

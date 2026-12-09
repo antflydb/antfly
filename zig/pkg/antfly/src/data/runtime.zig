@@ -1814,7 +1814,80 @@ pub const RaftTableApplyStateMachine = struct {
         _ = self.write_source.withStorageMaintenanceSource(owner_source.maintenanceSource());
     }
 
-    pub fn nativeSnapshotDelegate(self: *RaftTableApplyStateMachine) @import("../raft/native_snapshot_delegate.zig").Delegate {
+    /// Stage a native return against the catalog binding and projection of
+    /// this replica owner. The ordinary managed host still requires its
+    /// guarded return admission path before it can open the staged WAL.
+    pub fn stageNativeRaftReturn(
+        self: *RaftTableApplyStateMachine,
+        node: u64,
+        binding: @import("quepaxa_table.zig").Binding,
+        plan: @import("../replication/handoff.zig").ReturnPlan,
+        authorization: @import("../replication/handoff.zig").Authorization,
+        seals: []const @import("../replication/handoff.zig").Receipt,
+        source: @import("../replication/return_image.zig").Image,
+        receipts: []const @import("../replication/handoff.zig").ReplayReceipt,
+    ) !void {
+        if (comptime !linked_storage) return error.StorageKernelSnapshotUnavailable;
+        if (plan.source_application != try binding.applicationId()) return error.WrongHandoffApplication;
+        const catalog = self.write_source.catalog;
+        var snapshot = try catalog.adminSnapshot();
+        defer catalog.freeAdminSnapshot(&snapshot);
+        if (snapshot.status.metadata_group_id != binding.metadata_group or
+            !std.mem.eql(u8, &(snapshot.status.metadata_incarnation orelse return error.WrongHandoffApplication), &binding.metadata_incarnation))
+            return error.WrongHandoffApplication;
+        const range = @import("../metadata/domain.zig").findAdminRange(&snapshot, plan.target_group) orelse return error.UnknownGroup;
+        const table = @import("../metadata/domain.zig").findAdminTable(&snapshot, range.table_id) orelse return error.TableNotFound;
+        if (table.table_id != binding.table_id or !std.mem.eql(u8, table.name, binding.table)) return error.WrongHandoffApplication;
+        const store = self.topology_apply_store orelse return error.MissingHandoffOrigin;
+        if (store.no_sync) return error.WrongHandoffApplication;
+        if (!store.native_source_delegate) return error.NativeSnapshotRequired;
+        const Installer = struct {
+            table: *RaftTableApplyStateMachine,
+            projection: *DataRaftApplyStore,
+
+            pub const deriveRaftReturnImage = @import("native_raft_return.zig").derive;
+
+            pub fn validateFreshRaftReturn(installer: @This(), alloc: std.mem.Allocator, group: u64) !void {
+                if (try installer.projection.latestBatch(group) != null) return error.ConflictingHandoff;
+                const path = try antfly.metadata.groupDbPathFromReplicaRoot(alloc, installer.table.write_source.replica_root_dir, group);
+                defer alloc.free(path);
+                const io = installer.table.apply_outcome_io;
+                std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+                    error.FileNotFound => return,
+                    else => return err,
+                };
+                return error.ConflictingHandoff;
+            }
+
+            pub fn installRaftReturnImage(
+                installer: @This(),
+                alloc: std.mem.Allocator,
+                approved: @import("../replication/handoff.zig").ReturnPlan,
+                bytes: []const u8,
+            ) !void {
+                // A failed native publication may already have persisted
+                // its projection. Complete both halves on any guard-only
+                // retry before advancing the Raft WAL.
+                const group = approved.target_group;
+                try installer.table.write_source.installNativeRaftSnapshotGroupLocal(alloc, installer.projection.handle.?, group, approved.cut, bytes);
+                const retained = try installer.projection.latestBatch(group) orelse return error.IncompleteHandoff;
+                if (retained.commit_index != approved.cut) return error.IncompleteHandoff;
+            }
+        };
+        try @import("../raft/storage/wal_replica_state.zig").WalReplicaState.stageRaftReturnImage(
+            self.alloc,
+            self.write_source.replica_root_dir,
+            node,
+            plan,
+            authorization,
+            seals,
+            source,
+            receipts,
+            Installer{ .table = self, .projection = store },
+        );
+    }
+
+    pub fn nativeSnapshotDelegate(self: *RaftTableApplyStateMachine) @import("../replication/native_snapshot_delegate.zig").Delegate {
         return .{ .ptr = self, .capture = captureNativeSnapshot, .install = installNativeSnapshot };
     }
 
@@ -2813,7 +2886,7 @@ pub const RaftTableApplyStateMachine = struct {
         if (snapshot) |value| if (value.metadata.index > completed_index) {
             // The native-aware raw builder already prepared both stores from
             // one checkpoint and published through the generation-CAS path.
-            if (@import("../raft/native_snapshot_delegate.zig").isNative(value.data)) {
+            if (@import("../replication/native_snapshot_delegate.zig").isNative(value.data)) {
                 lockAtomic(&self.applied_mutex);
                 const installed = self.retry_apply_checkpoints.get(group_id).?.native_snapshot_installed;
                 self.applied_mutex.unlock();
@@ -10551,7 +10624,7 @@ pub const DataServer = struct {
             var opened = try @import("../storage/hot_standby/restore_terminal_ledger.zig").Ledger.open(self.alloc, io, root);
             errdefer opened.deinit();
             if (self.hot_standby_cfg.seed_activation_root) |activation_root| {
-                if (try @import("../storage/hot_standby/replay_floor.zig").load(self.alloc, io, activation_root)) |floor| try opened.advanceFloor(floor);
+                if (try @import("../replication/hot_standby/replay_floor.zig").load(self.alloc, io, activation_root)) |floor| try opened.advanceFloor(floor);
             }
             self.restore_terminal_ledger = opened;
         }
@@ -10573,7 +10646,7 @@ pub const DataServer = struct {
     /// writer leases remain protected by the existing retirement journal.
     fn reclaimHotStandbyTerminals(self: *DataServer, identity: antfly.hot_standby.standby.Identity, applied_lsn: u64) !void {
         if (applied_lsn == 0) return;
-        const floor: @import("../storage/hot_standby/replay_floor.zig").Floor = .{ .cluster_id = identity.cluster_id, .timeline_id = identity.timeline_id, .epoch = identity.epoch, .lsn = applied_lsn };
+        const floor: @import("../replication/hot_standby/replay_floor.zig").Floor = .{ .cluster_id = identity.cluster_id, .timeline_id = identity.timeline_id, .epoch = identity.epoch, .lsn = applied_lsn };
         const source = self.liveRuntimeWriteSource();
         const io = if (source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
         const ledger = try self.hotStandbyRestoreTerminalLedger();
@@ -10584,7 +10657,7 @@ pub const DataServer = struct {
         // The external anchor survives replacing a live generation. Publish it
         // first, so a crash can never expose deleted proofs to an older seed.
         if (previous == null or !try previous.?.covers(floor)) {
-            if (self.hot_standby_cfg.seed_activation_root) |root| try @import("../storage/hot_standby/replay_floor.zig").advance(self.alloc, io, root, floor);
+            if (self.hot_standby_cfg.seed_activation_root) |root| try @import("../replication/hot_standby/replay_floor.zig").advance(self.alloc, io, root, floor);
             try ledger.advanceFloor(floor);
         }
         _ = try ledger.gcStep(4, self, terminalOwnerReclaimed);
@@ -49333,7 +49406,7 @@ fn consumerTests() type {
             defer materialized.deinit(alloc);
             const snapshot_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, materialized.path, alloc, .limited(materialized.size + 1));
             defer alloc.free(snapshot_bytes);
-            try std.testing.expect(@import("../raft/native_snapshot_delegate.zig").isNative(snapshot_bytes));
+            try std.testing.expect(@import("../replication/native_snapshot_delegate.zig").isNative(snapshot_bytes));
             const target_raw_path = try std.fmt.allocPrint(alloc, "{s}/gap-target-projection", .{replica_root});
             defer alloc.free(target_raw_path);
             const target_path = try std.fmt.allocPrint(alloc, "{s}/gap-target-primary", .{replica_root});
@@ -64216,7 +64289,7 @@ fn implementationTests() type {
         test "data runtime terminal floor anchor failure never publishes a partial ledger" {
             const alloc = std.testing.allocator;
             const io = std.testing.io;
-            const floor_mod = @import("../storage/hot_standby/replay_floor.zig");
+            const floor_mod = @import("../replication/hot_standby/replay_floor.zig");
             const Probe = struct {
                 fn admin(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
                     return error.UnexpectedCatalogLookup;

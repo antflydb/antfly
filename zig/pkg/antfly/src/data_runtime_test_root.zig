@@ -269,7 +269,14 @@ test "QuePaxa routed rows survive a linked owner restart" {
     defer a.free(path);
     const binding = mounted.Binding{ .table = "docs", .table_id = 7, .metadata_group = 9, .metadata_incarnation = "11111111111111111111111111111111".* };
     const cfg = Log.Config{ .group = 77, .epoch = 1, .node = 1, .members = .{1}, .application = try binding.applicationId() };
-    var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data" }};
+    var return_binding = binding;
+    return_binding.table = "returning";
+    return_binding.table_id = 10;
+    const return_group = 82;
+    var tables = [_]app.metadata.table_manager.TableRecord{
+        .{ .table_id = 7, .name = "docs", .placement_role = "data" },
+        .{ .table_id = return_binding.table_id, .name = return_binding.table, .placement_role = "data" },
+    };
     var second_cfg = cfg;
     second_cfg.group = 78;
     var second_layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, second_cfg.group, second_cfg.node);
@@ -278,6 +285,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
     var ranges = [_]app.metadata.table_manager.RangeRecord{
         .{ .group_id = cfg.group, .table_id = 7, .start_key = "", .end_key = "t" },
         .{ .group_id = second_cfg.group, .table_id = 7, .start_key = "t", .end_key = null },
+        .{ .group_id = return_group, .range_id = return_group, .table_id = return_binding.table_id, .start_key = "", .end_key = null },
     };
     var snapshot = app.metadata_api.AdminSnapshot{
         .status = .{ .metadata_group_id = 9, .metadata_epoch = 17, .metadata_incarnation = binding.metadata_incarnation, .metrics = .{} },
@@ -292,6 +300,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
     const Catalog = struct {
         store: *CatalogStore = undefined,
         snapshot: *app.metadata_api.AdminSnapshot,
+        reject_publication: std.atomic.Value(bool) = .init(false),
         stale_descriptor: std.atomic.Value(bool) = .init(false),
         catalog_leader_lost: std.atomic.Value(bool) = .init(false),
         pause_next_capture: std.atomic.Value(bool) = .init(false),
@@ -322,6 +331,10 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .policy_publication_status => |id| if (context.row_policy_install_authority) self.store.sqlPolicyPublicationStatusJson(alloc, group, id) else error.Forbidden,
                 else => error.UnexpectedCatalogRequest,
             };
+        }
+        fn validatePublication(ptr: *anyopaque, contract: app.metadata_api.CatalogPublicationContract) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return !self.reject_publication.load(.acquire) and contract.matches(self.snapshot);
         }
         const Routing = app.public_api.table_catalog.TestAdminRoutingAdapter(admin, free);
         fn point(ptr: *anyopaque, _: []const u8, deadline: ?u64) !app.metadata_api.CatalogRoutingSnapshot {
@@ -354,6 +367,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
         .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
         .table_routing_snapshot = Catalog.observedPoint,
         .linearizable_table_routing_snapshot = Catalog.point,
+        .validate_publication = Catalog.validatePublication,
         .free_routing_snapshot = Catalog.Routing.freeRoutingSnapshot,
     } };
     var version: ?u64 = null;
@@ -379,7 +393,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             const create = @import("metadata/storage/raft_apply_contract.zig").SystemCatalogCommand{
                 .expected_revision = 0,
                 .mutation = .{ .action = .create, .kind = .table, .name = binding.table, .table_id = binding.table_id, .storage_name = binding.table },
-                .topology = .{ .create = .{ .expected_transition_generation = 0, .table = tables[0], .ranges = &ranges } },
+                .topology = .{ .create = .{ .expected_transition_generation = 0, .table = tables[0], .ranges = ranges[0..2] } },
             };
             const bytes = try std.json.Stringify.valueAlloc(a, create, .{});
             defer a.free(bytes);
@@ -921,42 +935,135 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(u16, 200), published.status);
             try std.testing.expectEqualStrings("{\"count\":25}", published.body);
 
+            // The routing-only fixture shards above use catalog partitions.
+            // Provision a full-range owner whose physical checkpoint covers
+            // the exact range advertised for this migration.
+            try dir.dir.createDirPath(std.testing.io, "group-82");
+            var return_layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, root, return_group, cfg.node);
+            defer return_layout.deinit(a);
+            var return_options = options;
+            return_options.root = return_layout.root_dir;
+            return_options.mode = .provision;
+            return_options.binding = return_binding;
+            return_options.authority.assignment.genesis.group_id = return_group;
+            return_options.authority.assignment.genesis.table_id = return_binding.table_id;
+            return_options.authority.assignment.intent.record.group_id = return_group;
+            const returning_replica = try Replica.open(&table_host, &peer_routes, return_options);
+            defer returning_replica.deinit();
+            try returning_replica.startFollowing();
+            var full = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, return_binding.table, null)) orelse return error.TableNotFound;
+            defer full.deinit(a);
+            const full_fence = full.fenceForRoute(full.resolveRouteForKey("zulu").?);
+            const return_request: u128 = 420;
+            var identified = try worker_io.concurrent(@TypeOf(table_host).batchIdentified, .{
+                &table_host, a, full_fence, return_binding.table, publish, .none, return_request,
+            });
+            try identified.await(worker_io);
+
             // Export both native and projection state at the last command
             // before the terminal decision. Do not advance this signer while
             // it independently verifies the approved pre-seal image.
-            second_replica.follower.stop();
-            const applied = try second_replica.appliedIndex();
+            returning_replica.follower.stop();
+            const applied = try returning_replica.appliedIndex();
             const returns = @import("replication/return_export.zig");
             const migration: returns.Destination = .{
                 .migration = 420,
-                .group = second_cfg.group,
+                .group = return_group,
                 .incarnation = "22222222222222222222222222222222".*,
                 .voters = &.{cfg.node},
             };
             const limits: returns.Limits = .{ .entries = 64, .snapshot_bytes = 1024 * 1024 };
-            var draft = try second_replica.peer.draftRaftReturn(&second_replica.checkpoint, migration, limits);
+            var draft = try returning_replica.peer.draftRaftReturn(&returning_replica.checkpoint, migration, limits);
             defer draft.deinit();
-            try std.testing.expect(@import("raft/native_snapshot_delegate.zig").isNative(draft.snapshot));
+            try std.testing.expect(@import("replication/native_snapshot_delegate.zig").isNative(draft.snapshot));
             try std.testing.expectEqual(applied + 1, draft.plan.cut);
+            try std.testing.expect(@import("replication/handoff.zig").hasRequestDigests(draft.receipts));
             const Handoff = @import("replication/handoff.zig");
             const authorization: Handoff.Authorization = .{
                 .verification_root = @splat(41),
                 .plan_digest = try draft.plan.digest(),
             };
-            const key = Handoff.voterKey(authorization.verification_root, second_cfg.group, cfg.node);
-            try std.testing.expectError(error.ParentNotSealed, second_replica.peer.attestRaftReturnImage(draft.plan, &second_replica.checkpoint, draft.image(), draft.receipts, key));
+            const key = Handoff.voterKey(authorization.verification_root, return_group, cfg.node);
+            try std.testing.expectError(error.ParentNotSealed, returning_replica.peer.attestRaftReturnImage(draft.plan, &returning_replica.checkpoint, draft.image(), draft.receipts, key));
             const entropy: std.Random.IoSource = .{ .io = std.testing.io };
-            try std.testing.expectEqual(draft.plan.cut, try second_replica.peer.sealForRaft(.{
+            try std.testing.expectEqual(draft.plan.cut, try returning_replica.peer.sealForRaft(.{
                 .cut = draft.plan.cut,
                 .plan_digest = authorization.plan_digest,
             }, entropy.interface(), 32));
-            try std.testing.expectEqual(applied, try second_replica.appliedIndex());
-            const seal = try second_replica.peer.attestRaftReturnImage(draft.plan, &second_replica.checkpoint, draft.image(), draft.receipts, key);
+            try std.testing.expectEqual(applied, try returning_replica.appliedIndex());
+            const seal = try returning_replica.peer.attestRaftReturnImage(draft.plan, &returning_replica.checkpoint, draft.image(), draft.receipts, key);
             try draft.plan.verifyImage(authorization, &.{seal}, draft.image(), draft.receipts);
             var crossed_manifest = draft.image();
             crossed_manifest.manifest = "different application provenance";
             try std.testing.expectError(error.ConflictingHandoff, draft.plan.verifyImage(authorization, &.{seal}, crossed_manifest, draft.receipts));
-            try std.testing.expectError(error.ConfigurationSealed, second_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
+            const target_root = try std.fs.path.join(a, &.{ root, "returned-native" });
+            defer a.free(target_root);
+            const Receiver = struct {
+                fn stage(target: []const u8, catalog_source: app.public_api.table_catalog.CatalogSource, node: u64, shard_binding: mounted.Binding, signed: *const returns.Draft, approval: Handoff.Authorization, seals: []const Handoff.Receipt, fail_publication: bool) !void {
+                    const io = std.testing.io;
+                    var target_apply = try runtime.RaftTableApplyStateMachine.init(a, target, catalog_source, null);
+                    var target_bound = linked_owner_fixture.Bound.init(&target_apply.write_source) catch |err| {
+                        target_apply.deinit();
+                        return err;
+                    };
+                    defer target_bound.deinitOwner();
+                    defer target_apply.deinit();
+                    try target_bound.owner.startApplyControl(io);
+                    target_apply.kernel_owner_source = target_bound.owner;
+                    var target_projection = try host.DataApplyStore.init(a, .{ .root_dir = target, .native_source_delegate = true, .context = target_bound.context.handle });
+                    defer target_projection.deinit();
+                    target_apply.topology_apply_store = &target_projection;
+                    target_projection.native_snapshot_delegate = target_apply.nativeSnapshotDelegate();
+
+                    const WalState = app.raft.storage.WalReplicaState;
+                    var layout = try app.raft.storage.ReplicaPathLayout.initForLocalNode(a, target, signed.plan.target_group, node);
+                    defer layout.deinit(a);
+                    if (fail_publication) {
+                        const source_catalog: *Catalog = @ptrCast(@alignCast(catalog_source.ptr));
+                        source_catalog.reject_publication.store(true, .release);
+                        defer source_catalog.reject_publication.store(false, .release);
+                        try std.testing.expectError(error.CatalogChanged, target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts));
+                        try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                        return;
+                    }
+                    try target_apply.stageNativeRaftReturn(node, shard_binding, signed.plan, approval, seals, signed.image(), signed.receipts);
+                    const current = (try target_projection.latestBatch(signed.plan.target_group)) orelse return error.MissingHandoffOrigin;
+                    try std.testing.expectEqual(signed.plan.cut, current.commit_index);
+                    var restored = (try target_bound.owner.readSource().lookupGroupLocal(a, signed.plan.target_group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
+                    defer restored.deinit(a);
+                    try std.testing.expectEqualStrings("{\"count\":25}", restored.json);
+
+                    const builder = host.dataApplySnapshotBuilder(&target_projection);
+                    const capture = (try builder.prepareSnapshot(signed.plan.target_group, signed.plan.cut)) orelse return error.IncompleteHandoff;
+                    defer capture.deinit();
+                    var materialized = try capture.materialize(a);
+                    defer materialized.deinit(a);
+                    try std.testing.expect(materialized == .artifact);
+                    const bytes = try materialized.artifact.readAll(a);
+                    defer a.free(bytes);
+                    try @import("data/native_raft_return.zig").verifyProjection(a, signed.plan.target_group, signed.plan.cut, approval.plan_digest, bytes);
+
+                    try std.testing.expectError(error.RaftReplicaSealed, WalState.init(a, layout, .{}));
+                    const RawAdmission = struct {
+                        pub fn verifyRaftReturn(_: @This(), _: u64, _: u64, _: [32]u8, _: u64) !void {
+                            return error.WrongHandoffApplication;
+                        }
+                    };
+                    try std.testing.expectError(error.ConflictingHandoff, WalState.initReturning(a, target, node, .{}, signed.plan, approval.plan_digest, RawAdmission{}));
+                    const prepared = try @import("data/native_raft_return.zig").derive(a, signed.plan, approval.plan_digest, signed.image(), signed.receipts);
+                    defer prepared.deinit(a);
+                    const persisted = try @import("raft/storage/snapshot_payload_store.zig").readAlloc(a, io, layout.snapshot_dir, signed.plan.cut, prepared.term);
+                    defer a.free(persisted);
+                    try std.testing.expectEqualSlices(u8, prepared.image.bytes, persisted);
+                }
+            };
+            // Recreate every destination application and storage handle
+            // before retrying the same stage.
+            for (0..3) |stage_attempt| {
+                var receiving = try worker_io.concurrent(Receiver.stage, .{ target_root, catalog, cfg.node, return_binding, &draft, authorization, &.{seal}, stage_attempt == 0 });
+                try receiving.await(worker_io);
+            }
+            try std.testing.expectError(error.ConfigurationSealed, returning_replica.peer.submit(999, "put:stale=yes", entropy.interface(), 32));
         }
     }
 }

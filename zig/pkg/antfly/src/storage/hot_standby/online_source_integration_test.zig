@@ -30,7 +30,7 @@ test "relational index system native rewrite source clock is forwarded by durabl
 
 fn sourceOutboxRecovery(native_authority: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
-    const primary_mod = @import("primary.zig");
+    const primary_mod = @import("../../replication/hot_standby/primary.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

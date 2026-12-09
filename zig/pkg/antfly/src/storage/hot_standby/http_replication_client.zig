@@ -25,9 +25,9 @@ const http_common = @import("antfly_local_sources").common_http_http_common;
 const internal_api = @import("../../internal/mod.zig");
 const routes = @import("../../raft/transport/routes.zig");
 const http_internal = @import("http_internal.zig");
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const validation = @import("validation.zig");
 
 var test_path_counter: u64 = 0;

@@ -51,7 +51,7 @@ pub const ManagedHostConfig = struct {
 };
 
 pub const ManagedHostDeps = struct {
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate = null,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate = null,
     host: host_mod.HostDeps = .{},
     metadata_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     data_snapshot_builder: ?state_machine.SnapshotBuilder = null,
@@ -70,7 +70,7 @@ pub const ManagedHttpHostConfig = struct {
 };
 
 pub const ManagedHttpHostDeps = struct {
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate = null,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate = null,
     http: host_mod.HttpHostDeps = .{},
     metadata_snapshot_builder: ?state_machine.SnapshotBuilder = null,
     data_snapshot_builder: ?state_machine.SnapshotBuilder = null,
@@ -884,7 +884,7 @@ const DataApplySnapshotBuilder = struct {
         snapshot: []const u8,
     ) !void {
         const store: *data_apply_client.RaftApplyStore = @ptrCast(@alignCast(ptr));
-        if (@import("native_snapshot_delegate.zig").isNative(snapshot)) {
+        if (@import("../replication/native_snapshot_delegate.zig").isNative(snapshot)) {
             const delegate = store.native_snapshot_delegate orelse return error.NativeSnapshotRequired;
             return delegate.install(delegate.ptr, alloc, store.handle.?, group_id, commit_index, snapshot);
         }
@@ -1062,7 +1062,7 @@ fn prepareHostDeps(
     data_snapshot_builder: ?state_machine.SnapshotBuilder,
     read_state_observer: ?state_machine.ReadStateObserver,
     data_apply_storage_context: ?*anyopaque,
-    native_snapshot_delegate: ?@import("native_snapshot_delegate.zig").Delegate,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate,
     raft_returns: []const return_admission.Binding,
 ) !PreparedHostDeps {
     if (raft_returns.len != 0) {

@@ -42,9 +42,15 @@ pub const PayloadReceipt = struct {
     manifest_digest: [32]u8,
 
     pub fn matchesInline(self: PayloadReceipt, data: []const u8) bool {
-        if (self.payload_len != data.len or self.manifest_len != 0) return false;
+        return self.matchesImage(data, "");
+    }
+
+    pub fn matchesImage(self: PayloadReceipt, data: []const u8, manifest: []const u8) bool {
+        if (self.payload_len != data.len or self.manifest_len != manifest.len) return false;
         var hash = Sha256.init(.{});
         updateDigestIdentity(&hash, self.identity.index, self.identity.term, self.payload_len);
+        updateManifestIdentity(&hash, self.manifest_len);
+        hash.update(manifest);
         hash.update(data);
         return std.mem.eql(u8, &hash.finalResult(), &self.digest);
     }

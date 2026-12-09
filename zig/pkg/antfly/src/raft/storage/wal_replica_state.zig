@@ -146,6 +146,7 @@ pub const WalReplicaState = struct {
     // Keeping that prefix also prevents them from skipping the guard when
     // they find the newer Raft checkpoint later in the WAL.
     const return_guard_magic = handoff.Receipt.magic ++ "QRR1";
+    const image_return_guard_magic = handoff.Receipt.magic ++ "QRN1";
     const ReturnGuard = [return_guard_magic.len + 32]u8;
 
     /// Prepare fresh Raft storage and its application image behind an
@@ -164,14 +165,65 @@ pub const WalReplicaState = struct {
         application: anytype,
     ) !void {
         try plan.verify(authorization, seals, snapshot, receipts);
+        var self = try openReturnStaging(alloc, base_dir, node, plan, authorization.plan_digest, null);
+        defer self.deinit();
+
+        // Raft disseminates the staged image, including the replay controls.
+        const staged = try application.stageRaftReturn(alloc, plan, authorization, seals, snapshot, receipts);
+        defer alloc.free(staged);
+        try self.persistReturnSnapshot(plan, 1, .{ .bytes = staged });
+    }
+
+    /// Install a derived application image while the WAL excludes every
+    /// ordinary Raft opener. The application binds derivation and installation
+    /// to the same replica root.
+    pub fn stageRaftReturnImage(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        plan: handoff.ReturnPlan,
+        authorization: handoff.Authorization,
+        seals: []const handoff.Receipt,
+        snapshot: ReturnImage,
+        receipts: []const handoff.ReplayReceipt,
+        application: anytype,
+    ) !void {
+        try plan.verifyImage(authorization, seals, snapshot, receipts);
+        const prepared = try @TypeOf(application).deriveRaftReturnImage(alloc, plan, authorization.plan_digest, snapshot, receipts);
+        defer prepared.deinit(alloc);
+        if (prepared.image.len() > snapshot_payload_store.max_payload_bytes or
+            prepared.image.manifest.len > snapshot_payload_store.max_application_manifest_bytes)
+            return error.SnapshotPayloadTooLarge;
+        var self = try openReturnStaging(alloc, base_dir, node, plan, authorization.plan_digest, application);
+        defer self.deinit();
+        if (self.wal.lastLsn() == 1) {
+            try application.installRaftReturnImage(alloc, plan, prepared.image.bytes);
+        }
+        try self.persistReturnSnapshot(plan, prepared.term, prepared.image);
+    }
+
+    const ReturnImage = @import("../../replication/return_image.zig").Image;
+
+    fn openReturnStaging(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        plan: handoff.ReturnPlan,
+        authorized: [32]u8,
+        image_application: anytype,
+    ) !WalReplicaState {
         if (std.mem.indexOfScalar(u64, plan.target_voters, node) == null) return error.UnknownTargetVoter;
-        const guard: ReturnGuard = return_guard_magic.* ++ authorization.plan_digest;
+        // A guard written by the raw installer cannot authorize resuming a
+        // native installation that skipped its empty-destination check.
+        const image_return = @TypeOf(image_application) != @TypeOf(null);
+        const magic_prefix = if (image_return) image_return_guard_magic else return_guard_magic;
+        const guard: ReturnGuard = magic_prefix.* ++ authorized;
         var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
         defer layout.deinit(alloc);
         var self = try openOwner(alloc, layout, .{});
-        defer self.deinit();
-        const last_lsn = self.wal.lastLsn();
-        if (last_lsn == 0) {
+        errdefer self.deinit();
+        if (self.wal.lastLsn() == 0) {
+            if (image_return) try image_application.validateFreshRaftReturn(alloc, plan.target_group);
             if (try self.wal.append(&guard) != 1) return error.InvalidReplicaState;
         } else {
             const first = try self.wal.readAt(alloc, 1) orelse return error.ConflictingHandoff;
@@ -179,38 +231,39 @@ pub const WalReplicaState = struct {
             if (!std.mem.eql(u8, first.data, &guard)) return error.ConflictingHandoff;
         }
         try self.wal.sync(true);
+        self.return_guard = guard;
+        return self;
+    }
 
-        // The guard itself is durable before any application changes. A
-        // failed application stage can resume with the same authorization.
-        // Raft disseminates the image produced by the staged generation.
-        // The sealed source snapshot alone does not include replay controls.
-        const staged_snapshot = try application.stageRaftReturn(alloc, plan, authorization, seals, snapshot, receipts);
-        defer alloc.free(staged_snapshot);
-
-        const conf: raft_engine.core.ConfState = .{ .voters = @constCast(plan.target_voters) };
-        const bootstrap_term = 1;
-        if (last_lsn > 1) {
+    fn persistReturnSnapshot(self: *WalReplicaState, plan: handoff.ReturnPlan, term: u64, image: ReturnImage) !void {
+        if (self.wal.lastLsn() > 1) {
+            const guard = self.return_guard orelse return error.ConflictingHandoff;
             try self.recoverStateWithReturnGuard(&guard);
             if (self.completed_applied_index != plan.cut or self.durable_last_index != plan.cut or
-                self.durable_hard_state.current_term != bootstrap_term or
-                self.durable_hard_state.commit_index != plan.cut or
-                self.durable_snapshot.index != plan.cut or self.durable_snapshot.term != bootstrap_term or
+                self.durable_hard_state.current_term != term or self.durable_hard_state.commit_index != plan.cut or
+                self.durable_snapshot.index != plan.cut or self.durable_snapshot.term != term or
                 !std.mem.eql(u64, self.store.snapshot_state.metadata.conf_state.voters, plan.target_voters))
                 return error.ConflictingHandoff;
             const snapshot_receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
-            if (!snapshot_receipt.matchesInline(staged_snapshot)) return error.ConflictingHandoff;
+            if (!snapshot_receipt.matchesImage(image.bytes, image.manifest)) return error.ConflictingHandoff;
             return;
         }
-        const raft_snapshot: raft_engine.core.types.Snapshot = .{
-            .metadata = .{ .index = plan.cut, .term = bootstrap_term, .conf_state = conf },
-            .data = staged_snapshot,
+        const snapshot: raft_engine.core.types.Snapshot = .{
+            .metadata = .{ .index = plan.cut, .term = term, .conf_state = .{ .voters = @constCast(plan.target_voters) } },
+            .data = &.{},
         };
-        try self.publishSnapshotPayload(raft_snapshot);
-        try self.store.applySnapshot(metadataOnlySnapshot(raft_snapshot));
-        self.store.setHardState(.{ .commit_index = plan.cut, .current_term = bootstrap_term });
+        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifactWithReceipt(
+            self.alloc,
+            self.io_impl.io(),
+            self.layout.snapshot_dir,
+            plan.cut,
+            term,
+            image,
+        );
+        try self.store.applySnapshot(snapshot);
+        self.store.setHardState(.{ .commit_index = plan.cut, .current_term = term });
         self.applied_index = plan.cut;
         self.completed_applied_index = plan.cut;
-        self.return_guard = guard;
         try self.persist(.ready);
         try self.wal.sync(true);
     }

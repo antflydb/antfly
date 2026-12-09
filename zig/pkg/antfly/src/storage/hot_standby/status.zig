@@ -22,11 +22,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const fencing = @import("fencing.zig");
-const primary_mod = @import("primary.zig");
+const fencing = @import("../../replication/hot_standby/fencing.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
 const slot_store = @import("slot_store.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 
 var test_path_counter: u64 = 0;
 
