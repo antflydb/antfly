@@ -28,6 +28,8 @@ const metadata = @import("../metadata/api.zig");
 const ReadSafetyBarrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
 const types = @import("antfly_local_sources").storage_db_types;
 const runtime = @import("runtime.zig");
+const KernelOwner = @import("../api/kernel_owner_source.zig").ProvisionedKernelOwnerSource;
+const OwnerDescriptor = @import("../storage/kernel_owner_descriptor.zig").Descriptor;
 const protocol = @import("../common/data_raft_protocol.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const shard_work = @import("quepaxa_work.zig");
@@ -996,7 +998,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer admission.deinit();
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);
-                    try self.checkRouting(a, table, fence, &routing, req, may_have_effects != null);
+                    try self.checkRouting(table, fence, &routing, req, may_have_effects != null);
+                    var owner = try self.preflightRows(a, req, fence, routing.snapshot.value, deadline, cancellation);
+                    defer if (owner) |*value| value.deinit(a);
                     if (work.identity) |identity| {
                         if (try self.peer.committedRequest(a, identity.id)) |original| {
                             defer original.content.deinit(a);
@@ -1059,7 +1063,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (try projection.currentMergeSourceState(temp, group)) != null or
                             (try projection.currentMergeReceiverState(temp, group)) != null) return error.TopologyChanged;
                     }
-                    encoded = try self.encodeRows(a, req, fence, routing.snapshot.value, deadline, required);
+                    encoded = try self.encodeRows(a, req, required, if (owner) |*value| value.view() else null);
                     if (work.identity) |identity| {
                         const batch = encoded;
                         defer a.free(batch);
@@ -1125,32 +1129,44 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
         }
 
-        fn encodeRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, active: u16) ![]u8 {
+        fn preflightRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, fence: metadata.CatalogRouteFence, snapshot: metadata.CatalogRoutingSnapshot, deadline: u64, cancellation: types.CancellationToken) !?KernelOwner.LoadedDescriptor {
             const table = self.binding.table;
-            const Owner = @import("../api/kernel_owner_source.zig").ProvisionedKernelOwnerSource;
-            var owner: ?Owner.LoadedDescriptor = if (comptime linked_storage) descriptor: {
-                const owner_source = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-                const capabilities = self.apply.write_source.catalog.vtable;
-                // Table-scoped projections carry the physical definition.
-                // Compact catalog-wide projections may omit it.
-                if (capabilities.linearizable_table_routing_snapshot != null or capabilities.table_routing_snapshot_with_budget != null)
-                    break :descriptor try owner_source.loadDescriptorFromRoutingSnapshot(a, fence.route.group_id, table, snapshot);
-                break :descriptor try owner_source.loadDescriptorWithDeadline(a, fence.route.group_id, table, deadline);
-            } else null;
-            defer if (owner) |*value| value.deinit(a);
-            if (owner) |value| {
-                const observed = value.catalog_observation orelse return error.TopologyChanged;
-                if (!observed.eql(.fromSnapshot(snapshot)) or value.identity.table_id != fence.table_id or
-                    value.identity.shard_id != fence.route.identity_namespace.shard_id or value.identity.range_id != fence.route.range_id or
-                    value.restore != null or value.initial_child_bootstrap_json != null) return error.TopologyChanged;
+            const source = &self.apply.write_source;
+            const capabilities = source.catalog.vtable;
+            const has_point = capabilities.linearizable_table_routing_snapshot != null or capabilities.table_routing_snapshot_with_budget != null;
+            if (!linked_storage or !has_point) {
+                try source.preflightDenseRepairWriteAdmission(fence.route.group_id, table);
+                if (req.writes.len != 0 or req.transforms.len != 0) try source.preflightGroupedSourceWriteAdmission(a, fence.route.group_id, table, req);
             }
+            if (comptime linked_storage) {
+                const owner_source = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+                var owner = if (has_point)
+                    try owner_source.loadDescriptorFromRoutingSnapshot(a, fence.route.group_id, table, snapshot)
+                else
+                    try owner_source.loadDescriptorWithDeadline(a, fence.route.group_id, table, deadline);
+                errdefer owner.deinit(a);
+                const observed = owner.catalog_observation orelse return error.TopologyChanged;
+                if (!observed.eql(.fromSnapshot(snapshot)) or owner.identity.table_id != fence.table_id or
+                    owner.identity.shard_id != fence.route.identity_namespace.shard_id or owner.identity.range_id != fence.route.range_id or
+                    owner.restore != null or owner.initial_child_bootstrap_json != null) return error.TopologyChanged;
+                if (has_point) try owner_source.preflightReplicatedWrite(a, fence.route.group_id, table, &owner, req, .{
+                    .deadline_ns = deadline,
+                    .deadline_io = source.catalog.budget(null).io,
+                    .cancellation = cancellation,
+                });
+                return owner;
+            }
+            return null;
+        }
+
+        fn encodeRows(self: *@This(), a: std.mem.Allocator, req: types.BatchRequest, active: u16, owner: ?OwnerDescriptor) ![]u8 {
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
             var proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(req, active, time);
             proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
-            return runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, active, time, if (owner) |*v| v.view() else null);
+            return runtime.DataServer.encodeAdmittedTableBatch(a, self.binding.table, proposal, active, time, owner);
         }
 
-        fn checkRouting(self: *@This(), a: std.mem.Allocator, table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool) !void {
+        fn checkRouting(self: *@This(), table: []const u8, fence: metadata.CatalogRouteFence, routing: *const catalog.AuthoritativeTableRoutingSnapshot, req: types.BatchRequest, grouped: bool) !void {
             const group = self.peer.log.config.group;
             const record = catalog.findTableByName(routing.snapshot.value.tables, table) orelse return error.TopologyChanged;
             if (routing.has_dag or record.sql_persistence != null or record.sql_materialized_view_id != null or
@@ -1170,8 +1186,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             for (req.transforms) |row| try checkKey(routing, fence, row.key);
             for (req.deletes) |key| try checkKey(routing, fence, key);
             for (req.predicates) |predicate| try checkKey(routing, fence, predicate.key);
-            try self.apply.write_source.preflightDenseRepairWriteAdmission(group, table);
-            if (req.writes.len != 0 or req.transforms.len != 0) try self.apply.write_source.preflightGroupedSourceWriteAdmission(a, group, table, req);
         }
     };
 }

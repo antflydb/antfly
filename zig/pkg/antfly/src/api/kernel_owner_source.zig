@@ -4209,11 +4209,44 @@ pub const ProvisionedKernelOwnerSource = struct {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         var lease = try self.acquire(group_id, table_name);
         defer lease.deinit();
-        if (!try lease.owner().preflightWriteAdmissionJson(table_name, "")) return {};
+        try preflightGroupedSourceBatch(&lease, alloc, table_name, req);
+        return {};
+    }
+
+    fn preflightGroupedSourceBatch(lease: *Lease, alloc: std.mem.Allocator, table_name: []const u8, req: db_types.BatchRequest) !void {
+        if (!try lease.owner().preflightWriteAdmissionJson(table_name, "")) return;
         const encoded = try table_writes.encodeStorageKernelBatchRequest(alloc, req);
         defer alloc.free(encoded);
         _ = try lease.owner().preflightWriteAdmissionJson(table_name, encoded);
-        return {};
+    }
+
+    /// Check the local storage owner for a replicated write admitted against
+    /// this descriptor. Release the lease before proposing or applying it.
+    pub fn preflightReplicatedWrite(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        descriptor: *const LoadedDescriptor,
+        req: db_types.BatchRequest,
+        context: request_operation.RequestContext,
+    ) !void {
+        if (descriptor.sql_persistence != null) return error.SqlRelationOwnerChanged;
+        const normalized = try platformDeadlineContext(context);
+        const controls = descriptor.readControls(.{
+            .execution_deadline_ns = normalized.deadline_ns,
+            .cancellation = normalized.cancellation,
+        });
+        var lease = self.acquireDescriptorWithMode(group_id, table_name, descriptor.path, descriptor.view(), false, .resident, controls) catch |err| switch (err) {
+            error.StorageKernelOwnerStaleDescriptor => return error.TopologyChanged,
+            else => return err,
+        };
+        defer lease.deinit();
+        if (req.writes.len != 0 or req.transforms.len != 0) {
+            try preflightGroupedSourceBatch(&lease, alloc, table_name, req);
+        } else {
+            try lease.owner().preflightWriteAdmission(table_name);
+        }
     }
 
     fn preflightWriteAdmissionGroupLocal(
