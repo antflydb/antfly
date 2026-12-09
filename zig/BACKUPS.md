@@ -392,6 +392,17 @@ On the 512-document fixture it was 8.336 s and 6.428 s respectively. The two
 commands reported identical inventories for each archive. Peak RSS on the
 larger fixture was 104.7 MiB with staging and 105.0 MiB with direct reads.
 
+After validating every document against the expansion limits, encrypted
+inspection reuses that admission when it rereads the same authenticated
+blocks for the inventory. The source and each reloaded group still have to
+match the validated archive. Five paired Debug CLI trials on macOS arm64
+measured 0.966 s before the change and 0.700 s afterward on a 39,754-byte
+AES-encrypted AFB1 fixture with 512 individually compressed documents of
+about 256 KiB each after expansion. On a 22,467,435-byte XChaCha20 archive
+with 512 documents written by the current Lite exporter, the medians were
+3.607 s and 3.619 s. Each pair produced identical inventory reports with
+peak process RSS within 0.1 MiB of the previous build on both fixtures.
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current

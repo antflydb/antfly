@@ -3666,6 +3666,48 @@ test "backup preflight document decompression respects expanded byte limit" {
     defer a.free(document_limited);
     try std.testing.expect(std.mem.indexOf(u8, document_limited, "\"failure_code\":\"limit_exceeded\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, document_limited, "\"scan_complete\":false") != null);
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const encrypted = try encryptPreflightFixture(a, io, root, path);
+    defer a.free(encrypted.key);
+    defer a.free(encrypted.archive);
+    const sealed = try openInputFile(io, encrypted.archive);
+    defer sealed.close(io);
+    const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+    var keys: Keyring = .{ .alloc = a, .io = io, .path = encrypted.key };
+    var pinned = try @import("../encrypted_backup.zig").IndexedFile.init(a, io, sealed, keys.provider(), 1 << 20, 1 << 20);
+    defer pinned.deinit();
+
+    counter = .{};
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, portable_backup.inspectEncryptedPortableBlocks(a, &pinned, .{ .max_logical_bytes = inspected.logical_bytes - 1 }, &counter, InspectionCounter.visit));
+    try std.testing.expectEqual(@as(usize, 0), counter.blocks);
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, portable_backup.inspectEncryptedPortableBlocks(a, &pinned, .{ .max_document_bytes = decoded.len - 1 }, &counter, InspectionCounter.visit));
+    try std.testing.expectEqual(@as(usize, 0), counter.blocks);
+    const sealed_inspection = try portable_backup.inspectEncryptedPortableBlocks(a, &pinned, .{ .max_logical_bytes = inspected.logical_bytes }, &counter, InspectionCounter.visit);
+    try std.testing.expectEqual(inspected.logical_bytes, sealed_inspection.logical_bytes);
+    try std.testing.expectEqual(inspected.fingerprint, sealed_inspection.fingerprint);
+    try std.testing.expectEqual(@as(u64, 1), counter.documents);
+
+    // The visitor runs after expansion admission. A writer that ignores the
+    // shared lock still must prevent a successful inspection of this source.
+    const Mutator = struct {
+        file: std.Io.File,
+        io: std.Io,
+
+        fn visit(self: *@This(), kind: backup_codec.BlockType, _: []const u8) !void {
+            if (kind != .document_batch) return;
+            const size = (try self.file.stat(self.io)).size;
+            var last: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), try self.file.readPositionalAll(self.io, &last, size - 1));
+            last[0] ^= 1;
+            try self.file.writePositionalAll(self.io, &last, size - 1);
+        }
+    };
+    const writable = try std.Io.Dir.openFileAbsolute(io, encrypted.archive, .{ .mode = .read_write });
+    defer writable.close(io);
+    var mutator: Mutator = .{ .file = writable, .io = io };
+    try std.testing.expectError(error.SourceFileChanged, portable_backup.inspectEncryptedPortableBlocks(a, &pinned, .{ .max_logical_bytes = inspected.logical_bytes }, &mutator, Mutator.visit));
 }
 
 test "backup preflight bounds outer expansion before allocation" {

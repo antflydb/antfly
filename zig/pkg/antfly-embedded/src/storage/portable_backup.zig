@@ -3212,8 +3212,13 @@ pub fn inspectPortableReader(
     try validatePortableImportReader(alloc, &reader, .{ .cancellation = options.cancellation, .detach_uncoordinated_cohort = true });
     const fingerprint = try reader.verifiedFingerprint();
     const format_version = (try reader.readHeader()).format_version;
+    const logical_bytes = reader.logical_bytes;
     if (comptime visitor) |visit| {
         try reader.reset(alloc);
+        // Indexed ciphertext reads compare every cache refill to the original
+        // authenticated plaintext. After a complete budget check, those reads
+        // can reuse the nested document admission from the validated pass.
+        reader.replays_admitted_documents = raw.encrypted != null and raw.view == null;
         if (options.metadata_first and metadata.complete) {
             for (metadata.blocks.items) |payload| {
                 try options.cancellation.check();
@@ -3243,7 +3248,7 @@ pub fn inspectPortableReader(
     return .{
         .format_version = format_version,
         .size_bytes = source_size,
-        .logical_bytes = reader.logical_bytes,
+        .logical_bytes = logical_bytes,
         .fingerprint = fingerprint,
     };
 }
@@ -3281,6 +3286,7 @@ const InspectionReader = struct {
     options: FileInspectionOptions,
     logical_bytes: u64 = 0,
     capture_metadata: ?*InspectionMetadata = null,
+    replays_admitted_documents: bool = false,
 
     fn readHeader(self: *@This()) !backup_codec.FileHeader {
         return self.inner.readHeader();
@@ -3308,9 +3314,10 @@ const InspectionReader = struct {
                 else => return err,
             };
         }
-        // A document may be compressed inside an already decoded block. Charge
-        // its expansion on every inspection pass, before invoking any visitor.
-        if (block.block_type == .document_batch) {
+        // A document may be compressed inside an already decoded block.
+        // Charge its expansion before visiting it unless this exact block
+        // has already been admitted and each reread pins its plaintext.
+        if (block.block_type == .document_batch and !self.replays_admitted_documents) {
             const entries = try backup_codec.decodeDocumentBatchBorrowed(alloc, block.payload);
             defer alloc.free(entries);
             for (entries) |entry| {
