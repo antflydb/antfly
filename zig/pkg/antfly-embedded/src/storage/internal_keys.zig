@@ -18,6 +18,7 @@ const Sha256 = @import("antfly_hash").Sha256;
 const coverage_identity = @import("coverage_identity.zig");
 const Allocator = std.mem.Allocator;
 
+pub const owner_catalog_initialized_key = "\x00\x00__metadata__:owner_catalog_initialized";
 pub const public_schema_json_key = "\x00\x00__metadata__:schema_json";
 
 pub const user_namespace: u8 = 0x01;

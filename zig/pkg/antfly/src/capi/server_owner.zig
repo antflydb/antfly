@@ -3746,6 +3746,41 @@ pub fn storageOwnerTargetAdvanced(
     notify(observer.ctx, .fromSlice(table_name), group_id, event.target_sequence orelse 0, @intFromBool(event.target_sequence != null), .fromSlice(identities_json orelse ""));
 }
 
+const OpeningLookupBridge = struct {
+    const Observer = @typeInfo(@FieldType(db_mod.OpenOptions, "primary_open_observer")).optional.child;
+
+    alloc: std.mem.Allocator,
+    table: []const u8,
+    observer: kernel_owner_abi.OpeningLookupObserver,
+    reader: ?Observer.Reader = null,
+
+    fn change(ptr: *anyopaque, reader: ?Observer.Reader) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (reader) |available| {
+            self.reader = available;
+            self.observer.change.?(self.observer.ctx, self, lookup);
+        } else {
+            self.observer.change.?(self.observer.ctx, null, null);
+            self.reader = null;
+        }
+    }
+
+    fn lookup(ptr: ?*anyopaque, request: *const kernel_owner_abi.JsonOperationRequest, out: *kernel_owner_abi.VersionedOwnedBytes) callconv(.c) kernel_owner_abi.Status {
+        out.* = .{};
+        const self: *@This() = @ptrCast(@alignCast(ptr orelse return .invalid_argument));
+        if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+        if (!std.mem.eql(u8, self.table, request.table_name.slice())) return .invalid_argument;
+        const reader = self.reader orelse return storageOwnerStatusFromError(error.StorageReadTemporarilyUnavailable);
+        var parsed = std.json.parseFromSlice(table_reads_api.StorageKernelLookupWireRequest, self.alloc, request.request_json.slice(), .{}) catch return .invalid_argument;
+        defer parsed.deinit();
+        var result = (reader.lookup(reader.ptr, self.alloc, parsed.value.key, parsed.value.options()) catch |err| return storageOwnerStatusFromError(err)) orelse return .not_found;
+        defer result.deinit(self.alloc);
+        const bytes = dupBytes(result.json) catch return .out_of_memory;
+        out.* = .{ .buffer = .{ .ptr = bytes.ptr, .len = @intCast(bytes.len) }, .version = result.version orelse 0 };
+        return .ok;
+    }
+};
+
 pub fn storageOwnerOpen(
     request: *const kernel_owner_abi.OpenRequest,
     out_owner: *?*anyopaque,
@@ -3967,6 +4002,20 @@ pub fn storageOwnerOpen(
     defer if (!success) if (owned_policy_issuer) |issuer| alloc.free(issuer);
     const handle = alloc.create(Handle) catch return .out_of_memory;
     defer if (!success) alloc.destroy(handle);
+    var opening_bridge: OpeningLookupBridge = .{ .alloc = alloc, .table = table_name, .observer = request.opening_lookup };
+    if (request.opening_lookup.change != null and open_options.background_derived_replay_on_open and request.restore.required == 0) {
+        if (identity_namespace) |ns| open_options.primary_open_observer = .{
+            .ptr = &opening_bridge,
+            .change = OpeningLookupBridge.change,
+            .table = table_name,
+            .policy_secret = owned_policy_secret,
+            .policy_issuer = owned_policy_issuer,
+            .namespace = ns,
+            .root_generation = request.lsm_root_generation,
+            .schema_json = request.schema_json.slice(),
+            .indexes_json = request.indexes_json.slice(),
+        };
+    }
     handle.* = .{
         .alloc = alloc,
         .db = db_mod.DB.open(alloc, path, open_options) catch |err| {

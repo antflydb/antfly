@@ -27,7 +27,7 @@ const failure_abi = @import("runtime_failure_abi");
 // Version 93 adds capture-only direct preparation and immutable effect replay.
 // The high bit distinguishes the v0.3.x owner layout from main.
 /// A repair owner reports when another bounded slice is runnable.
-pub const abi_version: u32 = 0x8000_0062;
+pub const abi_version: u32 = 0x8000_0063;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1075,6 +1075,15 @@ pub const RestoreAdmission = extern struct {
     native_manifest_sha256: BorrowedBytes = .{},
 };
 
+pub const OpeningLookup = *const fn (?*anyopaque, *const JsonOperationRequest, *VersionedOwnedBytes) callconv(.c) Status;
+
+pub const OpeningLookupObserver = extern struct {
+    ctx: ?*anyopaque = null,
+    // A null function withdraws the capability and drains its borrowers
+    // synchronously before the opening owner's stack frame can unwind.
+    change: ?*const fn (?*anyopaque, ?*anyopaque, ?OpeningLookup) callconv(.c) void = null,
+};
+
 pub const OpenRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -1121,6 +1130,7 @@ pub const OpenRequest = extern struct {
     /// must reject active-policy reads and writes rather than assume a role.
     row_policy_authority_secret: BorrowedBytes = .{},
     row_policy_authority_issuer: BorrowedBytes = .{},
+    opening_lookup: OpeningLookupObserver = .{},
 };
 
 pub const JsonOperationRequest = extern struct {

@@ -590,6 +590,85 @@ pub const LiteQuerySnapshot = struct {
     }
 };
 
+pub const PrimaryOpenObserver = struct {
+    ptr: *anyopaque,
+    change: *const fn (*anyopaque, ?Reader) void,
+
+    table: []const u8,
+    policy_secret: ?[]const u8 = null,
+    policy_issuer: ?[]const u8 = null,
+    namespace: doc_identity.Namespace,
+    root_generation: u64,
+    schema_json: []const u8,
+    indexes_json: []const u8,
+
+    fn matches(self: PrimaryOpenObserver, db: *DB) !bool {
+        if (!db.core.identity_namespace.eql(self.namespace) or db.core.root_generation != self.root_generation or
+            db.local_execution.restore_staging_required.load(.acquire) or db.local_execution.initial_child_hidden.load(.acquire) or
+            try db.childGenerationSourceDefersOwnerCatalog()) return false;
+        if (self.schema_json.len != 0 and try db.childGenerationSourcePinsSchemaJson(self.schema_json)) return false;
+        const schema = try db.core.getStoreValue(db.alloc, public_schema_json_key);
+        defer if (schema) |value| db.alloc.free(value);
+        if (!std.mem.eql(u8, schema orelse "", self.schema_json)) return false;
+        const indexes = (try db.core.getStoreValue(db.alloc, internal_keys.owner_catalog_initialized_key)) orelse return false;
+        defer db.alloc.free(indexes);
+        return !std.mem.eql(u8, indexes, "1") and std.mem.eql(u8, indexes, self.indexes_json);
+    }
+
+    pub const Reader = struct {
+        ptr: *anyopaque,
+        lookup: *const fn (*anyopaque, Allocator, []const u8, types.LookupOptions) anyerror!?types.LookupResult,
+    };
+
+    const Window = struct {
+        db: *DB,
+        observer: PrimaryOpenObserver,
+        fn change(opaque_window: *anyopaque, available: bool) void {
+            const window: *@This() = @ptrCast(@alignCast(opaque_window));
+            window.observer.change(window.observer.ptr, if (available) .{ .ptr = window.db, .lookup = lookup } else null);
+        }
+
+        fn lookup(ptr: *anyopaque, alloc: Allocator, key: []const u8, opts: types.LookupOptions) anyerror!?types.LookupResult {
+            const db: *DB = @ptrCast(@alignCast(ptr));
+            if (key.len == 0 or internal_keys.isInternalUserKey(key) or internal_keys.isControlRecordKey(key) or
+                !db.core.byteRange().contains(key) or db.local_execution.restore_staging_required.load(.acquire) or
+                db.local_execution.initial_child_hidden.load(.acquire)) return error.StorageReadTemporarilyUnavailable;
+            // The ordinary owner handles private controls and derived fields
+            // after activation. A point read may project primary fields only.
+            inline for (comptime std.meta.fieldNames(types.LookupOptions)) |name| {
+                if (comptime !(std.mem.eql(u8, name, "fields") or std.mem.eql(u8, name, "include_all_fields") or
+                    std.mem.eql(u8, name, "output_exact") or std.mem.eql(u8, name, "privacy_policy_version") or
+                    std.mem.eql(u8, name, "row_policy_database") or std.mem.eql(u8, name, "row_policy_principal_proof") or
+                    std.mem.eql(u8, name, "execution_io") or std.mem.eql(u8, name, "execution_deadline_ns") or std.mem.eql(u8, name, "cancellation")))
+                {
+                    const value = @field(opts, name);
+                    switch (@typeInfo(@TypeOf(value))) {
+                        .optional => if (value != null) return error.StorageReadTemporarilyUnavailable,
+                        .pointer => if (value.len != 0) return error.StorageReadTemporarilyUnavailable,
+                        else => if (value != @field(types.LookupOptions{}, name)) return error.StorageReadTemporarilyUnavailable,
+                    }
+                }
+            }
+            const special = db_query_projection.buildLookupFieldSelectionPlan(opts).special;
+            if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.StorageReadTemporarilyUnavailable;
+            try checkLookupOptionsActive(opts);
+            var view = db.core.acquireSchemaView();
+            defer if (view) |*v| v.release();
+            var read = try db.core.store.beginProbeTxn();
+            defer read.abort();
+            if (internal_keys.isDocumentUnitArtifactRecordKey(key)) return error.StorageReadTemporarilyUnavailable;
+            switch (db.local_execution.row_policy_gate.currentPhase()) {
+                .active, .disabled => {},
+                else => return error.StorageReadTemporarilyUnavailable,
+            }
+            var result = (try db.lookupPrimarySnapshotWithSchemaAndOutput(alloc, alloc, key, opts, &read, view, null, null)) orelse return null;
+            errdefer result.deinit(alloc);
+            if (result.version == null) result.version = try DB.lookupSnapshotTimestamp(alloc, key, &read);
+            return result;
+        }
+    };
+};
+
 pub const OpenOptions = struct {
     pub const PhysicalRootMode = enum {
         /// The DB path names a directory-backed physical root. DB owns its
@@ -636,6 +715,10 @@ pub const OpenOptions = struct {
     /// A resident server owner may let its threaded index workers resume from
     /// their durable applied sequences. Workerless opens still drain inline.
     background_derived_replay_on_open: bool = false,
+    /// Only the opening writer can issue this scoped primary-read capability.
+    /// The observer must drain its borrowers synchronously on withdrawal.
+    primary_open_observer: ?PrimaryOpenObserver = null,
+
     table_storage: ?table_storage_mod.Settings = null,
     open_mode: OpenOptions.OpenMode = .writer,
     /// An authenticated restore decoder needs rows and schema layouts, never
@@ -4350,6 +4433,23 @@ pub const DB = struct {
                 profile.load_indexes_ns = elapsedSince(load_indexes_started_ns);
             } else {
                 const load_indexes_started_ns = monotonicTimeNs();
+                var window: PrimaryOpenObserver.Window = undefined;
+                const prior_secret = db.local_execution.row_policy_authority_secret;
+                const prior_issuer = db.local_execution.row_policy_authority_issuer;
+                const prior_table = db.local_execution.row_policy_table_name;
+                defer {
+                    db.local_execution.row_policy_authority_secret = prior_secret;
+                    db.local_execution.row_policy_authority_issuer = prior_issuer;
+                    db.local_execution.row_policy_table_name = prior_table;
+                }
+                if (opts.primary_open_observer) |observer| if (try observer.matches(&db)) {
+                    db.local_execution.row_policy_authority_secret = observer.policy_secret;
+                    db.local_execution.row_policy_authority_issuer = observer.policy_issuer;
+                    db.local_execution.row_policy_table_name = observer.table;
+                    window = .{ .db = &db, .observer = observer };
+                    db.core.index_manager.dense_open_window = .{ .ptr = &window, .change = PrimaryOpenObserver.Window.change };
+                };
+                defer db.core.index_manager.dense_open_window = null;
                 if (opts.defer_index_backfill_on_open) try db.core.loadIndexesDeferredBackfill() else try db.core.loadIndexes();
                 profile.load_indexes_ns = elapsedSince(load_indexes_started_ns);
             }
@@ -108710,6 +108810,63 @@ test "db io_threaded executor stress applies explicit dense embeddings on lsm ba
 
 test "db reopen replays pending derived embeddings from durable log" {
     try checkReopenedDerivedEmbeddings(false);
+}
+
+test "resident writer resumes derived embeddings with a scoped primary reader during physical open" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("opening-lookup");
+    defer tmp.cleanup();
+    const path = std.mem.span(tmp.path().ptr);
+    const indexes = "{\"dense\":{}}";
+    const Probe = struct {
+        publications: usize = 0,
+        withdrawals: usize = 0,
+        version: u64 = 0,
+        failure: ?anyerror = null,
+
+        fn change(ptr: *anyopaque, reader: ?PrimaryOpenObserver.Reader) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (reader) |cap| {
+                self.publications += 1;
+                self.check(cap) catch |err| {
+                    self.failure = err;
+                };
+            } else self.withdrawals += 1;
+        }
+
+        fn check(self: *@This(), reader: PrimaryOpenObserver.Reader) !void {
+            const a = std.testing.allocator;
+            var doc = (try reader.lookup(reader.ptr, a, "ack", .{ .include_all_fields = true })) orelse return error.MissingDocument;
+            defer doc.deinit(a);
+            try std.testing.expectEqual(self.version, doc.version.?);
+            try std.testing.expectEqualStrings("{\"title\":\"acknowledged\"}", doc.json);
+            try std.testing.expect((try reader.lookup(reader.ptr, a, "absent", .{})) == null);
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(reader.ptr, a, "ack", .{ .fields = &.{"_embeddings"} }));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(reader.ptr, a, public_schema_json_key, .{}));
+        }
+    };
+    var probe: Probe = .{};
+    var observer: PrimaryOpenObserver = undefined;
+    {
+        var db = try DB.open(alloc, path, .{});
+        defer db.close();
+        try db.addIndex(.{ .name = "dense", .kind = .dense_vector, .config_json = "{\"field\":\"v\",\"dims\":2}" });
+        try db.batch(.{ .writes = &.{.{ .key = "ack", .value = "{\"title\":\"acknowledged\"}" }}, .sync_level = .write });
+        probe.version = try db.getTimestamp(alloc, "ack");
+        try db.core.store.put(internal_keys.owner_catalog_initialized_key, indexes);
+        observer = .{ .ptr = &probe, .change = Probe.change, .table = "docs", .namespace = db.core.identity_namespace, .root_generation = db.core.root_generation, .schema_json = "", .indexes_json = indexes };
+    }
+    {
+        var db = try DB.open(alloc, path, .{ .primary_open_observer = observer });
+        defer db.close();
+        if (probe.failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), probe.publications);
+        try std.testing.expectEqual(probe.publications, probe.withdrawals);
+    }
+    observer.indexes_json = "{\"different\":{}}";
+    var stale = try DB.open(alloc, path, .{ .primary_open_observer = observer });
+    defer stale.close();
+    try std.testing.expectEqual(@as(usize, 1), probe.publications);
 }
 
 test "resident writer resumes derived embeddings from durable log with workers" {

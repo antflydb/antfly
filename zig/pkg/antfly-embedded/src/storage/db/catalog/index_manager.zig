@@ -1424,6 +1424,11 @@ pub const ValueProjectionScope = union(enum) {
     }
 };
 
+const DenseOpenWindow = struct {
+    ptr: *anyopaque,
+    change: *const fn (*anyopaque, bool) void,
+};
+
 pub const IndexManager = struct {
     pub fn tryAcquireCatalogRead(self: *IndexManager) bool {
         const closed: u32 = @as(u32, 1) << 31;
@@ -1589,6 +1594,10 @@ pub const IndexManager = struct {
     write_plan_cache: ?*WritePlanSnapshotEpoch = null,
     next_dense_capture_incarnation: @import("antfly_platform").atomic.Value(u64) = .init(1),
     load_parallelism: ?usize = null,
+    // Set only during the synchronous writer open. No other catalog mutations
+    // run while the detached authoritative posting generation is recovered.
+    dense_open_window: ?DenseOpenWindow = null,
+
     full_text_pending_bytes_accounted: u64 = 0,
     text_indexes: std.ArrayListUnmanaged(TextIndex),
     text_merge_scheduler: TextMergeScheduler,
@@ -24229,14 +24238,21 @@ pub const IndexManager = struct {
         try self.beginIndexLoadNoLock(cfg.name);
         defer self.completeIndexLoadNoLock(cfg.name);
         try self.ensureConfiguredIndexDir(cfg);
-        var opened = try self.openConfiguredIndexDetached(
-            store,
-            cfg,
-            allow_backfill,
-            read_only,
-            authorize_dense_native_candidate,
-            ordered_graph_generation,
-        );
+        var opened = open: {
+            // The writer loads serially, after the privacy and resolver catalogs.
+            // Withdraw and drain primary reads before installing the index.
+            const window = if (cfg.kind == .dense_vector and !read_only) self.dense_open_window else null;
+            if (window) |w| w.change(w.ptr, true);
+            defer if (window) |w| w.change(w.ptr, false);
+            break :open try self.openConfiguredIndexDetached(
+                store,
+                cfg,
+                allow_backfill,
+                read_only,
+                authorize_dense_native_candidate,
+                ordered_graph_generation,
+            );
+        };
         errdefer opened.deinit(self);
         try self.appendOpenedIndex(opened);
         if (cfg.kind == .algebraic) {

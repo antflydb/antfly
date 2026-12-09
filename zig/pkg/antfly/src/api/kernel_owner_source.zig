@@ -72,6 +72,54 @@ test "cold serving document lookups join recovery without enlisting maintenance"
     try std.testing.expectEqual(.serialize, Controls.forLookup(.{ .cypher_prepare = true }).recovery);
 }
 
+test "query joins cold owner recovery and reads its acknowledged document before dense open returns" {
+    const Source = ProvisionedKernelOwnerSource;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    const Fixture = struct {
+        done: std.Io.Event = .unset,
+        entered: std.atomic.Value(bool) = .init(false),
+        expired: std.atomic.Value(bool) = .init(false),
+        const tables = [_]@import("../metadata/table_manager.zig").TableRecord{.{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" }};
+        const ranges = [_]@import("../metadata/table_manager.zig").RangeRecord{.{ .table_id = 1, .group_id = 2, .range_id = 3, .doc_identity_shard_id = 2, .start_key = "" }};
+        fn capture(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return .{ .metadata_group_id = 11, .catalog_revision = 42, .tables = @constCast(&tables), .ranges = @constCast(&ranges) };
+        }
+        fn freeRouting(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+        fn admin(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.TestUnexpectedResult;
+        }
+        fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn pause(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.store(true, .release);
+            self.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
+        }
+    };
+    var f: Fixture = .{};
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &f, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.free, .table_routing_snapshot = Fixture.capture, .linearizable_table_routing_snapshot = Fixture.capture, .free_routing_snapshot = Fixture.freeRouting } };
+    {
+        var writer = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+        defer writer.deinit();
+        _ = (try writer.writeSource().batchGroupLocal(a, 2, "docs", .{ .writes = &.{.{ .key = "last", .value = "{\"title\":\"ack\"}" }}, .sync_level = .write })) orelse return error.MissingTable;
+    }
+    var reader = Source.init(a, root, catalog, read_gate.alreadyReadSafeBarrier());
+    defer reader.deinit();
+    try reader.startApplyControl(io);
+    reader.test_apply_control_hooks = .{ .ptr = &f, .primary_available = Fixture.pause };
+    defer f.done.set(io);
+    var doc = (try Source.lookupGroupLocal(&reader, a, 2, "docs", "last", .{ .include_all_fields = true }, .stale)) orelse return error.MissingAcknowledgedDocument;
+    defer doc.deinit(a);
+    try std.testing.expect(f.entered.load(.acquire));
+    try std.testing.expect(!f.expired.load(.acquire));
+    try std.testing.expectEqualStrings("{\"title\":\"ack\"}", doc.json);
+}
+
 test "query joins cold owner recovery while a warm shard serves and releases" {
     const Source = ProvisionedKernelOwnerSource;
     const io = std.testing.io;
@@ -537,6 +585,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     mutex: OwnerRegistryMutex = .{},
     physical_catalogs: @import("owner_catalog_projection.zig").Cache = .{},
     cold_open: ColdOwnerOpen = .{},
+    opening_lookup: ?*OpeningLookup = null,
+    point_open_future: ?std.Io.Future(void) = null,
+    point_open_finished: std.atomic.Value(bool) = .init(false),
     quiescing: bool = false,
     entries: std.ArrayListUnmanaged(*Entry) = .empty,
     // Retain per-group admission watermarks across owner close/reopen gaps. Otherwise
@@ -562,6 +613,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ApplyControlTestHooks = struct {
         in_recovery: ?*const fn (*anyopaque, u64) void = null,
+        primary_available: ?*const fn (*anyopaque) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
         before_close: ?*const fn (*anyopaque) void = null,
@@ -881,6 +933,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn stopApplyControl(self: *ProvisionedKernelOwnerSource) void {
         self.beginApplyControlShutdown();
         const io = self.apply_control_io;
+        if (self.point_open_future) |*future| future.await(io.?);
+        self.point_open_future = null;
         if (self.apply_control_future) |*future| future.await(io.?);
         self.apply_control_future = null;
         // Keep the borrowed Io value stable until source destruction: an
@@ -3537,6 +3591,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             done: std.Io.Event = .unset,
             io: std.Io,
             pending: bool = false,
+            point_read: bool = false,
         };
 
         fn begin(self: *@This(), group: u64) void {
@@ -3550,8 +3605,22 @@ pub const ProvisionedKernelOwnerSource = struct {
             lock(&self.mutex);
             defer self.mutex.unlock();
             self.active_group = null;
-            while (self.waiters.popFirst()) |node| {
+            self.signalLocked(false);
+        }
+
+        fn primaryAvailable(self: *@This()) void {
+            lock(&self.mutex);
+            defer self.mutex.unlock();
+            self.signalLocked(true);
+        }
+
+        fn signalLocked(self: *@This(), points_only: bool) void {
+            var next = self.waiters.first;
+            while (next) |node| {
+                next = node.next;
                 const waiter: *Waiter = @fieldParentPtr("node", node);
+                if (points_only and !waiter.point_read) continue;
+                self.waiters.remove(node);
                 waiter.done.set(waiter.io);
             }
         }
@@ -3599,11 +3668,84 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    // The opener owns this stack object until withdrawal drains every reader.
+    // All admission fields are protected by the short-held registry state lock.
+    const OpeningLookup = struct {
+        source: *ProvisionedKernelOwnerSource,
+        group: u64,
+        table: []const u8,
+        descriptor: descriptor_contract.Descriptor,
+        observation: metadata_api.CatalogRoutingChangeToken,
+        ctx: ?*anyopaque = null,
+        read: ?abi.OpeningLookup = null,
+        users: std.atomic.Value(u32) = .init(0),
+
+        fn ordinary(d: descriptor_contract.Descriptor) bool {
+            return d.restore == null and !d.restore_cancel_recovery and !d.restore_ha_replay and
+                d.restore_bootstrap_json.len == 0 and d.initial_child_bootstrap_json.len == 0;
+        }
+
+        fn change(ptr: ?*anyopaque, ctx: ?*anyopaque, read: ?abi.OpeningLookup) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr.?));
+            const source = self.source;
+            lock(&source.mutex.state);
+            std.debug.assert(source.mutex.opening_group == self.group);
+            if (read != null) {
+                std.debug.assert(source.opening_lookup == null);
+                self.ctx = ctx;
+                self.read = read;
+                source.opening_lookup = self;
+                source.cold_open.primaryAvailable();
+                source.mutex.unlock();
+                if (@import("builtin").is_test) if (source.test_apply_control_hooks) |hooks| {
+                    if (hooks.primary_available) |pause| pause(hooks.ptr);
+                };
+                return;
+            }
+            source.opening_lookup = null;
+            source.mutex.unlock();
+            const io = std.Io.Threaded.global_single_threaded.io();
+            while (true) {
+                const n = self.users.load(.acquire);
+                if (n == 0) break;
+                io.futexWaitUncancelable(u32, &self.users.raw, n);
+            }
+            lock(&source.mutex.state);
+            source.mutex.unlock();
+        }
+
+        fn matches(self: *const @This(), group: u64, table: []const u8, other: descriptor_contract.Descriptor, token: ?metadata_api.CatalogRoutingChangeToken) bool {
+            const d = self.descriptor;
+            return self.group == group and std.mem.eql(u8, self.table, table) and ordinary(other) and
+                self.observation.eql(token orelse return false) and d.identity.eql(other.identity) and
+                d.lsm_root_generation == other.lsm_root_generation and std.mem.eql(u8, d.schema_json, other.schema_json) and
+                std.mem.eql(u8, d.indexes_json, other.indexes_json) and std.meta.eql(d.table_storage, other.table_storage) and
+                descriptor_contract.initialRangesEqual(d.initial_range, other.initial_range);
+        }
+    };
+
+    const OpeningPointRequest = struct {
+        json: []const u8,
+        response: client.VersionedResponse = .{},
+        found: bool = false,
+        scheduled_open: bool = false,
+    };
+
+    fn openForPointRead(self: *ProvisionedKernelOwnerSource, group: u64, owned_table: []u8) void {
+        defer self.point_open_finished.store(true, .release);
+        defer self.alloc.free(owned_table);
+        // Load a fresh public descriptor and hold no caller-owned request,
+        // deadline, policy proof or response buffer on the recovery task.
+        var lease = self.acquireWithControls(group, owned_table, .{ .recovery = .join }) catch return;
+        lease.deinit();
+    }
+
     const ReadControls = struct {
         // Auxiliary query reads can reuse warm owners while retaining their
         // bounded transition timeout. Foreground searches and document lookups join cold recovery.
         recovery: enum { serialize, reuse_warm, join } = .serialize,
         cold_recheck: ?*ColdOwnerOpen.Waiter = null,
+        point_request: ?*OpeningPointRequest = null,
 
         catalog_observation: ?metadata_api.CatalogRoutingChangeToken = null,
         execution_deadline_ns: ?u64 = null,
@@ -4555,7 +4697,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const transition_wait_ns = 5 * std.time.ns_per_s;
         var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
         var reason = initial_error;
-        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
+        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io, .point_read = controls.point_request != null };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
         if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
@@ -4863,7 +5005,31 @@ pub const ProvisionedKernelOwnerSource = struct {
         // before a background cold open starts, including on a failed fence.
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
-        if (self.mutex.opening_group == group_id) return self.coldSlotBusyLocked(controls);
+        if (self.mutex.opening_group == group_id) {
+            if (controls.point_request) |point| if (self.opening_lookup) |opening| {
+                if (!self.publicationPendingLocked(group_id, table_name) and
+                    opening.matches(group_id, table_name, raw_descriptor, controls.catalog_observation) and opening.users.load(.acquire) < 8)
+                {
+                    _ = opening.users.fetchAdd(1, .monotonic);
+                    self.mutex.unlock();
+                    const status = opening.read.?(opening.ctx, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(point.json) }, &point.response.response);
+                    lock(&self.mutex.state);
+                    // Withdrawal may destroy its stack immediately after the
+                    // last decrement. Complete the wake under registry state.
+                    _ = opening.users.fetchSub(1, .release);
+                    std.Io.Threaded.global_single_threaded.io().futexWake(u32, &opening.users.raw, std.math.maxInt(u32));
+                    if (status == .ok or status == .not_found) {
+                        point.found = status == .ok;
+                        return error.OpeningPointReadCompleted;
+                    }
+                    kernel_error_identity.statusToError(status) catch |err| switch (err) {
+                        error.StorageReadTemporarilyUnavailable => {},
+                        else => return err,
+                    };
+                }
+            };
+            return self.coldSlotBusyLocked(controls);
+        }
         if (controls.apply_open) |request| {
             if (request.claimed or self.apply_control_stopping) return error.Canceled;
         }
@@ -4997,6 +5163,28 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (self.mutex.opening_group != null) return self.coldSlotBusyLocked(controls);
         if (controls.recovery != .join and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
+        if (controls.point_request != null and self.apply_control_stopping) return error.Canceled;
+        if (controls.point_request) |point| if (point.scheduled_open and !self.point_open_finished.load(.acquire) and self.point_open_future != null)
+            return error.StorageKernelOwnerTransitionRequired;
+        // The initiating point lookup must also be able to borrow its primary
+        // while dense activation is in progress. Share one owned recovery task
+        // across the registry, on the existing server executor.
+        if (controls.point_request) |point| if (!point.scheduled_open and !self.apply_control_stopping and
+            self.apply_control_started.load(.acquire) and controls.catalog_observation != null and OpeningLookup.ordinary(raw_descriptor))
+        {
+            if (self.point_open_finished.load(.acquire)) {
+                if (self.point_open_future) |*future| future.await(self.apply_control_io.?);
+                self.point_open_future = null;
+                self.point_open_finished.store(false, .release);
+            }
+            if (self.point_open_future == null) {
+                const owned_table = try self.alloc.dupe(u8, table_name);
+                errdefer self.alloc.free(owned_table);
+                self.point_open_future = try self.apply_control_io.?.concurrent(openForPointRead, .{ self, group_id, owned_table });
+                point.scheduled_open = true;
+            }
+            return error.StorageKernelOwnerTransitionRequired;
+        };
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
         const owned_table_name = try self.alloc.dupe(u8, table_name);
         errdefer self.alloc.free(owned_table_name);
@@ -5022,7 +5210,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             .cancellation = cancellation,
         });
         var catalog_deferred: u8 = 0;
+        var opening: OpeningLookup = undefined;
+        const expose_primary = !controls.historical_raft_apply and controls.apply_open == null and controls.catalog_observation != null and OpeningLookup.ordinary(raw_descriptor);
+        if (expose_primary) opening = .{ .source = self, .group = group_id, .table = table_name, .descriptor = raw_descriptor, .observation = controls.catalog_observation.? };
         const open_request: abi.OpenRequest = .{
+            .opening_lookup = if (expose_primary) .{ .ctx = &opening, .change = OpeningLookup.change } else .{},
             .context = self.context.handle,
             .path = abi.BorrowedBytes.fromSlice(path),
             .table_name = abi.BorrowedBytes.fromSlice(table_name),
@@ -5940,6 +6132,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         const request_json = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
         defer alloc.free(request_json);
         var controls = ReadControls.forLookup(opts);
+        var point: OpeningPointRequest = .{ .json = request_json };
+        if (controls.recovery == .join) controls.point_request = &point;
         controls.allow_deferred_catalog = std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"identity\"}") or
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"generation_publication\"}") or
             fkGenerationSourceDeferredLookupAllowed(key, opts, consistency);
@@ -5948,7 +6142,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"initial_child_publication\"}"))
             try self.acquirePreparedOwner(group_id, table_name)
         else
-            try self.acquireWithControls(group_id, table_name, controls);
+            self.acquireWithControls(group_id, table_name, controls) catch |err| {
+                if (err != error.OpeningPointReadCompleted) return err;
+                if (!point.found) return null;
+                defer point.response.deinit();
+                try controls.check();
+                return .{ .json = try alloc.dupe(u8, point.response.bytes()), .version = point.response.version() };
+            };
         defer lease.deinit();
         try controls.check();
         var response = lease.owner().lookupJson(table_name, request_json) catch |err| switch (err) {
