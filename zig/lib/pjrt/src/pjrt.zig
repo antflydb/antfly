@@ -835,7 +835,7 @@ pub const Client = struct {
     /// Search order:
     ///   1. ANTFLY_INFERENCE_XLA_PLUGIN, ANTFLY_INFERENCE_PJRT_PLUGIN,
     ///      ANTFLY_XLA_PLUGIN, ANTFLY_PJRT_PLUGIN, PJRT_PLUGIN_PATH, or PJRT_PLUGIN
-    ///   2. ~/.termite/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.dylib (or .so)
+    ///   2. ~/.antfly/inference/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.dylib (or .so)
     ///   3. If neither resolves to an existing file, returns error.PjrtPluginNotFound
     pub fn initFromEnv(allocator: std.mem.Allocator) !Client {
         return initFromEnvWithMemoryPolicy(allocator, null);
@@ -948,8 +948,8 @@ fn resolvePjrtPluginPath(allocator: std.mem.Allocator) ![]u8 {
             }
         }
 
-        // 3. ~/.termite/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.<ext>
-        const antfly_path = try std.fs.path.join(allocator, &.{ home, ".termite", "pjrt", plat_dir, lib_name });
+        // 3. ~/.antfly/inference/pjrt/<os>-<arch>/pjrt_c_api_cpu_plugin.<ext>
+        const antfly_path = try std.fs.path.join(allocator, &.{ home, ".antfly", "inference", "pjrt", plat_dir, lib_name });
         errdefer allocator.free(antfly_path);
         if (try pathExists(allocator, antfly_path)) {
             return antfly_path;

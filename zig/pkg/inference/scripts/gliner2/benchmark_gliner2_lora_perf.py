@@ -221,7 +221,7 @@ def main() -> int:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("/private/tmp/termite-gliner2-lora-perf-runs"),
+        default=Path("/private/tmp/antfly-inference-gliner2-lora-perf-runs"),
     )
     parser.add_argument("--timeout-seconds", type=int, default=900)
     parser.add_argument("--allow-failures", action="store_true")

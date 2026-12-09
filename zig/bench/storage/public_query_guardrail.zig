@@ -3650,7 +3650,6 @@ fn spawnStandalone(
                     store_raft,
                     "--health-port",
                     health_port_arg,
-                    "--termite=false",
                 },
                 .cwd = .{ .path = cwd },
                 .environ_map = &env_map,

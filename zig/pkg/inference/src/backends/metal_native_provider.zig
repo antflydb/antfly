@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Metal-native provider for termite's decoder runtime.
+// Metal-native provider for the inference decoder runtime.
 //
 // Mirrors the Metal-native portion of `MetalProvider` (metal_provider.zig)
 // without any `c.backend_array`-typed methods. Used by

@@ -1045,7 +1045,7 @@ test "MmapRegion advice preserves readable mapped data" {
 
 test "mmapTempCopy maps unlinked temp data" {
     const payload = "temporary mapped payload";
-    var region = try mmapTempCopy(std.testing.allocator, "termite-mmap-temp-test", payload);
+    var region = try mmapTempCopy(std.testing.allocator, "antfly-inference-mmap-temp-test", payload);
     defer region.deinit();
 
     try std.testing.expectEqual(payload.len, region.data.len);

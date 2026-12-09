@@ -31,7 +31,7 @@ tensor.
 Options:
   --runs N                 Production gate repeated runs (default: 5)
   --head-runs N            Opt-in head fusion guard runs (default: 1)
-  --out-dir DIR            Output directory (default: /private/tmp/termite-gliner2-production-readiness)
+  --out-dir DIR            Output directory (default: /private/tmp/antfly-inference-gliner2-production-readiness)
   --model-dir DIR          Base model for parity and release-adapter quality (required)
   --release-adapter-dir DIR
                            Fully trained Zig PEFT adapter scored on heldout data (required)
@@ -71,7 +71,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 runs=5
 head_runs=1
-out_dir="/private/tmp/termite-gliner2-production-readiness"
+out_dir="/private/tmp/antfly-inference-gliner2-production-readiness"
 skip_head_opt_in=0
 require_head_opt_in=0
 train_data_set=0

@@ -78,7 +78,7 @@ const LoadedWeight = weight_source_mod.LoadedWeight;
 const Tensor = inference.backends.Tensor;
 const MetalWeightStore = if (build_options.enable_metal) gpu_hosted_store.WeightStore else void;
 
-// Finetune module imports — accessed via the termite internal module tree.
+// Finetune module imports — accessed via the inference internal module tree.
 const gliner2_data = inference.finetune.gliner2_data;
 const gliner2_bundle = inference.finetune.gliner2;
 const gliner2_autodiff = inference.finetune.gliner2_real_autodiff;

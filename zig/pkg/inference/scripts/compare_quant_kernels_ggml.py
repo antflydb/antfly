@@ -14,30 +14,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run termite quant benchmarks beside a local ggml/llama.cpp benchmark.
+"""Run Antfly Inference quant benchmarks beside a local ggml/llama.cpp benchmark.
 
 This intentionally does not download or build ggml.  Pass a locally built
 ggml/llama.cpp command after ``--ggml-command`` and the script captures both
 outputs into one timestamped directory so kernel comparisons are reproducible.
 Stock llama.cpp does not currently provide a known GLiNER2 model runner, so
-GLiNER can be captured two ways: termite's end-to-end native GLiNER2 bench via
+GLiNER can be captured two ways: Antfly Inference's end-to-end native GLiNER2 bench via
 ``--include-gliner``, or direct ggml quantized matmul kernels shaped like
 GLiNER and CLIP/CLAP via ``--include-ggml-gliner-kernels``.
 
 Examples:
   python3 pkg/inference/scripts/compare_quant_kernels_ggml.py \
-    --termite-dir pkg/inference \
-    --out /tmp/termite-ggml-quant-compare \
+    --antfly-dir pkg/inference \
+    --out /tmp/antfly-inference-ggml-quant-compare \
     --ggml-command /path/to/llama-bench -m /path/to/model.gguf -ngl 0
 
   python3 pkg/inference/scripts/compare_quant_kernels_ggml.py \
     --include-gliner \
     --skip-ggml \
-    --out /tmp/termite-quant-baseline
+    --out /tmp/antfly-inference-quant-baseline
 
   python3 pkg/inference/scripts/compare_quant_kernels_ggml.py \
-    --termite-dir pkg/inference \
-    --out /tmp/termite-ggml-q4-q5-q8-smoke \
+    --antfly-dir pkg/inference \
+    --out /tmp/antfly-inference-ggml-q4-q5-q8-smoke \
     --skip-ggml \
     --include-ggml-gliner-kernels \
     --native-args "--only-gliner-quant --types Q4_K,Q5_K,Q8_0 --rows 128 --in-dim 768 --out-dim 768" \
@@ -438,7 +438,7 @@ def write_comparison_summary(
         )
     ggml_rows = parse_ggml_gliner_rows(str(ggml_result.get("output", "")))
     matched_keys = antfly_rows.keys() & ggml_rows.keys()
-    unmatched_termite = [
+    unmatched_antfly = [
         comparison_key_json(key)
         for key in sorted(antfly_rows.keys() - ggml_rows.keys())
     ]
@@ -450,10 +450,10 @@ def write_comparison_summary(
     comparisons = []
     for key in sorted(matched_keys):
         type_name, rows, in_dim, out_dim, projections = key
-        termite = antfly_rows[key]
+        antfly = antfly_rows[key]
         ggml = ggml_rows[key]
-        antfly_direct_ms = float(termite["antfly_direct_ms"])
-        antfly_dequant_ms = float(termite["antfly_dequant_sgemm_ms"])
+        antfly_direct_ms = float(antfly["antfly_direct_ms"])
+        antfly_dequant_ms = float(antfly["antfly_dequant_sgemm_ms"])
         ggml_avg_ms = float(ggml["ggml_avg_ms"])
         comparison = {
             "type": type_name,
@@ -461,7 +461,7 @@ def write_comparison_summary(
             "in_dim": in_dim,
             "out_dim": out_dim,
             "projections": projections,
-            **termite,
+            **antfly,
             **ggml,
             "antfly_direct_vs_ggml_avg": antfly_direct_ms / ggml_avg_ms
             if ggml_avg_ms
@@ -483,7 +483,7 @@ def write_comparison_summary(
                     "gate_failures": [],
                     "worst_antfly_ggml_gap": None,
                     "worst_antfly_sgemm_gap": None,
-                    "unmatched_termite": unmatched_termite,
+                    "unmatched_antfly": unmatched_antfly,
                     "unmatched_ggml": unmatched_ggml,
                 },
                 indent=2,
@@ -542,7 +542,7 @@ def write_comparison_summary(
                 "gate_failures": gate_failures,
                 "worst_antfly_ggml_gap": worst_ggml_gap,
                 "worst_antfly_sgemm_gap": worst_sgemm_gap,
-                "unmatched_termite": unmatched_termite,
+                "unmatched_antfly": unmatched_antfly,
                 "unmatched_ggml": unmatched_ggml,
             },
             indent=2,
@@ -578,14 +578,17 @@ def fail_after_result(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--antfly-dir",
         "--termite-dir",
         dest="antfly_dir",
         default="pkg/inference",
-        help="Path to the termite package directory.",
+        help="Path to the Antfly Inference package directory (--termite-dir is accepted for older invocations).",
     )
     parser.add_argument("--out", help="Output directory for captured JSON/log files.")
     parser.add_argument(
-        "--skip-native", action="store_true", help="Skip termite native benchmarks."
+        "--skip-native",
+        action="store_true",
+        help="Skip Antfly Inference native benchmarks.",
     )
     parser.add_argument(
         "--skip-ggml", action="store_true", help="Skip the external ggml command."
@@ -594,18 +597,18 @@ def parse_args() -> argparse.Namespace:
         "--include-clipclap",
         action="store_true",
         default=True,
-        help="Capture CLIP/CLAP termite benches.",
+        help="Capture CLIP/CLAP Antfly Inference benches.",
     )
     parser.add_argument(
         "--no-clipclap",
         dest="include_clipclap",
         action="store_false",
-        help="Do not capture CLIP/CLAP termite benches.",
+        help="Do not capture CLIP/CLAP Antfly Inference benches.",
     )
     parser.add_argument(
         "--include-gliner",
         action="store_true",
-        help="Capture termite's end-to-end GLiNER2 native bench.",
+        help="Capture Antfly Inference's end-to-end GLiNER2 native bench.",
     )
     parser.add_argument(
         "--include-ggml-gliner-kernels",
@@ -653,22 +656,24 @@ def parse_args() -> argparse.Namespace:
         help="External ggml/llama.cpp benchmark command. Put this option last.",
     )
     parser.add_argument(
+        "--max-antfly-ggml-ratio",
         "--max-termite-ggml-ratio",
         dest="max_antfly_ggml_ratio",
         type=float,
-        help="Fail if any matched Termite direct kernel is slower than this ratio versus ggml average time.",
+        help="Fail if any matched Antfly Inference direct kernel is slower than this ratio versus ggml average time.",
     )
     parser.add_argument(
+        "--max-antfly-sgemm-ratio",
         "--max-termite-sgemm-ratio",
         dest="max_antfly_sgemm_ratio",
         type=float,
-        help="Fail if any matched Termite direct kernel is slower than this ratio versus cached dequant+SGEMM time.",
+        help="Fail if any matched Antfly Inference direct kernel is slower than this ratio versus cached dequant+SGEMM time.",
     )
     parser.add_argument(
         "--min-comparison-rows",
         type=int,
         default=0,
-        help="Fail if fewer than this many Termite/ggml comparison rows are produced.",
+        help="Fail if fewer than this many Antfly Inference/ggml comparison rows are produced.",
     )
     parser.add_argument(
         "--self-test-parsers",
@@ -793,7 +798,7 @@ def main() -> int:
         write_result(out_dir / native_kernel_result, result)
         manifest["results"].append(native_kernel_result)
         failed = fail_after_result(
-            out_dir, manifest, "termite CLIP/CLAP kernel benchmark", result
+            out_dir, manifest, "Antfly Inference CLIP/CLAP kernel benchmark", result
         )
         if failed is not None:
             return failed
@@ -813,7 +818,7 @@ def main() -> int:
         write_result(out_dir / "antfly_clipclap_native.json", result)
         manifest["results"].append("antfly_clipclap_native.json")
         failed = fail_after_result(
-            out_dir, manifest, "termite CLIP/CLAP native benchmark", result
+            out_dir, manifest, "Antfly Inference CLIP/CLAP native benchmark", result
         )
         if failed is not None:
             return failed
@@ -833,7 +838,7 @@ def main() -> int:
         write_result(out_dir / "antfly_gliner2_native.json", result)
         manifest["results"].append("antfly_gliner2_native.json")
         failed = fail_after_result(
-            out_dir, manifest, "termite GLiNER2 native benchmark", result
+            out_dir, manifest, "Antfly Inference GLiNER2 native benchmark", result
         )
         if failed is not None:
             return failed
@@ -880,7 +885,7 @@ def main() -> int:
     if not args.skip_ggml:
         if not args.ggml_command:
             print(
-                "missing --ggml-command; use --skip-ggml to capture termite-only baselines",
+                "missing --ggml-command; use --skip-ggml to capture Antfly Inference-only baselines",
                 file=sys.stderr,
             )
             return 2
@@ -910,7 +915,7 @@ def main() -> int:
             json.dumps(manifest, indent=2), encoding="utf-8"
         )
         print(
-            f"comparison gates requested but no matched Termite/ggml rows were found; wrote artifacts to {out_dir}",
+            f"comparison gates requested but no matched Antfly Inference/ggml rows were found; wrote artifacts to {out_dir}",
             file=sys.stderr,
         )
         return 3

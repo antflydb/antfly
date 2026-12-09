@@ -5169,7 +5169,7 @@ const metal_generated_source_license_header =
 ;
 
 // Shared Metal helper defined in src/backends/metal_kernels.m OUTSIDE the
-// codegen-owned quant kernel region (the termite q8_0 kernels own it there).
+// codegen-owned quant kernel region (the handwritten q8_0 kernels own it there).
 // The runtime-embedded antfly_q8_0_dequant_lane calls it, so standalone
 // generated q8_0 sources duplicate the definition; the codegen tool verifies
 // the metal_kernels.m copy still matches this text byte-for-byte.

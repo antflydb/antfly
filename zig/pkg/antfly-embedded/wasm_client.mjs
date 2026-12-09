@@ -625,7 +625,7 @@ export function bindAntflyEmbeddedApi(exports) {
             return JSON.parse(this.listEnrichmentsJson());
         },
 
-        // --- Termite model lifecycle (uses termite's exports directly) ---
+        // --- Antfly Inference model lifecycle (uses the inference exports directly) ---
 
         loadEmbeddingModel(bytes) {
             const ptr = Number(exports.wasm_alloc(bytes.length));

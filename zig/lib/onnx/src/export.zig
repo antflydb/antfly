@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// ONNX export — serialize termite Graph IR to ONNX protobuf format.
+// ONNX export — serialize ml Graph IR to ONNX protobuf format.
 //
 // Two layers:
 //   1. Proto serialization: ONNX proto structs → protobuf wire bytes
-//   2. Graph conversion:    termite Graph → ONNX proto structs → bytes
+//   2. Graph conversion:    ml Graph → ONNX proto structs → bytes
 //
 // Uses the shared protobuf wire primitives.
 
@@ -207,7 +207,7 @@ pub const StreamedExportResult = struct {
     }
 };
 
-/// Map termite DType to ONNX DataType.
+/// Map graph DType to ONNX DataType.
 fn antflyDTypeToOnnx(dtype: DType) DataType {
     return switch (dtype) {
         .f32 => .float32,
@@ -630,7 +630,7 @@ fn appendQ8_0BlockParameterReference(
     });
 }
 
-/// Export a termite Graph to ONNX ModelProto protobuf bytes.
+/// Export an ml Graph to ONNX ModelProto protobuf bytes.
 /// Caller owns the returned slice.
 pub fn exportGraph(alloc: Allocator, graph: *const Graph, opts: ExportOptions) ![]u8 {
     var result = try exportGraphResult(alloc, graph, opts);
@@ -1900,7 +1900,7 @@ fn buildRopePermutationMatrixData(
     };
 }
 
-/// Convert a single termite op node to an ONNX NodeProto. May append extra
+/// Convert a single graph op node to an ONNX NodeProto. May append extra
 /// shape-like initializers (and corresponding ValueInfoProto entries) for
 /// ops whose parameters ONNX expects as tensor inputs (Reshape, Expand, …).
 fn convertOpToNode(
@@ -1915,7 +1915,7 @@ fn convertOpToNode(
 ) !NodeProto {
     // Determine if this op needs an extra shape input appended to its
     // ONNX input list. For Reshape / Expand the target shape lives in the
-    // termite node's attributes; ONNX expects it as a second tensor input.
+    // graph node's attributes; ONNX expects it as a second tensor input.
     const existing_shape_input = n.num_inputs >= 2;
     const shape_attr: ?Shape = if (existing_shape_input) null else switch (n.op) {
         .reshape => |a| a.new_shape,
@@ -2234,7 +2234,7 @@ fn mapOp(alloc: Allocator, graph: *const Graph, n: *const Node) !OpMapping {
         .parameter => simpleOp("Identity"),
         .constant => simpleOp("Constant"),
 
-        // Everything else → custom op with termite domain
+        // Everything else → custom op named after the graph op
         else => .{ .op_type = @tagName(n.op), .attrs = &.{} },
     };
 }
@@ -2617,7 +2617,7 @@ test "serializeModel roundtrip — value info with shape" {
 test "exportGraph — simple add graph" {
     const alloc = std.testing.allocator;
 
-    // Build a simple termite graph: param(a) + param(b) → output
+    // Build a simple graph: param(a) + param(b) → output
     var graph = Graph.init(alloc);
     defer graph.deinit();
     var builder = ml.graph.Builder.init(&graph);
@@ -3096,7 +3096,7 @@ test "exportGraph rejects reshape with multiple inferred dims" {
     try std.testing.expectError(error.UnsupportedShape, exportGraph(alloc, &graph, .{}));
 }
 
-test "exportGraph roundtrip — reshape re-imports to termite graph" {
+test "exportGraph roundtrip — reshape re-imports to an ml graph" {
     const alloc = std.testing.allocator;
 
     // Build graph: reshape(x + bias, [3, 4]) where x is [2, 6]
@@ -3117,7 +3117,7 @@ test "exportGraph roundtrip — reshape re-imports to termite graph" {
     const bytes = try exportGraph(alloc, &graph, .{});
     defer alloc.free(bytes);
 
-    // Import back and convert to a termite graph
+    // Import back and convert to an ml graph
     const onnx = @import("root.zig");
     var model = try onnx.parse(alloc, bytes);
     defer model.deinit();

@@ -5701,7 +5701,7 @@ fn fillQ8Weights(bytes: []u8) void {
 }
 
 fn runFullTextEmbedBench(allocator: std.mem.Allocator, io: std.Io, cfg: Config, model_path: []const u8) !void {
-    print("\nfull ClipCLAP text embed via termite embed --backend cuda: model={s} iters={d}\n", .{ model_path, cfg.full_iters });
+    print("\nfull ClipCLAP text embed via antfly inference embed --backend cuda: model={s} iters={d}\n", .{ model_path, cfg.full_iters });
 
     var total_ns: u64 = 0;
     for (0..cfg.full_iters) |iter| {

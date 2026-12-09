@@ -74,7 +74,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--warmup-iters", type=int, default=1)
     parser.add_argument("--measure-iters", type=int, default=3)
-    parser.add_argument("--out-dir", default="/private/tmp/termite-gliner2-fp32-bench")
+    parser.add_argument(
+        "--out-dir", default="/private/tmp/antfly-inference-gliner2-fp32-bench"
+    )
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument(
@@ -107,11 +109,12 @@ def parse_args() -> argparse.Namespace:
         help="Embedded CUDA artifact (fatbin is the production default)",
     )
     parser.add_argument(
-        "--zig-cache-dir", default="/private/tmp/termite-zig-cache-gliner2-bench/local"
+        "--zig-cache-dir",
+        default="/private/tmp/antfly-inference-zig-cache-gliner2-bench/local",
     )
     parser.add_argument(
         "--zig-global-cache-dir",
-        default="/private/tmp/termite-zig-cache-gliner2-bench/global",
+        default="/private/tmp/antfly-inference-zig-cache-gliner2-bench/global",
     )
     parser.add_argument(
         "--metal-debug", action=argparse.BooleanOptionalAction, default=True

@@ -16,13 +16,13 @@
 const std = @import("std");
 const embedded_db = @import("antfly_embedded_db");
 const embedded_api = @import("antfly_embedded_api");
-const termite = @import("inference_runtime");
+const inference_runtime = @import("inference_runtime");
 
-pub const panic = termite.panic;
+pub const panic = inference_runtime.panic;
 pub const std_options_debug_io: std.Io = .failing;
 
 comptime {
-    _ = termite; // force termite export fn declarations into the binary
+    _ = inference_runtime; // force inference export fn declarations into the binary
 }
 
 pub const std_options: std.Options = .{
@@ -42,7 +42,7 @@ const Api = embedded_api.Api;
 const MemoryStorage = embedded_db.MemoryStorage;
 const DenseEmbedder = embedded_db.DenseEmbedder;
 
-// Termite WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
+// Antfly Inference WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
 extern fn tokenize(tok_handle: u32, text_ptr: [*]const u8, text_len: u32, max_len: u32, out_ids_ptr: [*]i32, out_mask_ptr: [*]i32) u32;
 extern fn embed(model_handle: u32, ids_ptr: [*]const i64, ids_len: u32, mask_ptr: [*]const i64, mask_len: u32, batch_size: u32, seq_len: u32, out_ptr: [*]f32) u32;
 
@@ -102,7 +102,7 @@ var host_file_storage: embedded_db.HostFileStorage = .init(.{
     .now_ns = host_fs.now,
 });
 
-// --- AntflyDenseEmbedder: bridges antfly's DenseEmbedder vtable to termite WASM exports ---
+// --- AntflyDenseEmbedder: bridges antfly's DenseEmbedder vtable to Antfly Inference WASM exports ---
 
 const AntflyDenseEmbedder = struct {
     model_handle: u32,

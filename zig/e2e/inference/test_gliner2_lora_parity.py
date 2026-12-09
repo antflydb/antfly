@@ -35,7 +35,7 @@ the Zig training CLI, so it is opt-in like the other real-model gates); the
 Metal sibling additionally skips off macOS.
 
 Environment overrides:
-    ANTFLY_GLINER2_PARITY_MODEL_DIR   (default: /private/tmp/termite-models/gliner2)
+    ANTFLY_GLINER2_PARITY_MODEL_DIR   (default: /private/tmp/antfly-inference-models/gliner2)
     ANTFLY_GLINER2_PARITY_PYTHON     (default: /private/tmp/gliner2-parity-venv/bin/python)
     ANTFLY_GLINER2_PARITY_UPSTREAM_SOURCE (default: /private/tmp/gliner2-oracle)
     ANTFLY_GLINER2_REQUIRE_PARITY     fail collection instead of skipping when prerequisites are absent
@@ -104,7 +104,8 @@ FULL_TASK_PARITY_FIXTURES = [
 
 MODEL_DIR = Path(
     os.environ.get(
-        "ANTFLY_GLINER2_PARITY_MODEL_DIR", "/private/tmp/termite-models/gliner2"
+        "ANTFLY_GLINER2_PARITY_MODEL_DIR",
+        "/private/tmp/antfly-inference-models/gliner2",
     )
 )
 PARITY_PYTHON = Path(

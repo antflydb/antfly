@@ -1321,13 +1321,13 @@ fn importedOnnxTraceEnabled() bool {
 fn logImportedGraphBindings(graph: *const Graph, input_node_ids: []const NodeId, output_node_ids: []const NodeId) void {
     if (!importedOnnxTraceEnabled()) return;
     for (input_node_ids, 0..) |input_id, input_idx| {
-        std.log.info("termite onnx graph input index={} node_id={d}", .{ input_idx, input_id });
+        std.log.info("inference onnx graph input index={} node_id={d}", .{ input_idx, input_id });
         if (input_id == ml.graph.null_node) continue;
         var consumer_count: usize = 0;
         for (graph.nodes.items, 0..) |node, node_idx| {
             for (node.getInputs()) |dep| {
                 if (dep != input_id) continue;
-                std.log.info("termite onnx graph input consumer input_index={} input_node={d} consumer_node={d} op={s} shape={any}", .{
+                std.log.info("inference onnx graph input consumer input_index={} input_node={d} consumer_node={d} op={s} shape={any}", .{
                     input_idx,
                     input_id,
                     node_idx,
@@ -1338,12 +1338,12 @@ fn logImportedGraphBindings(graph: *const Graph, input_node_ids: []const NodeId,
             }
         }
         if (consumer_count == 0) {
-            std.log.warn("termite onnx graph input index={} node_id={d} has no direct consumers", .{ input_idx, input_id });
+            std.log.warn("inference onnx graph input index={} node_id={d} has no direct consumers", .{ input_idx, input_id });
         }
     }
     for (output_node_ids, 0..) |output_id, output_idx| {
         const node = graph.node(output_id);
-        std.log.info("termite onnx graph output index={} node_id={d} op={s} inputs={any} shape={any}", .{
+        std.log.info("inference onnx graph output index={} node_id={d} op={s} inputs={any} shape={any}", .{
             output_idx,
             output_id,
             @tagName(std.meta.activeTag(node.op)),

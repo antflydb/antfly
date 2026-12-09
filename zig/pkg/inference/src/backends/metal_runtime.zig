@@ -12522,7 +12522,7 @@ fn makeRuntimeQ8StorageFromQuantized(storage: *const QuantizedStorage, dense_val
 }
 
 fn makeRuntimeQ8StorageFromOwnedBytes(q8_bytes: []u8, shape: []i64) !*QuantizedStorage {
-    return makeRuntimeRepackedStorageFromOwnedBytes(q8_bytes, shape, .Q8_0, "termite-q8-runtime");
+    return makeRuntimeRepackedStorageFromOwnedBytes(q8_bytes, shape, .Q8_0, "antfly-inference-q8-runtime");
 }
 
 fn makeRuntimeRepackedStorageFromOwnedBytes(
@@ -12662,7 +12662,7 @@ fn makeRuntimeQ4StorageFromQ6K(
     };
     // Ownership of repacked+shape transfers unconditionally: the callee frees
     // both on its own failure, so no errdefer may stay armed across this call.
-    return try makeRuntimeRepackedStorageFromOwnedBytes(repacked, shape, target, "termite-q4-lm-head");
+    return try makeRuntimeRepackedStorageFromOwnedBytes(repacked, shape, target, "antfly-inference-q4-lm-head");
 }
 
 fn decodeRuntimeStorageToFloat32(storage: *const QuantizedStorage, output: []f32) !void {
@@ -26628,7 +26628,7 @@ pub fn dupQuantizedStorage(storage: *const QuantizedStorage) !*QuantizedStorage 
     var raw_mmap_backed = storage.raw_mmap_backed;
     var raw_mmap_region: ?c_file.MmapRegion = null;
     if (storage.raw_mmap_region != null) {
-        if (c_file.mmapTempCopy(std.heap.c_allocator, "termite-quant-dup", storage.raw_bytes)) |region| {
+        if (c_file.mmapTempCopy(std.heap.c_allocator, "antfly-inference-quant-dup", storage.raw_bytes)) |region| {
             raw_bytes = region.data;
             raw_owned = false;
             raw_mmap_backed = true;
@@ -26704,7 +26704,7 @@ test "dupQuantizedStorage preserves mmap backing metadata" {
 
 test "dupQuantizedStorage keeps owned mmap copies mmap backed" {
     const payload: [34]u8 = @as([34]u8, @splat(0x5a));
-    var region = try c_file.mmapTempCopy(std.testing.allocator, "termite-quant-dup-test", payload[0..]);
+    var region = try c_file.mmapTempCopy(std.testing.allocator, "antfly-inference-quant-dup-test", payload[0..]);
     defer region.deinit();
     const shape = [_]i64{ 1, 32 };
     const storage = QuantizedStorage{
@@ -26730,7 +26730,7 @@ test "dupQuantizedStorage keeps owned mmap copies mmap backed" {
 
 test "dupQuantizedStorage duplicates owned mmap regions as mmap backed" {
     const payload = @as([34]u8, @splat(0x3c));
-    const region = try c_file.mmapTempCopy(std.testing.allocator, "termite-quant-owned-dup-test", payload[0..]);
+    const region = try c_file.mmapTempCopy(std.testing.allocator, "antfly-inference-quant-owned-dup-test", payload[0..]);
     const shape = [_]i64{ 1, 32 };
     var storage = QuantizedStorage{
         .tensor_type = .{ .known = .Q8_0 },
@@ -43949,7 +43949,7 @@ test "metal native decoder runtime bf16 embedding lookup from mmap region" {
     @memset(payload, 0);
     @memcpy(payload[weight_offset..][0..weight_bytes.len], weight_bytes);
 
-    var region = try c_file.mmapTempCopy(std.testing.allocator, "termite-bf16-embedding-test", payload);
+    var region = try c_file.mmapTempCopy(std.testing.allocator, "antfly-inference-bf16-embedding-test", payload);
     defer region.deinit();
 
     var looked_up = (try decoderRuntimeNativeBf16EmbeddingLookup(

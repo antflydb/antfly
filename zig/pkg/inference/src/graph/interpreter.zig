@@ -1956,7 +1956,7 @@ fn logNodeRuntimeShape(graph: *const Graph, cb: *const ComputeBackend, node_id: 
     const actual = cb.tensorShape(value, std.heap.page_allocator) catch return;
     defer std.heap.page_allocator.free(actual);
     const inputs = graph.node(node_id).getInputs();
-    std.log.info("termite graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
+    std.log.info("inference graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
         node_id,
         @tagName(std.meta.activeTag(graph.node(node_id).op)),
         inputs,
