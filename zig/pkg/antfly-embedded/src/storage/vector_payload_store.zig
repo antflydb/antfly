@@ -134,6 +134,11 @@ const SourceMutex = struct {
 };
 
 pub const Store = struct {
+    pub const CheckpointWake = struct {
+        ptr: *anyopaque,
+        notify: *const fn (*anyopaque) void,
+    };
+
     /// Candidate references are protected by the durable migration job until
     /// all primary rows and their final reference coverage have been verified.
     migration_retention: std.atomic.Value(bool) = .init(false),
@@ -149,6 +154,7 @@ pub const Store = struct {
     checkpoint_running: bool = false,
     unlocked_checkpoint: bool = false,
     background_checkpoint: bool = false,
+    checkpoint_wake: ?CheckpointWake = null,
     checkpoint_publishing: bool = false,
     checkpoint_write_waiters: std.atomic.Value(usize) = .init(0),
     checkpoint_epoch: std.atomic.Value(u32) = .init(0),
@@ -2001,6 +2007,8 @@ pub const Store = struct {
         };
         const lock_started = time.monotonicNs();
         @import("db/write_stall_trace.zig").sourcePhase("source_admission");
+        var wake: ?CheckpointWake = null;
+        defer if (wake) |target| target.notify(target.ptr);
         self.lock();
         defer self.mutex.unlock();
         // Checkpoint publication preserves all durable identities. A retry
@@ -2144,6 +2152,7 @@ pub const Store = struct {
         // or asynchronous primary checkpoint can persist its reference.
         @import("db/write_stall_trace.zig").sourcePhase("source_wal_sync");
         const append_started = time.monotonicNs();
+        const was_at_checkpoint_target = self.walAtCheckpointTarget();
         self.opened.store.appendEncodedBatch(&encoded, records.items, .{ .sync = true }) catch |err| {
             self.setPoisoned(self.opened.store.poisoned);
             return err;
@@ -2153,6 +2162,10 @@ pub const Store = struct {
         self.opened.deinit();
         self.opened = successor;
         self.publishReadView(publication);
+        // An idle maintenance worker can be asleep while a write burst
+        // crosses the soft bound. Wake once per crossing, outside SourceLock.
+        if (self.background_checkpoint and !was_at_checkpoint_target and self.walAtCheckpointTarget())
+            wake = self.checkpoint_wake;
         if (self.collection) |collection| {
             for (records.items) |record| collection.tail.putAssumeCapacity(record.key[0..32].*, @intCast(record.vector.len));
         }
@@ -2305,14 +2318,12 @@ pub const Store = struct {
         return result;
     }
 
-    /// Increase the scheduler cadence only as the WAL approaches its soft
-    /// target. Do not make an idle table run every maintenance lane at 20 Hz.
-    pub fn checkpointApproaching(self: *Store) bool {
-        if (!self.background_checkpoint) return false;
-        if (!self.mutex.tryLock()) return true;
+    /// A threshold crossing wakes maintenance. Poll faster only if that
+    /// work is still due, for example while a collection owns publication.
+    pub fn checkpointPending(self: *Store) bool {
+        if (!self.background_checkpoint or self.read_only or !self.mutex.tryLock()) return false;
         defer self.mutex.unlock();
-        return self.opened.store.wal_has_mutations and
-            self.opened.store.wal_committed_bytes >= self.wal_admission_bytes / 2;
+        return self.walAtCheckpointTarget();
     }
 
     /// Called by the existing lifecycle-owned maintenance worker, outside
@@ -7255,19 +7266,36 @@ test "source vector payloads background checkpoint starts below hard admission w
     var store = try Store.openWithPolicy(a, memory.storage(), "/soft-checkpoint", false, .float32, .{ .managed_checkpoint = true });
     defer store.deinit();
     try std.testing.expect(store.background_checkpoint);
-    try std.testing.expect(!store.checkpointApproaching());
+    try std.testing.expect(!store.checkpointPending());
+    const Wake = struct {
+        source: *Store,
+        calls: usize = 0,
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            std.debug.assert(self.source.mutex.tryLock());
+            self.source.mutex.unlock();
+            self.calls += 1;
+        }
+    };
+    var wake = Wake{ .source = &store };
+    store.checkpoint_wake = .{ .ptr = &wake, .notify = Wake.notify };
     const artifact = try codec.encodeDenseEmbeddingAlloc(a, 1, &.{ 1, 2, 3 });
     defer a.free(artifact);
     const ref = try payload.Reference.forArtifact("model", artifact);
     try Store.prepare(&store, &.{.{ .reference = ref, .artifact = artifact }});
     const wal_bytes = store.opened.store.wal_committed_bytes;
     store.wal_admission_bytes = wal_bytes * 2;
-    try std.testing.expect(store.checkpointApproaching());
+    try std.testing.expect(!store.checkpointPending());
     try store.checkpointMaintenance();
     try std.testing.expect(store.opened.store.wal_has_mutations);
-    store.wal_admission_bytes = wal_bytes;
-    try std.testing.expect(store.walAtCheckpointTarget()); // cancel a competing mark before hard admission
+    try std.testing.expectEqual(@as(usize, 0), wake.calls);
+    const next = try payload.Reference.forArtifact("another-model", artifact);
+    try Store.prepare(&store, &.{.{ .reference = next, .artifact = artifact }});
+    try std.testing.expect(store.checkpointPending());
     try std.testing.expect(!store.walNeedsAdmissionCheckpoint());
+    try std.testing.expectEqual(@as(usize, 1), wake.calls);
+    try Store.prepare(&store, &.{.{ .reference = next, .artifact = artifact }});
+    try std.testing.expectEqual(@as(usize, 1), wake.calls);
     try store.checkpointMaintenance();
     try std.testing.expect(!store.opened.store.wal_has_mutations);
     const resolved = try Store.resolve(&store, a, "model", ref);
