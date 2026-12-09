@@ -22559,13 +22559,26 @@ pub const ApiHttpServer = struct {
         artifact: []const u8,
         manifest_json: []const u8,
     ) !bool {
+        const manifest = try std.json.parseFromSliceLeaky(std.json.Value, a, manifest_json, .{});
+        return self.canReadArtifactManifest(a, request, tables, table, artifact, manifest);
+    }
+
+    fn canReadArtifactManifest(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        tables: []const @import("context_host.zig").TableInfo,
+        table: []const u8,
+        artifact: []const u8,
+        manifest: std.json.Value,
+    ) !bool {
         const host = @import("context_host.zig");
         const sources = host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact) catch |err| switch (err) {
             error.NotFound, error.ContextSourceTableUnavailable => return false,
             else => return err,
         };
         var lineage = try ArtifactLineage.init(a, tables, sources);
-        lineage.addManifest(a, try std.json.parseFromSliceLeaky(std.json.Value, a, manifest_json, .{})) catch |err| switch (err) {
+        lineage.addManifest(a, manifest) catch |err| switch (err) {
             error.NotFound => return false,
             else => return err,
         };
@@ -22701,6 +22714,62 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    const ImpactWitness = struct {
+        key: []const u8,
+        artifact: []const u8,
+        manifest: std.json.Value,
+    };
+
+    fn checkedImpactWitness(row: std.json.Value, key: []const u8, path: []const std.json.Value, witnesses: []const ImpactWitness) !usize {
+        if (path.len == 0 or path[0] != .string) return error.InvalidDependencyState;
+        const index = row.object.get("evidence_ref") orelse return error.InvalidDependencyState;
+        if (index != .integer) return error.InvalidDependencyState;
+        const position = std.math.cast(usize, index.integer) orelse return error.InvalidDependencyState;
+        if (position >= witnesses.len) return error.InvalidDependencyState;
+        const witness = witnesses[position];
+        if (!std.mem.eql(u8, witness.key, key) or !std.mem.eql(u8, witness.artifact, path[0].string)) return error.InvalidDependencyState;
+        if (witness.manifest != .object) return error.InvalidDependencyState;
+        const version = witness.manifest.object.get("version") orelse return error.InvalidDependencyState;
+        if (version != .integer or version.integer <= 0) return error.InvalidDependencyState;
+        if (path.len == 1) {
+            const matched = row.object.get("version") orelse return error.InvalidDependencyState;
+            if (matched != .integer or matched.integer != version.integer) return error.InvalidDependencyState;
+        }
+        return position;
+    }
+
+    fn canReadImpactCandidate(
+        self: *ApiHttpServer,
+        a: std.mem.Allocator,
+        request: api_operation.RequestContext,
+        tables: []const @import("context_host.zig").TableInfo,
+        table: []const u8,
+        path: []const std.json.Value,
+    ) !bool {
+        if (path.len == 0) return true;
+        const host = @import("context_host.zig");
+        var lineage = try ArtifactLineage.init(a, tables, &.{});
+        for (path) |producer| {
+            if (producer != .string) return error.InvalidDependencyState;
+            const sources = host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, producer.string) catch |err| switch (err) {
+                error.NotFound, error.ContextSourceTableUnavailable => return false,
+                else => return err,
+            };
+            // A live candidate describes a possible future row evaluation.
+            // It supplies no row witness for that evaluation's own sources.
+            for (sources) |physical| try lineage.addUnscoped(a, physical);
+            self.addArtifactProducerAudience(a, request, tables, table, producer.string, &lineage) catch |err| switch (err) {
+                error.Forbidden, error.NotFound, error.ContextSourceTableUnavailable, error.StorageReadTemporarilyUnavailable, error.CatalogGenerationChanged, error.TopologyChanged => return false,
+                else => return err,
+            };
+        }
+        self.requireLineageSourceReads(a, request, &lineage) catch |err| switch (err) {
+            error.Forbidden, error.NotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     /// `POST /tables/{table}/dependencies/impact`: reverse lineage of one
     /// source key from every group of every table that reads `table`. Tables
     /// the caller may not read are omitted and make the answer incomplete.
@@ -22719,6 +22788,7 @@ pub const ApiHttpServer = struct {
         // row, and dependent rows hidden by its row policies are omitted.
         const admitted: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
         const caller: ?AuthenticatedIdentity = if (admitted) |ptr| ptr.* else null;
+        const enforce_sources = self.cfg.auth_enabled or request.principal != null;
         if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller)) return error.NotFound;
         const context_host = @import("context_host.zig");
         const ctx_sources = @import("antfly_local_sources").storage_db_enrichment_context_sources;
@@ -22775,15 +22845,21 @@ pub const ApiHttpServer = struct {
                         complete = false;
                         break :walk;
                     }
-                    const raw = self.contextGroupReadAlloc(a, group, dependent.name, .{ .op = "impact", .key = node.key, .input_table_id = node_identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth, .limit = req.limit - @as(u32, @intCast(rows.items.len)) }) catch |err| switch (err) {
+                    const raw = self.contextGroupReadAlloc(a, group, dependent.name, .{ .op = if (enforce_sources) "artifact_impact_evidence" else "impact", .key = node.key, .input_table_id = node_identity, .own_table_id = own_identity, .revision = if (node.depth == 0) req.revision else "", .transitive = transitive, .max_depth = req.max_depth, .limit = req.limit - @as(u32, @intCast(rows.items.len)) }) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => {
                             complete = false;
                             continue;
                         },
                     };
-                    const page = try std.json.parseFromSliceLeaky(struct { rows: []std.json.Value, complete: bool }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                    const page = try std.json.parseFromSliceLeaky(struct {
+                        rows: []std.json.Value,
+                        complete: bool,
+                        evidence: []const ImpactWitness = &.{},
+                    }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
                     if (!page.complete) complete = false;
+                    const access = try a.alloc(?bool, page.evidence.len);
+                    @memset(access, null);
                     for (page.rows) |row| {
                         if (row != .object) continue;
                         const row_key = (row.object.get("key") orelse continue);
@@ -22803,8 +22879,24 @@ pub const ApiHttpServer = struct {
                             continue;
                         }
                         const id = try std.fmt.allocPrint(a, "{d}\x00{s}\x00{s}", .{ dependent.table_id, row_key.string, row_artifact.string });
-                        if ((try visited.getOrPut(a, id)).found_existing) continue;
+                        if (visited.contains(id)) continue;
                         var r = row;
+                        if (enforce_sources) {
+                            const path = row.object.get("path") orelse return error.InvalidDependencyState;
+                            if (path != .array) return error.InvalidDependencyState;
+                            const items = path.array.items;
+                            if (items.len == 0 or items[items.len - 1] != .string or !std.mem.eql(u8, items[items.len - 1].string, row_artifact.string))
+                                return error.InvalidDependencyState;
+                            const index = try checkedImpactWitness(row, row_key.string, items, page.evidence);
+                            const witness = page.evidence[index];
+                            if (access[index] == null) access[index] = try self.canReadArtifactManifest(a, request, tables, dependent.name, witness.artifact, witness.manifest);
+                            if (!access[index].? or !try self.canReadImpactCandidate(a, request, tables, dependent.name, items[1..])) {
+                                complete = false;
+                                continue;
+                            }
+                            _ = r.object.orderedRemove("evidence_ref");
+                        }
+                        try visited.put(a, id, {});
                         try r.object.put(a, "table", .{ .string = public_name });
                         if (node.via.len != 0) {
                             var via = std.json.Array.init(a);

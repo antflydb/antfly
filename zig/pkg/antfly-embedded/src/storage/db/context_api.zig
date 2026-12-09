@@ -126,38 +126,60 @@ fn appendSourcesTracking(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(
 
 /// One shard's impact rows for an input key: direct dependents confirmed
 /// against retained manifests and, with `transitive`, the same-document
-/// artifacts that consume them. `{"rows":[...],"complete":bool}`.
-pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity: []const u8, input_identity: []const u8, key: []const u8, revision: ?store.Digest, limit: usize, transitive: bool, max_depth: u32) ![]u8 {
+/// artifacts that consume them. The private view references each exact
+/// source manifest once even when a producer has many descendant paths.
+pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity: []const u8, input_identity: []const u8, key: []const u8, revision: ?store.Digest, limit: usize, transitive: bool, max_depth: u32, include_evidence: bool) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"rows\":[");
     var emitted: usize = 0;
-    var complete = true;
-    var page = try db.contextImpact(alloc, input_identity, key, revision, "", limit);
+    const max_impact_manifest_bytes = 2 * 1024 * 1024;
+    var page = if (include_evidence)
+        try db.contextImpactEvidence(alloc, input_identity, key, revision, limit, max_impact_manifest_bytes)
+    else
+        try db.contextImpact(alloc, input_identity, key, revision, "", limit);
     defer page.deinit(alloc);
-    if (page.resume_after != null) complete = false;
+    var complete = page.resume_after == null and !page.evidence_truncated;
+    var direct_rows: usize = 0;
     for (page.rows.items) |r| {
         if (emitted >= limit) {
             complete = false;
             break;
         }
-        try appendImpactRow(alloc, &out, &emitted, own_identity, r.doc_key, r.artifact, r.version, r.current_version, @tagName(r.freshness), &.{r.artifact});
+        const evidence = if (include_evidence) direct_rows else null;
+        try appendImpactRowWithEvidence(alloc, &out, &emitted, own_identity, r.doc_key, r.artifact, r.version, r.current_version, @tagName(r.freshness), &.{r.artifact}, evidence);
+        direct_rows += 1;
         if (!transitive) continue;
-        if (!try appendDownstreamImpact(alloc, &out, &emitted, db.core.index_manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit)) complete = false;
+        if (!try appendDownstreamImpact(alloc, &out, &emitted, db.core.index_manager.enrichments.items, own_identity, r.doc_key, r.artifact, max_depth, limit, evidence)) complete = false;
     }
-    try out.print(alloc, "],\"complete\":{}}}", .{complete});
+    try out.print(alloc, "],\"complete\":{}", .{complete});
+    if (include_evidence) {
+        try out.appendSlice(alloc, ",\"evidence\":[");
+        for (page.rows.items[0..direct_rows], 0..) |r, index| {
+            if (index != 0) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "{\"key\":");
+            try ctx.appendJsonString(alloc, &out, r.doc_key);
+            try out.appendSlice(alloc, ",\"artifact\":");
+            try ctx.appendJsonString(alloc, &out, r.artifact);
+            try out.appendSlice(alloc, ",\"manifest\":");
+            try out.appendSlice(alloc, r.manifest orelse return error.InvalidDependencyState);
+            try out.append(alloc, '}');
+        }
+        try out.append(alloc, ']');
+    }
+    try out.append(alloc, '}');
     return out.toOwnedSlice(alloc);
 }
 
 /// Emit every same-document artifact that transitively consumes `root`, each
 /// with its path. Returns false when the depth or row budget cut a branch
 /// short (an existing consumer was left out).
-pub fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: u32, limit: usize) !bool {
+fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: usize, limit: usize, evidence: ?usize) !bool {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const budget = if (emitted.* >= limit) 0 else limit - emitted.*;
     const walk = try downstreamImpactPaths(arena.allocator(), consumers, root, max_depth, budget);
-    for (walk.paths) |path| try appendImpactRow(alloc, out, emitted, table_id, doc_key, path[path.len - 1], 0, true, "candidate", path);
+    for (walk.paths) |path| try appendImpactRowWithEvidence(alloc, out, emitted, table_id, doc_key, path[path.len - 1], 0, true, "candidate", path, evidence);
     return walk.complete;
 }
 
@@ -220,6 +242,10 @@ test "transitive impact follows every consumer of an artifact" {
 }
 
 pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8) !void {
+    return appendImpactRowWithEvidence(alloc, out, emitted, table_id, doc_key, artifact, version, current, freshness, path, null);
+}
+
+fn appendImpactRowWithEvidence(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, table_id: []const u8, doc_key: []const u8, artifact: []const u8, version: u64, current: bool, freshness: []const u8, path: []const []const u8, evidence: ?usize) !void {
     if (emitted.* != 0) try out.append(alloc, ',');
     emitted.* += 1;
     try out.appendSlice(alloc, "{\"table_id\":");
@@ -238,7 +264,9 @@ pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         if (i != 0) try out.append(alloc, ',');
         try ctx.appendJsonString(alloc, out, p);
     }
-    try out.appendSlice(alloc, "]}");
+    try out.append(alloc, ']');
+    if (evidence) |index| try out.print(alloc, ",\"evidence_ref\":{d}", .{index});
+    try out.append(alloc, '}');
 }
 
 test "dependency report redacts historical row evidence without changing revisions" {

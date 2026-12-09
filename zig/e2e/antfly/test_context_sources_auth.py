@@ -571,8 +571,12 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.create_table("row_sources", {"num_shards": 1})
     api.create_table("row_outputs", {"num_shards": 1})
+    api.create_table("row_other_sources", {"num_shards": 1})
     source = {"org": "one", "title": "source title", "layout": "first"}
     api.batch_write("row_sources", {"inserts": {"source:1": source}})
+    api.batch_write(
+        "row_other_sources", {"inserts": {"other:1": {"title": "other source"}}}
+    )
     api.put(
         "/tables/row_outputs/artifacts/brief/enrichment",
         _enrichment(
@@ -581,7 +585,11 @@ def test_document_artifact_row_filter_checks_bound_source_image(
                 "source": {
                     "document": {"table": "row_sources", "key_from": "/source"},
                     "fields": ["title"],
-                }
+                },
+                "other": {
+                    "document": {"table": "row_other_sources", "key_from": "/other"},
+                    "fields": ["title"],
+                },
             },
         ),
     )
@@ -590,7 +598,17 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     base = "/tables/row_outputs/documents/out%3A1"
     path = base + "?fields=body,_artifacts"
     report_path = base + "/artifacts/brief/dependencies"
-    _create_user(api, "row_reader", [("row_sources", "read"), ("row_outputs", "read")])
+    _create_user(
+        api,
+        "row_reader",
+        [
+            (table, "read")
+            for table in ("row_sources", "row_outputs", "row_other_sources")
+        ],
+    )
+    _create_user(
+        api, "row_impact_reader", [("row_sources", "read"), ("row_outputs", "read")]
+    )
     api.put(
         "/auth/v1/users/row_reader/row-filters/row_sources",
         {"term": {"org": "one"}},
@@ -600,7 +618,9 @@ def test_document_artifact_row_filter_checks_bound_source_image(
         api.batch_write(
             "row_outputs",
             {
-                "inserts": {"out:1": {"body": marker, "source": "source:1"}},
+                "inserts": {
+                    "out:1": {"body": marker, "source": "source:1", "other": "other:1"}
+                },
                 "sync_level": "enrichments",
             },
         )
@@ -618,9 +638,8 @@ def test_document_artifact_row_filter_checks_bound_source_image(
         if original:
             break
     assert original is not None
-    assert len(original["inputs"]) == 1
-    first_input = original["inputs"][0]
-    assert first_input["key"] == "source:1"
+    assert len(original["inputs"]) == 2
+    first_input = next(item for item in original["inputs"] if item["key"] == "source:1")
     assert first_input["row_digest"].startswith("sha256:")
     private_params = {
         "read_consistency": "read_index",
@@ -644,7 +663,20 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     assert internal.json()["has_row_evidence"]
     assert internal.json()["report"]["versions"][0] == original
 
+    impact_path = "/tables/row_sources/dependencies/impact"
+    _as(api, "row_impact_reader", "row_impact_reader")
+    hidden_impact = api.post(impact_path, {"key": "source:1"})
+    assert not hidden_impact["dependents"]
+    assert not hidden_impact["complete"]
+    assert "other:1" not in json.dumps(hidden_impact)
     _as(api, "row_reader", "row_reader")
+    impact = api.post(impact_path, {"key": "source:1"})
+    assert any(
+        row["key"] == "out:1" and row["artifact"] == "brief"
+        for row in impact["dependents"]
+    )
+    assert "evidence_ref" not in json.dumps(impact)
+    assert "row_digest" not in json.dumps(impact)
     visible = api.get(path)
     assert "brief" in visible.get("_artifacts", {}), visible
     for path_suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
@@ -675,8 +707,11 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     refreshed = publish("rebound publication")
     assert refreshed is not None
-    assert refreshed["inputs"][0]["revision"] == first_input["revision"]
-    assert refreshed["inputs"][0]["row_digest"] != first_input["row_digest"]
+    refreshed_input = next(
+        item for item in refreshed["inputs"] if item["key"] == "source:1"
+    )
+    assert refreshed_input["revision"] == first_input["revision"]
+    assert refreshed_input["row_digest"] != first_input["row_digest"]
     _as(api, "row_reader", "row_reader")
     rebound = api.get(path)
     assert "brief" in rebound.get("_artifacts", {}), rebound

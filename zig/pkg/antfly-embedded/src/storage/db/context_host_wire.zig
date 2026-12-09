@@ -66,8 +66,9 @@ pub const Op = enum(u32) {
 /// `artifact_inputs`: the requested values and their inherited source
 /// audience from one owner snapshot.
 /// `artifact_dependency_evidence`: service-only report with retained row-image evidence.
+/// `artifact_impact_evidence`: service-only reverse lineage with the exact retained manifest for each edge.
 pub const ReadRequest = struct {
-    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_projection_evidence, artifact_publication_audience, artifact_inputs },
+    op: enum { edges, artifacts, dependencies, artifact_dependency_evidence, outbox_pending, impact, artifact_impact_evidence, artifact_projection_evidence, artifact_publication_audience, artifact_inputs },
     key: []const u8,
     graph_index: []const u8 = "",
     edge_types: []const []const u8 = &.{},
@@ -127,7 +128,8 @@ pub fn isPrivateArtifactEvidenceRead(alloc: Allocator, raw: []const u8) !bool {
     const op = context.op orelse return false;
     return std.mem.eql(u8, mode, "context_read") and
         (std.mem.eql(u8, op, "artifact_projection_evidence") or std.mem.eql(u8, op, "artifact_publication_audience") or
-            std.mem.eql(u8, op, "artifact_inputs") or std.mem.eql(u8, op, "artifact_dependency_evidence"));
+            std.mem.eql(u8, op, "artifact_inputs") or std.mem.eql(u8, op, "artifact_dependency_evidence") or
+            std.mem.eql(u8, op, "artifact_impact_evidence"));
 }
 
 /// Page response: `{"rows":[{"key","value"}],"exhausted":bool}`.

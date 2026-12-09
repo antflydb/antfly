@@ -1828,10 +1828,12 @@ pub const ImpactRow = struct {
     /// The version is the artifact's latest publication.
     current_version: bool,
     freshness: Freshness,
+    manifest: ?[]u8 = null,
 
     pub fn deinit(self: *ImpactRow, alloc: Allocator) void {
         alloc.free(self.artifact);
         alloc.free(self.doc_key);
+        if (self.manifest) |raw| alloc.free(raw);
         self.* = undefined;
     }
 };
@@ -1841,6 +1843,7 @@ pub const ImpactPage = struct {
     resume_after: ?[]u8 = null,
     /// Hint rows examined (budget accounting, includes skipped stale hints).
     examined: usize = 0,
+    evidence_truncated: bool = false,
 
     pub fn deinit(self: *ImpactPage, alloc: Allocator) void {
         for (self.rows.items) |*r| r.deinit(alloc);
@@ -1865,6 +1868,24 @@ pub fn queryImpact(
     range_lower: []const u8,
     range_upper: []const u8,
 ) !ImpactPage {
+    return queryImpactWithEvidence(alloc, reader, table_id, input_key, revision, resume_after, limit, range_lower, range_upper, null);
+}
+
+/// Retain the exact manifest already read to confirm the reverse index hint.
+/// The optional byte budget bounds materialization before serialization.
+pub fn queryImpactWithEvidence(
+    alloc: Allocator,
+    reader: Reader,
+    table_id: []const u8,
+    input_key: []const u8,
+    revision: ?Digest,
+    resume_after: []const u8,
+    limit: usize,
+    range_lower: []const u8,
+    range_upper: []const u8,
+    manifest_budget: ?usize,
+) !ImpactPage {
+    var remaining = manifest_budget;
     var page = ImpactPage{};
     errdefer page.deinit(alloc);
     const prefix = try impactInputPrefixAlloc(alloc, table_id, input_key, revision);
@@ -1904,10 +1925,18 @@ pub fn queryImpact(
         const hkey = try historyKeyAlloc(alloc, hint.doc_key, hint.artifact, hint.version);
         defer alloc.free(hkey);
         const raw = (try reader.get(alloc, hkey)) orelse continue;
-        defer alloc.free(raw);
+        var own_raw = true;
+        defer if (own_raw) alloc.free(raw);
         var manifest = decodeManifestAlloc(alloc, raw) catch continue;
         defer manifest.deinit();
         if (!manifest.consumed(table_id, input_key, hint.revision)) continue;
+        if (remaining) |*bytes| {
+            if (raw.len > bytes.*) {
+                page.evidence_truncated = true;
+                break;
+            }
+            bytes.* -= raw.len;
+        }
         var state = try loadState(alloc, reader, null, hint.doc_key, hint.artifact);
         defer if (state) |*s| s.deinit(alloc);
         const artifact = try alloc.dupe(u8, hint.artifact);
@@ -1921,7 +1950,9 @@ pub fn queryImpact(
             .revision = hint.revision,
             .current_version = if (state) |s| s.published_version == hint.version else false,
             .freshness = if (state) |s| s.freshness else .stale,
+            .manifest = if (manifest_budget != null) raw else null,
         });
+        own_raw = manifest_budget == null;
     }
     if (more) page.resume_after = try alloc.dupe(u8, visible[visible.len - 1]);
     return page;
@@ -2639,6 +2670,20 @@ test "versioned manifests are retained, pruned with their impact hints, and conf
     try testing.expectEqual(@as(usize, 1), retained.rows.items.len);
     try testing.expectEqual(@as(u64, 4), retained.rows.items[0].version);
     try testing.expect(!retained.rows.items[0].current_version);
+    try testing.expect(retained.rows.items[0].manifest == null);
+    const manifest_key = try historyKeyAlloc(alloc, "doc", "summary", 4);
+    defer alloc.free(manifest_key);
+    const expected = (try store.reader().get(alloc, manifest_key)).?;
+    defer alloc.free(expected);
+    var evidence = try queryImpactWithEvidence(alloc, store.reader(), "t7", "p-1", revisions[3], "", 100, "", "", expected.len);
+    defer evidence.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), evidence.rows.items.len);
+    try testing.expectEqualStrings(expected, evidence.rows.items[0].manifest.?);
+    try testing.expect(!evidence.evidence_truncated);
+    var bounded = try queryImpactWithEvidence(alloc, store.reader(), "t7", "p-1", revisions[3], "", 100, "", "", expected.len - 1);
+    defer bounded.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), bounded.rows.items.len);
+    try testing.expect(bounded.evidence_truncated);
     var all = try queryImpact(alloc, store.reader(), "t7", "p-1", null, "", 2, "", "");
     defer all.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), all.rows.items.len);

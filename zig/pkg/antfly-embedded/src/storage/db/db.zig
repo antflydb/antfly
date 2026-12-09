@@ -15547,6 +15547,14 @@ pub const DB = struct {
         return context_dependency_store.queryImpact(alloc, reader.reader(), table_id, input_key, revision, resume_after, limit, range.start, range.end);
     }
 
+    pub fn contextImpactEvidence(self: *DB, alloc: Allocator, table_id: []const u8, input_key: []const u8, revision: ?context_dependency_store.Digest, limit: usize, manifest_budget: usize) !context_dependency_store.ImpactPage {
+        var snapshot = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer snapshot.abort();
+        var reader: context_dependency_store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        const range = self.core.byteRange();
+        return context_dependency_store.queryImpactWithEvidence(alloc, reader.reader(), table_id, input_key, revision, "", limit, range.start, range.end, manifest_budget);
+    }
+
     pub fn get(self: *DB, alloc: Allocator, key: []const u8) !?[]u8 {
         if (comptime storage_engine.enabled) return storage_engine.call("get", .{ self, alloc, key });
         try self.maybeFinalizePendingRowPolicyPublication();
@@ -37105,10 +37113,10 @@ pub const DB = struct {
                         try stream.writer.print("{{\"pending\":{}}}", .{try self.contextOutboxPendingFor(alloc, read.dependent_table_id)});
                         stream.endWriteRaw();
                     },
-                    .impact => {
+                    .impact, .artifact_impact_evidence => {
                         const revision: ?context_dependency_store.Digest = if (read.revision.len == 0) null else context_dependency_store.parseRevision(read.revision) orelse return error.InvalidArgument;
                         if (read.limit == 0 or read.limit > 10_000 or read.max_depth == 0 or read.max_depth > 64) return error.InvalidArgument;
-                        const rows = try @import("context_api.zig").groupImpactJsonAlloc(alloc, self, read.own_table_id, read.input_table_id, read.key, revision, read.limit, read.transitive, read.max_depth);
+                        const rows = try @import("context_api.zig").groupImpactJsonAlloc(alloc, self, read.own_table_id, read.input_table_id, read.key, revision, read.limit, read.transitive, read.max_depth, read.op == .artifact_impact_evidence);
                         defer alloc.free(rows);
                         try stream.beginWriteRaw();
                         try stream.writer.writeAll(rows);
