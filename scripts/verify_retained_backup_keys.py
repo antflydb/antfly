@@ -69,7 +69,7 @@ def file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def verify(copy, args):
+def verify(copy, args, verified_sources):
     fmt = copy["format"]
     source_path = args.inventory.parent / copy["path"]
     command = [args.antfly]
@@ -156,6 +156,7 @@ def verify(copy, args):
             return {"status": "unverified", "reason": "invalid_identity"}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"status": "unverified", "reason": "verification_failed"}
+    verified_sources[copy["ref"]] = (source_path, file_generation(initial))
     return {
         "status": "requires_key" if key in args.retiring_keys else "verified_other_key",
         "wrapping_key_id": key,
@@ -209,15 +210,30 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"Invalid retention inventory ({exc})", file=sys.stderr)
         return 2
+    verified_sources = {}
     results = [
         {
             "ref": c["ref"],
             "format": c["format"],
             "expected_sha256": c["sha256"],
-            **verify(c, args),
+            **verify(c, args, verified_sources),
         }
         for c in copies
     ]
+    # A later scan may take long enough for an earlier staged copy to change.
+    for result in results:
+        source = verified_sources.get(result["ref"])
+        if source is None:
+            continue
+        path, observed = source
+        try:
+            if file_generation(path.stat()) == observed:
+                continue
+        except OSError:
+            pass
+        result.update(status="unverified", reason="source_changed")
+        del result["wrapping_key_id"], result["object_id"]
+
     statuses = {r["status"] for r in results}
     report = {"inventory_sha256": hashlib.sha256(raw).hexdigest(), "copies": results}
     if len(retiring_keys) == 1:

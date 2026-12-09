@@ -71,16 +71,17 @@ def test_native_result_cannot_certify_a_replaced_file(tmp_path, monkeypatch, fmt
         timeout=1,
     )
     copy = {
+        "ref": "copy:1",
         "format": fmt,
         "path": source.name,
         "owner": "directory-owner",
         "sha256": digest,
     }
-    assert retention.verify(copy, args) == {
+    assert retention.verify(copy, args, {}) == {
         "status": "unverified",
         "reason": "source_changed",
     }
-    assert retention.verify(copy, args)["status"] == "verified_other_key"
+    assert retention.verify(copy, args, {})["status"] == "verified_other_key"
 
 
 def test_multiple_retiring_ids_are_checked_against_one_inventory(
@@ -146,3 +147,71 @@ def test_multiple_retiring_ids_are_checked_against_one_inventory(
     assert multiple["retiring_keys"] == ["primary-id", "alias-used-by-copy"]
     assert multiple["copies"][0]["status"] == "requires_key"
     assert len(calls) == 2
+
+
+def test_inventory_rechecks_previous_copies_at_end(tmp_path, monkeypatch, capsys):
+    first = tmp_path / "first.afe"
+    second = tmp_path / "second.afe"
+    replacement = tmp_path / "replacement"
+    for path in (first, second, replacement):
+        path.write_bytes(b"immutable version")
+    digest = hashlib.sha256(first.read_bytes()).hexdigest()
+    manifest = tmp_path / "retention.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": source.stem,
+                        "format": "afe",
+                        "path": source.name,
+                        "sha256": digest,
+                    }
+                    for source in (first, second)
+                ],
+            }
+        )
+    )
+
+    def native_scan(command, **kwargs):
+        path = command[command.index("--input") + 1]
+        if path == second:
+            os.replace(replacement, first)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "format": "afe",
+                    "sha256": digest,
+                    "stream_id": "ab" * 16,
+                    "wrapping_key_id": "other-key" if path == first else "retiring-key",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--archive-keyring",
+                "recovery.json",
+                "--retiring-key",
+                "retiring-key",
+            ]
+        )
+        == 2
+    )
+    report = json.loads(capsys.readouterr().out)
+    replaced, retained = report["copies"]
+    assert replaced == {
+        "ref": "first",
+        "format": "afe",
+        "expected_sha256": digest,
+        "status": "unverified",
+        "reason": "source_changed",
+    }
+    assert retained["status"] == "requires_key"
+    assert retained["wrapping_key_id"] == "retiring-key"
