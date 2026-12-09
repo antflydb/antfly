@@ -746,8 +746,16 @@ pub const PrimaryOpenObserver = struct {
     }
 
     pub const Reader = struct {
+        const Lookup = *const fn (*anyopaque, Allocator, []const u8, types.LookupOptions) anyerror!?types.LookupResult;
+        const Boundary = @import("../named_callback.zig").Boundary(struct { lookup: Lookup });
+
         ptr: *anyopaque,
-        lookup: *const fn (*anyopaque, Allocator, []const u8, types.LookupOptions) anyerror!?types.LookupResult,
+        dispatch: @import("../named_callback.zig").Dispatch = Boundary.local_dispatch,
+        read_fn: Lookup,
+
+        pub fn lookup(self: Reader, allocator: Allocator, key: []const u8, options: types.LookupOptions) !?types.LookupResult {
+            return Boundary.call("lookup", self.dispatch, self.read_fn, .{ self.ptr, allocator, key, options });
+        }
     };
 
     const Window = struct {
@@ -755,7 +763,7 @@ pub const PrimaryOpenObserver = struct {
         observer: PrimaryOpenObserver,
         fn change(opaque_window: *anyopaque, available: bool) void {
             const window: *@This() = @ptrCast(@alignCast(opaque_window));
-            window.observer.change(window.observer.ptr, if (available) .{ .ptr = window.db, .lookup = lookup } else null);
+            window.observer.change(window.observer.ptr, if (available) .{ .ptr = window.db, .read_fn = lookup } else null);
         }
 
         fn lookup(ptr: *anyopaque, alloc: Allocator, key: []const u8, opts: types.LookupOptions) anyerror!?types.LookupResult {
@@ -122218,13 +122226,13 @@ test "resident writer resumes derived embeddings with a scoped primary reader du
 
         fn check(self: *@This(), reader: PrimaryOpenObserver.Reader) !void {
             const a = std.testing.allocator;
-            var doc = (try reader.lookup(reader.ptr, a, "ack", .{ .include_all_fields = true })) orelse return error.MissingDocument;
+            var doc = (try reader.lookup(a, "ack", .{ .include_all_fields = true })) orelse return error.MissingDocument;
             defer doc.deinit(a);
             try std.testing.expectEqual(self.version, doc.version.?);
             try std.testing.expectEqualStrings("{\"title\":\"acknowledged\"}", doc.json);
-            try std.testing.expect((try reader.lookup(reader.ptr, a, "absent", .{})) == null);
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(reader.ptr, a, "ack", .{ .fields = &.{"_embeddings"} }));
-            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(reader.ptr, a, public_schema_json_key, .{}));
+            try std.testing.expect((try reader.lookup(a, "absent", .{})) == null);
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, "ack", .{ .fields = &.{"_embeddings"} }));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reader.lookup(a, public_schema_json_key, .{}));
         }
     };
     var probe: Probe = .{};
