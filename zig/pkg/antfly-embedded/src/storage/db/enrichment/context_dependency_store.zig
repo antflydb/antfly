@@ -944,6 +944,182 @@ pub fn decodeManifestAlloc(alloc: Allocator, raw: []const u8) !DecodedManifest {
     return .{ .parsed = parsed, .version = @intCast(version.integer), .generation = @intCast(generation.integer) };
 }
 
+/// Install the current archived lineage under a verified common-cut mapping.
+/// The restore owner supplies the exact stored output and both declarations
+/// from the admitted source and destination. Rebuilds re-register live
+/// subscriptions and publish their own freshness after the restore.
+pub fn planRestoreBoundManifest(
+    alloc: Allocator,
+    reader: Reader,
+    plan: *Plan,
+    doc_key: []const u8,
+    artifact: []const u8,
+    archived: []const u8,
+    output: []const u8,
+    source_config: []const u8,
+    target_config: []const u8,
+    scope: @import("../restore_staging_contract.zig").Scope,
+) !bool {
+    if (!scope.preserve_artifacts or scope.audience_bindings.len == 0 or source_config.len == 0 or target_config.len == 0)
+        return false;
+    try scope.validate();
+    // Two archive identities must not acquire authority over the same
+    // destination just because a row/key happens to be identical there.
+    var destinations: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer destinations.deinit(alloc);
+    for (scope.audience_bindings) |binding| {
+        if ((try destinations.getOrPut(alloc, binding.target_table)).found_existing) return false;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var decoded = try decodeManifestAlloc(a, archived);
+    defer decoded.deinit();
+    if (decoded.version == 0 or decoded.generation == 0) return error.InvalidDependencyState;
+    const fields = decoded.value().object;
+    const evidence = try manifestEvidence(a, fields);
+    if (!evidence.direct_rows or (fields.contains("inherited_source_table_ids") and !evidence.inherited_rows)) return false;
+    const digest_field = fields.get("output_digest") orelse return error.InvalidDependencyState;
+    if (digest_field != .string or !std.mem.startsWith(u8, digest_field.string, "sha256:")) return error.InvalidDependencyState;
+    const archived_output = parseRevision(digest_field.string) orelse return error.InvalidDependencyState;
+    var actual_output: Digest = undefined;
+    Sha256.hash(output, &actual_output, .{});
+    if (!std.crypto.timing_safe.eql(Digest, actual_output, archived_output)) return false;
+
+    var old = try ctx.parseStoredJson(a, source_config);
+    defer old.deinit();
+    var target = try ctx.parseStoredJson(a, target_config);
+    defer target.deinit();
+    const config = fields.get("config_digest") orelse return error.InvalidDependencyState;
+    if (config != .string) return error.InvalidDependencyState;
+    const recorded = parseRevision(config.string) orelse return error.InvalidDependencyState;
+    const source_digest = old.digest();
+    if (!std.mem.eql(u8, &recorded, &source_digest)) return false;
+
+    const frontier_field = fields.get("frontier") orelse return error.InvalidDependencyState;
+    if (frontier_field != .string) return error.InvalidDependencyState;
+    const frontier = try std.json.parseFromSliceLeaky(std.json.Value, a, frontier_field.string, .{});
+    if (frontier != .object) return error.InvalidDependencyState;
+    var bound: [ctx.max_sources]BoundSourceRow = undefined;
+    if ((try directDocumentRows(fields, frontier.object, &old, scope.source_namespace.table_id, &bound)) == null)
+        return false;
+
+    const config_sources = try a.dupe(ctx.Source, old.sources);
+    for (config_sources) |*source| {
+        if (source.table_id.len == 0) continue;
+        source.table_id = (try restoreManifestIdentity(a, scope, source.table_id)) orelse return false;
+    }
+    var mapped_config = old;
+    mapped_config.sources = config_sources;
+    const mapped_digest = mapped_config.digest();
+    const target_digest = target.digest();
+    if (!std.mem.eql(u8, &mapped_digest, &target_digest)) return false;
+
+    var target_frontier: std.json.ObjectMap = .empty;
+    for (frontier.object.keys()) |identity| {
+        const mapped = (try restoreManifestIdentity(a, scope, identity)) orelse return false;
+        try target_frontier.put(a, mapped, .{ .string = "" });
+    }
+    const FrontierOrder = struct {
+        keys: []const []const u8,
+        pub fn lessThan(self: @This(), lhs: usize, rhs: usize) bool {
+            return std.mem.lessThan(u8, self.keys[lhs], self.keys[rhs]);
+        }
+    };
+    target_frontier.sort(FrontierOrder{ .keys = target_frontier.keys() });
+    const encoded_frontier = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = target_frontier }, .{});
+    const entries = fields.get("inputs").?.array.items;
+    const input_rows = try a.alloc(ManifestInput, entries.len);
+    for (entries, input_rows, bound[0..entries.len]) |entry, *input, row| {
+        const revision = entry.object.get("revision") orelse return error.InvalidDependencyState;
+        if (revision != .string) return error.InvalidDependencyState;
+        input.* = .{
+            .source = entry.object.get("source").?.string,
+            .table_id = (try restoreManifestIdentity(a, scope, row.table_id)) orelse return false,
+            .key = row.key,
+            .revision = parseRevision(revision.string) orelse return error.InvalidDependencyState,
+            .row_digest = row.row_digest,
+        };
+    }
+
+    const inherited = try a.dupe(BoundSourceRow, try manifestInheritedRowsAlloc(a, fields));
+    for (inherited) |*row| row.table_id = (try restoreManifestIdentity(a, scope, row.table_id)) orelse return false;
+    std.mem.sort(BoundSourceRow, inherited, {}, BoundSourceRow.lessThan);
+    var inherited_ids: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (inherited) |row| {
+        if (inherited_ids.items.len == 0 or !std.mem.eql(u8, inherited_ids.items[inherited_ids.items.len - 1], row.table_id))
+            try inherited_ids.append(a, row.table_id);
+    }
+    // The archive evidence does not mint destination grants. The owner
+    // must already have applied its independently admitted audience rows.
+    if (!try publicationAudienceQualified(a, reader, artifact, target_frontier.keys()) or
+        !try publicationAudienceQualified(a, reader, artifact, inherited_ids.items)) return false;
+
+    const prior = fields.get("input_fingerprint") orelse return error.InvalidDependencyState;
+    if (prior != .string) return error.InvalidDependencyState;
+    const old_fingerprint = parseRevision(prior.string) orelse return error.InvalidDependencyState;
+    var fingerprint = Sha256.init(.{});
+    fingerprint.update("antfly-restore-artifact-lineage-v1\x00");
+    fingerprint.update(&scope.digest());
+    fingerprint.update(&old_fingerprint);
+    const restored_fingerprint = fingerprint.finalResult();
+    const time = fields.get("published_at_ms") orelse return error.InvalidDependencyState;
+    const recipe = fields.get("producer_recipe") orelse return error.InvalidDependencyState;
+    if (time != .integer or recipe != .string) return error.InvalidDependencyState;
+
+    const generation = 1;
+    const version = 1;
+    const manifest = try encodeManifestAlloc(a, .{
+        .version = version,
+        .generation = generation,
+        .input_fingerprint = restored_fingerprint,
+        .config_digest = target_digest,
+        .producer_recipe = recipe.string,
+        .output_digest = actual_output,
+        .frontier = encoded_frontier,
+        .inherited_source_table_ids = inherited_ids.items,
+        .inherited_rows = inherited,
+        .published_at_ms = time.integer,
+        .inputs = input_rows,
+    });
+    const history_key = try historyKeyAlloc(a, doc_key, artifact, version);
+    if (try loadState(a, reader, plan, doc_key, artifact)) |existing| {
+        if (existing.published_version != version or !std.mem.eql(u8, &existing.input_fingerprint, &restored_fingerprint))
+            return false;
+        const prior_manifest = switch (plan.pending(history_key)) {
+            .put => |value| value,
+            .deleted => return false,
+            .untouched => (try reader.get(a, history_key)) orelse return false,
+        };
+        return std.mem.eql(u8, prior_manifest, manifest);
+    }
+    // Import never copies a source subscription, intent or proof of a
+    // current frontier. A new execution on the restored owner owns those.
+    try storeState(plan, doc_key, artifact, .{
+        .generation = generation,
+        .published_generation = generation,
+        .published_version = version,
+        .freshness = .stale,
+        .input_fingerprint = restored_fingerprint,
+        .config_digest = target_digest,
+        .frontier = encoded_frontier,
+    });
+    try plan.put(history_key, manifest);
+    for (input_rows) |input| {
+        const key = try impactKeyAlloc(a, input.table_id, input.key, input.revision, artifact, doc_key, version);
+        try plan.put(key, "");
+    }
+    return true;
+}
+
+fn restoreManifestIdentity(a: Allocator, scope: @import("../restore_staging_contract.zig").Scope, identity: []const u8) !?[]const u8 {
+    const original = parseServerTableIdentity(identity) orelse return null;
+    const target = @import("../restore_staging_contract.zig").AudienceBinding.lookup(scope.audience_bindings, original) orelse return null;
+    var buffer: [max_server_table_identity_len]u8 = undefined;
+    return try a.dupe(u8, formatServerTableIdentity(&buffer, target));
+}
+
 /// Load the published lineage only when it identifies these exact artifact
 /// bytes. The caller must read the bytes and the manifest from the same cut.
 pub fn loadBoundManifest(
@@ -3396,6 +3572,119 @@ test "inherited row manifest binds sorted exact rows to an accepted publication"
     defer quarantined.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), quarantined.rows.items.len);
     try testing.expect(quarantined.evidence_truncated);
+}
+
+test "restore remaps a bound manifest without carrying old subscriptions or freshness" {
+    const alloc = testing.allocator;
+    var destination = MemoryStore{ .alloc = alloc };
+    defer destination.deinit();
+    var plan = Plan.init(alloc);
+    defer plan.deinit();
+    var old = try ctx.parsePublicJson(alloc,
+        \\{"peer":{"document":{"table":"parent","key_from":"/parent"},"fields":["_artifacts.summary"]}}
+    , "");
+    defer old.deinit();
+    @constCast(&old.sources[0]).table_id = "srv:10";
+    const old_declaration = try old.canonicalJsonAlloc(alloc);
+    defer alloc.free(old_declaration);
+    var target = try ctx.parseStoredJson(alloc, old_declaration);
+    defer target.deinit();
+    @constCast(&target.sources[0]).table_id = "srv:200";
+    const target_declaration = try target.canonicalJsonAlloc(alloc);
+    defer alloc.free(target_declaration);
+
+    const output = "bound archived output";
+    var output_digest: Digest = undefined;
+    Sha256.hash(output, &output_digest, .{});
+    const ancestor1 = sourceRowDigest("{\"title\":\"ancestor 1\"}");
+    const ancestor2 = sourceRowDigest("{\"title\":\"ancestor 2\"}");
+    const archived = try encodeManifestAlloc(alloc, .{
+        .version = 17,
+        .generation = 8,
+        .input_fingerprint = @splat(5),
+        .config_digest = old.digest(),
+        .output_digest = output_digest,
+        .frontier = "{\"srv:10\":\"old applied position\"}",
+        .inherited_source_table_ids = &.{ "srv:30", "srv:31" },
+        .inherited_rows = &.{
+            .{ .table_id = "srv:30", .key = "ancestor:1", .row_digest = ancestor1 },
+            .{ .table_id = "srv:31", .key = "ancestor:2", .row_digest = ancestor2 },
+        },
+        .inputs = &.{.{
+            .source = "peer",
+            .table_id = "srv:10",
+            .key = "parent:1",
+            .revision = @splat(4),
+            .row_digest = sourceRowDigest("{}"),
+        }},
+    });
+    defer alloc.free(archived);
+    const restore = @import("../restore_staging_contract.zig");
+    var bindings = [_]restore.AudienceBinding{
+        .{ .source_table = 10, .target_table = 200 },
+        .{ .source_table = 20, .target_table = 300 },
+        .{ .source_table = 30, .target_table = 500 },
+        .{ .source_table = 31, .target_table = 400 },
+    };
+    var scope: restore.Scope = .{
+        .plan_id = @splat(1),
+        .plan_digest = @splat(2),
+        .source_artifact_digest = @splat(3),
+        .source_descriptor_digest = @splat(4),
+        .source_namespace = .{ .table_id = 20, .shard_id = 21, .range_id = 22 },
+        .target_namespace = .{ .table_id = 300, .shard_id = 301, .range_id = 302 },
+        .target_schema_digest = @splat(6),
+        .preserve_artifacts = true,
+        .audience_bindings = &bindings,
+    };
+    try testing.expect(!try planRestoreBoundManifest(alloc, destination.reader(), &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
+    const prefix = try publicationAudiencePrefixAlloc(alloc, "brief");
+    defer alloc.free(prefix);
+    for ([_][]const u8{ "srv:200", "srv:400", "srv:500" }) |id| {
+        try planAudienceIdentity(alloc, destination.reader(), &plan, prefix, id);
+    }
+    try commit(&destination, &plan);
+
+    const reader = destination.reader();
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, "replaced output", old_declaration, target_declaration, scope));
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, old_declaration, scope));
+    scope.audience_bindings = bindings[0..3];
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    scope.audience_bindings = &bindings;
+    bindings[3].target_table = 500;
+    try testing.expect(!try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    bindings[3].target_table = 400;
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try commit(&destination, &plan);
+    try testing.expect(try planRestoreBoundManifest(alloc, reader, &plan, "doc", "brief", archived, output, old_declaration, target_declaration, scope));
+    try testing.expectEqual(@as(usize, 0), plan.puts.items.len);
+
+    var state = (try loadState(alloc, reader, null, "doc", "brief")).?;
+    defer state.deinit(alloc);
+    try testing.expectEqual(Freshness.stale, state.freshness);
+    try testing.expectEqual(@as(usize, 0), state.tuples.len);
+    try testing.expectEqualStrings("{\"srv:200\":\"\"}", state.frontier);
+    const raw = (try loadBoundManifest(alloc, reader, "doc", "brief", output)).?;
+    defer alloc.free(raw);
+    var manifest = try decodeManifestAlloc(alloc, raw);
+    defer manifest.deinit();
+    try testing.expect(manifest.consumed("srv:200", "parent:1", @splat(4)));
+    try testing.expect(!manifest.consumed("srv:10", "parent:1", null));
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const rows = try manifestInheritedRowsAlloc(arena.allocator(), manifest.value().object);
+    try testing.expectEqualStrings("srv:400", rows[0].table_id);
+    try testing.expectEqual(ancestor2, rows[0].row_digest);
+    try testing.expectEqualStrings("srv:500", rows[1].table_id);
+    try testing.expectEqual(ancestor1, rows[1].row_digest);
+    var impact = try queryImpactWithEvidence(alloc, reader, "srv:200", "parent:1", null, "", 8, "", "", 4096);
+    defer impact.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), impact.rows.items.len);
+    try testing.expectEqual(Freshness.stale, impact.rows.items[0].freshness);
+    try testing.expectEqualStrings(raw, impact.rows.items[0].manifest.?);
 }
 
 test "split copies delivered inbox notices and publish intents for the moved range" {

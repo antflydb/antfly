@@ -1174,7 +1174,10 @@ reads and retained dependency reports can then check every inherited row
 against the caller's current row filter. Histories with unqualified
 entries and index-wide queries still require table-wide grants. Restored
 manifests need qualified identities before they can authorize reads.
-Remapping those proofs to a new namespace remains pending.
+The restore planner can remap a bound document manifest through a verified
+common-cut mapping. It checks the output bytes and the destination grants,
+and stages stale lineage with fresh owner state. Portable archive and owner
+restore wiring for this planner remains pending.
 
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
