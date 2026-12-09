@@ -11868,10 +11868,9 @@ fn collectPrimaryResidualRange(
         else => return null,
     };
     defer predicate.deinit();
-    if (predicate.compiled.hasLogicalValues()) return null;
     // A sorted page needs the entire eligible set before it can apply its cursor.
     // Permit stored verification only under the caller's shared scan budget.
-    const charge_scan = !predicate.compiled.hasStandardRange();
+    const charge_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
     if (charge_scan and (req.authorization_filter_query_json.len == 0 or
         !requestHasSortPageOptions(req) or !req.value_search_execution.allow_scan or req.value_search_work == null)) return null;
 
@@ -11890,7 +11889,7 @@ fn collectPrimaryResidualRange(
             error.OutOfMemory => return err,
             else => return null,
         };
-        if (policy.?.compiled.hasLogicalValues()) return null;
+        if (!charge_scan and policy.?.compiled.hasLogicalValues()) return null;
         if (std.mem.eql(u8, filter_json, req.filter_query_json)) {
             if (try stripInjectedPolicyAlloc(scratch, filter_json, policy_json)) |original| {
                 user = try graph_exec.PreparedPatternFilter.init(alloc, original);
@@ -11904,6 +11903,11 @@ fn collectPrimaryResidualRange(
     defer broad.deinit(alloc);
     const user_predicate = if (user) |*prepared| prepared else &predicate;
     const policy_predicate = if (policy) |*prepared| prepared else null;
+    if (charge_scan) {
+        const work = req.value_search_work.?;
+        try user_predicate.compiled.bindValueWork(work, req.value_search_execution, .scan);
+        if (policy_predicate) |prepared| try prepared.compiled.bindValueWork(work, req.value_search_execution, .scan);
+    }
     const seed = if (explicit) &positive else if (prior != null and prior.?.include != .all) &prior.?.include else broad_seed: {
         const open = executor.primary_residual_scope orelse return null;
         broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control)) orelse return null;
