@@ -218,12 +218,12 @@ fn cloneStorageOwnerDescriptor(
 
 /// Only descriptor-pinned ordinary writes may carry a returned Raft key.
 pub fn decodeReturnedRows(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBatch {
-    var batch = try decode(alloc, payload);
-    errdefer batch.deinit(alloc);
-    if (batch.storage_owner_descriptor == null or batch.protocol_barrier_version != null or
-        batch.batch.req.sync_level != .write or !batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+    var entry = try decodeForApply(alloc, payload);
+    errdefer entry.deinit(alloc);
+    if (entry != .batch or entry.batch.storage_owner_descriptor == null or entry.batch.protocol_barrier_version != null or
+        entry.batch.batch.req.sync_level != .write or !entry.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
         return error.InvalidReplicatedBatch;
-    return batch;
+    return entry.batch;
 }
 
 pub fn decode(alloc: std.mem.Allocator, payload: []const u8) !OwnedReplicatedBatch {

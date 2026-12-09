@@ -2110,7 +2110,7 @@ pub const RaftApplyStore = struct {
         var applying = try data_raft_batch.decodeForApply(self.alloc, request.admitted);
         defer applying.deinit(self.alloc);
         if (applying != .batch or applying.batch.protocol_barrier_version != null or
-            applying.batch.history_commit_time_ns != null or !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
+            !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects())
             return error.InvalidResolvedRowProjection;
         self.validateRowsBeforeNative(&owner.store, group_id, applying.batch.batch.req) catch |err| switch (err) {
             error.TopologyChanged, error.KeyOutOfRange, error.SplitInProgress => return .{ .reject = try return_outcome.RowResult.fromRejection(error.IntegrityTopologyChanged) },
@@ -2757,11 +2757,9 @@ pub const RaftApplyStore = struct {
                         errdefer alloc.free(data);
                         try normal_entries.append(alloc, .{ .index = entry.index, .data = data });
                     }
-                    const data = if (row_outcome != null)
-                        if (try RaftRequest.decode(entry.data)) |request| request.admitted else entry.data
-                    else
-                        entry.data;
-                    try appendDataOperations(alloc, entry.index, data, &operations, native_source_delegate, row_outcome);
+                    const request = if (row_outcome != null) try RaftRequest.decode(entry.data) else null;
+                    const data = if (request) |identified| identified.admitted else entry.data;
+                    try appendDataOperations(alloc, entry.index, data, &operations, native_source_delegate, row_outcome, request != null);
                 },
                 .conf_change, .conf_change_v2 => admin_entry_count += 1,
             }
@@ -3074,6 +3072,7 @@ pub const RaftApplyStore = struct {
         operations: *std.ArrayListUnmanaged(DataOperation),
         native_source_delegate: bool,
         row_outcome: ?RowProjectionOutcome,
+        identified: bool,
     ) !void {
         const operation_start = operations.items.len;
         var topology_guarded = false;
@@ -3118,7 +3117,7 @@ pub const RaftApplyStore = struct {
         var applying = try data_raft_batch.decodeForApply(alloc, data);
         defer applying.deinit(alloc);
         if (row_outcome) |outcome| {
-            if (applying != .batch or applying.batch.history_commit_time_ns != null or
+            if (applying != .batch or (!identified and applying.batch.history_commit_time_ns != null) or
                 !applying.batch.batch.req.hasOnlyOrdinaryDocumentEffects()) return error.InvalidResolvedRowProjection;
             if (outcome.rejection() != null) return;
         }
@@ -3411,9 +3410,9 @@ test "data raft integrity transfer refuses projection only owners and retains na
             for (operations.items) |operation| RaftApplyStore.freeDataOperation(alloc, operation);
             operations.deinit(alloc);
         }
-        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null));
+        try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, false, null, false));
         try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null);
+        try RaftApplyStore.appendDataOperations(alloc, 1, bytes, &operations, true, null, false);
         try std.testing.expect(operations.items[0] == .require_source_pin_protocol);
     }
 }
@@ -3429,9 +3428,9 @@ test "data raft history control projection requires a native delegate and the du
     defer a.free(payload);
     var operations: std.ArrayListUnmanaged(shard_state_store.DataOperation) = .empty;
     defer operations.deinit(a);
-    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false, null));
+    try std.testing.expectError(error.StorageKernelOwnerUnavailable, RaftApplyStore.appendDataOperations(a, 1, payload, &operations, false, null, false));
     try std.testing.expectEqual(@as(usize, 0), operations.items.len);
-    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true, null);
+    try RaftApplyStore.appendDataOperations(a, 1, payload, &operations, true, null, false);
     try std.testing.expectEqual(@as(usize, 1), operations.items.len);
     try std.testing.expectEqual(history.required_protocol_version, operations.items[0].require_batch_protocol);
 

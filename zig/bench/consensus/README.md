@@ -285,11 +285,13 @@ voter list, and the returned replica must have a persisted Raft catalog
 record and its staged WAL and native checkpoint.
 
 The server checks that the elected local Raft replica still owns the catalog
-route before replaying an imported `Idempotency-Key`. A changed payload
-conflicts with the imported receipt. A key absent from the imported set is
-rejected. A normal write without an idempotency key can enter the local
-Raft leader's ordinary apply path. The return guard rejects forwarded Raft
-proposals and keeps the authorized voter set fixed. The linked-owner test
+route before honoring an `Idempotency-Key`. A changed payload conflicts
+with the durable receipt. A plan with `identified_rows` enabled also admits
+fresh keys for single-shard document batches with `sync_level=write` and
+returns after application. Other return plans support imported keys only.
+A normal write without an idempotency key can enter the local Raft leader's
+ordinary apply path. The return guard rejects forwarded Raft proposals and
+keeps the authorized voter set fixed. The linked-owner test
 (`zig build quepaxa-mounted-table-test`) stages three native Raft voters in
 separate roots. It tests a cold majority election, replay on the new leader,
 and recovery of the former leader over the peer transport. Deployment

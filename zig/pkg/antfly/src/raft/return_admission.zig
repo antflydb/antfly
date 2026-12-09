@@ -141,6 +141,8 @@ pub const Guard = struct {
                 if (self.application.format != .native or !self.identified_rows) return error.IdentifiedBatchUnsupported;
                 if (context.request_id != request.id or context.proposed_entries.len != 1)
                     return error.ReturnRequestIdentityRequired;
+                if (entry.data.len > @import("../storage/data_raft_projection_wire.zig").max_committed_entry_bytes)
+                    return error.InvalidBatchRequest;
                 var rows = try @import("../data/raft_batch.zig").decodeReturnedRows(self.alloc, request.admitted);
                 defer rows.deinit(self.alloc);
                 if (try self.outcome(.{ .request_id = request.id, .bytes = entry.data }) != null)

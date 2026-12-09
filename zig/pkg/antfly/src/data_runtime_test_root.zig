@@ -1168,11 +1168,11 @@ test "QuePaxa routed rows survive a linked owner restart" {
                         server.data_raft = null;
                         server.deinit();
                     }
-                    try server.replayNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
+                    try server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
                     var changed = replay_batch;
                     changed.writes = &.{.{ .key = "zulu", .value = "{\"count\":99}" }};
-                    try std.testing.expectError(error.RequestConflict, server.replayNativeReturnBatch(a, return_fence, shard_binding.table, changed, .none, return_request));
-                    try std.testing.expectError(error.IdentifiedBatchUnsupported, server.replayNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request + 1));
+                    try std.testing.expectError(error.RequestConflict, server.commitNativeReturnBatch(a, return_fence, shard_binding.table, changed, .none, return_request));
+                    try std.testing.expectError(error.IdentifiedBatchUnsupported, server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request + 1));
                     try std.testing.expectEqual(before, try reader.cfg.storage.lastIndex());
                     if (stage_attempt == 3) {
                         var reopened_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
@@ -1221,7 +1221,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
                     var updated_row = (try target_bound.owner.readSource().lookupGroupLocal(a, group, shard_binding.table, "zulu", .{}, .read_index)) orelse return error.MissingDocument;
                     defer updated_row.deinit(a);
                     try std.testing.expectEqualStrings("{\"count\":26}", updated_row.json);
-                    try server.replayNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
+                    try server.commitNativeReturnBatch(a, return_fence, shard_binding.table, replay_batch, .none, return_request);
                     try std.testing.expectEqual(accepted.accepted_index, try reader.cfg.storage.lastIndex());
                 }
             };
@@ -1777,8 +1777,7 @@ const QuePaxaWorkHandoff = struct {
         const replay = try returned[1].proposeIdentified(io, fresh_id, delta);
         try std.testing.expectEqual(first, try replay.replayed.requireSuccess());
         try std.testing.expectError(error.RequestConflict, returned[1].proposeIdentified(io, fresh_id, crossed));
-        const second = try returned[1].propose(io, "{\"count\":4}");
-        try applyReturned(&returned, second);
+        const second = try verifyPublicReturnedBatch(io, returned[1..], catalog);
         for (returned[1..]) |*voter| try voter.expectRow("{\"count\":4}");
 
         // The former leader starts from its older disk and catches up over Raft.
@@ -1787,6 +1786,137 @@ const QuePaxaWorkHandoff = struct {
         try connectReturned(&returned);
         try applyReturned(&returned, second);
         for (&returned) |*voter| try voter.expectRow("{\"count\":4}");
+    }
+
+    fn verifyPublicReturnedBatch(io: std.Io, voters: []ReturnedVoter, catalog: CatalogSource) !u64 {
+        const leader = &voters[0];
+        var backend_runtime = try backend.BackendRuntime.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = io } });
+        defer backend_runtime.deinit();
+        var server: runtime.DataServer = .{
+            .alloc = a,
+            .backend_runtime = &backend_runtime,
+            .data_raft = &leader.managed.?,
+            .data_raft_apply = &leader.machine,
+            .kernel_owner_source = leader.owner.owner,
+            .provisioned_storage = app.public_api.ProvisionedGroupStorage.init(a),
+            .read_source = app.public_api.ProvisionedTableReadSource.init(leader.root.?, catalog, app.raft.read_gate.alreadyReadSafeBarrier()),
+            .write_source = app.public_api.ProvisionedTableWriteSource.init(leader.root.?, catalog),
+            .status_source = undefined,
+            .api_server_cfg = .{},
+            .query_async_limit = .nothing,
+            .listener_cfg = undefined,
+        };
+        defer {
+            server.data_raft = null;
+            server.data_raft_apply = null;
+            server.kernel_owner_source = null;
+            server.deinit();
+        }
+        _ = server.write_source.withRaftBatcher(server.localRaftBatcher());
+        _ = server.read_source.withLocalReadSource(leader.owner.owner.readSource());
+        const CatalogStore = @import("storage/metadata_raft_apply_client.zig").RaftApplyStore;
+        const HttpCatalog = struct {
+            catalog: CatalogSource,
+            store: *CatalogStore,
+            fn admin(ptr: *anyopaque) !app.metadata_api.AdminSnapshot {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                return Catalog.admin(self.catalog.ptr);
+            }
+            fn status(ptr: *anyopaque) !app.metadata_api.MetadataStatus {
+                return (try admin(ptr)).status;
+            }
+            fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("system_catalog/server_call.zig").Call) ![]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try context.ensureActive();
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                return switch (call) {
+                    .resolve => |target| std.json.Stringify.valueAlloc(alloc, try self.store.resolveSystemCatalogIdentity(arena.allocator(), binding.metadata_group, target), .{}),
+                    .write_validation => |name| self.store.tableWriteValidation(alloc, binding.metadata_group, name),
+                    .resolve_many => |lookup| std.json.Stringify.valueAlloc(alloc, try self.store.resolveSystemCatalogIdentitiesWithContext(arena.allocator(), binding.metadata_group, lookup, context), .{}),
+                    .query_definition => |name| std.json.Stringify.valueAlloc(alloc, try self.store.queryTableDefinition(arena.allocator(), binding.metadata_group, name), .{}),
+                    else => error.UnexpectedCatalogRequest,
+                };
+            }
+        };
+        const catalog_root = try std.fs.path.join(a, &.{ leader.root.?, "http-catalog" });
+        defer a.free(catalog_root);
+        try std.Io.Dir.cwd().createDirPath(io, catalog_root);
+        var catalog_store = try CatalogStore.init(a, .{ .root_dir = catalog_root, .context = leader.owner.context.handle });
+        defer catalog_store.deinit();
+        try catalog_store.applyStandaloneCommand(binding.metadata_group, .{ .initialize_metadata_incarnation = binding.metadata_incarnation });
+        const snapshot = try Catalog.admin(catalog.ptr);
+        const create = @import("metadata/storage/raft_apply_contract.zig").SystemCatalogCommand{
+            .expected_revision = 0,
+            .mutation = .{ .action = .create, .kind = .table, .name = binding.table, .table_id = binding.table_id, .storage_name = binding.table },
+            .topology = .{ .create = .{ .expected_transition_generation = 0, .table = snapshot.tables[0], .ranges = snapshot.ranges } },
+        };
+        const bytes = try std.json.Stringify.valueAlloc(a, create, .{});
+        defer a.free(bytes);
+        try catalog_store.applyStandaloneCommand(binding.metadata_group, .{ .apply_system_catalog = bytes });
+        var http_catalog: HttpCatalog = .{ .catalog = catalog, .store = &catalog_store };
+        var api = app.public_api.http_server.ApiHttpServer.init(a, .{}, .{
+            .ptr = &http_catalog,
+            .routing = try catalog.routingSource(),
+            .vtable = &.{ .status = HttpCatalog.status, .admin_snapshot = HttpCatalog.admin, .free_admin_snapshot = Catalog.free, .system_catalog = HttpCatalog.systemCatalog },
+        }, server.read_source.source(), server.write_source.source());
+        defer api.deinit();
+
+        const key = try std.fmt.allocPrint(a, "{d}:fresh-after-return", .{group});
+        defer a.free(key);
+        const request: transport.HttpRequest = .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .headers = &.{.{ .name = "Idempotency-Key", .value = key }},
+            .body = "{\"transforms\":[{\"key\":\"doc\",\"operations\":[{\"op\":\"$inc\",\"path\":\"count\",\"value\":1}]}],\"sync_level\":\"write\"}",
+        };
+        const execute = @import("api/http_test_runtime.zig").executeOnce;
+        var driver = try io.concurrent(drivePublicReturned, .{ io, &server, voters });
+        var driver_running = true;
+        defer if (driver_running) {
+            _ = driver.cancel(io) catch {};
+        };
+        var written = try execute(a, &api, request);
+        defer written.deinit(a);
+        if (written.status != 201) std.debug.print("Returned Raft HTTP batch returned {d}: {s}\n", .{ written.status, written.body });
+        try std.testing.expectEqual(@as(u16, 201), written.status);
+        const committed = try lastReturnedIndex(io, &server, leader);
+        var replayed = try execute(a, &api, request);
+        defer replayed.deinit(a);
+        try std.testing.expectEqual(@as(u16, 201), replayed.status);
+        var crossed = request;
+        crossed.body = "{\"deletes\":[\"doc\"],\"sync_level\":\"write\"}";
+        var conflict = try execute(a, &api, crossed);
+        defer conflict.deinit(a);
+        try std.testing.expectEqual(@as(u16, 409), conflict.status);
+        try std.testing.expectEqual(committed, try lastReturnedIndex(io, &server, leader));
+        driver_running = false;
+        try driver.cancel(io);
+        try applyReturned(voters, committed);
+        return committed;
+    }
+
+    fn lastReturnedIndex(io: std.Io, server: *runtime.DataServer, leader: *ReturnedVoter) !u64 {
+        while (!server.data_raft_mutex.tryLock()) try io.sleep(.fromMilliseconds(1), .awake);
+        defer server.data_raft_mutex.unlock();
+        return leader.durable().storage().lastIndex();
+    }
+
+    fn drivePublicReturned(io: std.Io, server: *runtime.DataServer, voters: []ReturnedVoter) !void {
+        while (true) {
+            if (server.data_raft_mutex.tryLock()) {
+                defer server.data_raft_mutex.unlock();
+                const previous = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(previous);
+                const leader = voters[0].host();
+                if (leader.isLocalLeader(group)) try leader.runtime_host.tickGroup(group);
+                try progressReturned(voters);
+            }
+            io.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+                error.Canceled => return,
+            };
+        }
     }
 
     const ReturnedVoter = struct {

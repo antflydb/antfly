@@ -450,6 +450,9 @@ const DataRaftBatchRoute = struct {
     /// Immutable catalog authority selected with the public mutation. This is
     /// forwarded unchanged and consumed only by the confirmed Raft leader.
     write_route_fence: ?antfly.metadata_api.CatalogRouteFence = null,
+    /// Borrowed client identity for an approved returned shard. Ordinary
+    /// forwarding does not carry this field.
+    identified_return: ?struct { id: u128, canonical: []const u8 } = null,
     /// Exact private bootstrap for an unpublished initial FK child. Only the
     /// metadata-authorized initial-child control path may supply this.
     initial_child_bootstrap: ?@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap = null,
@@ -2904,7 +2907,7 @@ pub const RaftTableApplyStateMachine = struct {
             .execute => blk: {
                 var batch = try data_raft_batch.decodeReturnedRows(self.alloc, admitted);
                 defer batch.deinit(self.alloc);
-                self.applyDocumentBatchForEntry(group_id, entry.index, entry.term, batch.table_name, batch.batch.req, batch.storage_owner_descriptor.?.view(), null, false, null) catch |err| {
+                self.applyDocumentBatchForEntry(group_id, entry.index, entry.term, batch.table_name, batch.batch.req, batch.storage_owner_descriptor.?.view(), batch.history_commit_time_ns, false, null) catch |err| {
                     const rejection = ExpectedApplyFailure.forRequest(err, batch.batch.req) orelse
                         return QuePaxaResults.normalizeProjectionRetry(err);
                     break :blk try outcome.RowResult.fromRejection(rejection.toError());
@@ -13646,7 +13649,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn localRaftBatcher(self: *DataServer) antfly.public_api.table_writes.RaftBatcher {
+    pub fn localRaftBatcher(self: *DataServer) antfly.public_api.table_writes.RaftBatcher {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -18031,10 +18034,10 @@ pub const DataServer = struct {
             .unavailable => return error.PreDispatchDecisionAdmissionUnavailable,
             .raft => {},
         };
-        return self.replayNativeReturnBatch(alloc, fence, table_name, req, cancellation, id);
+        return self.commitNativeReturnBatch(alloc, fence, table_name, req, cancellation, id);
     }
 
-    pub fn replayNativeReturnBatch(
+    pub fn commitNativeReturnBatch(
         self: *DataServer,
         alloc: std.mem.Allocator,
         fence: antfly.metadata_api.CatalogRouteFence,
@@ -18046,20 +18049,58 @@ pub const DataServer = struct {
         if (fence.route.execution != .raft or req.sync_level != .write or id == 0) return error.IdentifiedBatchUnsupported;
         const raft = self.data_raft orelse return error.IdentifiedBatchUnsupported;
         const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
-        if (!provider.hasNativeReturn(fence.route.group_id)) return error.IdentifiedBatchUnsupported;
-        const deadline_ns = self.write_source.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
-        var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, false);
-        defer admission.deinit();
+        const group = fence.route.group_id;
+        if (!provider.hasNativeReturn(group)) return error.IdentifiedBatchUnsupported;
         const canonical = try data_raft_batch.encodeIdentifiedRows(alloc, table_name, req);
         defer alloc.free(canonical);
 
-        try cancellation.check();
-        try fence.admission_cancellation.check();
-        if (!self.data_raft_mutex.tryLock()) return error.PreDispatchDecisionAdmissionUnavailable;
-        defer self.data_raft_mutex.unlock();
-        const replay = (try raft.host.http_host.host.replayReturnedRequest(fence.route.group_id, id, canonical)) orelse
-            return error.IdentifiedBatchUnsupported;
-        _ = try replay.requireSuccess();
+        const clock = antfly.public_api.table_catalog.RoutingBudget.initIo(null, self.dataRaftIo());
+        const input_deadline = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io });
+        const deadline = @min(input_deadline orelse std.math.maxInt(u64), clock.nowNs() +| data_raft_batch_leader_wait_ns);
+        {
+            const catalog_now = self.write_source.catalog.budget(null).nowNs();
+            const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
+            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false);
+            defer admission.deinit();
+
+            while (!self.data_raft_mutex.tryLock()) {
+                try cancellation.check();
+                try fence.admission_cancellation.check();
+                if (clock.nowNs() >= deadline) return error.PreDispatchDecisionAdmissionUnavailable;
+                try clock.sleepNs(std.time.ns_per_ms);
+            }
+            defer self.data_raft_mutex.unlock();
+            try cancellation.check();
+            try fence.admission_cancellation.check();
+            if (clock.nowNs() >= deadline) return error.PreDispatchDecisionAdmissionUnavailable;
+            const replay = raft.host.http_host.host.replayReturnedRequest(group, id, canonical) catch |err| switch (err) {
+                error.NotLeader => return error.LeaderUnavailable,
+                else => return err,
+            };
+            if (replay) |receipt| {
+                _ = try receipt.requireSuccess();
+                return;
+            }
+            if (!provider.supportsNativeReturnIdentifiedRows(group)) return error.IdentifiedBatchUnsupported;
+        }
+
+        var rows = req;
+        rows.seed_report = null;
+        if (!rows.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(fence.admission_cancellation);
+        self.proposeRaftBatchGroup(alloc, group, table_name, rows, .{
+            .admission_deadline_ns = deadline,
+            .discovery = .catalog,
+            .allow_remote_forward = false,
+            .fail_on_remote_leader = true,
+            .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
+            .visibility_cancellation = cancellation,
+            .write_route_fence = fence,
+            .identified_return = .{ .id = id, .canonical = canonical },
+        }) catch |err| switch (err) {
+            error.NotLeader => return error.LeaderUnavailable,
+            else => return err,
+        };
     }
 
     fn localRaftBatchGroupLocal(
@@ -20630,7 +20671,7 @@ pub const DataServer = struct {
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation == null) seed_preparation = route.identified_return == null and seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
@@ -20897,6 +20938,14 @@ pub const DataServer = struct {
                         if ((req.sql_lock != null or source_permit != null) and (sql_authorization_term != status.hard.current_term or
                             sql_authorization_epoch != raft.host.http_host.host.runtime_host.group_incarnations.get(group_id))) continue;
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.DeadlineExceeded;
+                        if (route.identified_return) |identity| {
+                            try route.visibility_cancellation.check();
+                            try ensureDataRaftBatchRouteActive(route);
+                            if (try raft.host.http_host.host.replayReturnedRequest(group_id, identity.id, identity.canonical)) |replayed| {
+                                _ = try replayed.requireSuccess();
+                                return;
+                            }
+                        }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
                         // barrier after this request skipped its singleflight
@@ -20995,7 +21044,27 @@ pub const DataServer = struct {
                             null;
                         const encoded = try encodeAdmittedTableBatch(alloc, table_name, proposal_req, active_protocol_version, proposal_time, descriptor);
                         defer alloc.free(encoded);
-                        const receipt = raft.host.http_host.host.proposeAccepted(group_id, encoded) catch |err| switch (err) {
+                        const receipt = if (route.identified_return) |identity| identified: {
+                            const requests = @import("../replication/request_identity.zig");
+                            const wire = try requests.RaftRequest.encode(alloc, identity.id, requests.digest(identity.canonical), encoded);
+                            defer alloc.free(wire);
+                            try route.visibility_cancellation.check();
+                            try ensureDataRaftBatchRouteActive(route);
+                            const result = raft.host.http_host.host.proposeIdentified(group_id, .{
+                                .request_id = identity.id,
+                                .bytes = wire,
+                            }) catch |err| switch (err) {
+                                error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
+                                else => return err,
+                            };
+                            switch (result) {
+                                .accepted => |value| break :identified value,
+                                .replayed => |value| {
+                                    _ = try value.requireSuccess();
+                                    return;
+                                },
+                            }
+                        } else raft.host.http_host.host.proposeAccepted(group_id, encoded) catch |err| switch (err) {
                             error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
                             else => return err,
                         };

@@ -210,6 +210,11 @@ pub const WalReplicaProvider = struct {
         return entry.application.format == .native;
     }
 
+    pub fn supportsNativeReturnIdentifiedRows(self: *const WalReplicaProvider, group: u64) bool {
+        const binding = self.returnBinding(group) orelse return false;
+        return binding.application.format == .native and binding.plan.identified_rows;
+    }
+
     fn returnBinding(self: *const WalReplicaProvider, group: u64) ?returned.Binding {
         for (self.cfg.raft_returns) |binding| {
             if (binding.plan.target_group == group) return binding;
