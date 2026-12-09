@@ -47359,12 +47359,18 @@ pub const DB = struct {
         // reads the very same rows, exhausting a one-pass document budget.
         var policy_arena = std.heap.ArenaAllocator.init(alloc);
         defer policy_arena.deinit();
-        if (!suppress_text_doc_num_filter and execution_req.authorization_filter_query_json.len != 0 and
-            execution_req.order_by.len != 0 and execution_req.value_search_execution.allow_scan)
+        if (!suppress_text_doc_num_filter and !execution_req.require_algebraic_filter_resolution and
+            execution_req.resolved_text_doc_filter == null and execution_req.authorization_filter_query_json.len != 0 and
+            (execution_req.order_by.len != 0 or execution_req.search_after.len != 0 or execution_req.search_before.len != 0) and
+            execution_req.value_search_execution.allow_scan)
         {
             if (execution_req.filter_text) |logical| {
                 const scan_only = blk: {
-                    const entry = self.core.textIndexEntry(execution_req.index_name) orelse break :blk false;
+                    const entry = (try db_query_search.resolveFilterTextIndexEntry(
+                        .{ .ctx = self, .text_index_entry = textIndexEntryCallback },
+                        execution_req.primary_text_index_name,
+                        execution_req.index_name,
+                    )) orelse break :blk false;
                     entry.lockAnalysisShared();
                     defer entry.unlockAnalysisShared();
                     break :blk try logicalFilterRequiresStoredScan(policy_arena.allocator(), logical, entry);
@@ -160525,6 +160531,14 @@ test "bounded stored residual verifies public value and row policy in one read" 
     try std.testing.expectEqualStrings("a", indexed.hits[0].id);
     req.value_search_execution.max_documents = 2;
     try std.testing.expectError(error.ValueSearchLimitExceeded, db.search(a, req));
+
+    req.order_by = &.{};
+    req.search_after = &.{.{ .string = "0" }};
+    req.value_search_execution.max_documents = 3;
+    var implicit_order = try db.search(a, req);
+    defer implicit_order.deinit();
+    try std.testing.expectEqual(@as(usize, 1), implicit_order.hits.len);
+    try std.testing.expectEqualStrings("a", implicit_order.hits[0].id);
 }
 
 test "bounded stored residual charges a logical row policy during numeric exclusion" {
