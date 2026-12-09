@@ -59778,15 +59778,6 @@ int antfly_metal_grouped_q4_routed_ffn(antfly_metal_decode_runtime *runtime, siz
             runtime->device.maxThreadgroupMemoryLength >= 8192 &&
             down.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - 8192;
     }
-    bool pack_activation_four = false;
-    if (pack_activation &&
-        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION_FOUR"))) {
-        if (!runtime->routed_prefill_pipelines[PackActivationFour])
-            runtime->routed_prefill_pipelines[PackActivationFour] =
-                antfly_metal_make_pipeline(runtime->device, runtime->precise_library, names[PackActivationFour]);
-        id<MTLComputePipelineState> pack = runtime->routed_prefill_pipelines[PackActivationFour];
-        pack_activation_four = pack.threadExecutionWidth == 32 && pack.maxTotalThreadsPerThreadgroup >= 128;
-    }
     const uint32_t tile_rows = wide ? 64u : 32u;
     if (wide && !runtime->routed_prefill_wide_reported) {
         fprintf(stderr, "metal_prefill_routed_wide_rows: rows=%zu tile_rows=%u\n", rows, tile_rows);
@@ -59858,6 +59849,16 @@ int antfly_metal_grouped_q4_routed_ffn(antfly_metal_decode_runtime *runtime, siz
         if (!replacement) return -8;
         arena = replacement;
         runtime->routed_prefill_directory = arena;
+    }
+    // Select vector dispatch only after the packed workspace is secured.
+    bool pack_activation_four = false;
+    if (pack_activation &&
+        antfly_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_PACK_ACTIVATION_FOUR"))) {
+        if (!runtime->routed_prefill_pipelines[PackActivationFour])
+            runtime->routed_prefill_pipelines[PackActivationFour] =
+                antfly_metal_make_pipeline(runtime->device, runtime->precise_library, names[PackActivationFour]);
+        id<MTLComputePipelineState> pack = runtime->routed_prefill_pipelines[PackActivationFour];
+        pack_activation_four = pack.threadExecutionWidth == 32 && pack.maxTotalThreadsPerThreadgroup >= 128;
     }
     if (!runtime->active_frame_cb.retainedReferences &&
         antfly_metal_decode_runtime_retain_active_frame_buffer(runtime, (__bridge void *)arena) != 0)
