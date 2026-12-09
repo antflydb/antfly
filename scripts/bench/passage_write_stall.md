@@ -25,6 +25,19 @@ zig build antfly-cold-split-test
 
 The serving suite holds a read open and checks write admission with and without a queued transition. The storage suite exercises foreground writes during a checkpoint and recovery from a torn WAL tail. The split suite compares reconstructed vectors with their expected generation and matrix position. For the integration test with a real kernel owner, run `zig build history-resolution-routed-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while"`.
 
+To reproduce the cold filtered-query cache path, run `antfly-cold-split-test`. Four readers resolve persisted ordinals and their reverse mappings through the same dense index. A second case grows the cache from four threads and attempts to repopulate a deleted key from an old snapshot. The cold storage test opens 64 native shard files and requires a corrupted key to fail validation.
+
+For a synthetic source-store timing on Linux, run the following from `zig/`. Use a fresh directory for ingestion. The read command reports source-store open time in `open_ns` separately from payload retrieval in `run_ns`.
+
+```sh
+zig build vector-payload-bench --release=fast
+work=$(mktemp -d)
+./zig-out/bin/vector-payload-bench ingest "$work/source" 16384 256
+./zig-out/bin/vector-payload-bench read "$work/source" 16384 256
+```
+
+Record the filesystem-cache state. A fresh process on the same host can still read from the OS page cache. Use identically provisioned guest snapshots for cold-disk comparisons.
+
 After restart the harness probes the catalog, a known document and a dense query concurrently from process launch. The `restart_probes` section records first-success times and observed errors for each capability. Each probe allows five seconds per request and uses the configured overall timeout. The local harness disables authentication. Use the deployed authentication mode when measuring a release.
 
 Keep the raw receipts for both builds. Report the longest stall alongside throughput and catch-up so moving work out of write acknowledgment is visible. A short smoke run verifies the harness. The matched full workload determines whether the original stall recurs.
