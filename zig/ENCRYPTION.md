@@ -698,11 +698,14 @@ certificate issued by a separate ML-DSA-87 CA with OpenSSL and libpq.
 It also confirms both listeners reject clients that accept only a
 classical handshake signature. Qualify certificate issuance, rotation
 and trust for every deployed client.
-For a Go client process that requires post-quantum authentication,
-use Go 1.27.5 or later with `GODEBUG=tlsauth=pq` and the appropriate
-trust roots. This process-wide setting was verified against OpenSSL
-with both an ML-DSA-87 leaf and an ML-DSA-87 CA. It rejects an RSA-issued
-leaf even when the leaf key uses ML-DSA-87.
+With Go 1.27 or later, use
+`sdk.NewMLKEM1024MLDSA87TLSHTTPClient` with your post-quantum trust roots
+to require both ML-KEM-1024 key exchange and an ML-DSA-87 certificate
+chain for that SDK client. Tests with a Go TLS server verify that a
+fully ML-DSA-87 chain succeeds and that classical and mixed chains fail
+before the API receives a request. For affected OpenSSL 3.5
+deployments, Go 1.27.5 and later also provide the process-wide
+`GODEBUG=tlsauth=pq` interoperability option.
 [Go SDK deployment notes](../go/pkg/sdk/README.md#require-hybrid-post-quantum-tls) · [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
 
 Set `require_mlkem1024_mldsa87` in the native HTTP client's TLS policy

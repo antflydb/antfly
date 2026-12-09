@@ -51,14 +51,20 @@ Use `NewMLKEM1024TLSHTTPClient` in the same configuration to require
 `SecP384r1MLKEM1024` on every connection. Both constructors apply Go's
 certificate and hostname verification.
 
-To require post-quantum server authentication, build with Go 1.27.5
-or later and start the client process with `GODEBUG=tlsauth=pq`. This
-setting applies to all Go TLS connections in the process. Configure the
-server with an ML-DSA-87 leaf and a post-quantum certificate chain, and
-pass its CA to the SDK. Go 1.27.4 and 1.27.5 can fail to negotiate an
-all-ML-DSA chain with OpenSSL 3.5 under the default authentication
-policy. The Go 1.27.5 PQ-only setting was verified with an ML-DSA-87
-chain and rejected an ML-DSA-87 leaf issued by an RSA CA.
+With Go 1.27 or later, use
+`sdk.NewMLKEM1024MLDSA87TLSHTTPClient(roots)` as `Config.HTTPClient`
+to require both SecP384r1MLKEM1024 and an ML-DSA-87 server identity.
+Pass the CA pool for your post-quantum PKI. The client requires an
+ML-DSA-87 public key at every level of a verified chain and an
+ML-DSA-87 signature on every link to the trust anchor.
+
+Test the handshake with the TLS implementation deployed at your
+endpoint. Go 1.27.4 and 1.27.5 can fail to negotiate an all-ML-DSA
+chain with OpenSSL 3.5 under the default authentication policy.
+For affected deployments, Go 1.27.5 and later support
+`GODEBUG=tlsauth=pq`, which restricts authentication for every Go TLS
+connection in the process. This setting was verified with OpenSSL 3.5
+and an ML-DSA-87 chain.
 [Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
 
 ## Usage
