@@ -334,7 +334,7 @@ def probe_restart(server, key, query, receipts):
         ),
         (
             "document",
-            f"/serve_vec/documents/{key}?fields=label",
+            f"/build_vec/documents/{key}?fields=label",
             None,
             lambda result: result.get("label") == key,
         ),
@@ -393,7 +393,7 @@ def await_ack(future, outstanding, interval=5):
             outstanding()
 
 
-def schedule_reads(server, queries, start, stop, records, read_start):
+def schedule_reads(server, queries, start, stop, records, read_start, arrivals=None):
     def read(due, body):
         sent = time.monotonic()
         try:
@@ -411,7 +411,7 @@ def schedule_reads(server, queries, start, stop, records, read_start):
     pending = []
     with ThreadPoolExecutor(8) as pool:
         i = 0
-        while True:
+        while arrivals is None or i < arrivals:
             due = read_start + i / 2
             if stop.wait(max(0, due - time.monotonic())):
                 break
@@ -478,7 +478,7 @@ def run(args):
     }
     with args.binary.open("rb") as stream:
         receipt["binary_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    reads, latencies = [], []
+    control_reads, reads, latencies = [], [], []
     try:
         server.start()
         for name, paths in (("serve_vec", serve), ("build_vec", build[: len(serve)])):
@@ -521,6 +521,20 @@ def run(args):
             server.ready(name, args.preload)
         serving_query(server, queries[0])
         stop = threading.Event()
+        control_start = time.monotonic()
+        schedule_reads(
+            server,
+            queries,
+            control_start,
+            stop,
+            control_reads,
+            control_start,
+            len(queries),
+        )
+        if any(r["error"] for r in control_reads):
+            raise RuntimeError(
+                "serving-only control failed or missed a scheduled arrival"
+            )
         initial = server.request("/build_vec/indexes/build_vec")["status"]
         with server.lock:
             server.sequence_floor = initial["dense_replay_applied_sequence"]
@@ -631,7 +645,10 @@ def run(args):
         server.stop()
         server.start(wait_for_catalog=False)
         receipt["restart_probes"] = {}
-        probe_restart(server, next(iter(first)), queries[0], receipt["restart_probes"])
+        last_batch = json.loads(build[-1].read_bytes())["inserts"]
+        probe_restart(
+            server, next(reversed(last_batch)), queries[0], receipt["restart_probes"]
+        )
         for name, paths, count in (
             ("build_vec", build, args.rows + args.preload),
             ("serve_vec", serve, args.preload),
@@ -685,6 +702,26 @@ def run(args):
             )
             receipt["read_ms"] = summary(
                 [r["latency_ms"] for r in reads if not r["error"]]
+            )
+            for name, samples in (
+                ("serving_only", control_reads),
+                ("during_build", reads),
+            ):
+                receipt[name] = {
+                    "arrivals": len(samples),
+                    "errors": sum(
+                        bool(r["error"]) and "latency_ms" in r for r in samples
+                    ),
+                    "skipped": sum("latency_ms" not in r for r in samples),
+                    "success_ms": summary(
+                        [r["latency_ms"] for r in samples if not r["error"]]
+                    ),
+                }
+            (root / "serving-only-reads.jsonl").write_text(
+                "".join(
+                    json.dumps(r) + "\n"
+                    for r in sorted(control_reads, key=lambda x: x["arrival_s"])
+                )
             )
             if worst := receipt.get("worst_write"):
                 worst["trace"] = write_trace(root / "server.log", worst["batch"])
