@@ -291,6 +291,13 @@ def test_context_asset_point_projection_requires_source_access(
             },
         ),
     )
+    api.post(
+        "/tables/proof_consumers/indexes/digest_search",
+        {
+            "type": "full_text",
+            "sources": [{"artifact": "digest", "field": "statement"}],
+        },
+    )
     consumer_id = api.get("/tables/proof_consumers")["table_id"]
     consumer_url = _artifact_owner_url(api, consumer_id, "consumer:1")
     consumer_params = _artifact_capture_params("consumer:1", "digest")
@@ -335,10 +342,28 @@ def test_context_asset_point_projection_requires_source_access(
     )
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     assert "digest" in api.get(public_path).get("_artifacts", {})
+    downstream_query = "/tables/proof_consumers/query"
+    downstream_search = {
+        "full_text_index": "digest_search",
+        "full_text_search": {"field": "statement", "match": "publication"},
+        "limit": 10,
+    }
+
+    def downstream_index_ready():
+        response = api.request_raw("POST", downstream_query, json=downstream_search)
+        if response.status_code == 503:
+            return None
+        assert response.status_code == 200, response.text
+        return "consumer:1" in response.text
+
+    assert _wait_until(downstream_index_ready, timeout=30)
     _as(api, "proof_downstream_reader", "proof_downstream_reader")
     downstream_public = api.get(public_path)
     assert downstream_public["body"] == marker
     assert "digest" not in downstream_public.get("_artifacts", {}), downstream_public
+    for query in (downstream_search, {**downstream_search, "count": True, "limit": 0}):
+        response = api.request_raw("POST", downstream_query, json=query)
+        assert response.status_code == 403, response.text
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
 
     api.create_table("proof_replacement", {"num_shards": NUM_SHARDS})
