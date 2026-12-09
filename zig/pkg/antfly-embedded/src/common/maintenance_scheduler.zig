@@ -86,6 +86,32 @@ pub const Scheduler = struct {
         notified: bool = false,
     };
 
+    /// Shutdown callers share one physical join. The admission mutex protects
+    /// the handle and started flag. The callback may need that mutex to exit.
+    pub const Retirement = struct {
+        started: bool = false,
+        joined: Io.Event = .unset,
+
+        pub fn stopLocked(self: *Retirement, slot: *?Handle, mutex: *std.atomic.Mutex, io: ?Io, cancel_active: bool) void {
+            if (self.started) {
+                mutex.unlock();
+                if (io) |lane| self.joined.waitUncancelable(lane) else std.debug.assert(self.joined.isSet());
+                return;
+            }
+            self.started = true;
+            var handle = slot.* orelse {
+                if (io) |lane| self.joined.set(lane) else @atomicStore(Io.Event, &self.joined, .is_set, .release);
+                mutex.unlock();
+                return;
+            };
+            slot.* = null;
+            mutex.unlock();
+            const lane = io.?;
+            if (cancel_active) handle.cancel(lane) else handle.await(lane);
+            self.joined.set(lane);
+        }
+    };
+
     pub const Handle = struct {
         task: *Task,
 

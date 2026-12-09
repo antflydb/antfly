@@ -334,7 +334,7 @@ pub const MetadataServer = struct {
                 _ = owner_source.withRemoteContent(cfg.api_server_cfg.remote_content);
                 owned_kernel_owner_source = owner_source;
                 _ = public_read_source.withLocalReadSource(owner_source.readSource());
-                _ = public_write_source.withLocalWriteSource(owner_source.writeSource());
+                _ = public_write_source.withLocalWriteSource(owner_source.pairedWriteSource());
                 _ = owner_source.withDocumentChildRangeDispatchSource(public_write_source.source());
             }
             // The hosted cleanup owner also needs the process scheduler when

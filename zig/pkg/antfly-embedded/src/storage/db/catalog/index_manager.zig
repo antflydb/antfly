@@ -32686,37 +32686,51 @@ pub const IndexManager = struct {
             const shard_count = generation.opened.store.manifest.?.shard_count;
             std.mem.sort(DenseArtifactReadKey, artifact_reads[0..key_count], shard_count, DenseArtifactReadKey.blockLessThan);
             var remaining_count: usize = 0;
-            for (artifact_reads[0..key_count]) |artifact_read| {
-                const source_sequence = generation.opened.store.covered_source_sequence;
-                const found = generation.opened.getHashed(artifact_read.key, artifact_read.block_hash, source_sequence, null) catch {
-                    artifact_reads[remaining_count] = artifact_read;
-                    remaining_count += 1;
-                    continue;
-                };
-                const value = switch (found) {
-                    .vector => |vector| vector,
-                    .missing, .tombstone => {
+            const LocatedRead = struct { artifact: DenseArtifactReadKey, located: vector_block_store_mod.LocatedValue };
+            var wave: [64]LocatedRead = undefined;
+            var offset: usize = 0;
+            while (offset < key_count) {
+                const end = @min(key_count, offset + wave.len);
+                var wave_count: usize = 0;
+                for (artifact_reads[offset..end]) |artifact_read| {
+                    const found = generation.opened.locateHashed(artifact_read.key, artifact_read.block_hash, generation.opened.store.covered_source_sequence, null) catch null;
+                    if (found == null or found.? != .vector) {
                         artifact_reads[remaining_count] = artifact_read;
                         remaining_count += 1;
                         continue;
-                    },
-                };
-                if (value.dims != dims) {
-                    artifact_reads[remaining_count] = artifact_read;
-                    remaining_count += 1;
-                    continue;
+                    }
+                    wave[wave_count] = .{ .artifact = artifact_read, .located = found.?.vector };
+                    wave_count += 1;
                 }
-                const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
-                    artifact_reads[remaining_count] = artifact_read;
-                    remaining_count += 1;
-                    continue;
-                };
-                const slot = artifact_read.position;
-                const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
-                _ = transform(index, vector, matrix[matrix_start..][0..dims]);
-                // Only successful reads leave the fallback prefix. This loop
-                // has no error exits while the ownership count is being rebuilt.
-                manager.alloc.free(artifact_read.key);
+                // The reference shard and the physical payload can be in
+                // different files. Resolve a bounded wave before paging in
+                // exact vectors, retaining the original matrix destination.
+                generation.opened.orderPayloadReadsByLocation(LocatedRead, wave[0..wave_count]);
+                for (wave[0..wave_count]) |read| {
+                    const artifact_read = read.artifact;
+                    const value = generation.opened.viewExact(read.located) catch {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    };
+                    if (value.dims != dims) {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    }
+                    const vector = value.vectorView() orelse value.decodeExactInto(scratch) catch {
+                        artifact_reads[remaining_count] = artifact_read;
+                        remaining_count += 1;
+                        continue;
+                    };
+                    const slot = artifact_read.position;
+                    const matrix_start = matrix_positions[slot] * dims; // Bounds checked above.
+                    _ = transform(index, vector, matrix[matrix_start..][0..dims]);
+                    // Only successful reads leave the fallback prefix. This loop
+                    // has no error exits while the ownership wave_count is being rebuilt.
+                    manager.alloc.free(artifact_read.key);
+                }
+                offset = end;
             }
             if (load_session) |session| session.matrix_generation_vectors += key_count - remaining_count;
             key_count = remaining_count;

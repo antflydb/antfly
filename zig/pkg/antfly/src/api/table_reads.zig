@@ -4291,6 +4291,7 @@ pub const ProvisionedTableReadSource = struct {
             .graph_hydrate_group_local_routed = graphHydrateGroupLocalRouted,
             .graph_edges_group_local = graphEdgesGroupLocal,
             .graph_edges_group_local_routed = graphEdgesGroupLocalRouted,
+            .published_runtime_statuses = localRuntimeStatuses,
             .local_runtime_statuses = localRuntimeStatuses,
             .lsm_storage_stats = lsmStorageStats,
             .observed_dynamic_field_capability_sets = observedDynamicFieldCapabilitySets,

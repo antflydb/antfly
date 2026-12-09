@@ -5963,7 +5963,9 @@ pub const Backend = struct {
             // Relieve history and coalesced WAL debt before admitting another
             // mutation. Never wait for this after its WAL has been committed.
             if (self.manifest_admitted_commits != 0 or self.manifest_publish_in_flight or self.manifest_checkpoint_build_in_flight) return error.ResourceBudgetExceeded;
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_manifest_credit_flush");
             try self.flushMutable();
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_manifest_credit_publish");
             try self.persistManifestLocked();
             if (self.manifest_journal.sequence != null) _ = try self.manifest_journal.runCheckpoint(self);
             self.reconcileManifestCredit();
@@ -6082,6 +6084,7 @@ pub const Backend = struct {
         defer if (self.options.resource_manager) |manager| {
             manager.observeUsage(.lsm_wal_write_working_set, &wal_write_bytes, 0);
         };
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_lock");
         var wal_lock = try self.acquireWalOperationLock(.exclusive);
         defer wal_lock.release();
         if (self.wal_unrepaired_tail) |torn| {
@@ -6097,6 +6100,10 @@ pub const Backend = struct {
             // Nothing reached the segment: this commit has not applied.
             self.write_publication_attempts -%= 1;
         };
+        if (self.options.wal_sync_on_commit)
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append_sync")
+        else
+            @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_append");
         const append_result = try self.wal_retention.append(
             self.storage.?,
             self.allocator,
@@ -6106,6 +6113,7 @@ pub const Backend = struct {
             .{ .segment_bytes = self.options.wal_segment_bytes, .unrepaired_tail = &self.wal_unrepaired_tail, .proven_unwritten = &proven_unwritten },
             self.writeStatsNowNs(),
         );
+        @import("db/write_stall_trace.zig").sourcePhase("lsm_wal_appended");
         self.noteMutableWalSegment(append_result.segment);
         self.syncTrackedWalRetentionUsageCurrentLocked();
         // Stands in for a sync failure after the record reached the segment.

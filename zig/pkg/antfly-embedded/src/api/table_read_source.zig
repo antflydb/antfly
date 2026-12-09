@@ -613,6 +613,12 @@ pub const TableReadSource = struct {
             ptr: *anyopaque,
             cache: *IncomingGraphRouteCache,
         ) void = null,
+        /// Immutable publication only. Never opens an owner or asks storage to refresh.
+        published_runtime_statuses: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+        ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
@@ -1406,6 +1412,15 @@ pub const TableReadSource = struct {
         }
         const fn_ptr = self.vtable.graph_edges_group_local orelse return null;
         return try BoundaryAbi.call("graph_edges_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+    }
+
+    pub fn publishedRuntimeStatuses(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+    ) !?runtime_status.LocalTableRuntimeStatuses {
+        const fn_ptr = self.vtable.published_runtime_statuses orelse return null;
+        return try BoundaryAbi.call("published_runtime_statuses", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
     }
 
     pub fn localRuntimeStatuses(
