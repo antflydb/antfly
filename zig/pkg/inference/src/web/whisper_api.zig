@@ -255,6 +255,32 @@ pub fn stepRequest(
     return config.vocab_size;
 }
 
+/// Writes the decoder ids that condition a request on `text`:
+/// `<|startofprev|>` and the last prompt tokens the decoder accepts. Returns
+/// the count, zero when the text holds nothing to condition on.
+pub fn promptPrefix(
+    allocator: std.mem.Allocator,
+    runtime: *web_runtime.Runtime,
+    model: *web_runtime.Model,
+    tok_handle: u32,
+    start_of_prev: u32,
+    text: []const u8,
+    out: []i64,
+) !u32 {
+    const config = model.config.whisper;
+    if (start_of_prev >= config.vocab_size) return error.InvalidTokenId;
+    if (text.len > whisper_config.max_prompt_text_bytes) return error.WhisperPromptTooLong;
+    const hf_tok = try runtime.getTokenizer(tok_handle);
+    const ids = try whisper_config.encodePromptText(allocator, hf_tok.tokenizer(), config.eos_token_id, text);
+    defer allocator.free(ids);
+    if (ids.len == 0) return 0;
+    const kept = ids[ids.len - @min(ids.len, whisper_config.maxPromptPrefixTokens(config.max_target_positions)) ..];
+    if (out.len < kept.len + 1) return error.OutputBufferTooSmall;
+    out[0] = start_of_prev;
+    for (kept, out[1 .. kept.len + 1]) |id, *slot| slot.* = id;
+    return @intCast(kept.len + 1);
+}
+
 pub fn freeRequest(model: *web_runtime.Model, request_id: u32) void {
     if (model.whisper_request) |*request| {
         if (request.id != request_id) return;

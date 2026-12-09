@@ -18,7 +18,7 @@ import { verifyBundlePins } from './bundle-integrity.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-export const WHISPER_ABI_VERSION = 3;
+export const WHISPER_ABI_VERSION = 4;
 
 function checkedElements(...dims) {
   const count = dims.reduce((n, dim) => n * dim, 1);
@@ -66,20 +66,6 @@ export function selectWhisperToken(logits, vocabSize, { suppressed, beginSuppres
   return eos.has(best) ? null : best;
 }
 
-// A prompt far longer than the decoder can use is cut to its end before it is copied into WASM.
-export const WHISPER_PROMPT_MAX_CHARS = 8192;
-
-// OpenAI Whisper conditions on at most half the decoder context, less the
-// token that opens the previous-text slot, and keeps the end of a long prompt.
-export function whisperPromptIds(ids, { startOfPrev, control, timestampStart }, maxTargetPositions) {
-  if (startOfPrev === undefined) throw new Error('This Whisper checkpoint has no <|startofprev|> token; prompt is unsupported');
-  const limit = Math.floor(maxTargetPositions / 2) - 1;
-  const text = Array.from(ids.length > limit ? ids.subarray?.(ids.length - limit) ?? ids.slice(-limit) : ids);
-  // The reference tokenizers refuse control tokens spelled out in a prompt; so does this.
-  if (text.some(id => id >= timestampStart || control.has(id))) throw new Error('prompt must not contain Whisper control tokens such as <|endoftext|>');
-  return text.length ? [startOfPrev, ...text] : [];
-}
-
 // Instantiated only on the thread that owns the model and linear memory.
 export class WhisperSession {
   constructor(abi) {
@@ -90,7 +76,7 @@ export class WhisperSession {
   async loadModel(source, config) {
     const abi = this.abi;
     if (abi.exports.whisper_abi_version?.() !== WHISPER_ABI_VERSION ||
-        !['whisper_request_create', 'whisper_request_step', 'whisper_request_free'].every(name => typeof abi.exports[name] === 'function')) {
+        !['whisper_request_create', 'whisper_request_step', 'whisper_request_free', 'whisper_prompt_prefix'].every(name => typeof abi.exports[name] === 'function')) {
       throw Object.assign(new Error('Whisper WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
     }
     const configBytes = encoder.encode(typeof config === 'string' ? config : JSON.stringify(config));
@@ -197,25 +183,21 @@ export class WhisperSession {
     });
   }
 
+  // Tokenizing, trimming and truncating a prompt is the runtime's, shared with native Antfly.
   #promptIds(prompt) {
     if (prompt === undefined) return [];
     if (typeof prompt !== 'string') throw new TypeError('prompt must be a string');
-    const { tok, controls, config } = this.bundle;
+    const { model, tok, controls, config } = this.bundle;
     const abi = this.abi;
-    let text = prompt.trim();
-    if (!text) return [];
-    if (text.length > WHISPER_PROMPT_MAX_CHARS) {
-      text = text.slice(-WHISPER_PROMPT_MAX_CHARS);
-      // Do not start on the second half of a surrogate pair.
-      if (/^[\uDC00-\uDFFF]/.test(text)) text = text.slice(1);
-    }
-    // Whisper text tokens carry their leading space; a prompt reads as text before the transcript.
-    const bytes = encoder.encode(` ${text}`);
+    if (!prompt.trim()) return [];
+    const bytes = encoder.encode(prompt);
+    if (controls.startOfPrev === undefined) throw new Error('This Whisper checkpoint has no <|startofprev|> token; prompt is unsupported');
     return withBuffers(abi, alloc => {
-      // A token spans at least one byte, so this capacity cannot truncate.
-      const out = alloc(bytes.length * 4);
-      const count = abi.invoke('tokenize_raw', [tok, alloc(bytes.length, Uint8Array, bytes), abi.size(bytes.length), out, bytes.length]);
-      return whisperPromptIds(abi.view(Int32Array, out, count), controls, config.max_target_positions);
+      const capacity = config.max_target_positions;
+      const out = alloc(capacity * 8);
+      const count = abi.invoke('whisper_prompt_prefix', [model, tok, controls.startOfPrev,
+        alloc(bytes.length, Uint8Array, bytes), abi.size(bytes.length), out, abi.size(capacity)]);
+      return Array.from(abi.view(BigInt64Array, out, count), Number);
     });
   }
 

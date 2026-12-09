@@ -26631,7 +26631,7 @@ pub const Node = struct {
         return .{ .segments = segments, .words = words };
     }
 
-    pub const max_transcript_prompt_bytes: usize = 1024;
+    pub const max_transcript_prompt_bytes: usize = transcription_mod.max_prompt_text_bytes;
 
     /// Stable prefix-cache key for a cleanup rule set: same model and same
     /// rendered system prompt share cached prefill blocks.

@@ -111,6 +111,39 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     return config;
 }
 
+/// Longest text accepted as a transcription prompt, in bytes. A prompt can
+/// only fill `maxPromptPrefixTokens` decoder positions, so longer text is waste.
+pub const max_prompt_text_bytes: usize = 1024;
+
+/// Longest conditioning prefix Whisper accepts: half the decoder context
+/// minus the `<|startofprev|>` token.
+pub fn maxPromptPrefixTokens(max_length: usize) usize {
+    return (max_length / 2) -| 1;
+}
+
+/// Tokenize free text into the tokens of a conditioning prefix. The result
+/// carries plain text tokens only; the caller adds `<|startofprev|>` and keeps
+/// the last `maxPromptPrefixTokens`. `tokenizer` provides
+/// `encode(allocator, text) ![]i32`. Caller owns the slice.
+pub fn encodePromptText(allocator: std.mem.Allocator, tokenizer: anytype, eos_token_id: i32, text: []const u8) ![]i32 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return allocator.alloc(i32, 0);
+    // Whisper prompts are tokenized with a leading space, like transcript text.
+    const spaced = try std.fmt.allocPrint(allocator, " {s}", .{trimmed});
+    defer allocator.free(spaced);
+    const ids = try tokenizer.encode(allocator, spaced);
+    errdefer allocator.free(ids);
+    // Drop anything the tokenizer treated as a special token; the prompt
+    // must not be able to inject control tokens.
+    var kept: usize = 0;
+    for (ids) |id| {
+        if (id < 0 or id >= eos_token_id) continue;
+        ids[kept] = id;
+        kept += 1;
+    }
+    return allocator.realloc(ids, kept);
+}
+
 pub fn isWhisperModel(model_type: []const u8) bool {
     return std.mem.eql(u8, model_type, "whisper");
 }
@@ -162,6 +195,29 @@ fn metaI32(view: gguf_metadata.View, key: []const u8) ?i32 {
 }
 
 // -- Tests --
+
+test "prompt text is trimmed, given a leading space and stripped of control tokens" {
+    const Fake = struct {
+        seen: *[]const u8,
+        pub fn encode(self: @This(), allocator: std.mem.Allocator, text: []const u8) ![]i32 {
+            self.seen.* = try std.testing.allocator.dupe(u8, text);
+            return allocator.dupe(i32, &.{ 7, 50257, 25, 50361, -1, 9 });
+        }
+    };
+    var seen: []const u8 = "";
+    const ids = try encodePromptText(std.testing.allocator, Fake{ .seen = &seen }, 50257, " \tGlossary: fox.\n");
+    defer std.testing.allocator.free(ids);
+    defer std.testing.allocator.free(seen);
+    try std.testing.expectEqualStrings(" Glossary: fox.", seen);
+    try std.testing.expectEqualSlices(i32, &.{ 7, 25, 9 }, ids);
+
+    var unused: []const u8 = "";
+    const empty = try encodePromptText(std.testing.allocator, Fake{ .seen = &unused }, 50257, " \r\n");
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expectEqual(@as(usize, 0), unused.len);
+    try std.testing.expectEqual(@as(usize, 223), maxPromptPrefixTokens(448));
+}
 
 test "parse whisper tiny config" {
     const allocator = std.testing.allocator;

@@ -37,6 +37,7 @@ const session_factory = @import("../architectures/session_factory.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const audio = @import("audio.zig");
 const whisper_prompt = @import("whisper_prompt.zig");
+const whisper_model = @import("../models/whisper.zig");
 const whisper_timestamps = @import("whisper_timestamps.zig");
 const ops = @import("../ops/ops.zig");
 const whisper_arch = @import("../architectures/whisper.zig");
@@ -265,11 +266,8 @@ pub const TranscribeResult = struct {
     }
 };
 
-/// Longest conditioning prefix Whisper accepts: half the decoder context
-/// minus the `<|startofprev|>` token.
-pub fn maxPromptPrefixTokens(max_length: usize) usize {
-    return (max_length / 2) -| 1;
-}
+pub const maxPromptPrefixTokens = whisper_model.maxPromptPrefixTokens;
+pub const max_prompt_text_bytes = whisper_model.max_prompt_text_bytes;
 
 pub const TranscriptionPipeline = struct {
     /// Explicit cold caller contract, set only at reviewed server factories.
@@ -347,22 +345,7 @@ pub const TranscriptionPipeline = struct {
     /// The result carries plain text tokens only; the pipeline adds the
     /// `<|startofprev|>` marker itself. Caller owns the slice.
     pub fn encodePromptText(self: *TranscriptionPipeline, allocator: std.mem.Allocator, text: []const u8) ![]i32 {
-        const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        if (trimmed.len == 0) return allocator.alloc(i32, 0);
-        // Whisper prompts are tokenized with a leading space, like transcript text.
-        const spaced = try std.fmt.allocPrint(allocator, " {s}", .{trimmed});
-        defer allocator.free(spaced);
-        const ids = try self.tokenizer.encode(allocator, spaced);
-        errdefer allocator.free(ids);
-        // Drop anything the tokenizer treated as a special token; the prompt
-        // must not be able to inject control tokens.
-        var kept: usize = 0;
-        for (ids) |id| {
-            if (id < 0 or id >= self.config.eos_token_id) continue;
-            ids[kept] = id;
-            kept += 1;
-        }
-        return allocator.realloc(ids, kept);
+        return whisper_model.encodePromptText(allocator, self.tokenizer, self.config.eos_token_id, text);
     }
 
     /// Transcribe PCM audio samples at the given sample rate.
