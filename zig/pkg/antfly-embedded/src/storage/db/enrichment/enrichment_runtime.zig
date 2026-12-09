@@ -19772,6 +19772,12 @@ fn processAsset(
             const output_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact);
             defer runtime.alloc.free(output_key);
             try enqueueAssetProducerOutput(runtime, request, value, output_key, null, scope);
+        } else if (@import("../group_source_identity.zig").isAnchor(request.doc_key)) {
+            // A retired group unit has no primary row whose deletion cascades
+            // to its outputs. A local owner, without publication receipts,
+            // retires them here; an orphaned output would otherwise let graph
+            // repair rebuild the retired unit's edges.
+            try retireAbsentLocalAssetOutput(runtime, request, window, scope);
         }
         return;
     };
@@ -46460,6 +46466,26 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         defer runtime.alloc.free(upstream_source_text);
         try requireLocalAssetSource(runtime, txn, guard.doc_key, guard.upstream_name, upstream_source_text, output);
     }
+}
+
+/// The local no-output transition for a producer whose source row is gone,
+/// fenced on the source staying absent.
+fn retireAbsentLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, window: *GeneratedReplayWindow, scope: *FailureScope) !void {
+    const artifact_name = requestArtifactName(request);
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact_name);
+    defer runtime.alloc.free(key);
+    const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(state_key);
+    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, request.full_text_index);
+    defer {
+        for (text_indexes) |name| runtime.alloc.free(name);
+        runtime.alloc.free(text_indexes);
+    }
+    retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+    try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+    try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
+    try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
 }
 
 fn retireLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, key: []const u8, state_key: []const u8, source: LocalSourceFence) !void {
