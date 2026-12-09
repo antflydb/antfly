@@ -174,7 +174,7 @@ pub fn groupImpactJsonAlloc(alloc: std.mem.Allocator, db: anytype, own_identity:
 /// Emit every same-document artifact that transitively consumes `root`, each
 /// with its path. Returns false when the depth or row budget cut a branch
 /// short (an existing consumer was left out).
-fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: usize, limit: usize, evidence: ?usize) !bool {
+fn appendDownstreamImpact(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), emitted: *usize, consumers: anytype, table_id: []const u8, doc_key: []const u8, root: []const u8, max_depth: u32, limit: usize, evidence: ?usize) !bool {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const budget = if (emitted.* >= limit) 0 else limit - emitted.*;
@@ -271,7 +271,7 @@ fn appendImpactRowWithEvidence(alloc: std.mem.Allocator, out: *std.ArrayListUnma
 
 test "dependency report redacts historical row evidence without changing revisions" {
     const alloc = std.testing.allocator;
-    const digest = "sha256:" ++ ("a" * *64);
+    const digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     var report = try std.json.parseFromSlice(std.json.Value, alloc,
         \\{"versions":[
         \\  {"format":3,"inputs":[{"key":"source:1","revision":"projection","row_digest":"
@@ -293,4 +293,57 @@ test "dependency report redacts historical row evidence without changing revisio
     defer alloc.free(public);
     try std.testing.expect(std.mem.indexOf(u8, public, "row_digest") == null);
     try redactDependencyReportRowDigests(report.value);
+}
+
+test "private reverse lineage shares its evidence across descendant rows" {
+    const Producer = struct { name: []const u8, source_artifact_name: []const u8 };
+    const Fixture = struct {
+        core: struct {
+            index_manager: struct {
+                enrichments: struct { items: []const Producer },
+            },
+        } = .{ .index_manager = .{ .enrichments = .{ .items = &.{
+            .{ .name = "derived", .source_artifact_name = "root" },
+        } } } },
+
+        fn page(a: std.mem.Allocator, include_evidence: bool) !store.ImpactPage {
+            const artifact = try a.dupe(u8, "root");
+            errdefer a.free(artifact);
+            const key = try a.dupe(u8, "dependent");
+            errdefer a.free(key);
+            const manifest = if (include_evidence) try a.dupe(u8, "{\"version\":1}") else null;
+            errdefer if (manifest) |raw| a.free(raw);
+            var out: store.ImpactPage = .{};
+            errdefer out.deinit(a);
+            try out.rows.append(a, .{ .artifact = artifact, .doc_key = key, .version = 1, .revision = @splat(0), .current_version = true, .freshness = .current, .manifest = manifest });
+            return out;
+        }
+
+        pub fn contextImpact(_: @This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: []const u8, _: usize) !store.ImpactPage {
+            return page(a, false);
+        }
+
+        pub fn contextImpactEvidence(_: @This(), a: std.mem.Allocator, _: []const u8, _: []const u8, _: ?store.Digest, _: usize, _: usize) !store.ImpactPage {
+            return page(a, true);
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |private| {
+        const raw = try groupImpactJsonAlloc(a, Fixture{}, "srv:1", "srv:2", "source", null, 8, true, 3, private);
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const report = parsed.value.object;
+        const rows = report.get("rows").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        if (private) {
+            const witnesses = report.get("evidence").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), witnesses.len);
+            try std.testing.expectEqualStrings("root", witnesses[0].object.get("artifact").?.string);
+            for (rows) |row| try std.testing.expectEqual(@as(i64, 0), row.object.get("evidence_ref").?.integer);
+        } else {
+            try std.testing.expect(report.get("evidence") == null);
+            for (rows) |row| try std.testing.expect(row.object.get("evidence_ref") == null);
+        }
+    }
 }

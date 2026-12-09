@@ -15548,9 +15548,9 @@ pub const DB = struct {
     }
 
     pub fn contextImpactEvidence(self: *DB, alloc: Allocator, table_id: []const u8, input_key: []const u8, revision: ?context_dependency_store.Digest, limit: usize, manifest_budget: usize) !context_dependency_store.ImpactPage {
-        var snapshot = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
-        defer snapshot.abort();
-        var reader: context_dependency_store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+        var read_txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read_txn.abort();
+        var reader: context_dependency_store.TxnReader(@TypeOf(read_txn)) = .{ .txn = &read_txn };
         const range = self.core.byteRange();
         return context_dependency_store.queryImpactWithEvidence(alloc, reader.reader(), table_id, input_key, revision, "", limit, range.start, range.end, manifest_budget);
     }
