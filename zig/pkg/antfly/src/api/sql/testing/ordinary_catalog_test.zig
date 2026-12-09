@@ -219,9 +219,17 @@ test "SQL catalog ordinary scoped evolution observes lost replies without replay
             source.lose = .after;
             const outcome = try executeSql(&server, alloc, .{ .sql_command_fence = &fence }, sql);
             const receipt = outcome.catalog_receipt orelse return error.MissingOrdinaryReceipt;
-            try std.testing.expectEqual(.committed, receipt.state);
             try std.testing.expectEqual(@as(usize, index + 1), source.attempts);
             try std.testing.expectEqual(source.attempts, source.applied);
+            // DATABASE and SCHEMA drops retire their scope asynchronously: a
+            // lost reply leaves a token-recoverable receipt rather than an
+            // ordinary observed outcome. The scope retirement lifecycle tests
+            // own their recovery; here the drop must simply not be replayed.
+            if (std.mem.startsWith(u8, sql, "DROP DATABASE") or std.mem.startsWith(u8, sql, "DROP SCHEMA")) {
+                try std.testing.expect(receipt.state != .rejected);
+                continue;
+            }
+            try std.testing.expectEqual(.committed, receipt.state);
             const before = try store.systemCatalogMeta(alloc, group);
             const observed = try @import("../recovery/catalog_recovery.zig").recover(&server, null, .{}, alloc, receipt.recovery_token);
             try std.testing.expectEqualDeep(receipt.catalog_revision, observed.catalog_revision);

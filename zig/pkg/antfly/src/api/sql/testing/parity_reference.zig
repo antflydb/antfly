@@ -28,6 +28,7 @@ pub fn runUuidExpressions(alloc: std.mem.Allocator, handler: anytype) !void {
     request.body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = "SELECT uuidv7() AS id, uuid_extract_version(uuidv7()) AS version, uuid_extract_timestamp(uuidv7(INTERVAL '1 day')) AS created, INTERVAL '1 month 2 days 3 hours' AS delta" }, .{});
     defer alloc.free(request.body.?);
     var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+    defer ctx.deinit();
     var response = try handler.executeSQL(&ctx);
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);

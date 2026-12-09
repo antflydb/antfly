@@ -5811,7 +5811,9 @@ test "SQL API guarded sessions retain reads and atomic MERGE writes across trans
     fake.expect_insert = false;
     fake.fail_proof_call = fake.proof_calls + 2;
     const closes_before_failed_capture = fake.closes;
-    try std.testing.expectError(error.TestProofUnavailable, Fake.run(&adapter, "MERGE INTO docs d USING docs s ON d._id=s._id WHEN MATCHED THEN DELETE"));
+    // An unavailable read proof fails the statement before its decision, so
+    // it is reported as not applied (`errors.notApplied`).
+    try std.testing.expectError(error.SqlMutationNotApplied, Fake.run(&adapter, "MERGE INTO docs d USING docs s ON d._id=s._id WHEN MATCHED THEN DELETE"));
     try std.testing.expect(fake.closes > closes_before_failed_capture);
     try std.testing.expectEqual(@as(usize, 10), fake.commits);
     try std.testing.expect(adapter.result_session_id == null);
@@ -5867,6 +5869,7 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         grouped_predicate_case: bool = false,
         cte_case: bool = false,
         prepared_cte_insert_case: bool = false,
+        single_table_case: bool = false,
         prepared_cte_merge_case: bool = false,
         prepared_cte_batches: usize = 0,
         archive_id: u64 = 5,
@@ -5939,10 +5942,10 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
         fn freeSnapshot(_: *anyopaque, _: *metadata.AdminSnapshot) void {}
         fn open(ptr: *anyopaque, _: std.mem.Allocator, scans: []const reads.RelationalStatementScan, _: @import("../../../raft/read_gate.zig").ReadConsistency) !reads.RelationalStatementRead {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case) 1 else 2), scans.len);
+            try std.testing.expectEqual(@as(usize, if (self.prepared_cte_insert_case or self.single_table_case) 1 else 2), scans.len);
             self.captures += 1;
             for (scans, self.states[0..scans.len], self.views[0..scans.len]) |scan_request, *state, *view| {
-                try std.testing.expectEqual(!self.prepared_cte_insert_case, scan_request.opts.include_range_proofs);
+                if (!self.single_table_case) try std.testing.expectEqual(!self.prepared_cte_insert_case, scan_request.opts.include_range_proofs);
                 const table_id: u64 = if (std.mem.eql(u8, scan_request.table, "physical_usage")) 3 else if (std.mem.eql(u8, scan_request.table, "physical_source")) 4 else if (std.mem.eql(u8, scan_request.table, "physical_archive")) 5 else return error.TestUnexpectedTable;
                 state.* = .{ .table_id = table_id, .expression_case = self.expression_case, .conditional_case = self.conditional_case, .skip_case = self.skip_case, .delete_case = self.delete_case, .insert_returning_case = self.insert_returning_case, .expression_predicate_case = self.expression_predicate_case, .grouped_predicate_case = self.grouped_predicate_case, .cte_case = self.cte_case };
                 view.* = .{ .ptr = state, .vtable = &.{ .next = next, .close = close } };
@@ -6882,7 +6885,10 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     // A successful graph publishes once through that same guarded session.
     var positive_graph = try compiler.compile(std.testing.allocator, "WITH changed AS (UPDATE usage_records SET status=status RETURNING id,status) SELECT id,status FROM changed", .{});
     defer positive_graph.deinit();
+    // Its data-modifying CTE captures only the one table it updates.
+    fake.single_table_case = true;
     var graph_result = try adapter.execute(std.testing.allocator, &positive_graph, &.{}, .{}, null);
+    fake.single_table_case = false;
     defer graph_result.deinit();
     try std.testing.expectEqualStrings("SELECT", graph_result.output.command_tag);
     try std.testing.expectEqual(@as(usize, 1), graph_result.output.rowCount());
@@ -6894,6 +6900,9 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
     // the root is SELECT and every write came from a private WITH producer.
     const positive_body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .statement = "WITH changed AS (UPDATE usage_records SET status=status RETURNING id,status) SELECT id,status FROM changed" }, .{});
     defer std.testing.allocator.free(positive_body);
+    // The data-modifying CTE captures only the one table it updates.
+    fake.single_table_case = true;
+    defer fake.single_table_case = false;
     for ([_]struct { conflict: bool, code: []const u8, retryable: bool }{
         .{ .conflict = true, .code = "40001", .retryable = true },
         .{ .conflict = false, .code = "40003", .retryable = false },
