@@ -24,10 +24,61 @@ from verify_aws_storage_encryption import (
     verify_node,
     verify_object,
     verify_restored_volume,
+    verify_s3_tls,
 )
 
 
 class AwsEncryptionTest(unittest.TestCase):
+    def test_s3_hybrid_tls_checks_scoped_write_and_read(self):
+        writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")
+        recovery = ("abcde202-ba1a-467c-b4ba-f729d45ae521", "recovery-arn")
+
+        def event(operation, scope, group):
+            return {
+                "eventID": scope[0],
+                "eventSource": "s3.amazonaws.com",
+                "eventName": operation,
+                "eventType": "AwsApiCall",
+                "eventCategory": "Data",
+                "awsRegion": "us-west-2",
+                "userIdentity": {"arn": scope[1]},
+                "requestParameters": {"bucketName": "backups", "key": "drill.afe"},
+                "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": group},
+            }
+
+        write = event("PutObject", writer, "X25519MLKEM768")
+        read = event("GetObject", recovery, "SecP384r1MLKEM1024")
+
+        def check(*records, policy="require_hybrid"):
+            return verify_s3_tls(
+                records, "us-west-2", "backups", "drill.afe", writer, recovery, policy
+            )
+
+        result = check(read, write, read)
+        self.assertEqual(result["write"]["event_id"], writer[0])
+        self.assertEqual(result["read"]["key_exchange"], "SecP384r1MLKEM1024")
+        with self.assertRaisesRegex(VerificationError, "required hybrid TLS"):
+            check(write, read, policy="require_mlkem1024")
+        with self.assertRaisesRegex(VerificationError, "missing CloudTrail record"):
+            check(write)
+        with self.assertRaisesRegex(
+            VerificationError, "conflicting CloudTrail records"
+        ):
+            check(write, read, {**read, "eventName": "HeadObject"})
+
+        for field, value in {
+            "eventSource": "kms.amazonaws.com",
+            "eventName": "HeadObject",
+            "eventCategory": "Management",
+            "awsRegion": "us-east-1",
+            "errorCode": "AccessDenied",
+            "userIdentity": {"arn": recovery[1], "invokedBy": "s3.amazonaws.com"},
+            "requestParameters": {"bucketName": "backups", "key": "other.afe"},
+            "tlsDetails": {"tlsVersion": "TLSv1.3", "keyExchange": "x25519"},
+        }.items():
+            with self.subTest(field=field), self.assertRaises(VerificationError):
+                check(write, {**read, field: value})
+
     def test_kms_hybrid_tls_checks_exact_pair_and_context(self):
         key = "arn:aws:kms:us-west-2:123456789012:key/example"
         writer = ("91235988-eb87-476a-ac2c-0cdc244e6dca", "writer-arn")

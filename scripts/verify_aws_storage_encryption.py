@@ -14,9 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify AWS storage encryption and hybrid TLS on KMS recovery calls."""
+"""Verify AWS storage encryption and hybrid TLS on backup and recovery calls."""
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -26,6 +27,12 @@ import sys
 
 class VerificationError(Exception):
     pass
+
+
+HYBRID_GROUPS = {
+    "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
+    "require_mlkem1024": {"SecP384r1MLKEM1024"},
+}
 
 
 def aws(region, profile, service, operation, *arguments):
@@ -221,11 +228,74 @@ def verify_object(audit, recover, bucket, owner, key, version, bucket_key, objec
     return {"bucket": bucket, "version": pinned, "verified_recovery_bytes": 1}
 
 
+def verify_cloudtrail_tls(event, label, tls_policy):
+    tls = event.get("tlsDetails") or {}
+    group = tls.get("keyExchange")
+    if (
+        tls.get("tlsVersion") != "TLSv1.3"
+        or not isinstance(group, str)
+        or group not in HYBRID_GROUPS[tls_policy]
+    ):
+        raise VerificationError(f"{label} did not negotiate the required hybrid TLS")
+    return {"tls_version": tls["tlsVersion"], "key_exchange": group}
+
+
+def verify_s3_tls(records, region, bucket, key, writer, recovery, tls_policy):
+    event_ids = {writer[0], recovery[0]}
+    if len(event_ids) != 2:
+        raise VerificationError("expected separate S3 write and read event IDs")
+    selected = {}
+    for event in records:
+        event_id = event.get("eventID")
+        if event_id in event_ids:
+            if event_id in selected and selected[event_id] != event:
+                raise VerificationError(
+                    "conflicting CloudTrail records for an S3 event ID"
+                )
+            selected[event_id] = event
+
+    def verify_event(operation, event_id, principal):
+        label = f"S3 {operation} event"
+        if event_id not in selected:
+            raise VerificationError(f"missing CloudTrail record for {label}")
+        event = selected[event_id]
+        identity = event.get("userIdentity") or {}
+        parameters = event.get("requestParameters") or {}
+        if (
+            event.get("eventSource") != "s3.amazonaws.com"
+            or event.get("eventName") != operation
+            or event.get("awsRegion") != region
+            or event.get("eventType") != "AwsApiCall"
+            or event.get("eventCategory") != "Data"
+            or "errorCode" in event
+            or "errorMessage" in event
+            or identity.get("arn") != principal
+            or "invokedBy" in identity
+            or parameters.get("bucketName") != bucket
+            or parameters.get("key") != key
+        ):
+            raise VerificationError(f"{label} differs from the expected direct S3 call")
+        return {
+            "event_id": event_id,
+            "principal": principal,
+            **verify_cloudtrail_tls(event, label, tls_policy),
+        }
+
+    return {
+        "bucket": bucket,
+        "write": verify_event("PutObject", *writer),
+        "read": verify_event("GetObject", *recovery),
+    }
+
+
+def cloudtrail_records(paths):
+    for path in paths:
+        open_log = gzip.open if path.endswith(".gz") else open
+        with open_log(path, "rt", encoding="utf-8") as log:
+            yield from json.load(log)["Records"]
+
+
 def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
-    groups = {
-        "require_hybrid": {"X25519MLKEM768", "SecP384r1MLKEM1024"},
-        "require_mlkem1024": {"SecP384r1MLKEM1024"},
-    }[tls_policy]
 
     def verify_event(operation, event_id, principal):
         label = f"KMS {operation} event"
@@ -270,17 +340,10 @@ def verify_kms_tls(audit, region, key_arn, writer, recovery, tls_policy):
             or not re.fullmatch(r"[0-9a-f]{64}", binding)
         ):
             raise VerificationError(f"{label} lacks a valid Antfly envelope binding")
-        tls = event.get("tlsDetails") or {}
-        group = tls.get("keyExchange")
-        if tls.get("tlsVersion") != "TLSv1.3" or group not in groups:
-            raise VerificationError(
-                f"{label} did not negotiate the required hybrid TLS"
-            )
         return binding, {
             "event_id": event_id,
             "principal": principal,
-            "tls_version": tls["tlsVersion"],
-            "key_exchange": group,
+            **verify_cloudtrail_tls(event, label, tls_policy),
         }
 
     wrapped, wrap = verify_event("Encrypt", *writer)
@@ -340,19 +403,29 @@ def main():
     kms_tls = modes.add_parser(
         "kms-tls", help="verify hybrid TLS on one Antfly wrap and unwrap"
     )
-    for flag in (
-        "key-arn",
-        "writer-event-id",
-        "writer-principal",
-        "recovery-event-id",
-        "recovery-principal",
-    ):
-        kms_tls.add_argument("--" + flag, required=True)
-    kms_tls.add_argument(
-        "--tls-policy",
-        choices=("require_hybrid", "require_mlkem1024"),
-        default="require_hybrid",
+    kms_tls.add_argument("--key-arn", required=True)
+    s3_tls = modes.add_parser(
+        "s3-tls", help="verify hybrid TLS on an S3 PutObject and GetObject pair"
     )
+    s3_tls.add_argument("--bucket", required=True)
+    s3_tls.add_argument("--object-key", required=True)
+    s3_tls.add_argument(
+        "--cloudtrail-log",
+        action="append",
+        required=True,
+        help="CloudTrail data event log (.json or .json.gz, repeatable)",
+    )
+    for mode in (kms_tls, s3_tls):
+        for flag in (
+            "writer-event-id",
+            "writer-principal",
+            "recovery-event-id",
+            "recovery-principal",
+        ):
+            mode.add_argument("--" + flag, required=True)
+        mode.add_argument(
+            "--tls-policy", choices=tuple(HYBRID_GROUPS), default="require_hybrid"
+        )
     args = parser.parse_args()
 
     def audit(*operation):
@@ -376,6 +449,16 @@ def main():
                 audit,
                 args.region,
                 args.key_arn,
+                (args.writer_event_id, args.writer_principal),
+                (args.recovery_event_id, args.recovery_principal),
+                args.tls_policy,
+            )
+        elif args.mode == "s3-tls":
+            report = verify_s3_tls(
+                cloudtrail_records(args.cloudtrail_log),
+                args.region,
+                args.bucket,
+                args.object_key,
                 (args.writer_event_id, args.writer_principal),
                 (args.recovery_event_id, args.recovery_principal),
                 args.tls_policy,

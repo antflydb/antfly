@@ -429,6 +429,22 @@ operators and vendors.
 [Industry joint statement](https://www.anthropic.com/news/joint-statement-post-quantum-cryptography) · [U.S. government joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/) · [NSA transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/NSA-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/) · [NIST transition guidance](https://csrc.nist.gov/pubs/ir/8547/final)
 
 Use the native S3 and KMS policies to require ML-KEM on backup traffic.
+For Amazon S3, record CloudTrail data events for a backup and recovery
+drill using a fresh object key and a small single-request upload. Verify
+the `PutObject` and `GetObject` event IDs from the Antfly writer and
+recovery principals with the deployment logs. This checks that both
+requests used TLS 1.3 with an allowed hybrid group. A multipart drill
+requires checking the TLS group on its upload-part calls as well.
+[Amazon S3 hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html) · [CloudTrail data event logging](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" s3-tls \
+  --cloudtrail-log "$WRITER_LOG" --cloudtrail-log "$RECOVERY_LOG" \
+  --bucket "$BUCKET" --object-key "$BACKUP_KEY" --tls-policy require_hybrid \
+  --writer-event-id "$PUT_EVENT_ID" --writer-principal "$WRITER_PRINCIPAL_ARN" \
+  --recovery-event-id "$GET_EVENT_ID" --recovery-principal "$RECOVERY_PRINCIPAL_ARN"
+```
+
 Set the native CLI policy separately for administration and SQL.
 For native Raft peer requests, including snapshots and managed cohorts,
 set `ANTFLY_RAFT_TLS_KEY_EXCHANGE=require_hybrid`. Use
