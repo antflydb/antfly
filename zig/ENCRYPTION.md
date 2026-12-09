@@ -447,7 +447,8 @@ Keep each backend listener on its private network.
 The standby qualification exercises WAL fetch, replay and acknowledgment
 over the ML-KEM-1024 hybrid group. It checks that the standby refuses a
 classical-only proxy and a hybrid proxy whose certificate it cannot
-verify. Run it with the same HAProxy and OpenSSL binaries used for
+verify. The packaged macOS case passed with HAProxy 3.2.28 and
+OpenSSL 3.5.9. Run it with the same proxy and OpenSSL binaries used for
 ingress qualification.
 
 ```sh
@@ -914,6 +915,9 @@ original source and the intermediate table. A reader with access to
 the downstream and intermediate tables can still read the downstream
 public document while the derived artifact remains hidden. The reader
 is also denied full-text matches and counts from the derived index.
+The packaged Cypher and SQL case verifies row-policy filtering for
+ordinary query snapshots. The cross-table source refresh case also
+passed on the same build.
 [Authenticated context source tests](e2e/antfly/test_context_sources_auth.py)
 
 Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
