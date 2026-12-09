@@ -16,6 +16,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -372,13 +373,27 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
         raft_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
         proxy_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
         admin_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        control_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        health_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        stack.enter_context(
+            _raft_tls_proxy(
+                haproxy,
+                tmp_path / "control",
+                pem,
+                group,
+                [(control_ports[i], admin_ports[i]) for i in node_ids],
+                lambda start: ports.handoff_to(tuple(control_ports.values()), start),
+            )
+        )
         admin_urls = {i: f"http://127.0.0.1:{admin_ports[i]}" for i in node_ids}
         config = tmp_path / "cluster.json"
         config.write_text(
             json.dumps(
                 {
                     "metadata": {
-                        "orchestration_urls": admin_urls,
+                        "orchestration_urls": {
+                            i: f"https://localhost:{control_ports[i]}" for i in node_ids
+                        },
                         "raft_urls": {
                             i: f"https://localhost:{proxy_ports[i]}" for i in node_ids
                         },
@@ -452,8 +467,14 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
                     str(config),
                     "--data-dir",
                     str(node / "data"),
+                    "--api-host",
+                    "127.0.0.1",
+                    "--api-port",
+                    str(admin_ports[i]),
                     "--health",
-                    "false",
+                    "true",
+                    "--health-port",
+                    str(health_ports[i]),
                     "--raft-host",
                     "127.0.0.1",
                     "--raft-port",
@@ -468,7 +489,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
                     str(node / "snapshots"),
                 ]
                 processes[i] = ports.handoff_to(
-                    (raft_ports[i], admin_ports[i]),
+                    (raft_ports[i], admin_ports[i], health_ports[i]),
                     lambda: subprocess.Popen(
                         command, cwd=node, env=env, stdout=log, stderr=subprocess.STDOUT
                     ),
@@ -503,6 +524,77 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path):
 
             with ThreadPoolExecutor(max_workers=9) as readers:
                 list(readers.map(read_routing_snapshot, node_ids * 4))
+
+            lagging = next(i for i in node_ids if i != leader)
+            # Exceed the default metadata log retention and compaction interval.
+            expected_nodes = range(10_000, 11_650)
+
+            def compacted():
+                response = requests.get(
+                    f"http://127.0.0.1:{health_ports[leader]}/metrics", timeout=2
+                )
+                response.raise_for_status()
+                return any(
+                    float(line.split()[1]) > 0
+                    for line in response.text.splitlines()
+                    if line.startswith(
+                        "antfly_raft_snapshot_compaction_completions_total "
+                    )
+                )
+
+            # Keep the follower before the compacted log boundary. Restoring
+            # it from the remaining log alone cannot recover all these nodes.
+            processes[lagging].send_signal(signal.SIGSTOP)
+            try:
+                deadline = time.monotonic() + 240
+                with requests.Session() as client:
+                    for node_id in expected_nodes:
+                        remaining = deadline - time.monotonic()
+                        assert remaining > 0, (
+                            f"metadata writes stalled at node {node_id}"
+                        )
+                        response = client.post(
+                            admin_urls[leader] + "/internal/v1/nodes",
+                            json={"node_id": node_id, "role": "data"},
+                            headers=harness.internal_service_headers(),
+                            timeout=min(8, remaining),
+                        )
+                        assert response.status_code == 202, (node_id, response.text)
+                assert wait_until(compacted, timeout_s=45), (
+                    "metadata log did not compact"
+                )
+            finally:
+                if processes[lagging].poll() is None:
+                    processes[lagging].send_signal(signal.SIGCONT)
+
+            def uploaded_snapshot():
+                for line in accepted.read_text().splitlines():
+                    if not any(
+                        f'"POST /raft/{version}/snapshot/upload/' in line
+                        for version in ("v1", "v2")
+                    ):
+                        continue
+                    _, _, listener, _, _, status, *_ = line.split()
+                    if listener == f"peer{lagging - 1}~" and status.startswith("2"):
+                        return True
+                return False
+
+            assert wait_until(uploaded_snapshot, timeout_s=45), (
+                "the strict TLS listener for the lagging voter received no snapshot"
+            )
+
+            def caught_up():
+                response = requests.get(
+                    admin_urls[lagging] + "/metadata/v1/admin/snapshot", timeout=3
+                )
+                if not response.ok:
+                    return False
+                restored = {int(node["node_id"]) for node in response.json()["nodes"]}
+                return restored.issuperset(expected_nodes)
+
+            assert wait_until(caught_up, timeout_s=45), (
+                "lagging voter did not recover the metadata image"
+            )
             stop(processes[leader])
             survivors = [i for i in node_ids if i != leader]
             successor = wait_for_quorum(survivors)
