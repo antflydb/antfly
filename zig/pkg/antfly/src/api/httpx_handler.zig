@@ -2747,6 +2747,7 @@ pub const AntflyApiHandler = struct {
             error.GraphMetricPersonalizationUnsupported => textResponse(ctx, 422, "distributed graph metric personalization unsupported"),
             error.GraphExploredEdgesBudgetExceeded => textResponse(ctx, 422, "graph explored edges budget exceeded"),
             error.GraphExploredEdgeBytesBudgetExceeded => textResponse(ctx, 422, "graph explored edge bytes budget exceeded"),
+            error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan => textResponse(ctx, 422, @errorName(err)),
             else => textResponse(ctx, 500, "internal server error"),
         };
     }

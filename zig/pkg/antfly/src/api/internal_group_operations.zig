@@ -83,6 +83,8 @@ pub const Error = operation.ApiError || @import("relational_integrity_errors.zig
     RepairCanceled,
     InvalidRepairCancelToken,
     UnsupportedQueryRequest,
+    ValueSearchLimitExceeded,
+    ValueSearchRequiresScan,
 };
 
 /// A rejected primary mutation can be retried after retention catches up.
@@ -1234,6 +1236,8 @@ pub const Operations = struct {
             return switch (err) {
                 error.HierarchyCursorStale => error.HierarchyCursorStale,
                 error.UnsupportedQueryRequest => error.UnsupportedQueryRequest,
+                error.ValueSearchLimitExceeded => error.ValueSearchLimitExceeded,
+                error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
                 error.InvalidQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
                 else => error.Internal,

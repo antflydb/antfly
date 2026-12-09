@@ -1449,6 +1449,11 @@ pub const ApiHttpClient = struct {
             400 => return remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
+            422 => {
+                if (std.mem.eql(u8, resp.body, "ValueSearchLimitExceeded")) return error.ValueSearchLimitExceeded;
+                if (std.mem.eql(u8, resp.body, "ValueSearchRequiresScan")) return error.ValueSearchRequiresScan;
+                return error.UnexpectedHttpStatus;
+            },
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -6794,10 +6799,11 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
 
 test "api http client preserves group query capability errors" {
     const Executor = struct {
+        status: u16 = 400,
         body: []const u8 = "UnsupportedQueryRequest",
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return .{ .status = 400, .body = try alloc.dupe(u8, self.body) };
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
         }
     };
     var executor: Executor = .{};
@@ -6805,6 +6811,11 @@ test "api http client preserves group query capability errors" {
     try std.testing.expectError(error.UnsupportedQueryRequest, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "unknown private failure";
     try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.status = 422;
+    executor.body = "ValueSearchLimitExceeded";
+    try std.testing.expectError(error.ValueSearchLimitExceeded, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.body = "ValueSearchRequiresScan";
+    try std.testing.expectError(error.ValueSearchRequiresScan, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
 }
 
 test "public graph metric borrowed wire edge batch endpoint capability" {
