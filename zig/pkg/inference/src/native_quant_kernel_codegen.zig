@@ -145,7 +145,7 @@ fn checkMetalRuntimeExternalHelpers(allocator: std.mem.Allocator, split: MetalRu
             // with its native owner included. Standalone fields come from that
             // same checked schema, preserving the reinterpret-cast ABI guard.
             const include = "#include \"metal_param_abi.h\"";
-            const binding = "           TERMITE_METAL_ABI_MSL(paged_attention)\n";
+            const binding = "           ANTFLY_METAL_ABI_MSL(paged_attention)\n";
             if (std.mem.eql(u8, helper, metal_param_abi.declaration("paged_attention")) and
                 (std.mem.indexOf(u8, split.prefix, include) != null or std.mem.indexOf(u8, split.suffix, include) != null) and
                 (std.mem.indexOf(u8, split.prefix, binding) != null or std.mem.indexOf(u8, split.suffix, binding) != null)) continue;

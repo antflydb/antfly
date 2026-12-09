@@ -180,8 +180,8 @@ def main():
             env = os.environ.copy()
             for key in list(env):
                 if (
-                    key.startswith("TERMITE_METAL_DISABLE_LIGHTONOCR3")
-                    or key == "TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"
+                    key.startswith("ANTFLY_METAL_DISABLE_LIGHTONOCR3")
+                    or key == "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"
                 ):
                     del env[key]
             env.update(
@@ -192,14 +192,14 @@ def main():
                 ANTFLY_TEST_LIGHTONOCR3_MEMORY_LIMIT_GIB=str(args.process_limit_gib),
                 ANTFLY_TEST_LIGHTONOCR3_SHARED_LIMIT_GIB=str(args.shared_limit_gib),
                 ANTFLY_BENCH_LIGHTONOCR3="1",
-                TERMITE_SERVER_GENERATE_TIMING="1",
+                ANTFLY_SERVER_GENERATE_TIMING="1",
                 ANTFLY_INFERENCE_PREFERRED_BACKEND="metal",
                 ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
             )
             if mode == "baseline":
-                env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS"] = "1"
+                env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS"] = "1"
             elif mode == "bf16":
-                env["TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
+                env["ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
             log_path = args.output_dir / f"{case['name']}-{mode}.log"
             print(f"{case['name']}: native {mode}", flush=True)
             with log_path.open("w") as log:

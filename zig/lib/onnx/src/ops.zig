@@ -13,10 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// ONNX op type → termite Builder dispatch.
+// ONNX op type → ml graph Builder dispatch.
 //
 // Maps ONNX operation types (strings like "Add", "MatMul", "Relu") to
-// termite graph Builder calls. Handles ONNX-specific broadcasting and
+// ml graph Builder calls. Handles ONNX-specific broadcasting and
 // attribute extraction.
 
 const std = @import("std");
@@ -83,7 +83,7 @@ pub const NameScope = struct {
     }
 };
 
-/// Convert a single ONNX node to termite graph nodes.
+/// Convert a single ONNX node to ml graph nodes.
 /// Returns the NodeId of the primary output.
 /// For multi-output ops (Split, etc.), additional outputs are written
 /// to `extra_outputs` if provided. extra_outputs[i] corresponds to
@@ -1676,7 +1676,7 @@ fn convertConcat(builder: *Builder, node: *const NodeProto, inputs: []const Node
         return error.UnsupportedOp;
     }
 
-    // Cascade binary concats (termite nodes have max 4 inputs)
+    // Cascade binary concats (graph nodes have max 4 inputs)
     var result = inputs[0];
     for (inputs[1..]) |inp| {
         const raw_lhs_shape = builder.graph.node(result).output_shape;
@@ -2032,7 +2032,7 @@ fn convertConstant(allocator: std.mem.Allocator, builder: *Builder, node: *const
 fn convertCast(builder: *Builder, node: *const NodeProto, input: NodeId) ConvertError!NodeId {
     const to_int = getInt(node.attributes, "to", 1);
     const target_dt: proto.DataType = @fromBackingInt(@intCast(@as(u32, @intCast(to_int))));
-    const target = try tensor_mod.onnxDTypeToTermite(target_dt);
+    const target = try tensor_mod.onnxDTypeToGraphDType(target_dt);
 
     const in_shape = builder.graph.node(input).output_shape;
     var out_shape = in_shape;
@@ -3632,7 +3632,7 @@ fn convertTrilu(builder: *Builder, node: *const NodeProto, inputs: []const NodeI
     }
 
     // Trilu needs iota-like primitives to create row/col index tensors.
-    // Since termite doesn't have iota, return identity for now.
+    // Since the graph IR has no iota, return identity for now.
     // upper: mask[i,j] = 1 if j >= i + k, else 0
     // lower: mask[i,j] = 1 if j <= i + k, else 0
     _ = upper;
@@ -4153,7 +4153,7 @@ fn convertRotaryEmbedding(builder: *Builder, node: *const NodeProto, inputs: []c
     const sin = inputs[3];
     _ = node;
 
-    // NOTE on fused_rope: termite's fused_rope recomputes sin/cos from (theta, freq_scale)
+    // NOTE on fused_rope: the graph IR's fused_rope recomputes sin/cos from (theta, freq_scale)
     // at runtime, whereas ONNX RotaryEmbedding provides *precomputed* cos/sin caches as
     // inputs. The mapping isn't faithful unless we can prove the caches came from a known
     // theta, which the converter can't verify at conversion time. We keep the primitive

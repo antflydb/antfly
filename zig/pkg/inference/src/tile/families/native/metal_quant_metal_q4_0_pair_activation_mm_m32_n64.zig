@@ -18,8 +18,8 @@
 const program = @import("../../native_program.zig");
 
 const staged =
-    \\           TERMITE_MSL_ABI_QUANT_PAIR_MATRIX(termite_q4_0_pair_activation_mm_m32_n64_aligned) " termite_q4_0_pair_activation_mm_m32_n64_impl(input, weight_gate, weight_up, output, p, ap, shmem, tiitg, sgitg, tg, false); }\n"
-    \\           TERMITE_MSL_ABI_QUANT_PAIR_MATRIX(termite_q4_0_pair_activation_mm_m32_n64_tail) " termite_q4_0_pair_activation_mm_m32_n64_impl(input, weight_gate, weight_up, output, p, ap, shmem, tiitg, sgitg, tg, true); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_PAIR_MATRIX(antfly_q4_0_pair_activation_mm_m32_n64_aligned) " antfly_q4_0_pair_activation_mm_m32_n64_impl(input, weight_gate, weight_up, output, p, ap, shmem, tiitg, sgitg, tg, false); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_PAIR_MATRIX(antfly_q4_0_pair_activation_mm_m32_n64_tail) " antfly_q4_0_pair_activation_mm_m32_n64_impl(input, weight_gate, weight_up, output, p, ap, shmem, tiitg, sgitg, tg, true); }\n"
     \\
 ;
 
@@ -32,7 +32,7 @@ pub const source_0 = staged ++ program.metal(
     \\    return half2(codes - short2(8)) * *reinterpret_cast<device const half *>(block);
     \\}
     \\template<bool Gated> inline void antfly_q4_0_project_m8_n64(device const float *input, device const uchar *gate,
-    \\        device const uchar *up, device float *output, constant termite_metal_linear_params &p,
+    \\        device const uchar *up, device float *output, constant antfly_metal_linear_params &p,
     \\        uint activation_kind, ushort lane, ushort sg, uint3 group) {
     \\    const uint fragment_row = ((lane / 4u) & 4u) + ((lane / 2u) % 4u);
     \\    const uint fragment_col = ((lane / 4u) & 2u) * 2u + (lane % 2u) * 2u;
@@ -70,7 +70,7 @@ pub const source_0 = staged ++ program.metal(
     \\        float2 y = g;
     \\        if (Gated) {
     \\            const float2 u = reinterpret_cast<thread float2 &>(ups[tile].thread_elements());
-    \\            y = float2(termite_gated_activation_product(g.x, u.x, activation_kind), termite_gated_activation_product(g.y, u.y, activation_kind));
+    \\            y = float2(antfly_gated_activation_product(g.x, u.x, activation_kind), antfly_gated_activation_product(g.y, u.y, activation_kind));
     \\        }
     \\        const uint col = channel + tile * 8u;
     \\        if (row < p.rows) output[row * p.out_dim + col] = y.x;
@@ -79,7 +79,7 @@ pub const source_0 = staged ++ program.metal(
     \\}
     \\
 ) ++
-    \\           TERMITE_MSL_ABI_QUANT_PAIR_MATRIX(antfly_q4_0_pair_activation_m8_n64) " antfly_q4_0_project_m8_n64<true>(input, weight_gate, weight_up, output, p, ap.activation_kind, tiitg % 32u, sgitg, tg); }\n"
-    \\           TERMITE_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_m8_n64) " antfly_q4_0_project_m8_n64<false>(input, weight, weight, output, p, 0u, tiitg % 32u, sgitg, tg); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_PAIR_MATRIX(antfly_q4_0_pair_activation_m8_n64) " antfly_q4_0_project_m8_n64<true>(input, weight_gate, weight_up, output, p, ap.activation_kind, tiitg % 32u, sgitg, tg); }\n"
+    \\           ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_m8_n64) " antfly_q4_0_project_m8_n64<false>(input, weight, weight, output, p, 0u, tiitg % 32u, sgitg, tg); }\n"
     \\
 ;

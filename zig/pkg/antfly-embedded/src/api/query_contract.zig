@@ -13010,6 +13010,7 @@ const internal_shard_field_names = [_][]const u8{
     "_projection_source_fields",
     "_distributed_text_stats",
     "native_doc_id_constraints",
+    "_authorization_filter_query_json",
     "_filter_query_json",
     "_exclusion_query_json",
     "_filter_predicate",
@@ -13362,6 +13363,7 @@ fn removeInternalShardFields(object: *std.json.ObjectMap) void {
         "_projection_source_fields",
         "_distributed_text_stats",
         "native_doc_id_constraints",
+        "_authorization_filter_query_json",
         "_filter_query_json",
         "_exclusion_query_json",
         "_filter_predicate",
@@ -13731,6 +13733,9 @@ fn parseInternalFilterQueryJsonAlloc(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
     const object = parsed.value.object;
+    if (object.get("_authorization_filter_query_json")) |value| {
+        req.authorization_filter_query_json = try parseInternalFilterJsonStringAlloc(alloc, value);
+    }
     inline for (.{
         .{ "_filter_predicate", "_filter_query_json", "filter_query_json", "filter", StructuredClauseMode.all },
         .{ "_exclusion_predicate", "_exclusion_query_json", "exclusion_query_json", "exclusion", StructuredClauseMode.any },

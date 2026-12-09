@@ -25,13 +25,13 @@ const program_0 =
     \\    unsigned int rows,
     \\    unsigned int col_tiles
     \\) {
-    \\    termite_argmax_reduce_pairs_impl<{{literal_0}}>(dst, partial_values, partial_indices, rows, col_tiles);
+    \\    antfly_argmax_reduce_pairs_impl<{{literal_0}}>(dst, partial_values, partial_indices, rows, col_tiles);
     \\}
     \\
 ;
 
 pub const source_0 = program.join(&.{
-    \\extern "C" __global__ void termite_argmax_last_row_f32(
+    \\extern "C" __global__ void antfly_argmax_last_row_f32(
     \\    unsigned int* dst,
     \\    const float* input,
     \\    unsigned int rows,
@@ -52,7 +52,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_argmax_rows_f32(
+    \\extern "C" __global__ void antfly_argmax_rows_f32(
     \\    unsigned int* dst,
     \\    const float* input,
     \\    unsigned int row_start,
@@ -75,7 +75,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_argmax_rows_suppress_f32(
+    \\extern "C" __global__ void antfly_argmax_rows_suppress_f32(
     \\    unsigned int* dst,
     \\    const float* input,
     \\    const int* suppress_token_ids,
@@ -90,7 +90,7 @@ pub const source_0 = program.join(&.{
     \\    unsigned int row_local = blockIdx.x;
     \\    if (row_local >= row_count) return;
     \\    const float* row_ptr = input + (row_start + row_local) * dim;
-    \\#define TERMITE_ARGMAX_SUPPRESS
+    \\#define ANTFLY_ARGMAX_SUPPRESS
     \\#include "../kernels/scalar_argmax_fold.cuh"
     \\    if (tid == 0u) dst[row_local] = best_indices[0];
     \\}
@@ -101,7 +101,7 @@ pub const source_0 = program.join(&.{
     \\
     ,
 
-    \\extern "C" __global__ void termite_argmax_last_row_suppress_f32(
+    \\extern "C" __global__ void antfly_argmax_last_row_suppress_f32(
     \\    unsigned int* dst,
     \\    const float* input,
     \\    const int* suppress_token_ids,
@@ -114,7 +114,7 @@ pub const source_0 = program.join(&.{
     \\    unsigned int tid = threadIdx.x;
     \\    unsigned int row = rows == 0u ? 0u : rows - 1u;
     \\    const float* row_ptr = input + row * dim;
-    \\#define TERMITE_ARGMAX_SUPPRESS
+    \\#define ANTFLY_ARGMAX_SUPPRESS
     \\#include "../kernels/scalar_argmax_fold.cuh"
     \\    if (tid == 0u) dst[0] = best_indices[0];
     \\}
@@ -122,18 +122,18 @@ pub const source_0 = program.join(&.{
 });
 
 pub const source_1 = program.join(&.{
-    program.render(program_0, .{ .name = "termite_argmax_reduce_rows_pairs_f32", .literal_0 = "8u" }),
+    program.render(program_0, .{ .name = "antfly_argmax_reduce_rows_pairs_f32", .literal_0 = "8u" }),
 
     \\
     \\
     ,
-    program.render(program_0, .{ .name = "termite_argmax_reduce_rows_pairs_f32_w16", .literal_0 = "16u" }),
+    program.render(program_0, .{ .name = "antfly_argmax_reduce_rows_pairs_f32_w16", .literal_0 = "16u" }),
 
     \\
     \\
     ,
 
-    \\extern "C" __global__ void termite_argmax_reduce_pairs_f32(
+    \\extern "C" __global__ void antfly_argmax_reduce_pairs_f32(
     \\    unsigned int* dst,
     \\    const float* partial_values,
     \\    const unsigned int* partial_indices,

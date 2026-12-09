@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   printf 'usage: %s [--check|--write|--check-source-policy] [--portable|--fatbin|--sm89|--all]\n' "$0"
-  printf 'Regenerates checked-in CUDA artifacts with the pinned CUDA 13.2 toolkit contract.\n'
+  printf 'Set NVCC to CUDA 13.2.86. For --all or --sm89, set GLINER_NVCC to CUDA 13.2.78.\n'
   printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires CUDA 13 native / 13.2 PTX driver support.\n'
 }
 
@@ -172,19 +172,37 @@ else
 fi
 
 if [ -z "$nvcc" ]; then
-  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to a CUDA 13.2 toolkit.\n' >&2
+  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to the CUDA 13.2.86 toolkit.\n' >&2
   exit 1
 fi
 
 version="$("$nvcc" --version)"
 case "$version" in
-  *"release 13.2"*) ;;
+  *"release 13.2, V13.2.86"*) ;;
   *)
-    printf 'error: expected CUDA toolkit 13.2 for artifact regeneration.\n' >&2
+    printf 'error: expected CUDA toolkit 13.2.86 for canonical artifact regeneration.\n' >&2
     printf '%s\n' "$version" >&2
     exit 1
     ;;
 esac
+
+# The checked-in GLiNER cubins use a different pinned toolkit. Check it
+# before generating or publishing any artifact in an aggregate run.
+if [ "$artifact_mode" = "all" ] || [ "$artifact_mode" = "sm89" ]; then
+  gliner_nvcc="$(command -v "${GLINER_NVCC:-}" 2>/dev/null || true)"
+  if [ -z "$gliner_nvcc" ]; then
+    printf 'error: set GLINER_NVCC to the CUDA 13.2.78 nvcc for the GLiNER cubins.\n' >&2
+    exit 1
+  fi
+  gliner_version="$("$gliner_nvcc" --version)"
+  case "$gliner_version" in
+    *"release 13.2, V13.2.78"*) ;;
+    *)
+      printf 'error: expected GLINER_NVCC from CUDA 13.2.78.\n%s\n' "$gliner_version" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 cuobjdump=""
 if [ -n "${CUOBJDUMP:-}" ]; then
@@ -207,18 +225,18 @@ tmp_sm89="$tmp_root/kernels.sm89.cubin"
 trap 'rm -rf "$tmp_root"' EXIT
 
 required_symbols=(
-  termite_cross_split_hd64_f32
-  termite_cross_split_hd64_f16
-  termite_cross_split_hd64_merge_f32
-  termite_linear_f16_rowpair_f32
-  termite_linear_f16_rowpair_gelu_f32
-  termite_linear_f16_rowpair_qkv_f32
-  termite_add_bias_gelu_rows_f32
-  termite_add_layer_norm_sum_f32
-  termite_im2col_nct_k3_s1_p1_f32
-  termite_im2col_ntc_k3_s1_p1_f32
-  termite_im2col_nct_k3_s2_p1_f32
-  termite_im2col_ntc_k3_s2_p1_f32
+  antfly_cross_split_hd64_f32
+  antfly_cross_split_hd64_f16
+  antfly_cross_split_hd64_merge_f32
+  antfly_linear_f16_rowpair_f32
+  antfly_linear_f16_rowpair_gelu_f32
+  antfly_linear_f16_rowpair_qkv_f32
+  antfly_add_bias_gelu_rows_f32
+  antfly_add_layer_norm_sum_f32
+  antfly_im2col_nct_k3_s1_p1_f32
+  antfly_im2col_ntc_k3_s1_p1_f32
+  antfly_im2col_nct_k3_s2_p1_f32
+  antfly_im2col_ntc_k3_s2_p1_f32
   antfly_gemma4_vision_norm_rope_f32
   antfly_gemma4_vision_attention_registers
   antfly_linear_gemma4_q4_0_bf16_raw
@@ -227,197 +245,197 @@ required_symbols=(
   antfly_audio_conv_tiled_f32
   antfly_audio_conv_bf16_wmma
   antfly_audio_frontend_f32
-  termite_embedding_gemma2_split_columns_bf16
-  termite_embedding_gemma2_vision_rope_pack_bf16
+  antfly_embedding_gemma2_split_columns_bf16
+  antfly_embedding_gemma2_vision_rope_pack_bf16
   antfly_spatial_pool_gemm_f32_bf16_phases
-  termite_embedding_gemma2_spatial_pool_f32
-  termite_embedding_gemma2_packed_heads_bf16
-  termite_embedding_gemma2_packed_gelu_bf16
-  termite_embedding_gemma2_audio_segment_conv_f32
-  termite_embedding_gemma2_native_vision_bf16
-  termite_embedding_gemma2_norm_residual_bf16
-  termite_embedding_gemma2_lookup_bf16
-  termite_embedding_gemma2_pillow_horizontal_rgb8
-  termite_embedding_gemma2_pillow_vertical_patches_f32
-  termite_gemma4_audio_local_attention_f32
+  antfly_embedding_gemma2_spatial_pool_f32
+  antfly_embedding_gemma2_packed_heads_bf16
+  antfly_embedding_gemma2_packed_gelu_bf16
+  antfly_embedding_gemma2_audio_segment_conv_f32
+  antfly_embedding_gemma2_native_vision_bf16
+  antfly_embedding_gemma2_norm_residual_bf16
+  antfly_embedding_gemma2_lookup_bf16
+  antfly_embedding_gemma2_pillow_horizontal_rgb8
+  antfly_embedding_gemma2_pillow_vertical_patches_f32
+  antfly_gemma4_audio_local_attention_f32
   antfly_local_relative_attention_independent_f32
   antfly_local_relative_source_pack_f32
   antfly_local_relative_source_softmax_f32
   antfly_local_relative_source_publish_bf16_values_f32
-  termite_gemma4_audio_clamp_f32
-  termite_gemma4_audio_glu_rows_f32
-  termite_causal_depthwise_f32
-  termite_embedding_gemma2_rms_norm_bf16
-  termite_embedding_gemma2_training_rms_norm_bf16
+  antfly_gemma4_audio_clamp_f32
+  antfly_gemma4_audio_glu_rows_f32
+  antfly_causal_depthwise_f32
+  antfly_embedding_gemma2_rms_norm_bf16
+  antfly_embedding_gemma2_training_rms_norm_bf16
   antfly_rms_contiguous_source_bf16
   antfly_rms_contiguous_source_bf16_values_f32
-  termite_round_bf16_f32
-  termite_source_pack_bf16
-  termite_pack_batched_bf16_matrices
-  termite_source_widen_bf16
-  termite_source_softplus_bf16_values_f32
-  termite_layer_norm_source_bf16_values_f32
-  termite_rms_channel_source_bf16_values_f32
-  termite_rms_channel_source_finish_bf16_values_f32
-  termite_source_sinusoidal_bf16_values_f32
-  termite_source_clamp_bf16_values_f32
-  termite_embedding_gemma2_rms_norm_input_vjp_f32
-  termite_embedding_gemma2_training_rms_norm_input_vjp_f32
-  termite_embedding_gemma2_training_pack_bhsd_bf16
-  termite_embedding_gemma2_training_unpack_bhsd_bf16
-  termite_embedding_gemma2_rope_bf16
-  termite_embedding_gemma2_rope_vjp_f32
-  termite_embedding_gemma2_training_rope_bf16
-  termite_embedding_gemma2_training_rope_vjp_f32
-  termite_embedding_gemma2_attention_bf16
-  termite_embedding_gemma2_attention_local_flash_bf16
+  antfly_round_bf16_f32
+  antfly_source_pack_bf16_kernel
+  antfly_pack_batched_bf16_matrices
+  antfly_source_widen_bf16
+  antfly_source_softplus_bf16_values_f32_kernel
+  antfly_layer_norm_source_bf16_values_f32_kernel
+  antfly_rms_channel_source_bf16_values_f32_kernel
+  antfly_rms_channel_source_finish_bf16_values_f32_kernel
+  antfly_source_sinusoidal_bf16_values_f32_kernel
+  antfly_source_clamp_bf16_values_f32_kernel
+  antfly_embedding_gemma2_rms_norm_input_vjp_f32
+  antfly_embedding_gemma2_training_rms_norm_input_vjp_f32
+  antfly_embedding_gemma2_training_pack_bhsd_bf16
+  antfly_embedding_gemma2_training_unpack_bhsd_bf16
+  antfly_embedding_gemma2_rope_bf16
+  antfly_embedding_gemma2_rope_vjp_f32
+  antfly_embedding_gemma2_training_rope_bf16
+  antfly_embedding_gemma2_training_rope_vjp_f32
+  antfly_embedding_gemma2_attention_bf16
+  antfly_embedding_gemma2_attention_local_flash_bf16
   antfly_attention_split_merge_bf16
   antfly_attention_efficient_bf16_hd256
-  termite_embedding_gemma2_attention_softmax_bf16
+  antfly_embedding_gemma2_attention_softmax_bf16
   antfly_score_softmax_rows_keys_legacy_bf16_warp256
   antfly_score_softmax_prefix_bf16_warp256
-  termite_embedding_gemma2_attention_normalized_softmax_bf16
-  termite_embedding_gemma2_matmul_bf16
-  termite_embedding_gemma2_gelu_mul_bf16
-  termite_embedding_gemma2_gelu_mul_vjp_f32
-  termite_embedding_gemma2_bf16_to_f32
-  termite_embedding_gemma2_f32_to_bf16
-  termite_embedding_gemma2_scale_bf16
-  termite_embedding_gemma2_scale_device_bf16
-  termite_embedding_gemma2_residual_bf16
-  termite_embedding_gemma2_residual_vjp_f32
-  termite_embedding_gemma2_contrastive_prob_f32
-  termite_embedding_gemma2_contrastive_query_vjp_f32
-  termite_embedding_gemma2_contrastive_candidate_vjp_f32
-  termite_embedding_gemma2_training_contrastive_ce_f32
-  termite_embedding_gemma2_training_softmax_f32
-  termite_embedding_gemma2_training_softmax_vjp_f32
-  termite_embedding_gemma2_mean_l2_f32
-  termite_embedding_gemma2_training_mean_l2_f32
-  termite_embedding_gemma2_mean_l2_vjp_f32
+  antfly_embedding_gemma2_attention_normalized_softmax_bf16
+  antfly_embedding_gemma2_matmul_bf16
+  antfly_embedding_gemma2_gelu_mul_bf16
+  antfly_embedding_gemma2_gelu_mul_vjp_f32
+  antfly_embedding_gemma2_bf16_to_f32
+  antfly_embedding_gemma2_f32_to_bf16
+  antfly_embedding_gemma2_scale_bf16
+  antfly_embedding_gemma2_scale_device_bf16
+  antfly_embedding_gemma2_residual_bf16
+  antfly_embedding_gemma2_residual_vjp_f32
+  antfly_embedding_gemma2_contrastive_prob_f32
+  antfly_embedding_gemma2_contrastive_query_vjp_f32
+  antfly_embedding_gemma2_contrastive_candidate_vjp_f32
+  antfly_embedding_gemma2_training_contrastive_ce_f32
+  antfly_embedding_gemma2_training_softmax_f32
+  antfly_embedding_gemma2_training_softmax_vjp_f32
+  antfly_embedding_gemma2_mean_l2_f32
+  antfly_embedding_gemma2_training_mean_l2_f32
+  antfly_embedding_gemma2_mean_l2_vjp_f32
   antfly_prefix_l2_normalize_f32
   antfly_prefix_l2_accumulate_vjp_f32
-  termite_embedding_gemma2_mrl_normalize_f32
-  termite_embedding_gemma2_mrl_normalize_vjp_f32
-  termite_embedding_gemma2_pack_bshd_bf16_f32
-  termite_embedding_gemma2_pack_bshd_f32
-  termite_embedding_gemma2_unpack_bhsd_f32
-  termite_embedding_gemma2_unpack_bhsd_f32_bf16
-  termite_embedding_gemma2_scale_device_f32_bf16
-  termite_embedding_gemma2_accumulate_f32
-  termite_embedding_gemma2_accumulate_bf16_boundary_f32
-  termite_gliner_encoder_attention_f32
-  termite_gliner_qkv_rope_f32
-  termite_gliner_encoder_attention_tc_f16
-  termite_gliner_encoder_attention_tc_f16_m64
-  termite_gliner_boundary_attention_f32
-  termite_gliner25_attention_softmax_f32_v2
-  termite_gliner25_attention_pointer_views_f32_v1
-  termite_gliner25_attention_stage_bf16_v1
-  termite_gliner25_attention_pointer_views_bf16_v2
-  termite_gliner25_attention_softmax_bf16_v2
-  termite_gliner25_ffn_bias_gelu_bf16_v1
-  termite_gliner25_boundary_parallel_f32_v1
-  termite_gliner25_boundary_banded_f32_v1
-  termite_gliner25_norm_bf16_mirror_v1
-  termite_gliner_boundary_attention_tc_f16
-  termite_gliner_boundary_attention_tc_f16_m64
-  termite_gliner_boundary_attention_tc_f16_compact
-  termite_laya_local_attention_f32
-  termite_laya_attention_warp_f32
-  termite_laya_packed_geglu_f32
-  termite_laya_action_features_f32
-  termite_fill_f32
-  termite_copy_f32
-  termite_copy_u8
-  termite_f32_to_bf16
-  termite_f32_to_f16
-  termite_bf16_to_f16_in_place
-  termite_f32_to_i32
-  termite_round_f32
-  termite_primitive_transpose_2d_f32
-  termite_primitive_gather_bf16_f32
-  termite_add_bias_relu_rows_f32
-  termite_add_weighted_scalars_f32
-  termite_linear_bf16_weight_f32_tiled
-  termite_linear_f16_weight_f32_tiled
-  termite_embedding_lookup_bf16_weight_f32
-  termite_embedding_lookup_f16_weight_f32
-  termite_embedding_lookup_i32_bf16_weight_f32
-  termite_embedding_lookup_i32_f16_weight_f32
-  termite_attention_f32_block
-  termite_qwen3vl_vision_attention_tc_bf16_m32n16
-  termite_attention_f32_bert_prefill_s256_hd64_q16
-  termite_attention_f32_bert_prefill_s256_hd64_mma
-  termite_cross_attention_f32
-  termite_cross_attention_q1_f32
-  termite_token_to_nchw_f32
-  termite_nchw_to_token_f32
-  termite_pack_windows_f32
-  termite_unpad_windows_f32
-  termite_channel_scores_softmax_f32
-  termite_channel_apply_f32
-  termite_florence_vision_tail_sources_f32
-  termite_linear_q4_k_pair_bias_f32_tc_hmma
-  termite_deberta_attention_f32
-  termite_deberta_attention_fused_f32
-  termite_deberta_attention_tc_f16_m16n32
-  termite_deberta_attention_tc_f16_m32n16
-  termite_deberta_attention_backward_scores_f32
-  termite_deberta_attention_backward_f32
-  termite_training_accumulate_f32
-  termite_training_adamw_f32
-  termite_training_sum_squares_f32
-  termite_training_validate_f32
-  termite_training_validate_finish
-  termite_masked_bce_accumulate_f32
-  termite_masked_bce_finalize_f32
-  termite_masked_bce_backward_f32
-  termite_elementwise_broadcast_f32
-  termite_primitive_where_f32
-  termite_primitive_batched_dot_f32
-  termite_short_row_matmul_f32
-  termite_tiled_row_matmul_f32
-  termite_wide_tiled_row_matmul_f32
-  termite_head_major_attention_f32
-  termite_primitive_reduce_f32
-  termite_primitive_broadcast_f32
-  termite_layer_norm_backward_f32
-  termite_primitive_softmax_f32
-  termite_selected_token_logprobs_f32
-  termite_gliner25_layer_norm_f32
-  termite_gliner25_softmax_f32
-  termite_primitive_gather_f32
-  termite_primitive_gather_f32_i32
-  termite_primitive_gather_f32_i64
-  termite_primitive_gather_bf16_f32_i32
-  termite_primitive_gather_bf16_f32_i64
-  termite_primitive_scatter_add_axis0_f32_i32
-  termite_primitive_scatter_add_axis0_f32_i64
-  termite_primitive_scatter_add_axis0_f32
-  termite_primitive_transpose_f32
-  termite_primitive_concat_f32
-  termite_primitive_slice_f32
-  termite_gliner_gather_concat_relu_f32
-  termite_gliner_gru_combine_f32
-  termite_concat_lastdim_f32
-  termite_take_rows_f32
-  termite_split_last_dim3_f32
-  termite_qwen3vl_mrope_f32
-  termite_rotary_axis_bf16_values_f32
-  termite_softmax_scores_bf16_prefix
-  termite_attention_bf16_bshd_native_masked_m32n16
+  antfly_embedding_gemma2_mrl_normalize_f32
+  antfly_embedding_gemma2_mrl_normalize_vjp_f32
+  antfly_embedding_gemma2_pack_bshd_bf16_f32
+  antfly_embedding_gemma2_pack_bshd_f32
+  antfly_embedding_gemma2_unpack_bhsd_f32
+  antfly_embedding_gemma2_unpack_bhsd_f32_bf16
+  antfly_embedding_gemma2_scale_device_f32_bf16
+  antfly_embedding_gemma2_accumulate_f32
+  antfly_embedding_gemma2_accumulate_bf16_boundary_f32
+  antfly_gliner_encoder_attention_f32
+  antfly_gliner_qkv_rope_f32
+  antfly_gliner_encoder_attention_tc_f16
+  antfly_gliner_encoder_attention_tc_f16_m64
+  antfly_gliner_boundary_attention_f32
+  antfly_gliner25_attention_softmax_f32_v2
+  antfly_gliner25_attention_pointer_views_f32_v1
+  antfly_gliner25_attention_stage_bf16_v1
+  antfly_gliner25_attention_pointer_views_bf16_v2
+  antfly_gliner25_attention_softmax_bf16_v2
+  antfly_gliner25_ffn_bias_gelu_bf16_v1
+  antfly_gliner25_boundary_parallel_f32_v1
+  antfly_gliner25_boundary_banded_f32_v1
+  antfly_gliner25_norm_bf16_mirror_v1
+  antfly_gliner_boundary_attention_tc_f16
+  antfly_gliner_boundary_attention_tc_f16_m64
+  antfly_gliner_boundary_attention_tc_f16_compact
+  antfly_laya_local_attention_f32
+  antfly_laya_attention_warp_f32
+  antfly_laya_packed_geglu_f32
+  antfly_laya_action_features_f32
+  antfly_fill_f32
+  antfly_copy_f32
+  antfly_copy_u8
+  antfly_f32_to_bf16
+  antfly_f32_to_f16
+  antfly_bf16_to_f16_in_place
+  antfly_f32_to_i32
+  antfly_round_f32
+  antfly_primitive_transpose_2d_f32
+  antfly_primitive_gather_bf16_f32
+  antfly_add_bias_relu_rows_f32
+  antfly_add_weighted_scalars_f32
+  antfly_linear_bf16_weight_f32_tiled
+  antfly_linear_f16_weight_f32_tiled
+  antfly_embedding_lookup_bf16_weight_f32
+  antfly_embedding_lookup_f16_weight_f32
+  antfly_embedding_lookup_i32_bf16_weight_f32
+  antfly_embedding_lookup_i32_f16_weight_f32
+  antfly_attention_f32_block
+  antfly_qwen3vl_vision_attention_tc_bf16_m32n16
+  antfly_attention_f32_bert_prefill_s256_hd64_q16
+  antfly_attention_f32_bert_prefill_s256_hd64_mma
+  antfly_cross_attention_f32
+  antfly_cross_attention_q1_f32
+  antfly_token_to_nchw_f32
+  antfly_nchw_to_token_f32
+  antfly_pack_windows_f32
+  antfly_unpad_windows_f32
+  antfly_channel_scores_softmax_f32
+  antfly_channel_apply_f32
+  antfly_florence_vision_tail_sources_f32
+  antfly_linear_q4_k_pair_bias_f32_tc_hmma
+  antfly_deberta_attention_f32
+  antfly_deberta_attention_fused_f32
+  antfly_deberta_attention_tc_f16_m16n32
+  antfly_deberta_attention_tc_f16_m32n16
+  antfly_deberta_attention_backward_scores_f32
+  antfly_deberta_attention_backward_f32
+  antfly_training_accumulate_f32
+  antfly_training_adamw_f32
+  antfly_training_sum_squares_f32
+  antfly_training_validate_f32
+  antfly_training_validate_finish
+  antfly_masked_bce_accumulate_f32
+  antfly_masked_bce_finalize_f32
+  antfly_masked_bce_backward_f32
+  antfly_elementwise_broadcast_f32
+  antfly_primitive_where_f32
+  antfly_primitive_batched_dot_f32
+  antfly_short_row_matmul_f32
+  antfly_tiled_row_matmul_f32
+  antfly_wide_tiled_row_matmul_f32
+  antfly_head_major_attention_f32
+  antfly_primitive_reduce_f32
+  antfly_primitive_broadcast_f32
+  antfly_layer_norm_backward_f32
+  antfly_primitive_softmax_f32
+  antfly_selected_token_logprobs_f32
+  antfly_gliner25_layer_norm_f32
+  antfly_gliner25_softmax_f32
+  antfly_primitive_gather_f32
+  antfly_primitive_gather_f32_i32
+  antfly_primitive_gather_f32_i64
+  antfly_primitive_gather_bf16_f32_i32
+  antfly_primitive_gather_bf16_f32_i64
+  antfly_primitive_scatter_add_axis0_f32_i32
+  antfly_primitive_scatter_add_axis0_f32_i64
+  antfly_primitive_scatter_add_axis0_f32
+  antfly_primitive_transpose_f32
+  antfly_primitive_concat_f32
+  antfly_primitive_slice_f32
+  antfly_gliner_gather_concat_relu_f32
+  antfly_gliner_gru_combine_f32
+  antfly_concat_lastdim_f32
+  antfly_take_rows_f32
+  antfly_split_last_dim3_f32
+  antfly_qwen3vl_mrope_f32
+  antfly_rotary_axis_bf16_values_f32
+  antfly_softmax_scores_bf16_prefix
+  antfly_attention_bf16_bshd_native_masked_m32n16
   antfly_attention_bf16_bshd_prefix_rf_q64_k64_hd64
-  termite_rotary_pair_i32_bf16_source
-  termite_qwen3vl_vision_rope_f32
-  termite_rope_per_item_f32
-  termite_rope_decode_scalars_f32
-  termite_rope_scaled_decode_scalars_f32
-  termite_rms_norm_heads_rope_decode_scalars_f32
-  termite_activation_multiply_slice_last_dim_f32
-  termite_gqa_attention_decode_scalars_fast_f32
-  termite_gqa_attention_prefill_fast_f32
-  termite_gqa_attention_decode_scalars_f32
+  antfly_rotary_pair_i32_bf16_source
+  antfly_qwen3vl_vision_rope_f32
+  antfly_rope_per_item_f32
+  antfly_rope_decode_scalars_f32
+  antfly_rope_scaled_decode_scalars_f32
+  antfly_rms_norm_heads_rope_decode_scalars_f32
+  antfly_activation_multiply_slice_last_dim_f32
+  antfly_gqa_attention_decode_scalars_fast_f32
+  antfly_gqa_attention_prefill_fast_f32
+  antfly_gqa_attention_decode_scalars_f32
   antfly_gqa_attention_decode_scalars_hd256_f32_v1
   antfly_gqa_attention_decode_split_kv_hd256_f32_stage1_v1
   antfly_gqa_attention_decode_split_kv_hd256_f32_stage2_v1
@@ -453,81 +471,81 @@ required_symbols=(
   antfly_gqa_repeat_split_values_f32
   antfly_gqa_attention_decode_splitk_online_sm89_hd256_swa512_f16_f32_v1
   antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1
-  termite_kv_write_suffix_decode_scalars_f32
-  termite_gqa_attention_decode_turboquant_fast_f32
-  termite_gqa_attention_prefill_turboquant_fast_f32
-  termite_gqa_attention_prefill_turboquant_tiled_f32
-  termite_gqa_attention_prefill_turboquant_mma_f32
-  termite_gqa_attention_prefill_turbo3_mma_f32
-  termite_gqa_attention_prefill_turboquant_mma_m32_f32
-  termite_gqa_attention_prefill_turbo3_mma_m32_f32
-  termite_gqa_attention_prefill_tiled_f16_exact_f32
-  termite_gqa_attention_prefill_tiled_f16_warp_f32
-  termite_dequant_q4_0_bf16
-  termite_linear_q6_k_q8_1_f32_tile8_e4b
-  termite_gqa_attention_decode_turboquant_split_stage1_f32
-  termite_gqa_attention_decode_turbo3_split_stage1_f32
-  termite_gqa_attention_decode_f16_warp_stage1_f32
-  termite_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32
-  termite_gqa_attention_decode_turboquant_split_stage2_f32
-  termite_gqa_attention_decode_turboquant_f32
-  termite_kv_write_suffix_turboquant_f32
-  termite_gemma4_mtp_preproject_f32
-  termite_gemma4_mtp_masked_select_f32
-  termite_gemma4_mtp_centroid_scores_hidden_f32
-  termite_gemma4_mtp_centroid_topk_u32
-  termite_probability_top8_f32_128
-  termite_gemma4_mtp_restricted_lm_head_scores_f32
-  termite_gemma4_mtp_reduce_token_scores_f32
-  termite_gemma4_mtp_masked_argmax_f32
-  termite_gemma4_mtp_verify_commit_u32
-  termite_linear_q8_0_argmax_rows_stage1_tile4
-  termite_linear_q4_0_argmax_rows_stage1_tile4
-  termite_linear_q4_0_argmax_rows_stage1_tile16
-  termite_linear_q4_k_argmax_rows_stage1_tile4
-  termite_argmax_reduce_rows_pairs_f32
-  termite_linear_q8_0_f32_tile4_r2
-  termite_linear_q6_k_f32_tile4
-  termite_linear_q6_k_gated_down_f32_tile4
-  termite_linear_q8_0_bias_f32_tile4_r2
-  termite_linear_q8_0_bias_gelu_f32_tile4_r2
-  termite_linear_q8_0_bias_add_f32_tile4_r2
-  termite_linear_q8_0_f32_fast_r2c8
-  termite_linear_q8_0_bias_f32_fast_r2c8
-  termite_linear_q8_0_bias_gelu_f32_fast_r2c8
-  termite_linear_q8_0_bias_add_f32_fast_r2c8
-  termite_linear_q8_0_f32_fast_r4c4
-  termite_linear_q8_0_bias_f32_fast_r4c4
-  termite_linear_q8_0_bias_gelu_f32_fast_r4c4
-  termite_linear_q8_0_bias_add_f32_fast_r4c4
-  termite_linear_q8_0_f32_tc_hmma
-  termite_linear_q8_0_bias_f32_tc_hmma
-  termite_linear_q8_0_bias_gelu_f32_tc_hmma
-  termite_linear_q8_0_bias_add_f32_tc_hmma
-  termite_linear_q4_0_f32_tc_hmma
-  termite_linear_q4_0_f32_tc_hmma_bf16
+  antfly_kv_write_suffix_decode_scalars_f32
+  antfly_gqa_attention_decode_turboquant_fast_f32
+  antfly_gqa_attention_prefill_turboquant_fast_f32
+  antfly_gqa_attention_prefill_turboquant_tiled_f32
+  antfly_gqa_attention_prefill_turboquant_mma_f32
+  antfly_gqa_attention_prefill_turbo3_mma_f32
+  antfly_gqa_attention_prefill_turboquant_mma_m32_f32
+  antfly_gqa_attention_prefill_turbo3_mma_m32_f32
+  antfly_gqa_attention_prefill_tiled_f16_exact_f32
+  antfly_gqa_attention_prefill_tiled_f16_warp_f32
+  antfly_dequant_q4_0_bf16
+  antfly_linear_q6_k_q8_1_f32_tile8_e4b
+  antfly_gqa_attention_decode_turboquant_split_stage1_f32
+  antfly_gqa_attention_decode_turbo3_split_stage1_f32
+  antfly_gqa_attention_decode_f16_warp_stage1_f32
+  antfly_gqa_attention_decode_turboquant_split_stage1_polar4_int8_identity_f32
+  antfly_gqa_attention_decode_turboquant_split_stage2_f32
+  antfly_gqa_attention_decode_turboquant_f32
+  antfly_kv_write_suffix_turboquant_f32
+  antfly_gemma4_mtp_preproject_f32
+  antfly_gemma4_mtp_masked_select_f32
+  antfly_gemma4_mtp_centroid_scores_hidden_f32
+  antfly_gemma4_mtp_centroid_topk_u32
+  antfly_probability_top8_f32_128
+  antfly_gemma4_mtp_restricted_lm_head_scores_f32
+  antfly_gemma4_mtp_reduce_token_scores_f32
+  antfly_gemma4_mtp_masked_argmax_f32
+  antfly_gemma4_mtp_verify_commit_u32
+  antfly_linear_q8_0_argmax_rows_stage1_tile4
+  antfly_linear_q4_0_argmax_rows_stage1_tile4
+  antfly_linear_q4_0_argmax_rows_stage1_tile16
+  antfly_linear_q4_k_argmax_rows_stage1_tile4
+  antfly_argmax_reduce_rows_pairs_f32
+  antfly_linear_q8_0_f32_tile4_r2
+  antfly_linear_q6_k_f32_tile4
+  antfly_linear_q6_k_gated_down_f32_tile4
+  antfly_linear_q8_0_bias_f32_tile4_r2
+  antfly_linear_q8_0_bias_gelu_f32_tile4_r2
+  antfly_linear_q8_0_bias_add_f32_tile4_r2
+  antfly_linear_q8_0_f32_fast_r2c8
+  antfly_linear_q8_0_bias_f32_fast_r2c8
+  antfly_linear_q8_0_bias_gelu_f32_fast_r2c8
+  antfly_linear_q8_0_bias_add_f32_fast_r2c8
+  antfly_linear_q8_0_f32_fast_r4c4
+  antfly_linear_q8_0_bias_f32_fast_r4c4
+  antfly_linear_q8_0_bias_gelu_f32_fast_r4c4
+  antfly_linear_q8_0_bias_add_f32_fast_r4c4
+  antfly_linear_q8_0_f32_tc_hmma
+  antfly_linear_q8_0_bias_f32_tc_hmma
+  antfly_linear_q8_0_bias_gelu_f32_tc_hmma
+  antfly_linear_q8_0_bias_add_f32_tc_hmma
+  antfly_linear_q4_0_f32_tc_hmma
+  antfly_linear_q4_0_f32_tc_hmma_bf16
   antfly_linear_q4_0_bf16_staged
-  termite_activation_multiply_fused_gate_up_f32
-  termite_rms_norm_add_weighted_embedding_i32_q6_k_f32
-  termite_rms_norm_f32_bf16
+  antfly_activation_multiply_fused_gate_up_f32
+  antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32
+  antfly_rms_norm_f32_bf16
   antfly_rms_q8_1_2560_tile256
   antfly_gemma4_e4b_head_prefetch_l2
   antfly_gemma4_e4b_pair_prefetch_l2
   antfly_gemma4_e4b_down_prefetch_l2
   antfly_rms_add_q8_1_2560_tile256
   antfly_rms_add_scale_q8_1_2560_tile256
-  termite_rms_norm_add_f32_bf16
-  termite_linear_q4_0_gated_down_f32_tile4_w4
-  termite_linear_q4_0_activation_slice_last_dim_f32_tile4
-  termite_linear_q4_0_activation_slice_last_dim_f32_tile4_w4
-  termite_linear_q4_0_pair_nobias_f32_tile4_w4
-  termite_linear_q4_0_pair_activation_f32_tile4_w4
-  termite_linear_q4_0_f32_tile8
-  termite_linear_q4_0_q8_1_f32_tile4_w10_e4b_down
-  termite_linear_q4_0_q8_1_f32_tile4_w8_rows2
-  termite_linear_q4_0_q8_1_f32_tile4_w8_rows4
-  termite_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4
-  termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
+  antfly_rms_norm_add_f32_bf16
+  antfly_linear_q4_0_gated_down_f32_tile4_w4
+  antfly_linear_q4_0_activation_slice_last_dim_f32_tile4
+  antfly_linear_q4_0_activation_slice_last_dim_f32_tile4_w4
+  antfly_linear_q4_0_pair_nobias_f32_tile4_w4
+  antfly_linear_q4_0_pair_activation_f32_tile4_w4
+  antfly_linear_q4_0_f32_tile8
+  antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down
+  antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2
+  antfly_linear_q4_0_q8_1_f32_tile4_w8_rows4
+  antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4
+  antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
   antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1
   antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1
   antfly_q4_0_down_q8_1_e2b_6144_mmv_v1
@@ -540,48 +558,48 @@ required_symbols=(
   antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1
   antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1
   antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1
-  termite_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn
-  termite_gemma4_small_ffn_pair_q8_1_f32
-  termite_gemma4_small_ffn_down_q8_1_f32
-  termite_gemma4_small_ple_gate_q8_1_f32
-  termite_gemma4_small_ple_projection_q8_1_f32
-  termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
-  termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2
-  termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4
-  termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2
-  termite_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1
-  termite_linear_q4_0_pair_nobias_f32_tile8
-  termite_linear_q4_0_qkv_nobias_f32_tile8
-  termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4
-  termite_linear_q4_0_gated_down_f32_tile8
-  termite_linear_q4_0_gated_down_f32_tile16
-  termite_linear_q4_k_bias_gelu_f32_tile4_r2
-  termite_linear_q4_k_bias_add_f32_tile4_r2
-  termite_linear_q4_k_bias_f32_fast_r2c8
-  termite_linear_q4_k_bias_gelu_f32_fast_r2c8
-  termite_linear_q4_k_bias_add_f32_fast_r2c8
-  termite_linear_q4_k_bias_f32_fast_r4c4
-  termite_linear_q4_k_bias_gelu_f32_fast_r4c4
-  termite_linear_q4_k_bias_add_f32_fast_r4c4
-  termite_linear_q4_k_f32_tc_hmma
-  termite_linear_q4_k_bias_f32_tc_hmma
-  termite_linear_q4_k_bias_gelu_f32_tc_hmma
-  termite_linear_q4_k_bias_add_f32_tc_hmma
-  termite_linear_q4_k_bias_quick_gelu_f32_tc_hmma
-  termite_linear_q4_k_bias_relu_f32_tc_hmma
-  termite_linear_q4_k_span_bias_f32_tile8_r2
-  termite_linear_q4_k_span_bias_relu_f32_tile8_r2
-  termite_linear_q4_k_span_bias_f32_tile4_r8
-  termite_linear_q4_k_span_bias_relu_f32_tile4_r8
-  termite_linear_q4_k_span_pair_bias_f32_tile8_r2
-  termite_linear_q4_k_span_pair_bias_relu_f32_tile8_r2
-  termite_linear_q4_k_span_pair2_bias_f32_tile8_r2
-  termite_linear_bf16_weight_f32_qkv_nobias_tiled
-  termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled
-  termite_embedding_lookup_i32_q4_k_f32
-  termite_embedding_lookup_q6_k_f32
-  termite_embedding_lookup_i32_q6_k_f32
-  termite_embedding_add_weighted_i32_q6_k_f32
+  antfly_linear_q4_0_pair_activation_q8_1_f32_tile4_w5_e4b_ffn
+  antfly_gemma4_small_ffn_pair_q8_1_f32
+  antfly_gemma4_small_ffn_down_q8_1_f32
+  antfly_gemma4_small_ple_gate_q8_1_f32
+  antfly_gemma4_small_ple_projection_q8_1_f32
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2
+  antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1
+  antfly_linear_q4_0_pair_nobias_f32_tile8
+  antfly_linear_q4_0_qkv_nobias_f32_tile8
+  antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4
+  antfly_linear_q4_0_gated_down_f32_tile8
+  antfly_linear_q4_0_gated_down_f32_tile16
+  antfly_linear_q4_k_bias_gelu_f32_tile4_r2
+  antfly_linear_q4_k_bias_add_f32_tile4_r2
+  antfly_linear_q4_k_bias_f32_fast_r2c8
+  antfly_linear_q4_k_bias_gelu_f32_fast_r2c8
+  antfly_linear_q4_k_bias_add_f32_fast_r2c8
+  antfly_linear_q4_k_bias_f32_fast_r4c4
+  antfly_linear_q4_k_bias_gelu_f32_fast_r4c4
+  antfly_linear_q4_k_bias_add_f32_fast_r4c4
+  antfly_linear_q4_k_f32_tc_hmma
+  antfly_linear_q4_k_bias_f32_tc_hmma
+  antfly_linear_q4_k_bias_gelu_f32_tc_hmma
+  antfly_linear_q4_k_bias_add_f32_tc_hmma
+  antfly_linear_q4_k_bias_quick_gelu_f32_tc_hmma
+  antfly_linear_q4_k_bias_relu_f32_tc_hmma
+  antfly_linear_q4_k_span_bias_f32_tile8_r2
+  antfly_linear_q4_k_span_bias_relu_f32_tile8_r2
+  antfly_linear_q4_k_span_bias_f32_tile4_r8
+  antfly_linear_q4_k_span_bias_relu_f32_tile4_r8
+  antfly_linear_q4_k_span_pair_bias_f32_tile8_r2
+  antfly_linear_q4_k_span_pair_bias_relu_f32_tile8_r2
+  antfly_linear_q4_k_span_pair2_bias_f32_tile8_r2
+  antfly_linear_bf16_weight_f32_qkv_nobias_tiled
+  antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled
+  antfly_embedding_lookup_i32_q4_k_f32
+  antfly_embedding_lookup_q6_k_f32
+  antfly_embedding_lookup_i32_q6_k_f32
+  antfly_embedding_add_weighted_i32_q6_k_f32
   antfly_q4_0_mmv_f32_v1
   antfly_q4_0_mm_f32_v1
   antfly_q4_0_pair_mmv_f32_v1
@@ -592,13 +610,13 @@ required_symbols=(
 # Retire unreachable epilogues and the duplicate GELU export. Model adapters
 # share one GELU product; no-bias and Q4_K/Q8 epilogues remain reachable.
 retired_symbols=(
-  termite_embedding_gemma2_gelu_ple_bf16
-  termite_linear_q4_0_bias_f32_tc_hmma
-  termite_linear_q4_0_bias_gelu_f32_tc_hmma
-  termite_linear_q4_0_bias_add_f32_tc_hmma
-  termite_linear_q4_0_bias_f32_tc_hmma_bf16
-  termite_linear_q4_0_bias_gelu_f32_tc_hmma_bf16
-  termite_linear_q4_0_bias_add_f32_tc_hmma_bf16
+  antfly_embedding_gemma2_gelu_ple_bf16
+  antfly_linear_q4_0_bias_f32_tc_hmma
+  antfly_linear_q4_0_bias_gelu_f32_tc_hmma
+  antfly_linear_q4_0_bias_add_f32_tc_hmma
+  antfly_linear_q4_0_bias_f32_tc_hmma_bf16
+  antfly_linear_q4_0_bias_gelu_f32_tc_hmma_bf16
+  antfly_linear_q4_0_bias_add_f32_tc_hmma_bf16
 )
 
 check_required_symbols() {
@@ -716,8 +734,8 @@ build_sm89() {
       exit 1
     fi
   fi
-  NVCC="$(command -v "$nvcc")" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
-  NVCC="$(command -v "$nvcc")" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
+  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
+  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
   write_or_check "$tmp_sm89" "$sm89_dst" "sm89"
 }
 

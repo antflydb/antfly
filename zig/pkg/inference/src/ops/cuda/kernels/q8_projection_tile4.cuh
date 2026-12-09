@@ -18,7 +18,7 @@
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                acc[c] += x * termite_q8_0_value(bp, lane);
+                acc[c] += x * antfly_q8_0_value(bp, lane);
             }
         }
     }

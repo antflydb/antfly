@@ -43,7 +43,7 @@ pub const Program = struct {
 
     pub fn init(ctx: *Context, module: driver.CUmodule) !Program {
         var result: Program = undefined;
-        inline for (.{ "antfly_prefix_l2_normalize_f32", "antfly_prefix_l2_accumulate_vjp_f32", "termite_embedding_gemma2_mrl_normalize_f32", "termite_embedding_gemma2_mrl_normalize_vjp_f32" }, .{ "forward", "backward", "forward_768", "backward_768" }) |symbol, field| {
+        inline for (.{ "antfly_prefix_l2_normalize_f32", "antfly_prefix_l2_accumulate_vjp_f32", "antfly_embedding_gemma2_mrl_normalize_f32", "antfly_embedding_gemma2_mrl_normalize_vjp_f32" }, .{ "forward", "backward", "forward_768", "backward_768" }) |symbol, field| {
             try ctx.driver.check(ctx.driver.fns.cuModuleGetFunction(&@field(result, field), module, symbol));
         }
         return result;

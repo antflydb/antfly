@@ -156,7 +156,7 @@ class CleanupTests(unittest.TestCase):
             self.assertTrue(evidence["worker"]["stopped"])
             self.assertEqual(
                 evidence["worker"]["environment_overrides"][
-                    "TERMITE_SERVER_GENERATE_TIMING"
+                    "ANTFLY_SERVER_GENERATE_TIMING"
                 ],
                 "1",
             )

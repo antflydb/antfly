@@ -858,8 +858,8 @@ pub const ReadingPipeline = struct {
             checked_no_repeat_argmax and self.config.no_repeat_ngram_size > 0 and
                 @import("../backends/metal_runtime.zig").appleSimdgroupDeviceDefault() and
                 platform.env.getenvBoolDefault("ANTFLY_FLORENCE2_SINGLE_FRAME", true) and
-                !platform.env.getenvBool("TERMITE_FLORENCE2_METAL_DISABLE_FRAMES") and
-                !platform.env.getenvBool("TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") and
+                !platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_DISABLE_FRAMES") and
+                !platform.env.getenvBool("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") and
                 !readProfileEnabled() and !florenceDebugStats()
         else
             false;

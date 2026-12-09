@@ -15,7 +15,7 @@
 // Generated Metal attention artifact from graph/quant_kernel_compiler.zig.
 // plan_id=metal/attention/prefill_flash_hd512
 // kernel_id=antfly_paged_attention_prefill_flash_hd512_generated_msl_v1
-// production_baseline=termite_paged_attention_kv
+// production_baseline=antfly_paged_attention_kv
 // production_enabled=true
 // Low-threadgroup-memory Gemma4 global-attention specialization.
 // Runtime routing is capability-checked and falls back to scalar paged attention.

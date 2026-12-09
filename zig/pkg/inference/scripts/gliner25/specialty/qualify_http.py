@@ -78,9 +78,7 @@ def backend_environment_receipt(environment):
         for key, value in environment.items()
         if (
             key in global_controls
-            or key.startswith(
-                ("ANTFLY_CUDA_", "ANTFLY_INFERENCE_CUDA_", "TERMITE_CUDA_")
-            )
+            or key.startswith(("ANTFLY_CUDA_", "ANTFLY_INFERENCE_CUDA_"))
         )
         and not any(
             word in key.upper()

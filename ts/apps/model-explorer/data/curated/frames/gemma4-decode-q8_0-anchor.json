@@ -22,7 +22,7 @@
         },
         {
           "label": "QKV project",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         },
         {
@@ -38,12 +38,12 @@
       "ops": [
         {
           "label": "paged attention",
-          "kernel": "termite_paged_attention_kv_1x",
+          "kernel": "antfly_paged_attention_kv_1x",
           "family": "attention"
         },
         {
           "label": "output project",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         }
       ]
@@ -55,12 +55,12 @@
       "ops": [
         {
           "label": "gate",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         },
         {
           "label": "up",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         },
         {
@@ -69,7 +69,7 @@
         },
         {
           "label": "down",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         }
       ]
@@ -81,12 +81,12 @@
       "ops": [
         {
           "label": "Q8_0 LM head",
-          "kernel": "termite_q8_0_linear",
+          "kernel": "antfly_q8_0_linear",
           "family": "matvec"
         },
         {
           "label": "parallel greedy argmax",
-          "kernel": "termite_argmax_logits_reduce",
+          "kernel": "antfly_argmax_logits_reduce",
           "family": "sampling"
         }
       ]

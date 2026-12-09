@@ -368,7 +368,7 @@ fn cudaDecoderSlotOverrideLevel() usize {
 }
 
 fn cudaGemmaPreparedLayers(configured_layers: usize) usize {
-    const configured = platform.env.getenvUsize("TERMITE_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
+    const configured = platform.env.getenvUsize("ANTFLY_MLX_RAW_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse configured_layers;
     return @min(configured_layers, configured);
 }
 
@@ -477,29 +477,29 @@ fn maybePrepareCudaGemmaDecoderOverrides(
 }
 
 fn qwen3VlMetalPrefillFastPathEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false);
 }
 
 /// The decoder frame coalesces only the existing eager Metal operations. In
 /// particular, Qwen3-VL still applies its three-axis mRoPE before attention;
 /// it does not reuse the unqualified prepared decoder slots.
 fn qwen3VlMetalDecodeFrameEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_DECODE_FRAME", true) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_DECODE_FRAME", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_DECODE_FRAME", true) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_DECODE_FRAME", false);
 }
 
 fn qwen3VlMetalForwardFrameEnabled() bool {
     return qwen3VlMetalPrefillFastPathEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_FRAME", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_FORWARD_FRAME", false);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_FRAME", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_FORWARD_FRAME", false);
 }
 
 fn qwen3VlMetalPreparedFfnEnabled() bool {
     return qwen3VlMetalPrefillFastPathEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_FFN", false) and
-        !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREPARED_FFN", false);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_FFN", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREPARED_FFN", false);
 }
 
 fn buildMetalQwen3VlDecoderOverrides(config: Config, configured_layer_count: usize) Layer0DecoderOverrides {
@@ -1525,7 +1525,7 @@ pub fn forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(
     maybeDebugTopLogits(result, config.vocab_size);
     if (config.hasQwen35VisionArchitectureContract() and decode_context != null and
         decode_context.?.attention_mode == .paged_prefill and
-        platform.env.getenvBool("TERMITE_METAL_STAGE_TIMING_LOG_FRAMES"))
+        platform.env.getenvBool("ANTFLY_METAL_STAGE_TIMING_LOG_FRAMES"))
         std.debug.print("LIGHTONOCR3 profile_prefill_items={d} profile_prefill_query_tokens={d}\n", .{ batch, seq_len });
     return result;
 }
@@ -3598,12 +3598,12 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const Submission = @import("../execution/submission.zig").Scope;
     const frame_needed = cb.kind() == .metal and isDecodeStep(decode_context) and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_FORWARD_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_FORWARD_FRAME");
     const a4b_metal_prefill = cb.kind() == .metal and batch == 1 and trace_sink == null and
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
-        !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
     const prefill_frame_layers: usize = if (a4b_metal_prefill)
         std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
             @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
@@ -3621,7 +3621,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     const qwen3vl_forward_context = decode_context;
     const qwen3vl_eager_decode_frame = isDecodeStep(decode_context) and
         qwen3VlMetalDecodeFrameEnabled() and
-        platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME", true);
+        platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_FORWARD_DECODE_FRAME", true);
     const qwen3vl_prepared_prefill_frame = qwen3VlMetalForwardFrameEnabled() and
         qwen3vl_forward_context != null and
         qwen3vl_forward_context.?.attention_mode == .paged_prefill and
@@ -3631,7 +3631,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // FFN work across those required boundaries instead of waiting per op.
     const qwen35_forward_frame = config.hasQwen35VisionArchitectureContract() and
         qwen3vl_forward_context != null and
-        !getenvBool("TERMITE_METAL_DISABLE_QWEN35_FORWARD_FRAME");
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_FORWARD_FRAME");
     const qwen_frame_needed = cb.kind() == .metal and trace_sink == null and
         ((config.family == .qwen3_vl and (qwen3vl_eager_decode_frame or qwen3vl_prepared_prefill_frame)) or qwen35_forward_frame);
     var qwen_frame: Submission = if (qwen_frame_needed) try Submission.begin(cb) else .{ .backend = cb };
@@ -4186,7 +4186,7 @@ pub fn tryDenseQwen3Prefill(
     try validateForwardCleanup(cb, options.cleanup);
     try cb.checkExecutionControl();
     if (cb.kind() != .metal or !denseQwen3PrefillEligible(config) or
-        getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
+        getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     const total = std.math.mul(usize, batch, seq_len) catch return error.ShapeMismatch;
     if (input_ids.len != total) return error.ShapeMismatch;
     if (options.normalize_selected_rows and (options.output_rows == null or options.score_weight != null)) return error.ShapeMismatch;
@@ -4447,7 +4447,7 @@ pub fn qwen3RerankerLogits(
         });
     };
     if (config.family == .qwen3 and cb.kind() == .metal and denseQwen3PrefillEligible(config) and
-        !getenvBool("TERMITE_METAL_DISABLE_QWEN3_PREPARED_PREFILL"))
+        !getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL"))
     {
         // Build this tiny head outside the frame: its generic fallback may
         // read weights on the host. It is retained until all encoded uses end.
@@ -6720,7 +6720,7 @@ pub fn forwardA4bStage(
     if (!gemma4_runtime.isQualifiedA4bArchitecture(config) or config.num_kv_shared_layers != 0 or
         config.ple_hidden_size != 0 or begin >= end or end > config.num_hidden_layers) return error.UnsupportedShape;
     const group_decode = cb.kind() == .metal and isDecodeStep(context) and end - begin > 1 and
-        getenvBool("TERMITE_METAL_ENABLE_A4B_STAGE_DECODE_FRAME");
+        getenvBool("ANTFLY_METAL_ENABLE_A4B_STAGE_DECODE_FRAME");
     var retained = std.ArrayListUnmanaged(CT).empty;
     defer {
         for (retained.items) |tensor| cb.free(tensor);
@@ -6770,11 +6770,11 @@ fn decoderBlock(
         if (cb.kind() != .metal) break :regime null;
         const decode = isDecodeStep(decode_context);
         if (decode and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("TERMITE_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
+            !getenvBool("ANTFLY_METAL_DISABLE_A4B_LAYER_FRAME")) break :regime .decode;
         if (batch == 1 and decode_context != null and decode_context.?.attention_mode == .paged_prefill and
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
-            !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
-            (getenvBool("TERMITE_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
+            !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
+            (getenvBool("ANTFLY_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
                 a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
@@ -8670,10 +8670,10 @@ fn applyQwen3VlDeepstack(
 fn decoderLayerEvalStride(config: Config, decode_context: ?*const DecodeContext) usize {
     if (isDecodeStep(decode_context)) {
         if (config.usesMoe()) {
-            const stride = getenvUsize("TERMITE_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
+            const stride = getenvUsize("ANTFLY_MOE_DECODE_EVAL_STRIDE") orelse default_moe_decode_eval_stride;
             return @max(@as(usize, 1), stride);
         }
-        return getenvUsize("TERMITE_DENSE_DECODE_EVAL_STRIDE") orelse 0;
+        return getenvUsize("ANTFLY_DENSE_DECODE_EVAL_STRIDE") orelse 0;
     }
     if (config.usesMoe() or decode_context != null) return 2;
     return 1;
@@ -8685,11 +8685,11 @@ fn shouldEvalDecoderLayer(eval_stride: usize, layer: usize, num_hidden_layers: u
 }
 
 fn disableSlidingAttentionDebug() bool {
-    return getenvBool("TERMITE_DISABLE_SLIDING_ATTENTION");
+    return getenvBool("ANTFLY_DISABLE_SLIDING_ATTENTION");
 }
 
 fn disableSharedKvDebug() bool {
-    return getenvBool("TERMITE_DISABLE_SHARED_KV");
+    return getenvBool("ANTFLY_DISABLE_SHARED_KV");
 }
 
 fn traceGemma4MtpDonorDebug() bool {
@@ -8697,28 +8697,28 @@ fn traceGemma4MtpDonorDebug() bool {
 }
 
 fn disablePleDebug() bool {
-    return getenvBool("TERMITE_DISABLE_PLE");
+    return getenvBool("ANTFLY_DISABLE_PLE");
 }
 
 fn disableDecoderRuntimeActivationDebug() bool {
-    return getenvBool("TERMITE_METAL_DECODER_RUNTIME_DISABLE_ACTIVATION") or
-        getenvBool("TERMITE_METAL_WHOLE_TOKEN_DISABLE_ACTIVATION");
+    return getenvBool("ANTFLY_METAL_DECODER_RUNTIME_DISABLE_ACTIVATION") or
+        getenvBool("ANTFLY_METAL_WHOLE_TOKEN_DISABLE_ACTIVATION");
 }
 
 fn disableDenseBlockFastPathDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DENSE_BLOCK");
+    return getenvBool("ANTFLY_METAL_DISABLE_DENSE_BLOCK");
 }
 
 fn disableReservedHiddenCarrierDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
+    return getenvBool("ANTFLY_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
 }
 
 fn forceLayerCloneDebug() bool {
-    return getenvBool("TERMITE_METAL_FORCE_LAYER_CLONE");
+    return getenvBool("ANTFLY_METAL_FORCE_LAYER_CLONE");
 }
 
 fn disablePreparedDecoderSlotsDebug() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_PREPARED_DECODER_SLOTS") or
+    return getenvBool("ANTFLY_METAL_DISABLE_PREPARED_DECODER_SLOTS") or
         getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_PREPARED_DECODER_SLOTS");
 }
 
@@ -8742,23 +8742,23 @@ fn allowDenseFfnResidualFastPath(config: Config, decode_context: ?*const DecodeC
 }
 
 fn prefillTraceEnabled() bool {
-    return getenvBool("TERMITE_METAL_PREFILL_TRACE");
+    return getenvBool("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn debugLastRowEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_GPT_LAST_ROW");
+    return getenvBool("ANTFLY_DEBUG_GPT_LAST_ROW");
 }
 
 fn debugTopLogitsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_TOP_LOGITS");
+    return getenvBool("ANTFLY_DEBUG_TOP_LOGITS");
 }
 
 fn debugTopLogitRowsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_TOP_LOGIT_ROWS");
+    return getenvBool("ANTFLY_DEBUG_TOP_LOGIT_ROWS");
 }
 
 fn debugTensorStatsEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_GPT_STATS");
+    return getenvBool("ANTFLY_DEBUG_GPT_STATS");
 }
 
 fn gemma4PromptSnapshotEnabled() bool {
@@ -8785,7 +8785,7 @@ fn shouldSnapshotGemma4PromptLayer(config: Config, layer: usize) bool {
 
 fn disableGemma4LayerOutputScaleDebug() bool {
     return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE") or
-        getenvBool("TERMITE_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE");
+        getenvBool("ANTFLY_GEMMA4_DISABLE_LAYER_OUTPUT_SCALE");
 }
 
 fn branchGemma4LayerOutputScaleDebug() bool {
@@ -8794,7 +8794,7 @@ fn branchGemma4LayerOutputScaleDebug() bool {
 
 fn disableGemmaRmsNormAddResidualFusionDebug() bool {
     return getenvBool("ANTFLY_INFERENCE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION") or
-        getenvBool("TERMITE_GEMMA4_DISABLE_RMSNORM_ADD_FUSION");
+        getenvBool("ANTFLY_GEMMA4_DISABLE_RMSNORM_ADD_FUSION");
 }
 
 fn allowGemmaRmsNormAddResidualFusion(trace_sink: ?*ActivationTraceSink) bool {
@@ -8811,15 +8811,15 @@ fn scaleGemma4TiedLogitsDebug() bool {
 }
 
 fn debugDenseFfnCompareEnabled() bool {
-    return getenvBool("TERMITE_DEBUG_DENSE_FFN_COMPARE");
+    return getenvBool("ANTFLY_DEBUG_DENSE_FFN_COMPARE");
 }
 
 fn debugTensorSampleIndex() ?usize {
-    return getenvUsize("TERMITE_DEBUG_GPT_SAMPLE_INDEX");
+    return getenvUsize("ANTFLY_DEBUG_GPT_SAMPLE_INDEX");
 }
 
 fn dumpGatedLayerTarget() ?usize {
-    return getenvUsize("TERMITE_METAL_DUMP_GATED_LAYER");
+    return getenvUsize("ANTFLY_METAL_DUMP_GATED_LAYER");
 }
 
 fn shouldDumpGatedLayer(layer: usize) bool {
@@ -9349,11 +9349,11 @@ fn qwen35LinearAttentionWithResidual(
             };
             const resident_core = core: {
                 if (batch == 1) {
-                    if (getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
+                    if (getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
                     const dc = decode_context orelse break :core null;
                     const cache = dc.qwen35_linear_cache orelse break :core null;
                     const state = cache.layerState(layer) orelse break :core null;
-                    break :core try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, &state.device, request);
+                    break :core try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, request);
                 }
                 if (batch > 16 or !metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) break :core null;
                 var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
@@ -9398,7 +9398,7 @@ fn qwen35LinearAttentionWithResidual(
                     count += 1;
                 }
             };
-            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCorePrefillBatch(cb, states[0..count], .{
+            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCorePrefillBatch(cb, states[0..count], .{
                 .mixed = mixed,
                 .z = z,
                 .beta = beta_proj,
@@ -9437,7 +9437,7 @@ fn qwen35LinearAttentionWithResidual(
                     count += 1;
                 }
             };
-            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCoreBatch(cb, states[0..count], .{
+            if (count == batch) if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCoreBatch(cb, states[0..count], .{
                 .mixed = mixed,
                 .z = z,
                 .beta = beta_proj,
@@ -9612,7 +9612,7 @@ fn qwen35PackedProjectedCore(
                 if (!state.device_only) break :ragged;
                 states[index] = &state.cuda_device;
             }
-            if (try CudaCompute.qwen35LinearCoreRaggedBatch(cb, states[0..lengths.len], lengths, .{
+            if (try CudaCompute.gatedDeltaLinearCoreRaggedBatch(cb, states[0..lengths.len], lengths, .{
                 .device_state_admitted = true,
                 .verified_transaction = verified,
                 .mixed = mixed,
@@ -9699,7 +9699,7 @@ fn qwen35PackedProjectedCore(
                 defer cb.free(bb);
                 const aa = try cb.sliceRows2D(allocator, a_proj, offset, count, value_heads);
                 defer cb.free(aa);
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCoreBatch(cb, states[0..count], .{
+                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCoreBatch(cb, states[0..count], .{
                     .mixed = mq,
                     .z = zz,
                     .beta = bb,
@@ -9804,7 +9804,7 @@ fn qwen35ProjectedCore(
                 } else temporary_state.deinit(allocator);
             };
             if (state.initialized and !state.cuda_device.initialized) return error.CudaRecurrentStateMigrationUnavailable;
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.qwen35LinearCore(cb, &state.cuda_device, .{
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.gatedDeltaLinearCore(cb, &state.cuda_device, .{
                 .temporary_state = maybe_state == null,
                 .device_state_admitted = maybe_state != null and state.device_only,
                 .destination = destination,
@@ -9827,9 +9827,9 @@ fn qwen35ProjectedCore(
         }
     }
     if (comptime build_options.enable_metal) {
-        if (cb.kind() == .metal and !getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) {
+        if (cb.kind() == .metal and !getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) {
             if (maybe_state) |state| {
-                if (try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, &state.device, .{
+                if (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(cb, &state.device, .{
                     .destination = destination,
                     .mixed = mixed,
                     .z = z,
@@ -10122,7 +10122,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
     for (0..3) |round| {
         // Qualify both the separate encoders and the shared encoder against
         // the same independent CPU history, including reset and continuation.
-        metal_runtime.termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(compute.provider_impl.raw_decode_runtime, @intFromBool(round != 0));
+        metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(compute.provider_impl.raw_decode_runtime, @intFromBool(round != 0));
         state.reset();
         peer_state.reset();
         var offset: usize = 0;
@@ -10139,7 +10139,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
             errdefer cb.decoderRuntimeCancelFrame() catch {};
             // Prefill leaves large released private buffers in the frame pool.
             // Persistent history must not capture these oversized allocations.
-            const check_storage = round == 0 and offset == 0 and platform.env.getenvBoolDefault("TERMITE_METAL_BUFFER_REUSE", true);
+            const check_storage = round == 0 and offset == 0 and platform.env.getenvBoolDefault("ANTFLY_METAL_BUFFER_REUSE", true);
             var oversized: [7]?*anyopaque = @splat(null);
             if (check_storage) {
                 const Tensor = @import("../backends/metal_tensor.zig").MetalTensor;
@@ -10194,20 +10194,20 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
                     .eps = @as(f32, 1e-6),
                 };
                 if (offset == 0) {
-                    try std.testing.expect((try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)) == null);
+                    try std.testing.expect((try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, resident_request)) == null);
                     try std.testing.expect(!state.initialized);
                 }
                 const first = (if (count == 1)
-                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)
+                    try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, resident_request)
                 else
-                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
+                    try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
                 errdefer cb.free(first);
                 if (check_storage) {
                     for (state.conv) |tensor| try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, tensor.?.deviceHandle()) == null);
                     try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, state.recurrent.?.deviceHandle()) == null);
                     for (state.weights) |tensor| try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, tensor.?.deviceHandle()) == null);
                 }
-                const peer = (try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &peer_state, request)) orelse return error.UnexpectedNull;
+                const peer = (try metal_compute_mod.MetalCompute.gatedDeltaLinearCore(&cb, &peer_state, request)) orelse return error.UnexpectedNull;
                 errdefer cb.free(peer);
                 if (queued) {
                     try metal_compute_mod.MetalCompute.endQwen35LinearBatch(&cb);
@@ -11662,7 +11662,7 @@ fn feedForwardWithCleanup(
                 total >= 128 and total <= 1024 and hidden_size == 2560;
             if (total >= 1 and ((cb.kind() == .cuda and total <= 8192) or packed_prefill_candidate or total <= 8 or
                 (isDecodeStep(decode_context) and total <= 64 and
-                    (hidden_size != 2560 or total < 64 or cb.kind() == .cuda or platform.env.getenvBool("TERMITE_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP")))) and
+                    (hidden_size != 2560 or total < 64 or cb.kind() == .cuda or platform.env.getenvBool("ANTFLY_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP")))) and
                 config.hasQwen35VisionArchitectureContract() and
                 ((hidden_size == 1024 and inter_size == 3584 and config.num_hidden_layers == 24) or
                     (hidden_size == 2560 and inter_size == 9216 and config.num_hidden_layers == 32)))
@@ -11817,7 +11817,7 @@ pub fn getDebugTimingStats() DebugTimingStats {
 }
 
 fn enableMoeSyncProfileDebug() bool {
-    return getenvBool("TERMITE_MOE_SYNC_PROFILE");
+    return getenvBool("ANTFLY_MOE_SYNC_PROFILE");
 }
 
 fn moeFeedForward(
@@ -13052,8 +13052,8 @@ fn applyGemmaParallelFfnPreNorms(
 ) !?ops.RmsNormTripleResult {
     if (!a4bParallelFfnFusionEnabled(
         cb,
-        "TERMITE_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
-        "TERMITE_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
+        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -13139,8 +13139,8 @@ fn applyGemmaParallelFfnPostResidual(
 ) !?CT {
     if (!a4bParallelFfnFusionEnabled(
         cb,
-        "TERMITE_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
-        "TERMITE_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_POST_FUSION",
+        "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_POST_FUSION",
     )) return null;
 
     var shared_primary_buf: [256]u8 = undefined;
@@ -14814,6 +14814,11 @@ const DenseQwen3PrefillProbe = struct {
         probe.active = true;
         return true;
     }
+    // A frame owner must report its active frame; submission scopes take
+    // ownership only from backends that can (#1404).
+    fn hasActive(raw: *anyopaque) bool {
+        return self(raw).active;
+    }
     fn execute(raw: *anyopaque, request: *const ops.DecoderRuntimeGraphCommandPlanFrameRequest) !bool {
         const probe = self(raw);
         try std.testing.expect(probe.active);
@@ -14853,6 +14858,7 @@ const DenseQwen3PrefillProbe = struct {
         table.regions.decoder.planPrefillFrame = plan;
         table.regions.decoder.ensureLinearSlot = prepareHead;
         table.regions.commands.beginFrame = begin;
+        table.regions.commands.hasActiveFrame = hasActive;
         table.regions.decoder.executeGraphCommandPlanFrame = execute;
         table.regions.commands.submitAndWaitFrame = submit;
         table.regions.commands.cancelFrame = cancel;
@@ -15739,11 +15745,11 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
                 compute.ctx.video_cache_budget.admission.?.limits.backend_limit_bytes = 16;
                 var denied: @import("../ops/cuda/gated_delta.zig").State = .{};
                 defer denied.deinit();
-                try std.testing.expectError(error.ResourceLimitExceeded, cuda.CudaCompute.qwen35LinearCore(&cb, &denied, request));
+                try std.testing.expectError(error.ResourceLimitExceeded, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &denied, request));
                 try std.testing.expect(denied.ctx == null and !denied.initialized);
                 try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
             }
-            const output = (try cuda.CudaCompute.qwen35LinearCore(&cb, &state, request)).?;
+            const output = (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, request)).?;
             defer cb.free(output);
             try std.testing.expect(controller.snapshot().backend_scratch_bytes > 0);
             if (round == 0 and !initialized) {
@@ -15753,7 +15759,7 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
                 compute.ctx.video_cache_budget.admission.?.limits.backend_limit_bytes = held;
                 var denied: @import("../ops/cuda/gated_delta.zig").State = .{};
                 defer denied.deinit();
-                try std.testing.expectError(error.ResourceTemporarilyUnavailable, cuda.CudaCompute.qwen35LinearCore(&cb, &denied, request));
+                try std.testing.expectError(error.ResourceTemporarilyUnavailable, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &denied, request));
                 try std.testing.expect(denied.ctx == null and !denied.initialized);
                 try std.testing.expectEqual(held, controller.snapshot().backend_scratch_bytes);
             }
@@ -15769,11 +15775,11 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
             const alias = try cb.sliceRows2D(a, dx, 0, seq, width);
             defer cb.free(alias);
             invalid.destination = alias;
-            try std.testing.expectError(error.InvalidTensorShape, cuda.CudaCompute.qwen35LinearCore(&cb, &state, invalid));
+            try std.testing.expectError(error.InvalidTensorShape, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, invalid));
             try std.testing.expect(!state.failed);
             compute.debug_cuda_graph_capture_active = true;
             defer compute.debug_cuda_graph_capture_active = false;
-            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, cuda.CudaCompute.qwen35LinearCore(&cb, &state, request));
+            try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, cuda.CudaCompute.gatedDeltaLinearCore(&cb, &state, request));
             compute.debug_cuda_graph_capture_active = false;
             try std.testing.expect(!state.failed);
             initialized = true;
@@ -15834,11 +15840,11 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         };
         defer compute.deinit();
         compute.capability_profile = .lightonocr3;
-        compute.lighton_recurrent_batch_enabled = true;
-        compute.lighton_ragged_recurrent_enabled = ragged;
-        compute.lighton_fused_gdn_decode_enabled = fused_decode;
-        compute.lighton_fused_batch_recurrent = true;
-        compute.lighton_cached_recurrent_gates = true;
+        compute.lighton.recurrent_batch_enabled = true;
+        compute.lighton.ragged_recurrent_enabled = ragged;
+        compute.lighton.fused_gdn_decode_enabled = fused_decode;
+        compute.lighton.fused_batch_recurrent = true;
+        compute.lighton.cached_recurrent_gates = true;
         const cb = compute.computeBackend();
         const cfg = Config{ .family = .qwen3_5, .num_hidden_layers = 1, .qwen35_has_linear_attention = true, .qwen35_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 16, .qwen35_linear_num_value_heads = vh, .qwen35_linear_key_head_dim = 128, .qwen35_linear_value_head_dim = 128, .qwen35_linear_conv_kernel_dim = 4, .norm_eps = 1e-6 };
         const channels = (32 + vh) * 128;
@@ -15886,7 +15892,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
             seeded += 1;
         }
         for (&caches) |*cache| {
-            const output = (try cuda.CudaCompute.qwen35LinearCore(&cb, &cache.layers[0].cuda_device, .{
+            const output = (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &cache.layers[0].cuda_device, .{
                 .device_state_admitted = false,
                 .destination = @as(?CT, null),
                 .mixed = seed[0],
@@ -15955,7 +15961,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
                     row_inputs[which] = try cb.sliceRows2D(a, input, offset, len, dim);
                     sliced += 1;
                 }
-                const reference = if (ragged) (try cuda.CudaCompute.qwen35LinearCore(&cb, &caches[id + 3].layers[0].cuda_device, .{
+                const reference = if (ragged) (try cuda.CudaCompute.gatedDeltaLinearCore(&cb, &caches[id + 3].layers[0].cuda_device, .{
                     .device_state_admitted = false,
                     .destination = @as(?CT, null),
                     .mixed = row_inputs[0],
@@ -15995,8 +16001,8 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
         }
         try std.testing.expectEqual(@as(usize, if (ragged) 3 else 2), group_count);
         try std.testing.expectEqual(@as(usize, if (ragged) 9 else 5), group_rows);
-        if (ragged) try std.testing.expectEqual(@as(usize, 3), compute.lighton_recurrent.ragged_batch_calls);
-        try std.testing.expectEqual(@as(usize, if (fused_decode) 3 else 0), compute.lighton_recurrent.fused_decode_calls);
+        if (ragged) try std.testing.expectEqual(@as(usize, 3), compute.lighton.recurrent.ragged_batch_calls);
+        try std.testing.expectEqual(@as(usize, if (fused_decode) 3 else 0), compute.lighton.recurrent.fused_decode_calls);
     }
 }
 

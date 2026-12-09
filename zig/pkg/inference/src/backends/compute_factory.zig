@@ -138,9 +138,9 @@ pub fn createMetal(allocator: std.mem.Allocator, weights: *MetalWeights, budget:
     try compute.beginEngineOperation();
     // Initialization holds the model's shared-provider execution lease.
     if (compute.provider_impl.raw_decode_runtime) |raw| {
-        metal_runtime.termite_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
-        metal_runtime.termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
-        metal_runtime.termite_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
+        metal_runtime.antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(raw, @intFromBool(policy.encoder_rms_norm));
+        metal_runtime.antfly_metal_decode_runtime_set_qwen35_ocr_vector_loads(raw, @intFromBool(policy.deferred_attention));
+        metal_runtime.antfly_metal_decode_runtime_set_lightonocr3_projections(raw, @intFromBool(policy.projection_fusions));
     }
     return compute.ownedComputeBackend();
 }
@@ -193,7 +193,7 @@ pub fn beginRequestWithCleanup(session: @import("session.zig").Session, backend:
         if (backend.kind() == .cuda) {
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.checkRequestCacheRetirement(backend);
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(backend.ptr));
-            try compute.configureEmbeddingGemma2AdmissionWithCleanup(if (session.run_admission) |admission| .{
+            try compute.configureCacheAdmissionWithCleanup(if (session.run_admission) |admission| .{
                 .controller = admission.controller,
                 .limits = admission.limits,
                 .check_live_memory = admission.check_live_memory,

@@ -19772,6 +19772,12 @@ fn processAsset(
             const output_key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact);
             defer runtime.alloc.free(output_key);
             try enqueueAssetProducerOutput(runtime, request, value, output_key, null, scope);
+        } else if (@import("../group_source_identity.zig").isAnchor(request.doc_key)) {
+            // A retired group unit has no primary row whose deletion cascades
+            // to its outputs. A local owner, without publication receipts,
+            // retires them here; an orphaned output would otherwise let graph
+            // repair rebuild the retired unit's edges.
+            try retireAbsentLocalAssetOutput(runtime, request, window, scope);
         }
         return;
     };
@@ -19846,7 +19852,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_absent = consumes_upstream }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         // A null source is intentional no-output: settle graph/full_text
         // consumer coverage as skipped instead of leaving it pending.
@@ -19889,7 +19895,7 @@ fn processAsset(
             defer runtime.alloc.free(state_key);
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
-            try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+            try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
             try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
             return;
         }
@@ -19917,7 +19923,7 @@ fn processAsset(
             retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = sourceRecordDigest(raw), .upstream_name = request.upstream_artifact_name, .upstream_digest = upstream_digest }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         }
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
         try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
         try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
         return;
@@ -38470,28 +38476,49 @@ fn appendInlineFullTextDocumentToWindow(
 }
 
 fn appendFullTextDeleteDocumentToWindow(
-    runtime: *EnrichmentRuntime,
     window: *GeneratedReplayWindow,
     key: []const u8,
     text_indexes: []const []const u8,
 ) !void {
     if (text_indexes.len == 0) return;
-    const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    const alloc = window.alloc;
+    const targets = try alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+    var initialized: usize = 0;
     errdefer {
-        for (targets) |target| runtime.alloc.free(@constCast(target.index_name));
-        runtime.alloc.free(targets);
+        for (targets[0..initialized]) |target| alloc.free(target.index_name);
+        alloc.free(targets);
     }
-    for (text_indexes, 0..) |index_name, i| {
-        targets[i] = .{
+    for (targets, text_indexes) |*target, index_name| {
+        target.* = .{
             .kind = .full_text,
-            .index_name = try runtime.alloc.dupe(u8, index_name),
+            .index_name = try alloc.dupe(u8, index_name),
         };
+        initialized += 1;
     }
-    try window.documents.append(runtime.alloc, .{
-        .key = try runtime.alloc.dupe(u8, key),
+    const owned_key = try alloc.dupe(u8, key);
+    errdefer alloc.free(owned_key);
+    try window.documents.append(alloc, .{
+        .key = owned_key,
         .action = .delete,
         .targets = targets,
     });
+}
+
+test "storage.db.db.test.grouped retirement full text deletion owns partial allocations transactionally" {
+    const Test = struct {
+        fn run(alloc: Allocator) !void {
+            var window = GeneratedReplayWindow{ .alloc = alloc };
+            defer window.deinit();
+            appendFullTextDeleteDocumentToWindow(&window, "artifact", &.{ "body", "title" }) catch |err| {
+                try std.testing.expectEqual(@as(usize, 0), window.documents.items.len);
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 1), window.documents.items.len);
+            try std.testing.expectEqual(.delete, window.documents.items[0].action);
+            try std.testing.expectEqual(@as(usize, 2), window.documents.items[0].targets.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Test.run, .{});
 }
 
 const pdf_page_embedding_identity_version = "antfly-pdf-page-embedding-v4";
@@ -39415,7 +39442,7 @@ fn processChunkText(
         try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
         // The chunk producer owns text and graph cleanup. Embedding consumers
         // retire their own stale artifacts only after replacements succeed.
-        try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
+        try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
     }
     const seed_records = @import("../artifact_seed_chunks.zig");
     const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
@@ -46462,6 +46489,26 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
     }
 }
 
+/// The local no-output transition for a producer whose source row is gone,
+/// fenced on the source staying absent.
+fn retireAbsentLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, window: *GeneratedReplayWindow, scope: *FailureScope) !void {
+    const artifact_name = requestArtifactName(request);
+    const key = try internal_keys.artifactNamedPrefixAlloc(runtime.alloc, request.doc_key, "asset", artifact_name);
+    defer runtime.alloc.free(key);
+    const state_key = try assetStateKeyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(state_key);
+    const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, request.full_text_index);
+    defer {
+        for (text_indexes) |name| runtime.alloc.free(name);
+        runtime.alloc.free(text_indexes);
+    }
+    retireLocalAssetOutput(runtime, request, key, state_key, .{ .doc_key = request.doc_key, .digest = null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, key);
+    try appendFullTextDeleteDocumentToWindow(window, key, text_indexes);
+    try materializeGraphAssetDeleteForRuntime(runtime, request, window, scope);
+    try queueArtifactCoverageOutcomeForRequest(runtime, window, request, .skipped);
+}
+
 fn retireLocalAssetOutput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, key: []const u8, state_key: []const u8, source: LocalSourceFence) !void {
     const local = @import("../artifact_local_publication.zig");
     const receipt_key = try local.key(runtime.alloc, key);
@@ -46520,7 +46567,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     for (writes) |write| {
         try batch.put(write.key, write.value);
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, write.key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             try batch.put(marker_key, write.key);
         }
     }
@@ -46530,7 +46580,10 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
             else => return err,
         };
         if (try assetSourceIndexKeyForArtifactAlloc(runtime.alloc, key)) |marker_key| {
-            try marker_keys.append(runtime.alloc, marker_key);
+            marker_keys.append(runtime.alloc, marker_key) catch |err| {
+                runtime.alloc.free(marker_key);
+                return err;
+            };
             batch.delete(marker_key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,

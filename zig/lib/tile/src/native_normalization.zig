@@ -41,7 +41,7 @@ pub const RmsExport = struct { name: []const u8, params_macro: []const u8, weigh
 pub fn cudaRms(comptime e: RmsExport, comptime family: []const u8) []const u8 {
     const register = if (e.register_row) |schedule| blk: {
         if (!e.weighted or e.bf16 or e.scale == .before_residual or (!e.residual and e.scale != .none)) @compileError("register RMS requires weighted F32 and the qualified residual/output-scale order");
-        break :blk std.fmt.comptimePrint("    if (blockIdx.x >= rows) return;\n    if (dim == {d}u && blockDim.x == 256u) {{\n        termite_rms_register_{d}_f32<{d}u>(dst, input, weight, {s}, {s}, eps);\n        return;\n    }}\n", .{ schedule.width, schedule.width, if (!e.residual) @as(u32, 0) else if (e.scale == .output) @as(u32, 2) else @as(u32, 1), if (e.residual) "residual" else "nullptr", if (e.scale == .output) "scalar" else "nullptr" });
+        break :blk std.fmt.comptimePrint("    if (blockIdx.x >= rows) return;\n    if (dim == {d}u && blockDim.x == 256u) {{\n        antfly_rms_register_{d}_f32<{d}u>(dst, input, weight, {s}, {s}, eps);\n        return;\n    }}\n", .{ schedule.width, schedule.width, if (!e.residual) @as(u32, 0) else if (e.scale == .output) @as(u32, 2) else @as(u32, 1), if (e.residual) "residual" else "nullptr", if (e.scale == .output) "scalar" else "nullptr" });
     } else "";
     return std.fmt.comptimePrint("extern \"C\" __global__ void {s}({s}) {{\n{s}    {s}<{s}, {s}, {s}, {d}>(dst, {s}, input, {s}, {s}, {s}, rows, dim, eps);\n}}\n", .{ e.name, e.params_macro, register, family, if (e.weighted) "true" else "false", if (e.residual) "true" else "false", if (e.bf16) "true" else "false", @backingInt(e.scale), if (e.bf16) "dst_bf16" else "nullptr", if (e.weighted) "weight" else "nullptr", if (e.residual) "residual" else "nullptr", if (e.scale == .none) "nullptr" else "scalar" });
 }
@@ -106,7 +106,7 @@ pub fn cudaRegisterRms(comptime schedule: RegisterRms) []const u8 {
     return std.fmt.comptimePrint(
         \\// Keep the original 256-thread reduction tree, but publish its final five
         \\// levels with warp shuffles instead of block-wide barriers.
-        \\__device__ __forceinline__ float termite_rms_sum_tree_256_f32(float value, float* partial) {{
+        \\__device__ __forceinline__ float antfly_rms_sum_tree_256_f32(float value, float* partial) {{
         \\    const unsigned tid = threadIdx.x;
         \\    partial[tid] = value;
         \\    __syncthreads();
@@ -136,7 +136,7 @@ pub fn cudaRegisterRmsBody(comptime schedule: RegisterRms) []const u8 {
         \\// the reduction. Each lane accumulates in exactly the original order.
         \\// Op 0: weighted RMS; 1: weighted RMS + residual; 2: scale after residual.
         \\template <unsigned Op>
-        \\__device__ __forceinline__ void termite_rms_register_{d}_f32(
+        \\__device__ __forceinline__ void antfly_rms_register_{d}_f32(
         \\    float* dst, const float* input, const float* weight,
         \\    const float* residual, const float* scalar, float eps
         \\) {{
@@ -154,7 +154,7 @@ pub fn cudaRegisterRmsBody(comptime schedule: RegisterRms) []const u8 {
         \\    float sum = 0.0f;
         \\#pragma unroll
         \\    for (unsigned j = 0u; j < {d}u; ++j) sum += values[j] * values[j];
-        \\    const float sumsq = termite_rms_sum_tree_256_f32(sum, partial);
+        \\    const float sumsq = antfly_rms_sum_tree_256_f32(sum, partial);
         \\    // Match the historical runtime-divisor rounding, even though this shape
         \\    // is specialized: a constant reciprocal multiply is not equivalent.
         \\    float mean;
@@ -207,9 +207,9 @@ test "CUDA register row RMS is explicit and preserves ordinary fallback exports"
     const tuned: RmsExport = .{ .name = "tuned", .params_macro = "PARAMS", .residual = true, .scale = .output, .register_row = .{ .width = 2560 } };
     const plain = comptime cudaRms(ordinary, "fallback");
     const specialized = comptime cudaRms(tuned, "fallback");
-    try std.testing.expect(std.mem.indexOf(u8, plain, "termite_rms_register_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "antfly_rms_register_") == null);
     try std.testing.expect(std.mem.indexOf(u8, specialized, "dim == 2560u && blockDim.x == 256u") != null);
-    try std.testing.expect(std.mem.indexOf(u8, specialized, "termite_rms_register_2560_f32<2u>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, specialized, "antfly_rms_register_2560_f32<2u>") != null);
     // Every unsupported dimension/block still invokes the original adapter.
     try std.testing.expect(std.mem.indexOf(u8, specialized, "fallback<true, true, false, 2>") != null);
 }

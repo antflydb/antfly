@@ -37,7 +37,7 @@ const gpt_mod = @import("gpt.zig");
 const c_file = @import("../util/c_file.zig");
 const cuda_load_plan = @import("../ops/cuda/load_plan.zig");
 const cuda_compute_mod = if (build_options.enable_cuda) @import("../ops/cuda/cuda_compute.zig") else struct {};
-const a4b_prepared_pack_mod = @import("../ops/cuda/a4b_prepared_pack.zig");
+const a4b_prepared_pack_mod = @import("../ops/cuda/families/gemma4/a4b_prepared_pack.zig");
 const ArchConfig = model_definition.ArchConfig;
 const SessionTask = @import("../backends/session.zig").ModelContract.Task;
 const TaskOverride = SessionTask;
@@ -448,7 +448,7 @@ fn uploadGlinerCudaWeight(compute: anytype, name: []const u8, loaded: *const Loa
     // encoder profiles retain FP32 heads; the explicit DeBERTa experiment
     // additionally lowers dense classifier/boundary projection matrices.
     // Accumulation and externally visible logits remain FP32.
-    const experimental_enabled = if (@hasField(@TypeOf(compute.*), "gliner_deberta_bf16")) compute.gliner_deberta_bf16 else false;
+    const experimental_enabled = if (@hasField(@TypeOf(compute.*), "gliner")) compute.gliner.deberta_bf16 else false;
     const experimental_head = (precision == .bf16 or precision == .bf16_full) and experimental_enabled and
         (std.mem.startsWith(u8, name, "boundary_head.") or std.mem.startsWith(u8, name, "classifier."));
     if (precision == .auto or precision == .fp32 or loaded.tensor.shape.len != 2 or
@@ -487,7 +487,7 @@ test "GLiNER BF16 encoder upload protects embeddings and gates head experiment" 
         allocator: std.mem.Allocator,
         reduced: usize = 0,
         protected: usize = 0,
-        gliner_deberta_bf16: bool = false,
+        gliner: struct { deberta_bf16: bool = false } = .{},
         fn insertWeightFromLoaded(self: *@This(), name: []const u8, _: *const LoadedWeight) !void {
             self.allocator.free(name);
             self.protected += 1;
@@ -513,7 +513,7 @@ test "GLiNER BF16 encoder upload protects embeddings and gates head experiment" 
     try std.testing.expectEqual(@as(usize, 4), compute.protected);
     try uploadGlinerCudaWeight(&compute, "classifier.0.weight", &loaded, .bf16);
     try std.testing.expectEqual(@as(usize, 5), compute.protected);
-    compute.gliner_deberta_bf16 = true;
+    compute.gliner.deberta_bf16 = true;
     try uploadGlinerCudaWeight(&compute, "classifier.0.weight", &loaded, .bf16);
     try uploadGlinerCudaWeight(&compute, "boundary_head.boundary_encoder.left_projection.weight", &loaded, .bf16);
     try uploadGlinerCudaWeight(&compute, "encoder.rel_embeddings.weight", &loaded, .bf16);
@@ -811,7 +811,7 @@ pub fn prepareWithOptions(
     );
     errdefer backend_factory.closeCuda(allocator, cuda_compute);
     if (options.host_lease) |slot| {
-        cuda_compute.gemma4_ple_host_lease = slot.*;
+        cuda_compute.gemma4.ple_host_lease = slot.*;
         slot.* = null;
     }
     std.log.info("inference_model_load backend=cuda phase=device_init elapsed_ms={d}", .{(platform.time.monotonicNs() -| device_init_started_ns) / std.time.ns_per_ms});
@@ -830,12 +830,12 @@ pub fn prepareWithOptions(
         host_weights_owner.architecture.gpt.usesGemma4Channels() and
         !host_weights_owner.architecture.gpt.usesMoe() and !host_weights_owner.architecture.gpt.gemma4_mtp_assistant;
     try cuda_compute.configureGemma4Dense(dense_gemma4, dense_gemma4 and
-        @import("../ops/cuda/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
-    if (cuda_compute.gemma4_ple_host_lease != null and !cuda_compute.gemma4_ple_host_enabled)
+        @import("../ops/cuda/families/gemma4/ple_host.zig").eligibleConfig(host_weights_owner.architecture.gpt));
+    if (cuda_compute.gemma4.ple_host_lease != null and !cuda_compute.gemma4.ple_host_enabled)
         return error.InvalidCudaState;
     if (cuda_profile == .gemma4 and host_weights_owner.architecture == .gpt) {
-        cuda_compute.gemma4_native_plan = nativeExecutionPlan(&host_weights_owner, options);
-        if (cuda_compute.gemma4_native_plan) |*plan| {
+        cuda_compute.gemma4.native_plan = nativeExecutionPlan(&host_weights_owner, options);
+        if (cuda_compute.gemma4.native_plan) |*plan| {
             cuda_compute.kernels.grouped_f16_flash_prefill = plan.flash_prefill;
             // GB10 has controlled text/image/audio/video parity and timing.
             // SM89 keeps explicit experimental admission until measured there;
@@ -843,7 +843,7 @@ pub fn prepareWithOptions(
             const qualified_warp = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
             const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE");
             if (qualified_warp and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true)) {
-                cuda_compute.gemma4_temp_lru = true;
+                cuda_compute.gemma4.temp_lru = true;
                 cuda_compute.configureBoundedTemporaryReuse();
             }
 
@@ -887,20 +887,20 @@ pub fn prepareWithOptions(
         false;
     if (options.glide_nf4 and !model_manifest.glide_declared) return error.ExpectedGlideModel;
     const glide_fp32 = model_manifest.glide_declared and platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32");
-    cuda_compute.glide_cuda = model_manifest.glide_declared;
+    cuda_compute.glide.cuda = model_manifest.glide_declared;
     cuda_compute.strict_f32_weights = glide_fp32 or (!model_manifest.glide_declared and (strictF32UploadForProfile(cuda_profile, &model_manifest) or decide_fp32));
     cuda_compute.qualified_decide_fp32 = decide_fp32 and !experimental_deberta_bf16;
     // Source-pinned accurate Tensor Core projections. Explicit FP32 remains
     // a diagnostic control; training and unsupported hardware keep that route.
-    cuda_compute.gliner25_fast_f32_enabled = gliner_precision == .auto and required_profile_override == null and
+    cuda_compute.gliner.gliner25_fast_f32_enabled = gliner_precision == .auto and required_profile_override == null and
         @import("../models/gliner25_fast_f32_policy.zig").identityEligible(host_weights_owner.boundary_identity, host_weights_owner.decision_identity) and
-        @import("../ops/cuda/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
+        @import("../ops/cuda/families/gliner/gliner25_fast_f32.zig").deviceSupported(cuda_compute.ctx.info.compute_major, cuda_compute.ctx.info.compute_minor) and
         !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FAST_F32");
-    cuda_compute.gliner_deberta_bf16 = experimental_deberta_bf16;
-    cuda_compute.gliner_bf16_reference = gliner_precision == .bf16_full;
-    if (cuda_compute.gliner_bf16_reference) {
-        cuda_compute.gliner_bf16_full.flags = if (automatic_gliner_bf16) @import("../models/gliner25_bf16_policy.zig").qualified_flags else @intCast(platform.env.getenvUsize("ANTFLY_GLINER25_BF16_SEMANTIC_FLAGS") orelse @import("../ops/cuda/gliner25_bf16_full.zig").python_bf16_flags);
-        try cuda_compute.gliner_bf16_full.init(&cuda_compute.ctx);
+    cuda_compute.gliner.deberta_bf16 = experimental_deberta_bf16;
+    cuda_compute.gliner.bf16_reference = gliner_precision == .bf16_full;
+    if (cuda_compute.gliner.bf16_reference) {
+        cuda_compute.gliner.bf16_full.flags = if (automatic_gliner_bf16) @import("../models/gliner25_bf16_policy.zig").qualified_flags else @intCast(platform.env.getenvUsize("ANTFLY_GLINER25_BF16_SEMANTIC_FLAGS") orelse @import("../ops/cuda/families/gliner/gliner25_bf16_full.zig").python_bf16_flags);
+        try cuda_compute.gliner.bf16_full.init(&cuda_compute.ctx);
     }
     cuda_compute.qualified_decide_q8 = if (host_weights_owner.decision_identity) |identity|
         gliner_decide_qualification.qualifiedVariant(identity) == .decide_deberta_q8
@@ -914,21 +914,21 @@ pub fn prepareWithOptions(
         cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
         std.log.info("gliner_specialty_cuda_policy profile={s} weights=f32 attention=f32 diagnostic_overrides=ignored", .{@tagName(profile)});
     }
-    cuda_compute.gliner_encoder_attention = cuda_profile == .gliner25_modern_bert;
-    cuda_compute.gliner_boundary_inference = cuda_profile == .gliner25_boundary;
-    if (cuda_compute.gliner_boundary_inference or cuda_compute.qualified_decide_fp32) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
-    cuda_compute.gliner_mixed_attention = cuda_compute.gliner_encoder_attention and ((model_manifest.glide_declared and !glide_fp32) or gliner_precision == .fp16 or gliner_precision == .bf16);
-    cuda_compute.gliner_q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner_encoder_attention and
+    cuda_compute.gliner.encoder_attention = cuda_profile == .gliner25_modern_bert;
+    cuda_compute.gliner.boundary_inference = cuda_profile == .gliner25_boundary;
+    if (cuda_compute.gliner.boundary_inference or cuda_compute.qualified_decide_fp32) cuda_compute.runtime_policy.workspace_bytes = gliner_specialty.cuda_matmul_workspace_bytes;
+    cuda_compute.gliner.mixed_attention = cuda_compute.gliner.encoder_attention and ((model_manifest.glide_declared and !glide_fp32) or gliner_precision == .fp16 or gliner_precision == .bf16);
+    cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
         platform.env.getenvBool("ANTFLY_CUDA_GLINER_1B_Q8_F16_MIRRORS"));
-    cuda_compute.gliner_q8_f16_attention = cuda_compute.gliner_q8_f16_mirrors and
+    cuda_compute.gliner.q8_f16_attention = cuda_compute.gliner.q8_f16_mirrors and
         platform.env.getenvBoolDefault("ANTFLY_CUDA_GLINER_1B_Q8_F16_ATTENTION", true);
     cuda_compute.laya_optimizations = (cuda_profile == .laya or cuda_profile == .gliner25_modern_bert) and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_OPTIMIZATIONS", true);
     cuda_compute.laya_fusion = cuda_compute.laya_optimizations and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_FUSION", true);
     if (a4b_inference != null and !cuda_compute.kernels.hasGemma4A4BResidentQ4_0Primitives()) {
         return error.A4bCudaKernelUnavailable;
     }
-    cuda_compute.a4b_inference = a4b_inference;
+    cuda_compute.gemma4.a4b_inference = a4b_inference;
     cuda_compute.kernels.f16_gqa16_warp_split_enabled = a4b_inference != null and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
         platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT");
@@ -987,7 +987,7 @@ pub fn prepareWithOptions(
         else
             try uploadGlinerCudaWeight(cuda_compute, upload.key, upload.loaded, gliner_precision);
         // Upload completion fences all host readers; expert caches retain their own policy.
-        if (cuda_compute.gemma4_e4b_sm89_qualified and a4b_inference == null) {
+        if (cuda_compute.gemma4.e4b_sm89_qualified and a4b_inference == null) {
             if (upload.mmap_bytes) |bytes| c_file.MmapRegion.adviseBytesDontNeed(bytes);
         }
     };
@@ -995,7 +995,7 @@ pub fn prepareWithOptions(
         if (nf4_count == 0) return error.UnsupportedGlideCheckpoint;
         std.log.info("GLiDE CUDA training frozen_nf4_projections={d} packed_host_bytes={d}", .{ nf4_count, nf4_bytes });
     }
-    if (cuda_compute.gemma4_ple_host_lease != null) return error.InvalidCudaState;
+    if (cuda_compute.gemma4.ple_host_lease != null) return error.InvalidCudaState;
     if (cuda_compute.stats.gemma4_mapped_upload_chunks != 0)
         std.log.info("inference_model_load backend=cuda phase=mapped_weight_upload chunks={d}", .{cuda_compute.stats.gemma4_mapped_upload_chunks});
     std.log.info("inference_model_load backend=cuda phase=weight_upload weights={d} elapsed_ms={d}", .{ resident_uploads.items.len, (platform.time.monotonicNs() -| dense_upload_start_ns) / std.time.ns_per_ms });
@@ -1025,8 +1025,8 @@ pub fn prepareWithOptions(
         }
     }
     if (debug_cuda_session) std.log.info("cuda-session: uploaded resident weights count={d}", .{resident_uploads.items.len});
-    if (cuda_compute.gliner_q8_f16_mirrors) {
-        std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner_boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
+    if (cuda_compute.gliner.q8_f16_mirrors) {
+        std.log.info("cuda: attached {d} decoded Q8 FP16 projection mirrors; raw Q8 and F32 heads retained; original_decide={any}", .{ cuda_compute.gliner.boundary_f16_mirrors.count(), cuda_compute.qualified_decide_q8 });
     }
     if (cuda_profile == .lightonocr3 and host_weights_owner.architecture == .gpt)
         try prepareCompactVisionBiases(cuda_compute, host_weights_owner.architecture.gpt);
@@ -1047,7 +1047,7 @@ pub fn prepareWithOptions(
     else
         runtime.tier.memory.Limits{};
     if (cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1) {
-        if (cuda_compute.gemma4_native_plan) |plan| {
+        if (cuda_compute.gemma4.native_plan) |plan| {
             generation_budget = runtime.tier.memory.maxCompositeLimits(generation_budget, try plan.generationBudgetFloor(host_weights_owner.architecture.gpt, cuda_compute.ctx.device_allocations.snapshot().live, runtime.tier.memory.defaultLimitsForBackend(.gpu)));
         }
     }

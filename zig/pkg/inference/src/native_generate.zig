@@ -68,7 +68,7 @@ const ExecutionMode = enum {
 const CompiledTarget = graph_mod.compiled_backend.AttachmentTarget;
 
 fn debugGenerateSetup(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBool("TERMITE_GEN_STAGE_DEBUG")) return;
+    if (!platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) return;
     std.debug.print("generate-setup: " ++ fmt ++ "\n", args);
 }
 
@@ -625,8 +625,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const compiled_mode_requested = if (opts.mode) |mode| mode == .compiled else false;
     const automatic_prepared_runtime = build_options.enable_metal and model.session.backend() == .metal and
         opts.mode == null and opts.compiled_target == null and
-        platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") == null and
-        platform.env.getenv("TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
+        platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
+        platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
         @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, if (opts.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse .f32 else session_factory.recommendedKvDTypeForSession(model.session, .metal)) and graph_mod.metal_executor.supportsSession(model.session) and !forcePrefillHostLogits() and
         !config.prompt_cache_enabled and !config.speculation_requested and effective_draft_model == null and
         (opts.backend == .auto or opts.backend == .metal);
@@ -727,10 +727,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
                 (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
             gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
-            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
-            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE") == null
+            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
+            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE") == null
     else
         false;
     const previous_metal_request = if (comptime build_options.enable_metal) blk: {
@@ -1009,7 +1009,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
     if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
-    if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
+    if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("ANTFLY_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
         try cb.provisionKvDeviceWriteHook(&kv_storage);
         if (opts.stage_device_kv != .automatic) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
@@ -3528,16 +3528,16 @@ fn collectMetalDeviceProvenance(allocator: std.mem.Allocator) !?MetalDeviceProve
     // failure.
     if (!metal_runtime.metalDeviceAvailable()) return null;
 
-    const name_len = metal_runtime.termite_metal_copy_device_name(null, 0);
+    const name_len = metal_runtime.antfly_metal_copy_device_name(null, 0);
     if (name_len == 0) return null;
     const name = try allocator.alloc(u8, name_len);
     defer allocator.free(name);
-    if (metal_runtime.termite_metal_copy_device_name(name.ptr, name.len) != name_len) {
+    if (metal_runtime.antfly_metal_copy_device_name(name.ptr, name.len) != name_len) {
         return null;
     }
 
     var info: metal_runtime.MetalDeviceInfo = .{};
-    if (metal_runtime.termite_metal_device_info_get(&info) != 0 or info.registry_id == 0) {
+    if (metal_runtime.antfly_metal_device_info_get(&info) != 0 or info.registry_id == 0) {
         return null;
     }
     return .{
@@ -6282,36 +6282,36 @@ fn envFlagEnabled(name: [:0]const u8) bool {
 }
 
 fn detailedGpuTimingEnabled() bool {
-    return envFlagEnabled("TERMITE_DEBUG_METAL_TIMING") or envFlagEnabled("TERMITE_DEBUG_GPT_STATS");
+    return envFlagEnabled("ANTFLY_DEBUG_METAL_TIMING") or envFlagEnabled("ANTFLY_DEBUG_GPT_STATS");
 }
 
 fn metalExecutorReuseProbeEnabled() bool {
-    return envFlagEnabled("TERMITE_METAL_EXECUTOR_REUSE_PROBE");
+    return envFlagEnabled("ANTFLY_METAL_EXECUTOR_REUSE_PROBE");
 }
 
 fn gemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("TERMITE_METAL_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    return envFlagEnabled("TERMITE_METAL_ENABLE_GEMMA_PREFILL_PREWARM");
+    if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
+    return envFlagEnabled("ANTFLY_METAL_ENABLE_GEMMA_PREFILL_PREWARM");
 }
 
 fn prefillGreedyTokenEnabled() bool {
-    return !envFlagEnabled("TERMITE_METAL_DISABLE_PREFILL_GREEDY_TOKEN");
+    return !envFlagEnabled("ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN");
 }
 
 fn runtimeTokenDecodeEnabled() bool {
-    return !envFlagEnabled("TERMITE_METAL_DISABLE_RUNTIME_TOKEN_DECODE");
+    return !envFlagEnabled("ANTFLY_METAL_DISABLE_RUNTIME_TOKEN_DECODE");
 }
 
 fn forcePrefillHostLogits() bool {
-    return envFlagEnabled("TERMITE_METAL_FORCE_PREFILL_HOST_LOGITS");
+    return envFlagEnabled("ANTFLY_METAL_FORCE_PREFILL_HOST_LOGITS");
 }
 
 fn traceGenerateTopLogitsEnabled() bool {
-    return envFlagEnabled("TERMITE_METAL_TRACE_GENERATE_TOP_LOGITS");
+    return envFlagEnabled("ANTFLY_METAL_TRACE_GENERATE_TOP_LOGITS");
 }
 
 fn dumpGenerateLogitsPath() ?[]const u8 {
-    const path = platform.env.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") orelse return null;
+    const path = platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") orelse return null;
     return if (path.len == 0) null else path;
 }
 
@@ -6328,7 +6328,7 @@ fn parseTeacherForceTokenIdsValue(allocator: std.mem.Allocator, raw: []const u8)
 }
 
 fn teacherForceTokenIds(allocator: std.mem.Allocator) !?[]i32 {
-    const raw = platform.env.getenv("TERMITE_METAL_TEACHER_FORCE_TOKEN_IDS") orelse return null;
+    const raw = platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") orelse return null;
     return try parseTeacherForceTokenIdsValue(allocator, raw);
 }
 
@@ -6489,7 +6489,7 @@ fn liveWholeModelExecutorRequestedForPreparedA4b(
     opts: *const Options,
     prepared_a4b: bool,
 ) bool {
-    if (opts.pipeline_stage != null or envFlagEnabled("TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
+    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
     const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
         opts.compiled_target != null and opts.compiled_target.? == .whole_model;
     if (explicit_whole_model and !prepared_a4b) return false;
@@ -9111,11 +9111,11 @@ fn applyBudgetOverrides(defaults: runtime.tier.memory.Limits, opts: Options) !ru
 }
 
 fn graphModeEnabled() bool {
-    return getenvBool("TERMITE_GRAPH_MODE");
+    return getenvBool("ANTFLY_GRAPH_MODE");
 }
 
 fn nativeGenerateSchedulerEnabled() bool {
-    return !getenvBool("TERMITE_DISABLE_NATIVE_GENERATE_SCHEDULER");
+    return !getenvBool("ANTFLY_DISABLE_NATIVE_GENERATE_SCHEDULER");
 }
 
 pub fn effectiveGenerationKvDType(

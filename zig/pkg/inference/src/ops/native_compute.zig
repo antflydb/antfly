@@ -15,6 +15,21 @@
 
 // Native compute backend: implements ComputeBackend using portable CPU tensors with optional system BLAS acceleration.
 
+// Model-family paths live in their own files; see each file's module doc.
+const deberta_family = @import("native/families/deberta.zig");
+const embedding_gemma2_family = @import("native/families/embedding_gemma2.zig");
+test {
+    _ = deberta_family;
+    _ = embedding_gemma2_family;
+}
+// Family entry points reached from the model-independent code below.
+const debertaDisentangledAttentionBlasMaterialized = deberta_family.debertaDisentangledAttentionBlasMaterialized;
+pub const debertaDisentangledAttentionBackwardHost = deberta_family.debertaDisentangledAttentionBackwardHost;
+const deinitEmbeddingGemma2F32Cache = embedding_gemma2_family.deinitEmbeddingGemma2F32Cache;
+pub const reclaimEmbeddingGemma2Weights = embedding_gemma2_family.reclaimEmbeddingGemma2Weights;
+const cachedEmbeddingGemma2F32Weight = embedding_gemma2_family.cachedEmbeddingGemma2F32Weight;
+const embeddingGemma2VisionAttentionOp = embedding_gemma2_family.embeddingGemma2VisionAttentionOp;
+
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -33,7 +48,7 @@ fn observedPreparedGemm(io: ?std.Io, m: usize, panels: linalg.prepared_gemm.Pane
 }
 // The submitting thread publishes only values returned by the existing joined
 // attention program. This branch owns no observation storage when disabled.
-inline fn observedAttention(comptime plain: anytype, comptime measured: anytype, args: anytype) @TypeOf(@call(.auto, plain, args)) {
+pub inline fn observedAttention(comptime plain: anytype, comptime measured: anytype, args: anytype) @TypeOf(@call(.auto, plain, args)) {
     if (!@import("../execution/runtime_observation.zig").kernelEnabled()) return @call(.auto, plain, args);
     return observedAttentionValues(measured, args);
 }
@@ -48,7 +63,7 @@ const AttentionContext = ops.AttentionContext;
 const AttentionSinkMetadata = ops.AttentionSinkMetadata;
 const BackendKind = ops.BackendKind;
 const ComputeBackend = ops.ComputeBackend;
-const CT = ops.CT;
+pub const CT = ops.CT;
 const native = @import("../backends/native.zig");
 pub const useBlas = native.useBlas;
 pub const blasThreads = native.openblas.threadLimit;
@@ -64,7 +79,7 @@ const runtime = @import("../runtime/root.zig");
 const tensor_store_mod = @import("../models/tensor_store.zig");
 const moe_residency = runtime.moe.residency;
 const tier_planner = runtime.tier.planner;
-const tier_cache_mod = runtime.tier.cache;
+pub const tier_cache_mod = runtime.tier.cache;
 const prefetch_mod = runtime.tier.prefetch;
 const tier_shared_mod = runtime.tier.shared;
 const gguf_tensor_types = @import("../gguf/tensor_types.zig");
@@ -77,7 +92,7 @@ const ExpertCoord = moe_residency.ExpertCoord;
 const ResidencyTier = tier_planner.ResidencyTier;
 const PlacementPlan = tier_planner.PlacementPlan;
 const PrefetchQueue = prefetch_mod.Queue(*LazyWeightEntry);
-const run_memory = runtime.tier.memory;
+pub const run_memory = runtime.tier.memory;
 const NativeCacheSourceStamp = struct {
     kind: enum { missing, resident, immutable_lazy } = .missing,
     version: u64 = 0,
@@ -635,18 +650,18 @@ fn quantizedDequantSgemmEnabled() bool {
     // Global all-format dequant-SGEMM is intentionally opt-in: it may cache
     // dense f32 copies up to the configured cache budget. On cache denial,
     // transient dense scratch is denied unless explicitly enabled for
-    // benchmarking with TERMITE_QUANT_DEQUANT_SGEMM_SCRATCH=1.
+    // benchmarking with ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH=1.
     switch (quantized_dequant_sgemm_override.load(.monotonic)) {
         0 => return false,
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("TERMITE_QUANT_DEQUANT_SGEMM") orelse return false;
+    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM") orelse return false;
     return !std.mem.eql(u8, std.mem.span(value), "0");
 }
 
 fn quantDequantDenseCacheEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_QUANT_DEQUANT_CACHE", true);
+    return platform.env.getenvBoolDefault("ANTFLY_QUANT_DEQUANT_CACHE", true);
 }
 
 fn quantDequantSgemmScratchEnabled() bool {
@@ -655,12 +670,12 @@ fn quantDequantSgemmScratchEnabled() bool {
         1 => return true,
         else => {},
     }
-    const value = std.c.getenv("TERMITE_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
+    const value = std.c.getenv("ANTFLY_QUANT_DEQUANT_SGEMM_SCRATCH") orelse return false;
     return !std.mem.eql(u8, std.mem.span(value), "0");
 }
 
 fn quantDequantDenseCacheMaxBytes() usize {
-    return parseEnvUsize("TERMITE_QUANT_DEQUANT_SGEMM_CACHE_BYTES") orelse 512 * 1024 * 1024;
+    return parseEnvUsize("ANTFLY_QUANT_DEQUANT_SGEMM_CACHE_BYTES") orelse 512 * 1024 * 1024;
 }
 
 fn dequantSgemmSupportedQuant(known: gguf_tensor_types.KnownTensorType) bool {
@@ -1129,7 +1144,7 @@ const Buf = struct {
     reservation: ?run_memory.Reservation = null,
 };
 
-fn toBuf(ct: CT) *Buf {
+pub fn toBuf(ct: CT) *Buf {
     return @ptrCast(@alignCast(ct));
 }
 
@@ -1218,7 +1233,7 @@ fn erfApprox(x: f32) f32 {
     return sign * (1.0 - poly * @exp(-ax * ax));
 }
 
-fn getData(ct: CT) []f32 {
+pub fn getData(ct: CT) []f32 {
     const buf = toBuf(ct);
     if (buf.view_strides != null) {
         materializeViewData(buf) catch |err| {
@@ -1242,7 +1257,7 @@ fn getData(ct: CT) []f32 {
 
 /// Fallible access for materializing a logical view. Unlike the legacy
 /// non-fallible accessor, this preserves the tensor and the original error.
-fn getDataChecked(ct: CT) ![]f32 {
+pub fn getDataChecked(ct: CT) ![]f32 {
     const buf = toBuf(ct);
     if (buf.view_strides != null) try materializeViewData(buf);
     try materializeIntegerNumericView(buf);
@@ -2001,7 +2016,7 @@ fn canAliasTranspose(shape: []const i64, perm: []const u8) bool {
     return seen_len == expected_len;
 }
 
-fn tensorStoredShape(tensor: CT) ?[]const i64 {
+pub fn tensorStoredShape(tensor: CT) ?[]const i64 {
     const buf = toBuf(tensor);
     if (buf.logical_shape) |shape| return shape;
     if (buf.quantized_storage) |storage| return storage.shape;
@@ -3005,22 +3020,22 @@ fn allKnownDimsAreOne(shape: []const i64) bool {
 //
 // Quantised linears now go through the same persistent futex pool that sgemm
 // uses, so per-call threading overhead is comparable to dense.  Parallel
-// dispatch is on by default; set `TERMITE_QUANT_PARALLEL=0` to force the
+// dispatch is on by default; set `ANTFLY_QUANT_PARALLEL=0` to force the
 // serial path (useful for A/B comparisons or single-threaded debugging).
 //
 // Knobs (set unset / "0" / a value as needed):
-//   TERMITE_QUANT_PARALLEL          gate, default on
-//   TERMITE_QUANT_PARALLEL_WORKERS  worker count cap, default `pool.max_workers`
-//   TERMITE_QUANT_PARALLEL_MIN_WORK minimum (rows * cols * blocks) work to
+//   ANTFLY_QUANT_PARALLEL          gate, default on
+//   ANTFLY_QUANT_PARALLEL_WORKERS  worker count cap, default `pool.max_workers`
+//   ANTFLY_QUANT_PARALLEL_MIN_WORK minimum (rows * cols * blocks) work to
 //                                   bother threading; default 16,384
-//   TERMITE_QUANT_COL_PARALLEL_MAX_ROWS
+//   ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS
 //                                   max rows eligible for column splitting;
 //                                   default 2 globally, with measured Q4/Q5
 //                                   prepared Q8_K paths using 384 when a real
 //                                   parallel dispatcher is available
-//   TERMITE_QUANT_PARALLEL_DEBUG    print plan decisions per call
+//   ANTFLY_QUANT_PARALLEL_DEBUG    print plan decisions per call
 fn quantParallelEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_QUANT_PARALLEL", true);
+    return platform.env.getenvBoolDefault("ANTFLY_QUANT_PARALLEL", true);
 }
 
 fn parseEnvUsize(name: [:0]const u8) ?usize {
@@ -3028,21 +3043,21 @@ fn parseEnvUsize(name: [:0]const u8) ?usize {
 }
 
 fn quantParallelMaxWorkers() usize {
-    return @min(parseEnvUsize("TERMITE_QUANT_PARALLEL_WORKERS") orelse max_q4_k_parallel_workers, max_q4_k_parallel_workers);
+    return @min(parseEnvUsize("ANTFLY_QUANT_PARALLEL_WORKERS") orelse max_q4_k_parallel_workers, max_q4_k_parallel_workers);
 }
 
 fn quantParallelMinWorkUnitsPerWorker() usize {
-    return parseEnvUsize("TERMITE_QUANT_PARALLEL_MIN_WORK") orelse 16_384;
+    return parseEnvUsize("ANTFLY_QUANT_PARALLEL_MIN_WORK") orelse 16_384;
 }
 
 fn quantColumnParallelMaxRows(dispatch_available: bool) usize {
     _ = dispatch_available;
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     return quant_col_parallel_max_rows;
 }
 
 fn q4q5PreparedQ8KColumnParallelMaxRows(dispatch_available: bool) usize {
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     return if (dispatch_available) quant_col_parallel_dispatch_max_rows else quant_col_parallel_max_rows;
 }
 
@@ -3051,7 +3066,7 @@ fn q4q5PreparedQ8KColumnParallelMaxRowsForShape(
     known: ?gguf_tensor_types.KnownTensorType,
     panel16_available: bool,
 ) usize {
-    if (parseEnvUsize("TERMITE_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
+    if (parseEnvUsize("ANTFLY_QUANT_COL_PARALLEL_MAX_ROWS")) |value| return value;
     if (!panel16_available) return quant_col_parallel_max_rows;
     const kind = known orelse return quant_col_parallel_max_rows;
     if (kind != .Q4_K and kind != .Q5_K) return quant_col_parallel_max_rows;
@@ -3063,7 +3078,7 @@ fn quantParallelDispatchAvailable(io: ?std.Io) bool {
 }
 
 fn quantParallelDebugRequested() bool {
-    return platform.env.getenvBool("TERMITE_QUANT_PARALLEL_DEBUG");
+    return platform.env.getenvBool("ANTFLY_QUANT_PARALLEL_DEBUG");
 }
 
 fn q8_0ActivationQuantEnabled() bool {
@@ -3595,7 +3610,7 @@ fn shouldUseQ8_KQ8KActivationQuant(rows: usize, out_dim: usize, row_blocks: usiz
     return shouldUseKFamilyQ8KActivationShape(rows, out_dim, row_blocks);
 }
 
-fn convertTensorToOwnedF32(allocator: std.mem.Allocator, tensor: *const tensor_mod.Tensor) ![]f32 {
+pub fn convertTensorToOwnedF32(allocator: std.mem.Allocator, tensor: *const tensor_mod.Tensor) ![]f32 {
     var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
     defer scan.deinit();
     return tensor.toOwnedF32(allocator);
@@ -4251,10 +4266,10 @@ pub const NativeCompute = struct {
         self.allocator = observer.allocator();
     }
 
-    fn hasModelCacheReader(self: *const NativeCompute) bool {
+    pub fn hasModelCacheReader(self: *const NativeCompute) bool {
         return self.embeddinggemma2_cache_reader or (if (self.weight_retirement) |owner| owner.cache_reader else false);
     }
-    fn attachWeightAuthority(self: *NativeCompute, tensor: CT) !CT {
+    pub fn attachWeightAuthority(self: *NativeCompute, tensor: CT) !CT {
         errdefer releaseTensorStorage(self, tensor);
         return self.attachWeightAuthorityBorrowed(tensor);
     }
@@ -6337,7 +6352,7 @@ pub const NativeCompute = struct {
         return error.InvalidNativeCacheMetadataLayout;
     }
 
-    fn retainMirrorReader(self: *NativeCompute) !void {
+    pub fn retainMirrorReader(self: *NativeCompute) !void {
         if (self.hasModelCacheReader()) return;
         self.data.embeddinggemma2_f32_readers = try std.math.add(usize, self.data.embeddinggemma2_f32_readers, 1);
         self.embeddinggemma2_cache_reader = true;
@@ -6983,7 +6998,7 @@ pub const NativeCompute = struct {
         return output;
     }
 
-    fn withLogicalShape(_: *NativeCompute, tensor: CT, shape: []const i64) !CT {
+    pub fn withLogicalShape(_: *NativeCompute, tensor: CT, shape: []const i64) !CT {
         const buf = toBuf(tensor);
         const inline_shape = shape.len <= buf.inline_logical_shape.len;
         const old = buf.logical_shape;
@@ -6996,11 +7011,11 @@ pub const NativeCompute = struct {
         return tensor;
     }
 
-    fn makeBuf(self: *NativeCompute, data: []f32, owned: bool) !CT {
+    pub fn makeBuf(self: *NativeCompute, data: []f32, owned: bool) !CT {
         return self.makeBufWithEntry(data, owned, "", null, null, null);
     }
 
-    fn makeOwnedBuf(self: *NativeCompute, data: []f32) !CT {
+    pub fn makeOwnedBuf(self: *NativeCompute, data: []f32) !CT {
         errdefer self.allocator.free(data);
         return self.makeBuf(data, true);
     }
@@ -7133,126 +7148,6 @@ pub fn deinitPrefetchQueue(data: *WeightStore) void {
     data.prefetch_initialized = false;
 }
 
-fn deinitEmbeddingGemma2F32Cache(data: *WeightStore) void {
-    platform.sync.lockYielding(&data.embeddinggemma2_f32_cache_lock);
-    defer data.embeddinggemma2_f32_cache_lock.unlock();
-    var canonical = data.embeddinggemma2_canonical_panels.iterator();
-    while (canonical.next()) |entry| {
-        const dead_bytes = entry.value_ptr.panels.data.len * @sizeOf(f32);
-        entry.value_ptr.panels.deinit(data.allocator);
-        data.allocator.free(entry.key_ptr.*);
-        if (data.tier_cache) |*cache| {
-            if (entry.value_ptr.prepared_physical_bytes != 0) cache.notePreparedReleaseWithLogical(.host, dead_bytes, entry.value_ptr.prepared_physical_bytes, entry.value_ptr.prepared_physical_bytes) else cache.noteRelease(.host, dead_bytes);
-        }
-    }
-    data.embeddinggemma2_canonical_panels.deinit(data.allocator);
-    data.embeddinggemma2_canonical_panels = .empty;
-    if (data.canonical_panel_prepared_map_bytes != 0) {
-        if (data.tier_cache) |*cache| cache.notePreparedReleaseWithLogical(.host, 0, data.canonical_panel_prepared_map_bytes, data.canonical_panel_prepared_map_bytes);
-        data.canonical_panel_prepared_map_bytes = 0;
-    }
-    var panels = data.embeddinggemma2_panels.valueIterator();
-    while (panels.next()) |entry| {
-        const dead_bytes = entry.panels.data.len * @sizeOf(f32);
-        entry.panels.deinit(data.allocator);
-        if (data.tier_cache) |*cache| cache.noteRelease(.host, dead_bytes);
-    }
-    data.embeddinggemma2_panels.deinit(data.allocator);
-    data.embeddinggemma2_panels = .empty;
-    var it = data.embeddinggemma2_f32_cache.iterator();
-    while (it.next()) |entry| {
-        data.allocator.free(entry.key_ptr.*);
-        data.allocator.free(entry.value_ptr.data);
-        if (entry.value_ptr.prepared_shape) |shape| data.allocator.free(shape);
-        if (data.tier_cache) |*cache| {
-            if (entry.value_ptr.prepared_physical_bytes != 0)
-                cache.notePreparedReleaseWithLogical(.host, entry.value_ptr.bytes, entry.value_ptr.prepared_physical_bytes, entry.value_ptr.prepared_physical_bytes)
-            else
-                cache.noteRelease(.host, entry.value_ptr.bytes);
-        }
-    }
-    data.embeddinggemma2_f32_cache.deinit(data.allocator);
-    data.embeddinggemma2_f32_cache = .empty;
-    if (data.embeddinggemma2_f32_prepared_map_bytes != 0) {
-        if (data.tier_cache) |*cache| cache.notePreparedReleaseWithLogical(.host, 0, data.embeddinggemma2_f32_prepared_map_bytes, data.embeddinggemma2_f32_prepared_map_bytes);
-        data.embeddinggemma2_f32_prepared_map_bytes = 0;
-    }
-    data.embeddinggemma2_f32_cache_bytes = 0;
-    data.embeddinggemma2_constant_bytes = 0;
-    data.embeddinggemma2_constant_count = 0;
-    data.embeddinggemma2_f32_class_bytes = @splat(0);
-    data.embeddinggemma2_panel_class_bytes = @splat(0);
-}
-
-/// A compute context pins all immutable mirrors it can borrow until teardown.
-/// Reclamation never invalidates a live tensor, even across concurrent requests.
-pub fn reclaimEmbeddingGemma2Weights(data: *WeightStore, class: embeddinggemma2_weight_cache.MetalClass) usize {
-    data.prefetch.lock();
-    defer data.prefetch.unlock();
-    platform.sync.lockYielding(&data.embeddinggemma2_f32_cache_lock);
-    defer data.embeddinggemma2_f32_cache_lock.unlock();
-    if (data.embeddinggemma2_f32_readers != 0) return 0;
-    var released: usize = 0;
-    while (true) {
-        var it = data.embeddinggemma2_canonical_panels.iterator();
-        const key = blk: {
-            while (it.next()) |entry| if (entry.value_ptr.class == class) break :blk entry.key_ptr.*;
-            break :blk null;
-        } orelse break;
-        const entry = data.embeddinggemma2_canonical_panels.fetchRemove(key).?;
-        const bytes = entry.value.panels.data.len * @sizeOf(f32);
-        entry.value.panels.deinit(data.allocator);
-        data.allocator.free(entry.key);
-        data.embeddinggemma2_f32_cache_bytes -= bytes;
-        data.embeddinggemma2_f32_class_bytes[@backingInt(class)] -= bytes;
-        if (data.tier_cache) |*cache| {
-            if (entry.value.prepared_physical_bytes != 0) cache.notePreparedReleaseWithLogical(.host, bytes, entry.value.prepared_physical_bytes, entry.value.prepared_physical_bytes) else cache.noteRelease(.host, bytes);
-        }
-        released += bytes;
-    }
-    while (true) {
-        var panels = data.embeddinggemma2_panels.iterator();
-        const key = blk: {
-            while (panels.next()) |entry| if (entry.value_ptr.class == class) break :blk entry.key_ptr.*;
-            break :blk null;
-        } orelse break;
-        const entry = data.embeddinggemma2_panels.fetchRemove(key).?.value;
-        const bytes = entry.panels.data.len * @sizeOf(f32);
-        entry.panels.deinit(data.allocator);
-        data.embeddinggemma2_f32_cache_bytes -= bytes;
-        data.embeddinggemma2_f32_class_bytes[@backingInt(class)] -= bytes;
-        data.embeddinggemma2_panel_class_bytes[@backingInt(class)] -= bytes;
-        if (data.tier_cache) |*cache| cache.noteRelease(.host, bytes);
-        released += bytes;
-    }
-
-    while (true) {
-        var it = data.embeddinggemma2_f32_cache.iterator();
-        const name = blk: {
-            while (it.next()) |entry| if (embeddinggemma2_weight_cache.nativeClass(std.mem.sliceTo(entry.key_ptr.*, '|')) == class) break :blk entry.key_ptr.*;
-            break :blk null;
-        } orelse break;
-        const entry = data.embeddinggemma2_f32_cache.fetchRemove(name).?;
-        data.allocator.free(entry.value.data);
-        if (entry.value.prepared_shape) |shape| {
-            data.allocator.free(shape);
-            data.embeddinggemma2_constant_bytes -= entry.value.bytes;
-            data.embeddinggemma2_constant_count -= 1;
-        }
-        data.allocator.free(entry.key);
-        data.embeddinggemma2_f32_cache_bytes -= entry.value.bytes;
-        data.embeddinggemma2_f32_class_bytes[@backingInt(class)] -= entry.value.bytes;
-        if (data.tier_cache) |*cache| {
-            if (entry.value.prepared_physical_bytes != 0)
-                cache.notePreparedReleaseWithLogical(.host, entry.value.bytes, entry.value.prepared_physical_bytes, entry.value.prepared_physical_bytes)
-            else
-                cache.noteRelease(.host, entry.value.bytes);
-        }
-        released += entry.value.bytes;
-    }
-    return released;
-}
-
 fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const policy = embeddinggemma2_weight_cache;
@@ -7313,7 +7208,7 @@ fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?CT {
 /// Preserve raw append policy while retiring an already paid map allocation
 /// only after its actual CPU death. Existing SharedCache defers quota callbacks
 /// until outside settlement; entry key/value owners are transferred unchanged.
-fn putF32MirrorCache(data: *WeightStore, name: []const u8, entry: DenseDequantCacheEntry) !void {
+pub fn putF32MirrorCache(data: *WeightStore, name: []const u8, entry: DenseDequantCacheEntry) !void {
     var stamped = entry;
     captureF32EntrySourcesLocked(data, name, &stamped);
     if (data.embeddinggemma2_f32_prepared_map_bytes == 0 or try NativeCompute.DenseCacheCold.mapAllocation(data.embeddinggemma2_f32_cache, 1) == 0)
@@ -7476,7 +7371,7 @@ const F32CacheSources = struct {
 /// Return the exact selected current generation only. A stale cache value
 /// with surviving aliases remains alive; this operation takes the original
 /// uncached fallback instead of returning/mutating another generation's value.
-fn selectedF32CacheEntryLocked(self: *NativeCompute, key: []const u8) !?DenseDequantCacheEntry {
+pub fn selectedF32CacheEntryLocked(self: *NativeCompute, key: []const u8) !?DenseDequantCacheEntry {
     const entry = self.data.embeddinggemma2_f32_cache.get(key) orelse return null;
     if (!self.canonical_panel_preparation_required and !self.mirror_cache_receiving and !self.canonical_panel_receiving) return entry;
     if (!f32EntrySourcesCurrentLocked(self.data, key, &entry)) {
@@ -7526,7 +7421,7 @@ fn copyPackedMediaWeight(destination: []f32, typed: ?*const tensor_mod.Tensor, d
 }
 
 const F32MirrorSelection = struct { class: embeddinggemma2_weight_cache.MetalClass, bytes: usize, limit: usize };
-fn selectedF32Mirror(self: *NativeCompute, name: []const u8, source: *const tensor_mod.Tensor) !?F32MirrorSelection {
+pub fn selectedF32Mirror(self: *NativeCompute, name: []const u8, source: *const tensor_mod.Tensor) !?F32MirrorSelection {
     if (!self.cache_embeddinggemma2_bf16_weights or source.dtype != .bf16) return null;
     const class = embeddinggemma2_weight_cache.nativeClass(name) orelse return null;
     if (embeddinggemma2_weight_cache.projectionGroup(name)) |group| {
@@ -7545,131 +7440,11 @@ fn selectedF32Mirror(self: *NativeCompute, name: []const u8, source: *const tens
     return .{ .class = class, .bytes = bytes, .limit = limit };
 }
 
-fn cachedEmbeddingGemma2F32Weight(self: *NativeCompute, name: []const u8, source: *const tensor_mod.Tensor) !?[]f32 {
-    const selected = (try selectedF32Mirror(self, name, source)) orelse return null;
-    const class_index = @backingInt(selected.class);
-    const bytes = selected.bytes;
-    const limit = selected.limit;
-    const cache = &self.data.tier_cache.?;
-    platform.sync.lockYielding(&self.data.embeddinggemma2_f32_cache_lock);
-    defer self.data.embeddinggemma2_f32_cache_lock.unlock();
-    if (!self.mirror_cache_receiving and !self.canonical_panel_receiving and !self.hasModelCacheReader()) {
-        self.data.embeddinggemma2_f32_readers += 1;
-        self.embeddinggemma2_cache_reader = true;
-    }
-    if (try selectedF32CacheEntryLocked(self, name)) |entry| {
-        try self.retainMirrorReader();
-        if (entry.bytes != bytes) return error.InvalidTensorShape;
-        if ((self.mirror_cache_receiving or self.canonical_panel_receiving) and entry.prepared_physical_bytes == 0) return null;
-        return entry.data;
-    }
-    if (self.mirror_cache_receiving or self.canonical_panel_receiving) return null;
-    if (self.canonical_panel_preparation_required) return error.UnpreparedNativePanelCacheOperation;
-    if (self.data.embeddinggemma2_f32_cache.count() >= embeddinggemma2_weight_cache.max_entries or
-        self.data.embeddinggemma2_f32_class_bytes[class_index] > limit or
-        bytes > limit - self.data.embeddinggemma2_f32_class_bytes[class_index]) return null;
-    cache.reserve(.host, bytes) catch {
-        cache.noteDenied(.host, bytes);
-        return null;
-    };
-    errdefer cache.noteRelease(.host, bytes);
-    const owned_name = try self.data.allocator.dupe(u8, name);
-    errdefer self.data.allocator.free(owned_name);
-    const dense = try convertTensorToOwnedF32(self.data.allocator, source);
-    errdefer self.data.allocator.free(dense);
-    try putF32MirrorCache(self.data, owned_name, .{ .data = dense, .bytes = bytes });
-    self.data.embeddinggemma2_f32_cache_bytes += bytes;
-    self.data.embeddinggemma2_f32_class_bytes[class_index] += bytes;
-    return dense;
-}
-
-fn embeddingGemma2F32WeightOrFallback(self: *NativeCompute, name: []const u8, source: *const tensor_mod.Tensor) !?[]f32 {
+pub fn embeddingGemma2F32WeightOrFallback(self: *NativeCompute, name: []const u8, source: *const tensor_mod.Tensor) !?[]f32 {
     return cachedEmbeddingGemma2F32Weight(self, name, source) catch |err| switch (err) {
         error.OutOfMemory => null,
         else => return err,
     };
-}
-
-test "embeddinggemma2 native immutable mirrors survive request teardown and release admission on unload" {
-    const a = std.testing.allocator;
-    const name = "language_model.layers.0.self_attn.q_proj.weight";
-    var bits = [_]u16{ 0x3f80, 0xc000, 0x3f00, 0x0001 };
-    const expected = [_]f32{ 1, -2, 0.5, @bitCast(@as(u32, 0x00010000)) };
-    var controller = run_memory.AdmissionController{};
-    controller.configureSharedLimits(.{ .host_limit_bytes = 32 });
-    defer controller.deinit();
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 32 }) };
-    defer store.resident_weights.deinit(a);
-    defer store.tier_cache.?.deinitAdmission();
-    try store.tier_cache.?.configureAdmission(a, &controller, .cpu, .{ .host_limit_bytes = 32, .combined_limit_bytes = 32 }, .{});
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    try store.resident_weights.put(a, name, .{ .tensor = .{
-        .data = std.mem.sliceAsBytes(&bits),
-        .dtype = .bf16,
-        .shape = &.{ 2, 2 },
-        .name = name,
-        .allocator = a,
-        .owns_data = false,
-        .owns_shape = false,
-    } });
-    var cached_ptr: ?[*]f32 = null;
-    for (0..3) |_| {
-        var request_budget = run_memory.RunBudget.init(.{ .host_limit_bytes = 32 });
-        var request = NativeCompute.init(a, &store, &request_budget);
-        request.cache_embeddinggemma2_bf16_weights = true;
-        var cb = request.computeBackend();
-        const weight = try cb.getWeight(name);
-        try std.testing.expect(!toBuf(weight).owned);
-        try std.testing.expectEqualSlices(f32, &expected, toBuf(weight).data);
-        if (cached_ptr) |ptr| try std.testing.expect(ptr == toBuf(weight).data.ptr) else cached_ptr = toBuf(weight).data.ptr;
-        cb.free(weight);
-        request.deinit();
-        try std.testing.expectEqual(@as(usize, 0), request_budget.host_weight_bytes);
-        try std.testing.expectEqual(@as(usize, 16), store.tier_cache.?.host_bytes);
-        try std.testing.expectEqual(@as(usize, 16), controller.snapshot().host_weight_bytes);
-    }
-    deinitEmbeddingGemma2F32Cache(&store);
-    try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_weight_bytes);
-}
-
-test "embeddinggemma2 native mirror denials and allocation failures preserve fallback and accounting" {
-    const a = std.testing.allocator;
-    const name = "language_model.norm.weight";
-    var bits = [_]u16{ 0x3f80, 0xc000 };
-    const source = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(&bits), .dtype = .bf16, .shape = &.{2}, .name = name, .allocator = a, .owns_data = false, .owns_shape = false };
-    for (0..3) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        var store = WeightStore{ .allocator = failing.allocator(), .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 64 }) };
-        defer deinitEmbeddingGemma2F32Cache(&store);
-        var compute = NativeCompute{ .allocator = a, .data = &store, .cache_embeddinggemma2_bf16_weights = true };
-        defer compute.deinit();
-        try std.testing.expect((try embeddingGemma2F32WeightOrFallback(&compute, name, &source)) == null);
-        try std.testing.expect(failing.has_induced_failure);
-        try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_f32_cache.count());
-        try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-    }
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 4 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer store.resident_weights.deinit(a);
-    try store.resident_weights.put(a, name, .{ .tensor = source });
-    var compute = NativeCompute.init(a, &store, null);
-    defer compute.deinit();
-    try std.testing.expect((try embeddingGemma2F32WeightOrFallback(&compute, name, &source)) == null);
-    compute.cache_embeddinggemma2_bf16_weights = true;
-    var cb = compute.computeBackend();
-    const weight = try cb.getWeight(name);
-    defer cb.free(weight);
-    try std.testing.expect(toBuf(weight).owned);
-    try std.testing.expectEqualSlices(f32, &.{ 1, -2 }, toBuf(weight).data);
-    try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-    try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_f32_cache.count());
-    store.embeddinggemma2_f32_class_bytes[0] = embeddinggemma2_weight_cache.max_bytes;
-    defer store.embeddinggemma2_f32_class_bytes[0] = 0;
-    try std.testing.expect((try embeddingGemma2F32WeightOrFallback(&compute, name, &source)) == null);
-    try std.testing.expect((try embeddingGemma2F32WeightOrFallback(&compute, "language_model.embed_tokens.weight", &source)) == null);
 }
 
 pub fn deinitGlinerHeadDenseCache(data: *WeightStore) void {
@@ -8208,7 +7983,7 @@ fn deinitBackendWithCleanup(cb: *const ComputeBackend, current: @import("../exec
     self.allocator.destroy(self);
 }
 
-fn freeTensor(ctx: *anyopaque, tensor: CT) void {
+pub fn freeTensor(ctx: *anyopaque, tensor: CT) void {
     freeTensorWithCleanup(ctx, tensor, .{});
 }
 
@@ -11225,16 +11000,16 @@ fn unpackHeadMajorTokens(allocator: std.mem.Allocator, src: []const f32, batch: 
 /// Explore each same-footprint BLAS tile four times (discard one warm sample),
 /// then select its median completed duration for this geometry. Failures do not
 /// train the policy; concurrent tickets cannot overfill a calibration sample.
-const DenseVisionTiles = struct {
+pub const DenseVisionTiles = struct {
     const Key = struct { batch: usize, sequence: usize, heads: usize, dim: usize };
     const Entry = struct { key: ?Key = null, completed: [2]u8 = @splat(0), pending: [2]u8 = @splat(0), times: [2][3]u64 = @splat(@splat(0)) };
-    const Ticket = struct { slot: ?usize = null, policy: usize = 0 };
+    pub const Ticket = struct { slot: ?usize = null, policy: usize = 0 };
     mutex: std.atomic.Mutex = .unlocked,
     entries: [64]Entry = @splat(.{}),
     fn median(values: [3]u64) u64 {
         return @max(@min(values[0], values[1]), @min(@max(values[0], values[1]), values[2]));
     }
-    fn begin(self: *DenseVisionTiles, key: Key) Ticket {
+    pub fn begin(self: *DenseVisionTiles, key: Key) Ticket {
         platform.sync.lockYielding(&self.mutex);
         defer self.mutex.unlock();
         var free: ?usize = null;
@@ -11260,7 +11035,7 @@ const DenseVisionTiles = struct {
         entry.pending[policy] += 1;
         return .{ .slot = index, .policy = policy };
     }
-    fn finish(self: *DenseVisionTiles, ticket: Ticket, duration: ?u64) void {
+    pub fn finish(self: *DenseVisionTiles, ticket: Ticket, duration: ?u64) void {
         const index = ticket.slot orelse return;
         platform.sync.lockYielding(&self.mutex);
         defer self.mutex.unlock();
@@ -11274,45 +11049,9 @@ const DenseVisionTiles = struct {
         }
     }
 };
-var dense_vision_tiles = DenseVisionTiles{};
+pub var dense_vision_tiles = DenseVisionTiles{};
 
-fn embeddingGemma2VisionAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, sequence: usize, heads: usize, dim: usize) anyerror!CT {
-    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    if (!self.cache_embeddinggemma2_bf16_weights or sequence < 32) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
-    const rows = std.math.mul(usize, batch, sequence) catch return error.InvalidAttentionShape;
-    const hidden = std.math.mul(usize, heads, dim) catch return error.InvalidAttentionShape;
-    const shape = [_]i64{ std.math.cast(i64, rows) orelse return error.InvalidAttentionShape, std.math.cast(i64, hidden) orelse return error.InvalidAttentionShape };
-    for ([_]CT{ q, k, v }) |tensor| {
-        const stored = tensorStoredShape(tensor) orelse return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
-        if (!std.mem.eql(i64, stored, &shape)) return sdpaOp(ctx, q, k, v, &.{}, null, batch, sequence, heads, dim);
-    }
-    const WideKeys = struct {
-        pub const dense_query_block = 128;
-        pub const dense_key_block = 2048;
-        pub const sgemmTransBSync = native.sgemmTransBSync;
-        pub const sgemmSync = native.sgemmSync;
-        pub const sgemmSyncValue = native.sgemmSyncValue;
-        pub const sgemmTransBSyncValue = native.sgemmTransBSyncValue;
-    };
-    const calibrate = native.useBlas() and sequence >= 256 and heads == 12 and dim == 64 and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_ATTENTION_CALIBRATION");
-    const ticket = if (calibrate) dense_vision_tiles.begin(.{ .batch = batch, .sequence = sequence, .heads = heads, .dim = dim }) else DenseVisionTiles.Ticket{};
-    const started = if (ticket.slot != null) platform.time.monotonicNs() else 0;
-    var completed = false;
-    defer if (ticket.slot != null) dense_vision_tiles.finish(ticket, if (completed) platform.time.monotonicNs() - started else null);
-    const output = if (native.useBlas() and ticket.policy == 1)
-        try observedAttention(linalg.denseAttentionHostWithGemmIo, linalg.denseAttentionHostWithGemmIoObserved, .{ WideKeys, self.allocator, self.io, try getDataChecked(q), try getDataChecked(k), try getDataChecked(v), batch, sequence, heads, dim })
-    else if (native.useBlas())
-        try observedAttention(linalg.denseAttentionHostWithGemmIo, linalg.denseAttentionHostWithGemmIoObserved, .{ native.SegmentAttentionGemm, self.allocator, self.io, try getDataChecked(q), try getDataChecked(k), try getDataChecked(v), batch, sequence, heads, dim })
-    else
-        try observedAttention(linalg.denseAttentionPortableHostWithIo, linalg.denseAttentionPortableHostWithIoObserved, .{ self.allocator, self.io, try getDataChecked(q), try getDataChecked(k), try getDataChecked(v), batch, sequence, heads, dim });
-    const tensor = try self.makeOwnedBuf(output);
-    errdefer freeTensor(self, tensor);
-    const result = try self.withLogicalShape(tensor, &shape);
-    completed = true;
-    return result;
-}
-
-fn sdpaOp(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: []const i64, attn_bias_ct: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
+pub fn sdpaOp(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: []const i64, attn_bias_ct: ?CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const Q = getData(q_ct);
     const K = getData(k_ct);
@@ -11603,7 +11342,7 @@ fn fillCanonicalPanelBytes(weights: []const CT, data: []f32, k: usize) void {
     fillCanonicalPanelSources(sources[0..weights.len], data, k);
 }
 
-fn canonicalCpuPanels(self: *NativeCompute, names: []const []const u8, k: usize) !?linalg.prepared_gemm.Panels {
+pub fn canonicalCpuPanels(self: *NativeCompute, names: []const []const u8, k: usize) !?linalg.prepared_gemm.Panels {
     if (!self.cache_embeddinggemma2_bf16_weights or names.len == 0 or names.len > 3) return null;
     const class = embeddinggemma2_weight_cache.nativeClass(names[0]) orelse return null;
     for (names) |name| {
@@ -11773,7 +11512,7 @@ fn embeddingGemma2DenseFloor(data: *WeightStore) [3]usize {
 
 /// Only model-owned immutable snapshots may publish panels. Pointer keys are
 /// valid while the existing model reader guard pins both caches together.
-fn cachedImmutableDensePanels(self: *NativeCompute, source: []const f32, n: usize, k: usize) !?linalg.prepared_gemm.Panels {
+pub fn cachedImmutableDensePanels(self: *NativeCompute, source: []const f32, n: usize, k: usize) !?linalg.prepared_gemm.Panels {
     if (!self.cache_embeddinggemma2_bf16_weights or !self.hasModelCacheReader() or n < 64 or k < 64) return null;
     const cache = if (self.data.tier_cache) |*cache| cache else return null;
     const key = PreparedPanelKey{ .address = @intFromPtr(source.ptr), .n = n, .k = k };
@@ -35185,146 +34924,6 @@ fn disentangledRelativeAttentionBackwardOp(ctx: *anyopaque, q_ct: CT, k_ct: CT, 
     return self.makeBuf(packed_grads, true);
 }
 
-fn debertaDisentangledAttentionBlasMaterialized(
-    allocator: std.mem.Allocator,
-    Q: []const f32,
-    K: []const f32,
-    V: []const f32,
-    Q_r: []const f32,
-    K_r: []const f32,
-    mask: []const i64,
-    batch: usize,
-    seq_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-) ![]f32 {
-    if (batch == 0 or seq_len == 0) return allocator.alloc(f32, 0);
-    if (num_heads == 0 or head_dim == 0) return error.InvalidAttentionShape;
-
-    const H = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidAttentionShape;
-    const tokens = std.math.mul(usize, batch, seq_len) catch return error.InvalidAttentionShape;
-    const output_len = std.math.mul(usize, tokens, H) catch return error.InvalidAttentionShape;
-    if (Q.len < output_len or K.len < output_len or V.len < output_len) return error.InvalidAttentionShape;
-
-    const rel_len = std.math.sub(usize, std.math.mul(usize, seq_len, 2) catch return error.InvalidAttentionShape, 1) catch return error.InvalidAttentionShape;
-    const rel_expected = std.math.mul(usize, rel_len, H) catch return error.InvalidAttentionShape;
-    if (Q_r.len < rel_expected or K_r.len < rel_expected) return error.InvalidAttentionShape;
-
-    const mask_expected = std.math.mul(usize, batch, seq_len) catch return error.InvalidAttentionShape;
-    if (mask.len < mask_expected) return error.InvalidAttentionShape;
-
-    const output = try allocator.alloc(f32, output_len);
-    errdefer allocator.free(output);
-    const scores = try allocator.alloc(f32, seq_len * seq_len);
-    defer allocator.free(scores);
-    const c2p_scores = try allocator.alloc(f32, seq_len * rel_len);
-    defer allocator.free(c2p_scores);
-    const p2c_scores = try allocator.alloc(f32, seq_len * rel_len);
-    defer allocator.free(p2c_scores);
-    const q_pack = try allocator.alloc(f32, seq_len * head_dim);
-    defer allocator.free(q_pack);
-    const k_pack = try allocator.alloc(f32, seq_len * head_dim);
-    defer allocator.free(k_pack);
-    const v_pack = try allocator.alloc(f32, seq_len * head_dim);
-    defer allocator.free(v_pack);
-    const q_r_pack = try allocator.alloc(f32, rel_len * head_dim);
-    defer allocator.free(q_r_pack);
-    const k_r_pack = try allocator.alloc(f32, rel_len * head_dim);
-    defer allocator.free(k_r_pack);
-    const out_pack = try allocator.alloc(f32, seq_len * head_dim);
-    defer allocator.free(out_pack);
-
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)) * 3.0);
-
-    for (0..batch) |b| {
-        const mask_base = b * seq_len;
-        var all_keys_valid = true;
-        for (mask[mask_base..][0..seq_len]) |m| {
-            if (m == 0) {
-                all_keys_valid = false;
-                break;
-            }
-        }
-
-        for (0..num_heads) |h| {
-            const head_off = h * head_dim;
-            for (0..rel_len) |i| {
-                const src_base = i * H + head_off;
-                @memcpy(q_r_pack[i * head_dim ..][0..head_dim], Q_r[src_base..][0..head_dim]);
-                @memcpy(k_r_pack[i * head_dim ..][0..head_dim], K_r[src_base..][0..head_dim]);
-            }
-            for (0..seq_len) |i| {
-                const src_base = (b * seq_len + i) * H + head_off;
-                @memcpy(q_pack[i * head_dim ..][0..head_dim], Q[src_base..][0..head_dim]);
-                @memcpy(k_pack[i * head_dim ..][0..head_dim], K[src_base..][0..head_dim]);
-                @memcpy(v_pack[i * head_dim ..][0..head_dim], V[src_base..][0..head_dim]);
-            }
-
-            native.sgemmTransBSync(seq_len, seq_len, head_dim, scale, q_pack, k_pack, 0.0, scores);
-            native.sgemmTransBSync(seq_len, rel_len, head_dim, scale, q_pack, k_r_pack, 0.0, c2p_scores);
-            native.sgemmTransBSync(seq_len, rel_len, head_dim, scale, k_pack, q_r_pack, 0.0, p2c_scores);
-
-            for (0..seq_len) |qi| {
-                const row = scores[qi * seq_len ..][0..seq_len];
-                const rel_base = qi + seq_len - 1;
-                for (0..seq_len) |ki| {
-                    if (!all_keys_valid and mask[mask_base + ki] == 0) {
-                        row[ki] = -std.math.inf(f32);
-                        continue;
-                    }
-                    const rel_idx = rel_base - ki;
-                    row[ki] += c2p_scores[qi * rel_len + rel_idx] + p2c_scores[ki * rel_len + rel_idx];
-                }
-                activations_mod.softmax(row, seq_len);
-            }
-
-            native.sgemmSync(seq_len, head_dim, seq_len, 1.0, scores, v_pack, 0.0, out_pack);
-
-            for (0..seq_len) |i| {
-                const dst_base = (b * seq_len + i) * H + head_off;
-                @memcpy(output[dst_base..][0..head_dim], out_pack[i * head_dim ..][0..head_dim]);
-            }
-        }
-    }
-
-    return output;
-}
-
-test "materialized DeBERTa attention matches shared linalg reference" {
-    const allocator = std.testing.allocator;
-    const batch = 1;
-    const seq_len = 5;
-    const num_heads = 2;
-    const head_dim = 4;
-    const H = num_heads * head_dim;
-    const rel_len = seq_len * 2 - 1;
-
-    var q: [batch * seq_len * H]f32 = undefined;
-    var k: [batch * seq_len * H]f32 = undefined;
-    var v: [batch * seq_len * H]f32 = undefined;
-    var q_r: [rel_len * H]f32 = undefined;
-    var k_r: [rel_len * H]f32 = undefined;
-    for (&q, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8))) * 0.03125;
-    for (&k, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6))) * 0.02734375;
-    for (&v, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5))) * 0.046875;
-    for (&q_r, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9))) * 0.015625;
-    for (&k_r, 0..) |*x, i| x.* = (@as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11))) * 0.01953125;
-    const mask = [_]i64{ 1, 1, 0, 1, 1 };
-
-    const want = try linalg.debertaDisentangledAttentionHost(allocator, &q, &k, &v, &q_r, &k_r, &mask, batch, seq_len, num_heads, head_dim);
-    defer allocator.free(want);
-    const got = try debertaDisentangledAttentionBlasMaterialized(allocator, &q, &k, &v, &q_r, &k_r, &mask, batch, seq_len, num_heads, head_dim);
-    defer allocator.free(got);
-    const tiled = try deberta_tiled.forward(allocator, .{ .batch = batch, .sequence = seq_len, .heads = num_heads, .head_dim = head_dim }, .{ .q = &q, .k = &k, .v = &v, .qr = &q_r, .kr = &k_r, .mask = &mask }, .{ .query_tile = 3, .key_tile = 2 });
-    defer allocator.free(tiled);
-
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |a, b| {
-        try std.testing.expectApproxEqAbs(a, b, 1e-4);
-    }
-    for (got, tiled) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
-}
-
 test "native DeBERTa attention forwards request cancellation into bounded tiles" {
     const allocator = std.testing.allocator;
     var store = WeightStore{ .allocator = allocator, .resident_weights = .empty, .lazy_weights = .empty };
@@ -35353,190 +34952,6 @@ test "native DeBERTa attention forwards request cancellation into bounded tiles"
     };
     cb.free(result);
     return error.ExpectedCancellation;
-}
-
-/// Host/CPU reference for the BACKWARD pass (VJP) of DeBERTa disentangled
-/// relative attention. Correctness anchor: recomputes the softmax probs p_ij
-/// exactly like the forward host reference, then backpropagates dO through
-/// O = P V, P = softmax(S), S = scale*(c2c + c2p + p2c).
-///   dV[b,j,h]  = sum_i p_ij dO[b,i,h]
-///   dP_ij      = dO[b,i,h] . V[b,j,h]
-///   dscore_ij  = p_ij (dP_ij - sum_j' p_ij' dP_ij')
-///   dQ[b,i,h]  = scale sum_j dscore_ij (K[b,j,h] + K_r[r,h])
-///   dK[b,j,h]  = scale sum_i dscore_ij (Q[b,i,h] + Q_r[r,h])
-///   dK_r[r,h] += scale sum_{(b,i,j):i-j+seq-1=r} dscore_ij Q[b,i,h]
-///   dQ_r[r,h] += scale sum_{(b,i,j):i-j+seq-1=r} dscore_ij K[b,j,h]
-pub const DebertaBackwardGrads = struct {
-    dQ: []f32,
-    dK: []f32,
-    dV: []f32,
-    dQ_r: []f32,
-    dK_r: []f32,
-};
-
-pub fn debertaDisentangledAttentionBackwardHost(
-    allocator: std.mem.Allocator,
-    Q: []const f32,
-    K: []const f32,
-    V: []const f32,
-    Q_r: []const f32,
-    K_r: []const f32,
-    mask: []const i64,
-    dO: []const f32,
-    batch: usize,
-    seq_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-) !DebertaBackwardGrads {
-    if (num_heads == 0 or head_dim == 0) return error.InvalidAttentionShape;
-
-    const H = std.math.mul(usize, num_heads, head_dim) catch return error.InvalidAttentionShape;
-    const tokens = std.math.mul(usize, batch, seq_len) catch return error.InvalidAttentionShape;
-    const output_len = std.math.mul(usize, tokens, H) catch return error.InvalidAttentionShape;
-
-    const rel_len = std.math.sub(usize, std.math.mul(usize, seq_len, 2) catch return error.InvalidAttentionShape, 1) catch return error.InvalidAttentionShape;
-    const rel_expected = std.math.mul(usize, rel_len, H) catch return error.InvalidAttentionShape;
-
-    const dQ = try allocator.alloc(f32, output_len);
-    errdefer allocator.free(dQ);
-    const dK = try allocator.alloc(f32, output_len);
-    errdefer allocator.free(dK);
-    const dV = try allocator.alloc(f32, output_len);
-    errdefer allocator.free(dV);
-    const dQ_r = try allocator.alloc(f32, rel_expected);
-    errdefer allocator.free(dQ_r);
-    const dK_r = try allocator.alloc(f32, rel_expected);
-    errdefer allocator.free(dK_r);
-    @memset(dQ, 0.0);
-    @memset(dK, 0.0);
-    @memset(dV, 0.0);
-    @memset(dQ_r, 0.0);
-    @memset(dK_r, 0.0);
-
-    if (batch == 0 or seq_len == 0) {
-        return .{ .dQ = dQ, .dK = dK, .dV = dV, .dQ_r = dQ_r, .dK_r = dK_r };
-    }
-
-    if (Q.len < output_len or K.len < output_len or V.len < output_len or dO.len < output_len) return error.InvalidAttentionShape;
-    if (Q_r.len < rel_expected or K_r.len < rel_expected) return error.InvalidAttentionShape;
-    const mask_expected = std.math.mul(usize, batch, seq_len) catch return error.InvalidAttentionShape;
-    if (mask.len < mask_expected) return error.InvalidAttentionShape;
-
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)) * 3.0);
-
-    const probs = try allocator.alloc(f32, seq_len * seq_len);
-    defer allocator.free(probs);
-    const dscore = try allocator.alloc(f32, seq_len * seq_len);
-    defer allocator.free(dscore);
-
-    for (0..batch) |b| {
-        const mask_base = b * seq_len;
-        var all_keys_valid = true;
-        for (mask[mask_base..][0..seq_len]) |m| {
-            if (m == 0) {
-                all_keys_valid = false;
-                break;
-            }
-        }
-
-        for (0..num_heads) |h| {
-            const head_off = h * head_dim;
-
-            for (0..seq_len) |qi| {
-                const q_base = (b * seq_len + qi) * H + head_off;
-                const rel_base = qi + seq_len - 1;
-                const row = probs[qi * seq_len ..][0..seq_len];
-
-                var row_max: f32 = -std.math.inf(f32);
-                for (0..seq_len) |ki| {
-                    if (!all_keys_valid and mask[mask_base + ki] == 0) {
-                        row[ki] = -std.math.inf(f32);
-                        continue;
-                    }
-                    const k_base = (b * seq_len + ki) * H + head_off;
-                    const rel_idx = rel_base - ki;
-                    const qr_base = rel_idx * H + head_off;
-                    var c2c: f32 = 0.0;
-                    var c2p: f32 = 0.0;
-                    var p2c: f32 = 0.0;
-                    for (0..head_dim) |d| {
-                        const qd = Q[q_base + d];
-                        const kd = K[k_base + d];
-                        c2c += qd * kd;
-                        c2p += qd * K_r[qr_base + d];
-                        p2c += Q_r[qr_base + d] * kd;
-                    }
-                    const s = scale * (c2c + c2p + p2c);
-                    row[ki] = s;
-                    if (s > row_max) row_max = s;
-                }
-
-                var sum: f32 = 0.0;
-                for (0..seq_len) |ki| {
-                    if (row[ki] == -std.math.inf(f32)) {
-                        row[ki] = 0.0;
-                    } else {
-                        const e = @exp(row[ki] - row_max);
-                        row[ki] = e;
-                        sum += e;
-                    }
-                }
-                if (sum > 0.0) {
-                    const inv = 1.0 / sum;
-                    for (0..seq_len) |ki| row[ki] *= inv;
-                }
-            }
-
-            for (0..seq_len) |qi| {
-                const o_base = (b * seq_len + qi) * H + head_off;
-                const p_row = probs[qi * seq_len ..][0..seq_len];
-                const ds_row = dscore[qi * seq_len ..][0..seq_len];
-
-                var dot_pdP: f32 = 0.0;
-                for (0..seq_len) |ki| {
-                    const p = p_row[ki];
-                    const v_base = (b * seq_len + ki) * H + head_off;
-                    var dP: f32 = 0.0;
-                    for (0..head_dim) |d| {
-                        dP += dO[o_base + d] * V[v_base + d];
-                    }
-                    ds_row[ki] = dP;
-                    dot_pdP += p * dP;
-
-                    for (0..head_dim) |d| {
-                        dV[v_base + d] += p * dO[o_base + d];
-                    }
-                }
-                for (0..seq_len) |ki| {
-                    ds_row[ki] = p_row[ki] * (ds_row[ki] - dot_pdP);
-                }
-            }
-
-            for (0..seq_len) |qi| {
-                const q_base = (b * seq_len + qi) * H + head_off;
-                const rel_base = qi + seq_len - 1;
-                const ds_row = dscore[qi * seq_len ..][0..seq_len];
-                for (0..seq_len) |ki| {
-                    const g = ds_row[ki];
-                    if (g == 0.0) continue;
-                    const sg = scale * g;
-                    const k_base = (b * seq_len + ki) * H + head_off;
-                    const rel_idx = rel_base - ki;
-                    const r_base = rel_idx * H + head_off;
-                    for (0..head_dim) |d| {
-                        const kd = K[k_base + d];
-                        const qd = Q[q_base + d];
-                        dQ[q_base + d] += sg * (kd + K_r[r_base + d]);
-                        dK[k_base + d] += sg * (qd + Q_r[r_base + d]);
-                        dK_r[r_base + d] += sg * qd;
-                        dQ_r[r_base + d] += sg * kd;
-                    }
-                }
-            }
-        }
-    }
-
-    return .{ .dQ = dQ, .dK = dK, .dV = dV, .dQ_r = dQ_r, .dK_r = dK_r };
 }
 
 fn layerNormBackwardFiniteDiffCase(rows: usize, dim: usize, eps: f32, seed: u64) !void {
@@ -35606,209 +35021,6 @@ test "fused_layer_norm backward matches finite differences (single row)" {
 
 test "fused_layer_norm backward matches finite differences (multi-row)" {
     try layerNormBackwardFiniteDiffCase(5, 6, 1e-5, 0xBADF00D);
-}
-
-test "DeBERTa backward matches finite differences (all keys valid)" {
-    const allocator = std.testing.allocator;
-    const batch = 1;
-    const seq_len = 4;
-    const num_heads = 1;
-    const head_dim = 4;
-    const H = num_heads * head_dim;
-    const rel_len = seq_len * 2 - 1;
-    const tok = batch * seq_len;
-
-    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
-    const rnd = prng.random();
-
-    const q = try allocator.alloc(f32, tok * H);
-    defer allocator.free(q);
-    const k = try allocator.alloc(f32, tok * H);
-    defer allocator.free(k);
-    const v = try allocator.alloc(f32, tok * H);
-    defer allocator.free(v);
-    const q_r = try allocator.alloc(f32, rel_len * H);
-    defer allocator.free(q_r);
-    const k_r = try allocator.alloc(f32, rel_len * H);
-    defer allocator.free(k_r);
-    const d_o = try allocator.alloc(f32, tok * H);
-    defer allocator.free(d_o);
-
-    for (q) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (k) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (v) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (q_r) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (k_r) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (d_o) |*x| x.* = rnd.floatNorm(f32);
-
-    const mask = [_]i64{ 1, 1, 1, 1 };
-
-    const grads = try debertaDisentangledAttentionBackwardHost(
-        allocator,
-        q,
-        k,
-        v,
-        q_r,
-        k_r,
-        &mask,
-        d_o,
-        batch,
-        seq_len,
-        num_heads,
-        head_dim,
-    );
-    defer allocator.free(grads.dQ);
-    defer allocator.free(grads.dK);
-    defer allocator.free(grads.dV);
-    defer allocator.free(grads.dQ_r);
-    defer allocator.free(grads.dK_r);
-
-    const eps: f32 = 1e-3;
-
-    const lossFn = struct {
-        fn f(a: std.mem.Allocator, qq: []const f32, kk: []const f32, vv: []const f32, qr: []const f32, kr: []const f32, m: []const i64, dgo: []const f32, bb: usize, sl: usize, nh: usize, hd: usize) !f32 {
-            const out = try linalg.debertaDisentangledAttentionHost(a, qq, kk, vv, qr, kr, m, bb, sl, nh, hd);
-            defer a.free(out);
-            var s: f32 = 0.0;
-            for (out, dgo) |o, gg| s += o * gg;
-            return s;
-        }
-    }.f;
-
-    const Param = struct { buf: []f32, grad: []const f32, name: []const u8 };
-    const params = [_]Param{
-        .{ .buf = q, .grad = grads.dQ, .name = "dQ" },
-        .{ .buf = k, .grad = grads.dK, .name = "dK" },
-        .{ .buf = v, .grad = grads.dV, .name = "dV" },
-        .{ .buf = q_r, .grad = grads.dQ_r, .name = "dQ_r" },
-        .{ .buf = k_r, .grad = grads.dK_r, .name = "dK_r" },
-    };
-
-    for (params) |p| {
-        for (p.buf, 0..) |*elem, idx| {
-            const orig = elem.*;
-            elem.* = orig + eps;
-            const lp = try lossFn(allocator, q, k, v, q_r, k_r, &mask, d_o, batch, seq_len, num_heads, head_dim);
-            elem.* = orig - eps;
-            const lm = try lossFn(allocator, q, k, v, q_r, k_r, &mask, d_o, batch, seq_len, num_heads, head_dim);
-            elem.* = orig;
-
-            const num_grad = (lp - lm) / (2.0 * eps);
-            const ana_grad = p.grad[idx];
-            const denom = @max(@as(f32, 1.0), @max(@abs(num_grad), @abs(ana_grad)));
-            const rel_err = @abs(num_grad - ana_grad) / denom;
-            std.testing.expect(rel_err < 1e-2) catch |e| {
-                std.debug.print("{s}[{d}] num={d} ana={d} rel={d}\n", .{ p.name, idx, num_grad, ana_grad, rel_err });
-                return e;
-            };
-        }
-    }
-}
-
-test "DeBERTa backward matches finite differences (with padded key)" {
-    const allocator = std.testing.allocator;
-    const batch = 1;
-    const seq_len = 4;
-    const num_heads = 1;
-    const head_dim = 4;
-    const H = num_heads * head_dim;
-    const rel_len = seq_len * 2 - 1;
-    const tok = batch * seq_len;
-
-    var prng = std.Random.DefaultPrng.init(0xBADF00D);
-    const rnd = prng.random();
-
-    const q = try allocator.alloc(f32, tok * H);
-    defer allocator.free(q);
-    const k = try allocator.alloc(f32, tok * H);
-    defer allocator.free(k);
-    const v = try allocator.alloc(f32, tok * H);
-    defer allocator.free(v);
-    const q_r = try allocator.alloc(f32, rel_len * H);
-    defer allocator.free(q_r);
-    const k_r = try allocator.alloc(f32, rel_len * H);
-    defer allocator.free(k_r);
-    const d_o = try allocator.alloc(f32, tok * H);
-    defer allocator.free(d_o);
-
-    for (q) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (k) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (v) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (q_r) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (k_r) |*x| x.* = rnd.floatNorm(f32) * 0.3;
-    for (d_o) |*x| x.* = rnd.floatNorm(f32);
-
-    const mask = [_]i64{ 1, 1, 0, 1 };
-
-    const grads = try debertaDisentangledAttentionBackwardHost(
-        allocator,
-        q,
-        k,
-        v,
-        q_r,
-        k_r,
-        &mask,
-        d_o,
-        batch,
-        seq_len,
-        num_heads,
-        head_dim,
-    );
-    defer allocator.free(grads.dQ);
-    defer allocator.free(grads.dK);
-    defer allocator.free(grads.dV);
-    defer allocator.free(grads.dQ_r);
-    defer allocator.free(grads.dK_r);
-
-    {
-        const j_pad = 2;
-        const base = (0 * seq_len + j_pad) * H;
-        for (0..head_dim) |d| {
-            try std.testing.expectEqual(@as(f32, 0.0), grads.dK[base + d]);
-            try std.testing.expectEqual(@as(f32, 0.0), grads.dV[base + d]);
-        }
-    }
-
-    const eps: f32 = 1e-3;
-
-    const lossFn = struct {
-        fn f(a: std.mem.Allocator, qq: []const f32, kk: []const f32, vv: []const f32, qr: []const f32, kr: []const f32, m: []const i64, dgo: []const f32, bb: usize, sl: usize, nh: usize, hd: usize) !f32 {
-            const out = try linalg.debertaDisentangledAttentionHost(a, qq, kk, vv, qr, kr, m, bb, sl, nh, hd);
-            defer a.free(out);
-            var s: f32 = 0.0;
-            for (out, dgo) |o, gg| s += o * gg;
-            return s;
-        }
-    }.f;
-
-    const Param = struct { buf: []f32, grad: []const f32, name: []const u8 };
-    const params = [_]Param{
-        .{ .buf = q, .grad = grads.dQ, .name = "dQ" },
-        .{ .buf = k, .grad = grads.dK, .name = "dK" },
-        .{ .buf = v, .grad = grads.dV, .name = "dV" },
-        .{ .buf = q_r, .grad = grads.dQ_r, .name = "dQ_r" },
-        .{ .buf = k_r, .grad = grads.dK_r, .name = "dK_r" },
-    };
-
-    for (params) |p| {
-        for (p.buf, 0..) |*elem, idx| {
-            const orig = elem.*;
-            elem.* = orig + eps;
-            const lp = try lossFn(allocator, q, k, v, q_r, k_r, &mask, d_o, batch, seq_len, num_heads, head_dim);
-            elem.* = orig - eps;
-            const lm = try lossFn(allocator, q, k, v, q_r, k_r, &mask, d_o, batch, seq_len, num_heads, head_dim);
-            elem.* = orig;
-
-            const num_grad = (lp - lm) / (2.0 * eps);
-            const ana_grad = p.grad[idx];
-            const denom = @max(@as(f32, 1.0), @max(@abs(num_grad), @abs(ana_grad)));
-            const rel_err = @abs(num_grad - ana_grad) / denom;
-            std.testing.expect(rel_err < 1e-2) catch |e| {
-                std.debug.print("{s}[{d}] num={d} ana={d} rel={d}\n", .{ p.name, idx, num_grad, ana_grad, rel_err });
-                return e;
-            };
-        }
-    }
 }
 
 /// T5 relative position bucket computation.
@@ -40715,7 +39927,7 @@ fn pooledOutputStorageOp(ctx: *anyopaque, value: CT) ?*const ops.physical_storag
     return lease;
 }
 
-fn retainImmutableTensorOp(ctx: *anyopaque, tensor: CT) anyerror!?CT {
+pub fn retainImmutableTensorOp(ctx: *anyopaque, tensor: CT) anyerror!?CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const source = toBuf(tensor);
     if (source.weight_handle == null) {
@@ -52569,63 +51781,6 @@ test "embeddinggemma2 video native row assembly checks ownership bounds and over
     try std.testing.expectError(error.InvalidTensorShape, cb.copyRows2D(a, immutable, 0, tensor, 0, 1, 2));
 }
 
-test "embeddinggemma2 native media mirrors cannot be reclaimed while compute borrowers are live" {
-    const a = std.testing.allocator;
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 128 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer store.resident_weights.deinit(a);
-    var bits = [_]u16{ 0x3f80, 0x4000 };
-    for ([_][]const u8{ "vision_tower.encoder.layers.0.input_layernorm.weight", "audio_tower.layers.0.norm_out.weight" }) |name| {
-        var compute = NativeCompute.init(a, &store, null);
-        compute.cache_embeddinggemma2_bf16_weights = true;
-        const source = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(&bits), .dtype = .bf16, .shape = &.{2}, .name = name, .allocator = a, .owns_data = false, .owns_shape = false };
-        const mirror = (try cachedEmbeddingGemma2F32Weight(&compute, name, &source)).?;
-        const class = embeddinggemma2_weight_cache.nativeClass(name).?;
-        try std.testing.expectEqual(@as(usize, 0), reclaimEmbeddingGemma2Weights(&store, class));
-        try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, mirror);
-        compute.deinit();
-        try std.testing.expectEqual(@as(usize, 8), reclaimEmbeddingGemma2Weights(&store, class));
-        try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-    }
-    deinitEmbeddingGemma2F32Cache(&store);
-}
-
-test "embeddinggemma2 native packed QKV reuses admitted snapshots and preserves independent outputs" {
-    const a = std.testing.allocator;
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer store.resident_weights.deinit(a);
-    var compute = NativeCompute.init(a, &store, null);
-    compute.cache_embeddinggemma2_bf16_weights = true;
-    var cb = compute.computeBackend();
-    var values = [_]f32{ 1, 2, 3, 4 };
-    const names = [_][]const u8{ "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight", "vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight", "vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight" };
-    var weights: [3]CT = undefined;
-    for (&weights, names) |*weight, name| {
-        try store.resident_weights.put(a, name, .{ .tensor = .{ .data = std.mem.sliceAsBytes(&values), .shape = &.{ 2, 2 }, .dtype = .f32, .name = name, .allocator = a, .owns_data = false, .owns_shape = false } });
-        weight.* = try cb.getWeight(name);
-    }
-    const input = try cb.fromFloat32Shape(&.{ 2, 3, 5, 7 }, &.{ 2, 2 });
-    for (0..2) |_| {
-        const result = try cb.linearTripleNoBias(input, weights[0], weights[1], weights[2], 2, 2, 2);
-        defer {
-            cb.free(result.first);
-            cb.free(result.second);
-            cb.free(result.third);
-        }
-        for ([_]CT{ result.first, result.second, result.third }) |part| try std.testing.expectEqualSlices(f32, &.{ 8, 18, 19, 43 }, getData(part));
-        try std.testing.expectEqual(@as(usize, 1), store.embeddinggemma2_f32_cache.count());
-        try std.testing.expectEqual(@as(usize, 48), store.tier_cache.?.host_bytes);
-    }
-    cb.free(input);
-    for (weights) |weight| cb.free(weight);
-    compute.deinit();
-    try std.testing.expectEqual(@as(usize, 48), reclaimEmbeddingGemma2Weights(&store, .vision));
-    deinitEmbeddingGemma2F32Cache(&store);
-}
-
 test "embeddinggemma2 vision BLAS attention preserves independent rows and portable arithmetic" {
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -52713,44 +51868,6 @@ test "embeddinggemma2 dense vision tile benchmark" {
         }
         std.debug.print("dense-vision-tile sequence={d} baseline_ns={d} candidate_ns={d} portable_ns={d}\n", .{ sequence, old_ns / 2, new_ns / 2, portable_ns / 2 });
     }
-}
-
-test "embeddinggemma2 variable packed linears preserve unequal widths cache ownership and pressure fallback" {
-    const a = std.testing.allocator;
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer store.resident_weights.deinit(a);
-    var compute = NativeCompute.init(a, &store, null);
-    compute.cache_embeddinggemma2_bf16_weights = true;
-    const cb = compute.computeBackend();
-    var first_values = [_]f32{ 1, 2, 3, 4 };
-    var second_values = [_]f32{ -1, 2 };
-    const names = [_][]const u8{ "language_model.layers.0.mlp.gate_proj.weight", "language_model.layers.0.mlp.up_proj.weight" };
-    try store.resident_weights.put(a, names[0], .{ .tensor = .{ .data = std.mem.sliceAsBytes(&first_values), .shape = &.{ 2, 2 }, .dtype = .f32, .name = names[0], .allocator = a, .owns_data = false, .owns_shape = false } });
-    try store.resident_weights.put(a, names[1], .{ .tensor = .{ .data = std.mem.sliceAsBytes(&second_values), .shape = &.{ 1, 2 }, .dtype = .f32, .name = names[1], .allocator = a, .owns_data = false, .owns_shape = false } });
-    const input = try cb.fromFloat32Shape(&.{ 2, 3, 5, 7 }, &.{ 2, 2 });
-    for (0..2) |_| {
-        const output = (try cb.linearPackedNamed(input, &names, &.{ 2, 1 }, 2, 2)).?;
-        defer cb.free(output);
-        try std.testing.expectEqualSlices(f32, &.{ 8, 18, 4, 19, 43, 9 }, getData(output));
-        try std.testing.expectEqual(@as(usize, 24), store.tier_cache.?.host_bytes);
-        try std.testing.expectEqual(@as(usize, 1), store.embeddinggemma2_f32_cache.count());
-    }
-    cb.free(input);
-    compute.deinit();
-    try std.testing.expectEqual(@as(usize, 24), reclaimEmbeddingGemma2Weights(&store, .language));
-    deinitEmbeddingGemma2F32Cache(&store);
-    store.tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1 });
-    var denied = NativeCompute.init(a, &store, null);
-    defer denied.deinit();
-    denied.cache_embeddinggemma2_bf16_weights = true;
-    const other = denied.computeBackend();
-    const data = try other.fromFloat32Shape(&.{ 2, 3 }, &.{ 1, 2 });
-    defer other.free(data);
-    try std.testing.expect(try other.linearPackedNamed(data, &names, &.{ 2, 1 }, 1, 2) == null);
-    try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-    try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_f32_cache.count());
 }
 
 test "embeddinggemma2 packed GELU product preserves tanh arithmetic and allocation ownership" {
@@ -52942,140 +52059,6 @@ test "embeddinggemma2 grouped portable shared KV scheduling benchmark" {
     }
 }
 
-test "embeddinggemma2 canonical projection views share one BF16 snapshot in either warmup order" {
-    if (!native.useBlas()) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const names = [_][]const u8{ "language_model.layers.0.mlp.gate_proj.weight", "language_model.layers.0.mlp.up_proj.weight" };
-    for ([_]bool{ false, true }) |packed_first| {
-        var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 24 }) };
-        initPrefetchQueue(&store, a);
-        defer deinitPrefetchQueue(&store);
-        defer store.resident_weights.deinit(a);
-        defer deinitEmbeddingGemma2F32Cache(&store);
-        var first = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080 };
-        var second = [_]u16{ 0xbf80, 0x4000 };
-        try store.resident_weights.put(a, names[0], .{ .tensor = .{ .data = std.mem.sliceAsBytes(&first), .shape = &.{ 2, 2 }, .dtype = .bf16, .name = names[0], .allocator = a, .owns_data = false, .owns_shape = false } });
-        try store.resident_weights.put(a, names[1], .{ .tensor = .{ .data = std.mem.sliceAsBytes(&second), .shape = &.{ 1, 2 }, .dtype = .bf16, .name = names[1], .allocator = a, .owns_data = false, .owns_shape = false } });
-        for (0..2) |request| {
-            var compute = NativeCompute.init(a, &store, null);
-            defer compute.deinit();
-            compute.cache_embeddinggemma2_bf16_weights = true;
-            const cb = compute.computeBackend();
-            const input = try cb.fromFloat32Shape(&.{ 2, 3 }, &.{ 1, 2 });
-            defer cb.free(input);
-            if (!packed_first or request > 0) {
-                const up = try cb.getWeight(names[1]);
-                defer cb.free(up);
-                const result = try cb.linearNoBias(input, up, 1, 2, 1);
-                defer cb.free(result);
-                try std.testing.expectEqualSlices(f32, &.{4}, getData(result));
-            }
-            const result = (try cb.linearPackedNamed(input, &names, &.{ 2, 1 }, 1, 2)).?;
-            defer cb.free(result);
-            try std.testing.expectEqualSlices(f32, &.{ 8, 18, 4 }, getData(result));
-            const up = try cb.acquireWeight(names[1]);
-            defer cb.free(up);
-            var it = store.embeddinggemma2_f32_cache.valueIterator();
-            const entry = it.next().?;
-            try std.testing.expectEqual(entry.data.ptr + 4, toBuf(up).data.ptr);
-            try std.testing.expectEqual(@as(usize, 1), store.embeddinggemma2_f32_cache.count());
-            try std.testing.expectEqual(@as(usize, 24), store.tier_cache.?.host_bytes);
-            // Snapshot lifetime is independent of checkpoint staging and the
-            // next request's allocator/handles.
-            @memset(&first, 0);
-            @memset(&second, 0);
-        }
-        try std.testing.expectEqual(@as(usize, 24), reclaimEmbeddingGemma2Weights(&store, .language));
-    }
-}
-
-test "embeddinggemma2 prepared constants snapshot shape survive requests and yield under audio pressure" {
-    const a = std.testing.allocator;
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 16 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitEmbeddingGemma2F32Cache(&store);
-    for (0..2) |request| {
-        var compute = NativeCompute.init(a, &store, null);
-        defer compute.deinit();
-        compute.cache_embeddinggemma2_bf16_weights = true;
-        const cb = compute.computeBackend();
-        const key = "audio_tower.prepared.test.v1";
-        if (request == 0) {
-            const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
-            defer cb.free(input);
-            const result = (try cb.modelConstant(key, input)).?;
-            defer cb.free(result);
-            @memset(toBuf(input).data, 0);
-            try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, getData(result));
-            try std.testing.expect(try cb.modelConstant("audio_tower.prepared.denied", input) == null);
-        }
-        const result = (try cb.modelConstant(key, null)).?;
-        defer cb.free(result);
-        try std.testing.expect((try cb.tensorShapeMatches(result, &.{ 2, 2 })).?);
-        try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, getData(result));
-        try std.testing.expectEqual(@as(usize, 0), reclaimEmbeddingGemma2Weights(&store, .audio));
-        try std.testing.expectEqual(@as(usize, 16), store.embeddinggemma2_constant_bytes);
-    }
-    try std.testing.expectEqual(@as(usize, 16), reclaimEmbeddingGemma2Weights(&store, .audio));
-    try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_constant_count);
-}
-
-test "embeddinggemma2 prepared constants allocation failures never leave unowned snapshots" {
-    const Case = struct {
-        fn run(a: std.mem.Allocator) !void {
-            var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 1024 }) };
-            initPrefetchQueue(&store, a);
-            defer deinitPrefetchQueue(&store);
-            defer deinitEmbeddingGemma2F32Cache(&store);
-            var compute = NativeCompute.init(a, &store, null);
-            defer compute.deinit();
-            compute.cache_embeddinggemma2_bf16_weights = true;
-            const cb = compute.computeBackend();
-            const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
-            defer cb.free(input);
-            if (try cb.modelConstant("audio_tower.prepared.test.v1", input)) |result| cb.free(result);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
-}
-
-test "embeddinggemma2 prepared constant cancellation releases consumers and permits snapshot retry" {
-    const Probe = struct {
-        checks: usize = 0,
-        fail_at: usize,
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.checks += 1;
-            if (self.checks >= self.fail_at) return error.Cancelled;
-        }
-    };
-    const a = std.testing.allocator;
-    var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 16 }) };
-    initPrefetchQueue(&store, a);
-    defer deinitPrefetchQueue(&store);
-    defer deinitEmbeddingGemma2F32Cache(&store);
-    var compute = NativeCompute.init(a, &store, null);
-    defer compute.deinit();
-    compute.cache_embeddinggemma2_bf16_weights = true;
-    var cb = compute.computeBackend();
-    const input = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
-    defer cb.free(input);
-    const key = "audio_tower.prepared.cancel.v1";
-    var before = Probe{ .fail_at = 1 };
-    cb.execution_control = .{ .ptr = &before, .check_fn = Probe.check };
-    try std.testing.expectError(error.Cancelled, cb.modelConstant(key, input));
-    try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_constant_count);
-    var after = Probe{ .fail_at = 2 };
-    cb.execution_control = .{ .ptr = &after, .check_fn = Probe.check };
-    try std.testing.expectError(error.Cancelled, cb.modelConstant(key, input));
-    try std.testing.expectEqual(@as(usize, 1), store.embeddinggemma2_constant_count);
-    cb.execution_control = null;
-    const result = (try cb.modelConstant(key, null)).?;
-    defer cb.free(result);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, getData(result));
-}
-
 test "embeddinggemma2 fused norm residual and clamp SiLU preserve tails scales and inputs" {
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -53155,43 +52138,6 @@ test "embeddinggemma2 fused epilogues unwind allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
-test "embeddinggemma2 prepared panels share admission pin readers and reclaim atomically" {
-    const Case = struct {
-        fn run(a: std.mem.Allocator) !void {
-            var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 49152 }) };
-            initPrefetchQueue(&store, a);
-            defer deinitPrefetchQueue(&store);
-            var compute = NativeCompute.init(a, &store, null);
-            var live = true;
-            defer if (live) compute.deinit();
-            compute.cache_embeddinggemma2_bf16_weights = true;
-            var raw: [128 * 64 * 2]u8 = undefined;
-            for (0..128 * 64) |i| {
-                raw[i * 2] = 0x80;
-                raw[i * 2 + 1] = 0x3f;
-            }
-            var source = tensor_mod.Tensor{ .data = &raw, .shape = &.{ 128, 64 }, .dtype = .bf16, .name = "language_model.layers.0.self_attn.o_proj.weight", .allocator = a, .owns_data = false, .owns_shape = false };
-            const dense = (try cachedEmbeddingGemma2F32Weight(&compute, source.name, &source)).?;
-            const panels = (try cachedImmutableDensePanels(&compute, dense[0..4096], 64, 64)).?;
-            const again = (try cachedImmutableDensePanels(&compute, dense[0..4096], 64, 64)).?;
-            try std.testing.expectEqual(panels.data.ptr, again.data.ptr);
-            try std.testing.expectEqual(@as(usize, 49152), store.tier_cache.?.host_bytes);
-            try std.testing.expectEqual(@as(usize, 0), reclaimEmbeddingGemma2Weights(&store, .language));
-            // Unowned request memory cannot become a persistent weight plan.
-            var other: [4096]f32 = @splat(2);
-            try std.testing.expect(try cachedImmutableDensePanels(&compute, &other, 64, 64) == null);
-            // A second geometry cannot bypass the shared cap.
-            try std.testing.expect(try cachedImmutableDensePanels(&compute, dense[4096..8192], 64, 64) == null);
-            compute.deinit();
-            live = false;
-            try std.testing.expectEqual(@as(usize, 49152), reclaimEmbeddingGemma2Weights(&store, .language));
-            try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-            try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_panels.count());
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
-}
-
 test "embeddinggemma2 panel admission protects unwarmed dense weights" {
     const a = std.testing.allocator;
     var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -53241,73 +52187,6 @@ test "embeddinggemma2 retained row slices survive parent release and nested resh
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
-}
-
-test "embeddinggemma2 canonical CPU panels own typed grouped weights without dense mirrors" {
-    const Case = struct {
-        fn run(a: std.mem.Allocator, exercise_dispatch: bool) !void {
-            const names = [_][]const u8{ "language_model.layers.0.mlp.gate_proj.weight", "language_model.layers.0.mlp.up_proj.weight" };
-            var store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty, .tier_cache = tier_cache_mod.SharedCache.init(.{ .host_limit_bytes = 32768 }) };
-            initPrefetchQueue(&store, a);
-            defer deinitPrefetchQueue(&store);
-            defer store.resident_weights.deinit(a);
-            var raw: [2][64 * 64]u16 = .{ @splat(0x3f80), @splat(0x4000) };
-            for (names, 0..) |name, i| try store.resident_weights.put(a, name, .{ .tensor = .{ .data = std.mem.sliceAsBytes(&raw[i]), .shape = &.{ 64, 64 }, .dtype = .bf16, .name = name, .allocator = a, .owns_data = false, .owns_shape = false } });
-            var compute = NativeCompute.init(a, &store, null);
-            var live = true;
-            defer if (live) compute.deinit();
-            compute.cache_embeddinggemma2_bf16_weights = true;
-            const panels = (try canonicalCpuPanels(&compute, &names, 64)).?;
-            @memset(&raw[0], 0);
-            @memset(&raw[1], 0);
-            const warm = (try canonicalCpuPanels(&compute, &names, 64)).?;
-            try std.testing.expectEqual(panels.data.ptr, warm.data.ptr);
-            try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_f32_cache.count());
-            try std.testing.expectEqual(@as(usize, 32768), store.tier_cache.?.host_bytes);
-            var input: [2 * 64]f32 = @splat(1);
-            var output: [2 * 128]f32 = undefined;
-            try linalg.sgemmPrepared(null, 2, panels, &input, &output);
-            for (0..2) |r| {
-                for (output[r * 128 ..][0..64]) |v| try std.testing.expectEqual(@as(f32, 64), v);
-                for (output[r * 128 + 64 ..][0..64]) |v| try std.testing.expectEqual(@as(f32, 128), v);
-            }
-            if (exercise_dispatch and !native.useBlas()) {
-                const cb = compute.computeBackend();
-                const x = try cb.fromFloat32Shape(&input, &.{ 2, 64 });
-                defer cb.free(x);
-                const up = try cb.getWeight(names[1]);
-                defer cb.free(up);
-                const y = try cb.linearNoBias(x, up, 2, 64, 64);
-                defer cb.free(y);
-                for (getData(y)) |v| try std.testing.expectEqual(@as(f32, 128), v);
-                const grouped = (try cb.linearPackedNamed(x, &names, &.{ 64, 64 }, 2, 64)).?;
-                defer cb.free(grouped);
-                try std.testing.expectEqualSlices(f32, &output, getData(grouped));
-                try std.testing.expectEqual(@as(usize, 1), store.embeddinggemma2_canonical_panels.count());
-            }
-            try std.testing.expectEqual(@as(usize, 0), reclaimEmbeddingGemma2Weights(&store, .language));
-            compute.deinit();
-            live = false;
-            try std.testing.expectEqual(@as(usize, 32768), reclaimEmbeddingGemma2Weights(&store, .language));
-            try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-            store.tier_cache.?.budget.host_limit_bytes = 32767;
-            var denied = NativeCompute.init(a, &store, null);
-            defer denied.deinit();
-            denied.cache_embeddinggemma2_bf16_weights = true;
-            try std.testing.expect(try canonicalCpuPanels(&denied, &names, 64) == null);
-            try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_canonical_panels.count());
-            try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_f32_readers);
-            try std.testing.expectEqual(@as(usize, 0), store.tier_cache.?.host_bytes);
-            if (exercise_dispatch) {
-                const source = &store.resident_weights.getPtr(names[0]).?.tensor;
-                source.data = source.data[0 .. source.data.len - 2];
-                try std.testing.expectError(error.InvalidTensorShape, canonicalCpuPanels(&denied, &names, 64));
-                try std.testing.expectEqual(@as(usize, 0), store.embeddinggemma2_canonical_panels.count());
-            }
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
-    try Case.run(std.testing.allocator, true);
 }
 
 test "embeddinggemma2 video host borrows avoid copies and writable views reject shared ownership" {
@@ -57722,56 +56601,6 @@ test "native origin qualified packed quantized groups validate actual sibling st
     try std.testing.expect(try linearQuantizedTriple(null, &storages[0], &storages[3], &storages[4], &input, &bias, &bias, &bias, &actual[0], &actual[1], &actual[2], 1, in_dim, out_dim));
     for (control, expected_original) |got, wanted| for (got, wanted) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.05);
     for (actual, expected_foreign) |got, wanted| for (got, wanted) |value, expected| try std.testing.expectApproxEqAbs(expected, value, 0.05);
-}
-
-test "native origin retained cache tensor blocks reclaim after source compute close" {
-    const a = std.testing.allocator;
-    var source_store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer source_store.deinitOwned();
-    initPrefetchQueue(&source_store, a);
-    const name = try a.dupe(u8, "language_model.layers.0.self_attn.q_proj.weight");
-    var name_owned = true;
-    defer if (name_owned) a.free(name);
-    const values = try a.dupe(f32, &.{ 1, 2, 3, 4 });
-    var values_owned = true;
-    defer if (values_owned) a.free(values);
-    try source_store.embeddinggemma2_f32_cache.put(a, name, .{ .data = values, .bytes = 16 });
-    values_owned = false;
-    name_owned = false;
-    source_store.embeddinggemma2_f32_cache_bytes = 16;
-    source_store.embeddinggemma2_f32_class_bytes[@backingInt(embeddinggemma2_weight_cache.MetalClass.language)] = 16;
-    var destination_store = WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer destination_store.deinitOwned();
-    var destination = NativeCompute.init(a, &destination_store, null);
-    defer destination.deinit();
-    var source = NativeCompute.init(a, &source_store, null);
-    var source_open = true;
-    defer if (source_open) source.deinit();
-    // Exact reader state established by an actual model-cache borrow. Avoid
-    // driver/tier budget dependencies in this bounded host lifetime canary.
-    source.embeddinggemma2_cache_reader = true;
-    source_store.embeddinggemma2_f32_readers = 1;
-    const original = try source.makeBuf(values, false);
-    var original_owned = true;
-    defer if (original_owned) freeTensor(&destination, original);
-    original_owned = false;
-    _ = try source.attachWeightAuthority(original);
-    original_owned = true;
-    const retained = (try retainImmutableTensorOp(&source, original)).?;
-    var retained_owned = true;
-    defer if (retained_owned) freeTensor(&destination, retained);
-    freeTensor(&destination, original);
-    original_owned = false;
-    source.deinit();
-    source_open = false;
-    const reclaimed = reclaimEmbeddingGemma2Weights(&source_store, .language);
-    // Never dereference a freed payload on the old implementation. The failed
-    // ownership assertion is sufficient evidence; metadata cleanup is bounded.
-    try std.testing.expectEqual(@as(usize, 0), reclaimed);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, getData(retained));
-    freeTensor(&destination, retained);
-    retained_owned = false;
-    try std.testing.expectEqual(@as(usize, 16), reclaimEmbeddingGemma2Weights(&source_store, .language));
 }
 
 test "native original model authority survives converted dense metadata aliases without parent wrappers" {

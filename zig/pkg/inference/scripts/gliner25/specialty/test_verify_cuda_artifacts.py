@@ -49,7 +49,7 @@ class ArtifactEvidenceTests(unittest.TestCase):
             self.check(sass(arch="sm_89"))
 
     def test_rejects_missing_or_stubbed_gru_instead_of_accepting_symbol_presence(self):
-        kernel = "termite_gliner_gru_combine_f32"
+        kernel = "antfly_gliner_gru_combine_f32"
         for text in (sass(omitted=kernel), sass(stub=kernel)):
             with self.assertRaisesRegex(ValueError, "missing or stub kernel " + kernel):
                 self.check(text)

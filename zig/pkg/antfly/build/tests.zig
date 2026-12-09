@@ -3314,6 +3314,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "native memory HTTP validates route and space without loading a model",
         "native memory HTTP and MCP share persistent storage and private provenance",
     };
+    const cold_serving_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = &.{"cold serving"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-serving-test", "Check cold catalog, document and group admission without a workload replay")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_serving_tests).step);
+
     const read_availability_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = read_availability_filters,
@@ -5190,6 +5198,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_status_tests.step);
     dense_index_lifecycle_regression_step.dependOn(&run_dense_index_repair_runtime_tests.step);
 
+    const cold_split_tests = b.addTest(.{
+        .root_module = antfly_test_mod,
+        .filters = &.{ "replay matrix reads exact native base", "dense split matrix reads inline primary", "dense vector block physical order", "independent maintenance" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-split-test", "Check dense maintenance reads and replay generation fences")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_split_tests).step);
     const dense_inline_coverage_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{ "db inline dense generation remains rebuilding until outcomes cover the live corpus", "applied sequence coalescer", "db dense artifact repair retains one source cut", "db vector indexes combine direct document and chunk-backed artifact sources", "dense repair read retains source cut", "dense repair primary matrix", "dense repair native WAL", "replay matrix reads exact native base", "db field vector repair", "db restart automatically resumes pinned explicit dense generation rebuild", "native rerank", "native read scratch pool", "native residual scratch", "dense vector load session caches decoded" },
@@ -7464,6 +7479,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("antfly_vectorindex", vectorindex_mod);
     native_vector_store_test_mod.addImport("antfly-json", json_mod);
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
+    const cold_storage_tests = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{ "source vector payloads background checkpoint starts", "sealed vector WAL recovers multiple extents", "source vector payloads published readers and WAL suffix progress", "source vector payloads preparation rechecks eligibility", "vector WAL tail repair unwinds allocation failures" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-cold-storage-test", "Check sealed WAL recovery and foreground writes during checkpoint staging")
+        .dependOn(&addFilteredTestRunArtifact(b, cold_storage_tests).step);
     const checkpoint_bench = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .filters = &.{"source checkpoint foreground write latency benchmark"},

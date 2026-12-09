@@ -158,7 +158,7 @@ export function Gliner2Chapters({ spec }: ChaptersProps) {
       >
         <Scene id="fused" graphic={<FusedKernelPairFigure />}>
           <p>
-            <code>termite_disentangled_relative_attention_f32</code> (with a <code>_flash4</code>{" "}
+            <code>antfly_disentangled_relative_attention_f32</code> (with a <code>_flash4</code>{" "}
             tiled variant) combines the attention score, softmax and context stages. Matching{" "}
             <code>…_bwd_scores_f32</code>, <code>…_bwd_dv_f32</code>, <code>…_bwd_dq_dk_f32</code>{" "}
             and <code>…_bwd_dqr_dkr_f32</code> kernels implement the gradient calculation in{" "}
@@ -174,7 +174,7 @@ export function Gliner2Chapters({ spec }: ChaptersProps) {
           </p>
           <p>
             <CodeLink link={L("gliner-fused-attn-bwd-kernel")} />{" "}
-            <EnvFlagChip name="TERMITE_METAL_DISABLE_DEBERTA_FLASH_ATTENTION" defaultOn={false} />
+            <EnvFlagChip name="ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION" defaultOn={false} />
           </p>
           <p className="text-xs">
             How these gradients drive a real finetune:{" "}

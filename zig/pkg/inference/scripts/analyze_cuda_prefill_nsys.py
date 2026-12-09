@@ -36,8 +36,8 @@ from pathlib import Path
 from typing import Iterable
 
 
-START_KERNEL = "termite_embedding_lookup_q4_0_f32"
-END_KERNEL = "termite_argmax_last_row_f32"
+START_KERNEL = "antfly_embedding_lookup_q4_0_f32"
+END_KERNEL = "antfly_argmax_last_row_f32"
 
 
 def _category(name: str) -> str:
@@ -45,13 +45,13 @@ def _category(name: str) -> str:
         return "attention"
     if "bf16" in name and (name.startswith("ampere_") or "cutlass::Kernel2" in name):
         return "bf16_gemm"
-    if name == "termite_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4":
+    if name == "antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4":
         return "ple_gate_q4"
-    if name == "termite_quantize_f32_q8_1_rows":
+    if name == "antfly_quantize_f32_q8_1_rows":
         return "q8_1_quantize"
-    if name == "termite_activation_multiply_f32":
+    if name == "antfly_activation_multiply_f32":
         return "ffn_activation"
-    if name == "termite_f32_to_bf16":
+    if name == "antfly_f32_to_bf16":
         return "bf16_staging"
     if "rms_norm" in name or "rope" in name:
         return "norm_and_rope"

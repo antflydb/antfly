@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// native-program:entry termite_primitive_batched_dot_f32
-extern "C" __global__ void termite_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITIVE_BATCHED_DOT_PARAMS) {
+// native-program:entry antfly_primitive_batched_dot_f32
+extern "C" __global__ void antfly_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITIVE_BATCHED_DOT_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int output_count = batch_count * m * n;
     if (idx >= output_count) return;
@@ -42,8 +42,8 @@ extern "C" __global__ void termite_primitive_batched_dot_f32(ANTFLY_CUDA_PRIMITI
     }
     output[idx] = acc;
 }
-// native-program:entry termite_activation_multiply_fused_gate_up_f32
-extern "C" __global__ void termite_activation_multiply_fused_gate_up_f32(
+// native-program:entry antfly_activation_multiply_fused_gate_up_f32
+extern "C" __global__ void antfly_activation_multiply_fused_gate_up_f32(
     float* dst,
     const float* fused,
     unsigned int rows,
@@ -56,10 +56,10 @@ extern "C" __global__ void termite_activation_multiply_fused_gate_up_f32(
     unsigned int row = i / f;
     unsigned int col = i - row * f;
     const float* fused_row = fused + (size_t)row * (2u * f);
-    dst[i] = termite_decoder_activation_f32(fused_row[col], activation) * fused_row[f + col];
+    dst[i] = antfly_decoder_activation_precise_f32(fused_row[col], activation) * fused_row[f + col];
 }
-// native-program:entry termite_linear_q8_0_f32
-extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+// native-program:entry antfly_linear_q8_0_f32
+extern "C" __global__ void antfly_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -70,7 +70,7 @@ extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
         unsigned short h = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
-        float d = termite_half_to_float(h);
+        float d = antfly_half_to_float(h);
         for (unsigned int i = 0; i < 32u; ++i) {
             signed char q = (signed char)bp[2u + i];
             acc += input[row * in_dim + block * 32u + i] * ((float)q * d);
@@ -78,8 +78,8 @@ extern "C" __global__ void termite_linear_q8_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     }
     dst[idx] = acc;
 }
-// native-program:entry termite_linear_q8_0_gated_down_f32_tile4
-extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
+// native-program:entry antfly_linear_q8_0_gated_down_f32_tile4
+extern "C" __global__ void antfly_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
     if (row >= rows) return;
@@ -92,7 +92,7 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
 
     for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
         unsigned int input_idx = row * in_dim + i;
-        float x = termite_decoder_activation_f32(gate[input_idx], activation) * up[input_idx];
+        float x = antfly_decoder_activation_precise_f32(gate[input_idx], activation) * up[input_idx];
         unsigned int block = i / 32u;
         unsigned int lane = i - block * 32u;
         #pragma unroll
@@ -100,7 +100,7 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
             unsigned int col = col_tile + c;
             if (col < out_dim) {
                 const unsigned char* bp = weight + (col * row_blocks + block) * 34u;
-                acc[c] += x * termite_q8_0_value(bp, lane);
+                acc[c] += x * antfly_q8_0_value(bp, lane);
             }
         }
     }
@@ -108,8 +108,8 @@ extern "C" __global__ void termite_linear_q8_0_gated_down_f32_tile4(ANTFLY_CUDA_
     for (unsigned int c = 0; c < 4u; ++c) partial[c][tid] = acc[c];
 #include "../kernels/quant_tile4_publish.cuh"
 }
-// native-program:entry termite_linear_q4_0_f32
-extern "C" __global__ void termite_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
+// native-program:entry antfly_linear_q4_0_f32
+extern "C" __global__ void antfly_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int total = rows * out_dim;
     if (idx >= total) return;
@@ -120,12 +120,12 @@ extern "C" __global__ void termite_linear_q4_0_f32(ANTFLY_CUDA_QUANT_LINEAR_PARA
     for (unsigned int block = 0; block < row_blocks; ++block) {
         const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
         for (unsigned int i = 0; i < 32u; ++i) {
-            acc += input[row * in_dim + block * 32u + i] * termite_q4_0_value(bp, i);
+            acc += input[row * in_dim + block * 32u + i] * antfly_q4_0_value(bp, i);
         }
     }
     dst[idx] = acc;
 }
-// native-program:entry termite_linear_q4_0_q8_1_f32_tile4_w8_rows2
+// native-program:entry antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2
 extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
     const unsigned int cols = {{q4q8_linear_columns}}u;
     const unsigned int rows_per_block = {{q4q8_linear2_rows}}u;
@@ -152,14 +152,14 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp0 = q8_input + (row0 * row_blocks + block) * 36u;
         unsigned short q8_d0_h = (unsigned short)q8_bp0[0] | ((unsigned short)q8_bp0[1] << 8);
-        float q8_d0 = termite_half_to_float(q8_d0_h);
+        float q8_d0 = antfly_half_to_float(q8_d0_h);
         const signed char* q8_values0 = (const signed char*)(q8_bp0 + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0);
-        int q8_high0_0 = termite_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
-        int q8_low1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1);
-        int q8_high1_0 = termite_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
+        int q8_low0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0);
+        int q8_high0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
+        int q8_low1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1);
+        int q8_high1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
 
         float q8_d1 = 0.0f;
         int q8_low0_1 = 0;
@@ -169,12 +169,12 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
         if (has_row1) {
             const unsigned char* q8_bp1 = q8_input + (row1 * row_blocks + block) * 36u;
             unsigned short q8_d1_h = (unsigned short)q8_bp1[0] | ((unsigned short)q8_bp1[1] << 8);
-            q8_d1 = termite_half_to_float(q8_d1_h);
+            q8_d1 = antfly_half_to_float(q8_d1_h);
             const signed char* q8_values1 = (const signed char*)(q8_bp1 + 4u);
-            q8_low0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0);
-            q8_high0_1 = termite_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
-            q8_low1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1);
-            q8_high1_1 = termite_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
+            q8_low0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0);
+            q8_high0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
+            q8_low1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1);
+            q8_high1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
         }
 
         if (full_tile) {
@@ -182,8 +182,8 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
             for (unsigned int c = 0u; c < cols; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc0[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-                if (has_row1) acc1[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+                acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+                if (has_row1) acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
             }
         } else {
             #pragma unroll
@@ -191,8 +191,8 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
                 unsigned int col = col_tile + c;
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                    acc0[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-                    if (has_row1) acc1[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
+                    acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
+                    if (has_row1) acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
                 }
             }
         }
@@ -200,8 +200,8 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum0 = termite_warp_reduce_sum(acc0[c]);
-        float sum1 = termite_warp_reduce_sum(acc1[c]);
+        float sum0 = antfly_device_warp_reduce_sum(acc0[c]);
+        float sum1 = antfly_device_warp_reduce_sum(acc1[c]);
         if (lane == 0u && warp < 8u) {
             warp_partial[0][c][warp] = sum0;
             warp_partial[1][c][warp] = sum1;
@@ -226,8 +226,8 @@ extern "C" __global__ void {{q4q8_linear2_entry}}({{q4q8_linear2_abi}}) {
         }
     }
 }
-// native-program:entry termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
+// native-program:entry antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -242,11 +242,11 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
     unsigned int warp = tid >> 5;
     __shared__ float warp_partial[4][8];
     float acc[4];
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, 0u, col_tile, true, tid);
-    termite_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, 0u, col_tile, true, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
-// native-program:entry termite_linear_q4_0_q8_1_f32_tile8
-extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
+// native-program:entry antfly_linear_q4_0_q8_1_f32_tile8
+extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int col_tile = blockIdx.x * cols;
     unsigned int row = blockIdx.y;
@@ -258,11 +258,11 @@ extern "C" __global__ void termite_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INP
     __shared__ float warp_partial[8][4];
     float acc[8];
     bool full_tile = col_tile + 7u < out_dim;
-    termite_q4_0_q8_1_cols_partial<8u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_q4_0_q8_1_cols_partial<8u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
-// native-program:entry termite_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4
-extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
+// native-program:entry antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4
+extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight,
@@ -284,10 +284,10 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f3
     __shared__ float warp_partial[4][8];
     float acc[4];
     bool full_tile = col_tile + 3u < out_dim;
-    termite_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
+    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
     #pragma unroll
     for (unsigned int c = 0; c < 4u; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -300,22 +300,22 @@ extern "C" __global__ void termite_linear_q4_0_activation_slice_last_dim_q8_1_f3
                 #pragma unroll
                 for (unsigned int w = 0; w < (blockDim.x >> 5); ++w) y += warp_partial[c][w];
                 dst[row * out_dim + col] =
-                    termite_decoder_activation_f32(y, activation) *
+                    antfly_decoder_activation_precise_f32(y, activation) *
                     source[row * source_cols + source_start + col];
             }
         }
     }
 }
-// native-program:entry termite_linear_q4_0_pair_nobias_f32_tile4_w4
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
+// native-program:entry antfly_linear_q4_0_pair_nobias_f32_tile4_w4
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_PAIR_PARAMS) {
     const unsigned int cols = 4u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
 {{pair_projection_tile}}
-    termite_q4_0_tile_cols_at<4u, 4u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
+    antfly_q4_0_tile_cols_at<4u, 4u>(dst, input, weight, rows, in_dim, out_dim, row, col_tile);
 }
-// native-program:entry termite_linear_q4_0_pair_nobias_q8_1_f32_tile8
-extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
+// native-program:entry antfly_linear_q4_0_pair_nobias_q8_1_f32_tile8
+extern "C" __global__ void antfly_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int tiles_per_row = tiles * 2u;
@@ -330,10 +330,10 @@ extern "C" __global__ void termite_linear_q4_0_pair_nobias_q8_1_f32_tile8(ANTFLY
     for (unsigned int c = 0; c < cols; ++c) acc[c] = 0.0f;
 
 {{q4_q8_pair_dot}}
-    termite_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
+    antfly_store_q4_0_cols_warp_sum_warps<8u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
-// native-program:entry termite_linear_q4_0_pair_activation_f32_tile4_w4
-extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
+// native-program:entry antfly_linear_q4_0_pair_activation_f32_tile4_w4
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_f32_tile4_w4(
     float* dst,
     const float* input,
     const unsigned char* weight_gate,
@@ -375,8 +375,8 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
             if (col < out_dim) {
                 const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
                 const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += x * termite_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
-                up_acc[c] += x * termite_q4_0_value_nibble(up_bp, q_offset, high_nibble);
+                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
+                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
             }
         }
     }
@@ -390,8 +390,8 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_f32_tile4_w4(
         }
     }
 }
-// native-program:entry termite_linear_q4_0_pair_activation_q8_1_f32_tile8
-extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
+// native-program:entry antfly_linear_q4_0_pair_activation_q8_1_f32_tile8
+extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int tiles = (out_dim + cols - 1u) / cols;
     unsigned int global = blockIdx.x;
@@ -435,8 +435,8 @@ extern "C" __global__ void termite_linear_q4_0_pair_activation_q8_1_f32_tile8(AN
         }
     }
 }
-// native-program:entry termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+// native-program:entry antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     const unsigned int cols = 8u;
     unsigned int col_tiles = (out_dim + cols - 1u) / cols;
     unsigned int global_tile = blockIdx.x;
@@ -462,23 +462,23 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
         unsigned int q8_lane_base = (sub & 1u) * 16u;
         const unsigned char* q8_bp = input_q8_1 + (row * q8_row_blocks + block * 8u + q8_sub_block) * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        int q8_pack0 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
-        int q8_pack1 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
-        int q8_pack2 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
-        int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+        int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+        int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+        int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+        int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
         if (full_tile) {
             #pragma unroll
             for (unsigned int c = 0; c < 8u; ++c) {
                 unsigned int col = col_tile + c;
                 const unsigned char* bp = weight + (col * row_blocks + block) * 210u;
                 int sumi = 0;
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
-                sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
-                acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
+                acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
             }
         } else {
             #pragma unroll
@@ -487,18 +487,18 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
                 if (col < out_dim) {
                     const unsigned char* bp = weight + (col * row_blocks + block) * 210u;
                     int sumi = 0;
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
-                    sumi = __dp4a(termite_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
-                    acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
+                    sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
+                    acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
                 }
             }
         }
     }
     #pragma unroll
     for (unsigned int c = 0; c < 8u; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -528,8 +528,8 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8(ANT
         partial_indices[global_tile] = best_index;
     }
 }
-// native-program:entry termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+// native-program:entry antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     (void)suppress_token_ids;
     if (rows != 1u || in_dim != 2816u || out_dim == 0u || (out_dim & 7u) != 0u ||
         suppress_count != 0u || blockDim.x != 192u) return;
@@ -569,16 +569,16 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
         const unsigned int q8_sub_block = sub >> 1u;
         const unsigned int q8_lane_base = (sub & 1u) * 16u;
         const unsigned char* q8_bp = input_q8_1 + (block * 8u + q8_sub_block) * 36u;
-        const float q8_d = termite_half_to_float(((const unsigned short*)q8_bp)[0]);
+        const float q8_d = antfly_half_to_float(((const unsigned short*)q8_bp)[0]);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        const int q8_pack0 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
-        const int q8_pack1 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
-        const int q8_pack2 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
-        const int q8_pack3 = termite_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+        const int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+        const int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+        const int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+        const int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
 #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             const unsigned char* bp = tile_weights + ((size_t)c * row_blocks + block) * 210u;
-            const int sumi = termite_q6k_q8_1_dot16_exact_2816(
+            const int sumi = antfly_q6k_q8_1_dot16_exact_2816(
                 bp,
                 sub,
                 q8_pack0,
@@ -586,12 +586,12 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
                 q8_pack2,
                 q8_pack3
             );
-            acc[c] = (q8_d * termite_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+            acc[c] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
         }
     }
 #pragma unroll
     for (unsigned int c = 0u; c < cols; ++c) {
-        const float sum = termite_warp_reduce_sum(acc[c]);
+        const float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -613,8 +613,8 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_a4b
     partial_values[global_tile] = best_value;
     partial_indices[global_tile] = best_index;
 }
-// native-program:entry termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b
-extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+// native-program:entry antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b
+extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     (void)suppress_token_ids;
     (void)rows;
     (void)in_dim;
@@ -647,8 +647,8 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_argmax_rows_stage1_tile8_e4b
         partial_indices[global_tile] = best_index;
     }
 }
-// native-program:entry termite_linear_q6_k_q8_1_f32_tile8_e4b
-extern "C" __global__ void termite_linear_q6_k_q8_1_f32_tile8_e4b(
+// native-program:entry antfly_linear_q6_k_q8_1_f32_tile8_e4b
+extern "C" __global__ void antfly_linear_q6_k_q8_1_f32_tile8_e4b(
     float* dst,
     const unsigned char* input_q8_1,
     const unsigned char* weight,
@@ -673,8 +673,8 @@ extern "C" __global__ void termite_linear_q6_k_q8_1_f32_tile8_e4b(
         }
     }
 }
-// native-program:entry termite_linear_q8_0_qkv_nobias_f32_tile4
-extern "C" __global__ void termite_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+// native-program:entry antfly_linear_q8_0_qkv_nobias_f32_tile4
+extern "C" __global__ void antfly_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
     const unsigned int cols = 4u;
 {{qkv_projection_tile}}
 
@@ -682,15 +682,15 @@ extern "C" __global__ void termite_linear_q8_0_qkv_nobias_f32_tile4(ANTFLY_CUDA_
 
 #include "../kernels/q8_projection_tile4.cuh"
 }
-// native-program:entry termite_linear_q4_0_qkv_nobias_f32_tile4_w4
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
-    termite_q4_0_qkv_projection_impl<4u, 4u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+// native-program:entry antfly_linear_q4_0_qkv_nobias_f32_tile4_w4
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_f32_tile4_w4(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+    antfly_q4_0_qkv_projection_impl<4u, 4u>(dst_q, dst_k, dst_v, input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
-// native-program:entry termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8
-extern "C" __global__ void termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
-    termite_packed_qkv_projection_impl<8u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
+// native-program:entry antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8
+extern "C" __global__ void antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_QKV_PARAMS) {
+    antfly_packed_qkv_projection_impl<8u>(dst_q, dst_k, dst_v, q8_input, weight_q, weight_k, weight_v, rows, in_dim, q_out_dim, kv_out_dim);
 }
-// native-program:entry termite_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4
+// native-program:entry antfly_linear_q4_0_qkv_nobias_q8_1_f32_tile8_rows4
 extern "C" __global__ void {{q4q8_qkv_entry}}({{q4q8_qkv_abi}}) {
     const unsigned int cols = {{q4q8_qkv_columns}}u;
     const unsigned int rows_per_block = {{q4q8_qkv_rows}}u;
@@ -714,8 +714,8 @@ extern "C" __global__ void {{q4q8_qkv_entry}}({{q4q8_qkv_abi}}) {
     bool full_tile = col_tile + {{q4q8_qkv_last_column}}u < out_dim;
 {{q4q8_rows_qkv}}
 }
-// native-program:entry termite_linear_q4_k_qkv_nobias_f32_tiled
-extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
+// native-program:entry antfly_linear_q4_k_qkv_nobias_f32_tiled
+extern "C" __global__ void antfly_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_QUANT_QKV_PARAMS) {
     unsigned int q_plane = rows * q_out_dim;
     unsigned int kv_plane = rows * kv_out_dim;
     unsigned int total = q_plane + kv_plane * 2u;
@@ -752,7 +752,7 @@ extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_
     if (tid < 256u) {
         for (unsigned int block = 0; block < row_blocks; ++block) {
             const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-            acc += input[row * in_dim + block * 256u + tid] * termite_q4k_value(bp, tid);
+            acc += input[row * in_dim + block * 256u + tid] * antfly_q4k_value(bp, tid);
         }
         partial[tid] = acc;
     }
@@ -760,8 +760,8 @@ extern "C" __global__ void termite_linear_q4_k_qkv_nobias_f32_tiled(ANTFLY_CUDA_
     {{projection_tile_sum}}
     if (tid == 0u) dst[local] = partial[0];
 }
-// native-program:entry termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled
-extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_Q4_K_Q4_K_F32_QKV_NOBIAS_TILED_PARAMS) {
+// native-program:entry antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled
+extern "C" __global__ void antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_CUDA_LINEAR_Q4_K_Q4_K_F32_QKV_NOBIAS_TILED_PARAMS) {
     unsigned int q_plane = rows * q_out_dim;
     unsigned int kv_plane = rows * kv_out_dim;
     unsigned int total = q_plane + kv_plane * 2u;
@@ -806,7 +806,7 @@ extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_
         const unsigned char* weight = projection == 0u ? qweight : kweight;
         for (unsigned int block = 0; block < row_blocks; ++block) {
             const unsigned char* bp = weight + (col * row_blocks + block) * 144u;
-            acc += input[row * in_dim + block * 256u + tid] * termite_q4k_value(bp, tid);
+            acc += input[row * in_dim + block * 256u + tid] * antfly_q4k_value(bp, tid);
         }
     }
     partial[tid] = acc;
@@ -815,8 +815,8 @@ extern "C" __global__ void termite_linear_q4_k_q4_k_f32_qkv_nobias_tiled(ANTFLY_
     if (tid == 0u) dst[local] = partial[0];
 }
 
-// native-program:entry termite_gemma4_small_ffn_pair_q8_1_f32
-extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
+// native-program:entry antfly_gemma4_small_ffn_pair_q8_1_f32
+extern "C" __global__ void antfly_gemma4_small_ffn_pair_q8_1_f32(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight_gate,
@@ -843,29 +843,29 @@ extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp = q8_input + block * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-        int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-        int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-        int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+        int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+        int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+        int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+        int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             unsigned int col = col_tile + c;
             const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
             const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-            gate_acc[c] += termite_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-            up_acc[c] += termite_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float gate_sum = termite_warp_reduce_sum(gate_acc[c]);
-        float up_sum = termite_warp_reduce_sum(up_acc[c]);
+        float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
+        float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
         if (lane == 0u && warp < 5u) {
             gate_partial[c][warp] = gate_sum;
             up_partial[c][warp] = up_sum;
@@ -882,13 +882,13 @@ extern "C" __global__ void termite_gemma4_small_ffn_pair_q8_1_f32(
                 gate_y += gate_partial[c][w];
                 up_y += up_partial[c][w];
             }
-            dst[col_tile + c] = termite_decoder_activation_f32(gate_y, activation) * up_y;
+            dst[col_tile + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
         }
     }
 }
 
-// native-program:entry termite_gemma4_small_ffn_down_q8_1_f32
-extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
+// native-program:entry antfly_gemma4_small_ffn_down_q8_1_f32
+extern "C" __global__ void antfly_gemma4_small_ffn_down_q8_1_f32(
     float* dst,
     const unsigned char* q8_input,
     const unsigned char* weight
@@ -908,26 +908,26 @@ extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
     for (unsigned int block = tid >> 1u; block < row_blocks; block += (blockDim.x >> 1u)) {
         const unsigned char* q8_bp = q8_input + block * 36u;
         unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-        float q8_d = termite_half_to_float(q8_d_h);
+        float q8_d = antfly_half_to_float(q8_d_h);
         const signed char* q8_values = (const signed char*)(q8_bp + 4u);
         unsigned int q8_base0 = iqs * 4u;
         unsigned int q8_base1 = q8_base0 + 4u;
-        int q8_low0 = termite_load_i8x4_aligned(q8_values + q8_base0);
-        int q8_high0 = termite_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-        int q8_low1 = termite_load_i8x4_aligned(q8_values + q8_base1);
-        int q8_high1 = termite_load_i8x4_aligned(q8_values + q8_base1 + 16u);
+        int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
+        int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
+        int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
+        int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
 
         #pragma unroll
         for (unsigned int c = 0u; c < cols; ++c) {
             unsigned int col = col_tile + c;
             const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-            acc[c] += termite_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
+            acc[c] += antfly_q4_0_q8_1_partial_mmvq2(bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
         }
     }
 
     #pragma unroll
     for (unsigned int c = 0; c < cols; ++c) {
-        float sum = termite_warp_reduce_sum(acc[c]);
+        float sum = antfly_device_warp_reduce_sum(acc[c]);
         if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
     }
     __syncthreads();
@@ -942,33 +942,33 @@ extern "C" __global__ void termite_gemma4_small_ffn_down_q8_1_f32(
     }
 }
 
-__device__ __forceinline__ float termite_gemma4_small_ple_partial(const unsigned char* q8, const unsigned char* w, unsigned block, unsigned half_lane) {
+__device__ __forceinline__ float antfly_gemma4_small_ple_partial(const unsigned char* q8, const unsigned char* w, unsigned block, unsigned half_lane) {
  unsigned iqs=(half_lane&1u)*2u; const unsigned char* b=q8+block*36u;
- float d=termite_half_to_float((unsigned short)b[0]|((unsigned short)b[1]<<8));
+ float d=antfly_half_to_float((unsigned short)b[0]|((unsigned short)b[1]<<8));
  const signed char* v=(const signed char*)(b+4); unsigned base=iqs*4u;
- return termite_q4_0_q8_1_partial_mmvq2(w+block*18u,d,iqs,termite_load_i8x4_aligned(v+base),termite_load_i8x4_aligned(v+base+16),termite_load_i8x4_aligned(v+base+4),termite_load_i8x4_aligned(v+base+20));
+ return antfly_q4_0_q8_1_partial_mmvq2(w+block*18u,d,iqs,antfly_load_i8x4_aligned(v+base),antfly_load_i8x4_aligned(v+base+16),antfly_load_i8x4_aligned(v+base+4),antfly_load_i8x4_aligned(v+base+20));
 }
 
-// native-program:entry termite_gemma4_small_ple_gate_q8_1_f32
-extern "C" __global__ void termite_gemma4_small_ple_gate_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
+// native-program:entry antfly_gemma4_small_ple_gate_q8_1_f32
+extern "C" __global__ void antfly_gemma4_small_ple_gate_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
  unsigned tid=threadIdx.x,lane=tid&31u,warp=tid>>5,col=blockIdx.x;
- float a=0.f; if(tid<160u)a+=termite_gemma4_small_ple_partial(x,w+col*80u*18u,tid>>1,tid);
- a=termite_warp_reduce_sum(a);__shared__ float partial[8];if(lane==0)partial[warp]=a;__syncthreads();
+ float a=0.f; if(tid<160u)a+=antfly_gemma4_small_ple_partial(x,w+col*80u*18u,tid>>1,tid);
+ a=antfly_device_warp_reduce_sum(a);__shared__ float partial[8];if(lane==0)partial[warp]=a;__syncthreads();
  if(tid==0){float y=0.f;
  #pragma unroll
  for(unsigned i=0;i<8;i++)y+=partial[i];dst[col]=y;}
 }
 
-// native-program:entry termite_gemma4_small_ple_projection_q8_1_f32
-extern "C" __global__ void termite_gemma4_small_ple_projection_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
+// native-program:entry antfly_gemma4_small_ple_projection_q8_1_f32
+extern "C" __global__ void antfly_gemma4_small_ple_projection_q8_1_f32(float* dst,const unsigned char* x,const unsigned char* w,unsigned rows,unsigned in_dim,unsigned out_dim) {
  unsigned tid=threadIdx.x,half_lane=tid&15u,col=blockIdx.x*8u+(tid>>4);
- float a=__fadd_rn(0.f,termite_gemma4_small_ple_partial(x,w+col*8u*18u,half_lane>>1,half_lane));
+ float a=__fadd_rn(0.f,antfly_gemma4_small_ple_partial(x,w+col*8u*18u,half_lane>>1,half_lane));
  a=__fadd_rn(a,0.f);
  a+=__shfl_down_sync(0xffffffffu,a,8,16);a+=__shfl_down_sync(0xffffffffu,a,4,16);a+=__shfl_down_sync(0xffffffffu,a,2,16);a+=__shfl_down_sync(0xffffffffu,a,1,16);
  if(half_lane==0){a=__fadd_rn(0.f,a);a=__fadd_rn(a,0.f);a=__fadd_rn(a,0.f);a=__fadd_rn(a,0.f);dst[col]=a;}
 }
-// native-program:entry termite_short_row_matmul_f32
-extern "C" __global__ void termite_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+// native-program:entry antfly_short_row_matmul_f32
+extern "C" __global__ void antfly_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     // For few-row projections, distribute the reduction over eight warps.
     // Each warp reads contiguous RHS columns in the row-major weight.
     __shared__ float partial[8][32];
@@ -990,12 +990,12 @@ extern "C" __global__ void termite_short_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MA
     __syncthreads();
     if (warp == 0u && col < n) {
         for (unsigned int other = 1; other < 8u; ++other) sum += partial[other][lane];
-        output[(size_t)row_batch * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum, epilogue) : sum;
+        output[(size_t)row_batch * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum, epilogue) : sum;
     }
 }
 
-// native-program:entry termite_tiled_row_matmul_f32
-extern "C" __global__ void termite_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+// native-program:entry antfly_tiled_row_matmul_f32
+extern "C" __global__ void antfly_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     __shared__ float lhs_tile[8][32];
     __shared__ float rhs_tile[32][32];
     const unsigned int lane = threadIdx.x % 32u;
@@ -1016,11 +1016,11 @@ extern "C" __global__ void termite_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MA
             sum += lhs_tile[warp][inner] * rhs_tile[inner][lane];
         __syncthreads();
     }
-    if (row < m && col < n) output[(size_t)row * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum, epilogue) : sum;
+    if (row < m && col < n) output[(size_t)row * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum, epilogue) : sum;
 }
 
-// native-program:entry termite_wide_tiled_row_matmul_f32
-extern "C" __global__ void termite_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
+// native-program:entry antfly_wide_tiled_row_matmul_f32
+extern "C" __global__ void antfly_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_ROW_MATMUL_PARAMS) {
     __shared__ float lhs_tile[32][32];
     __shared__ float rhs_tile[32][64];
     const unsigned int lid = threadIdx.x;
@@ -1058,8 +1058,8 @@ extern "C" __global__ void termite_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_R
     for (unsigned int rr = 0; rr < 4u; ++rr) {
         const unsigned int row = first_row + rr;
         if (row < m && col < n)
-            output[(size_t)row * n + col] = epilogue != 0u ? termite_decoder_activation_f32(sum[rr][0], epilogue) : sum[rr][0];
+            output[(size_t)row * n + col] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum[rr][0], epilogue) : sum[rr][0];
         if (row < m && col + 32u < n)
-            output[(size_t)row * n + col + 32u] = epilogue != 0u ? termite_decoder_activation_f32(sum[rr][1], epilogue) : sum[rr][1];
+            output[(size_t)row * n + col + 32u] = epilogue != 0u ? antfly_decoder_activation_precise_f32(sum[rr][1], epilogue) : sum[rr][1];
     }
 }

@@ -192,7 +192,7 @@ fn completeRegion(pool: *const physical.Pool, installed: *const @import("region_
 }
 
 fn inputDeclined(graph: *const ml.graph.Graph, node: ml.graph.NodeId, binding: ?route.Binding) coverage.Reason {
-    if (@import("antfly_platform").env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT")) {
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT")) {
         const parameter = graph.node(node);
         const name = if (parameter.op == .parameter) graph.parameterName(parameter) else @tagName(parameter.op);
         const representation = if (binding) |fact| @tagName(fact) else "missing";
@@ -202,7 +202,7 @@ fn inputDeclined(graph: *const ml.graph.Graph, node: ml.graph.NodeId, binding: ?
 }
 
 fn operationDeclined(graph: *const ml.graph.Graph, id: usize, reason: []const u8) coverage.Reason {
-    if (@import("antfly_platform").env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT")) {
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT")) {
         const node = graph.nodes.items[id];
         std.debug.print("graph-partition-report prepared operation rejected node={d} op={s} reason={s} shape={any}\n", .{
             id, @tagName(node.op), reason, node.output_shape,
@@ -358,7 +358,7 @@ fn assessDeviceNodes(
                 const transfer_view = scope == .provider and slot.roles.transfer_source and
                     pool.attestsTransferView(slot, size);
                 if (!transfer_view and !@import("owned_alias.zig").denseActivation(pool, slot, target)) {
-                    if (@import("antfly_platform").env.getenvBool("TERMITE_GRAPH_PARTITION_REPORT")) {
+                    if (@import("antfly_platform").env.getenvBool("ANTFLY_GRAPH_PARTITION_REPORT")) {
                         const root = @import("metadata_alias.zig").fullSpanRoot(&pool.plan, slot.node_id, slot.backend);
                         std.debug.print("graph-partition-report alias rejected node={d} op={s} shape={any} root={s}\n", .{
                             slot.node_id, @tagName(node.op), slot.desc.shape, if (root) |value| @tagName(value.kind) else "unknown",

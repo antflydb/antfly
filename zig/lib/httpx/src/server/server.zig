@@ -5369,7 +5369,7 @@ test "Context.parseJson() parses through the shared body parser path" {
     const allocator = std.testing.allocator;
     var req = try Request.init(allocator, .POST, "/");
     defer req.deinit();
-    req.body = "{\"name\":\"termite\"}";
+    req.body = "{\"name\":\"antfly\"}";
 
     var ctx = Context.init(allocator, std.testing.io, &req);
     defer ctx.deinit();
@@ -5380,7 +5380,7 @@ test "Context.parseJson() parses through the shared body parser path" {
 
     var parsed = (try ctx.parseJson(Payload)).?;
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("termite", parsed.value.name);
+    try std.testing.expectEqualStrings("antfly", parsed.value.name);
 }
 
 test "H2 request rejection resets an unprocessed stream and unwinds ownership" {

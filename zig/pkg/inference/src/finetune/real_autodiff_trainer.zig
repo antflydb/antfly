@@ -2559,7 +2559,7 @@ pub const RealAutodiffTrainer = struct {
         return kernel_norm;
     }
 
-    /// TERMITE_DEBUG_DEVICE_GRAD_NORM=1: once per process, recompute the
+    /// ANTFLY_DEBUG_DEVICE_GRAD_NORM=1: once per process, recompute the
     /// global gradient norm on the HOST (each device gradient read back via
     /// `toFloat32`, the same view-aware path the lifetime diagnostic uses)
     /// and print it next to the Metal sum-squares kernel result. Decisively
@@ -2573,7 +2573,7 @@ pub const RealAutodiffTrainer = struct {
         kernel_norm: f32,
     ) void {
         if (device_grad_norm_debug_done) return;
-        if (!platform.env.getenvBoolDefault("TERMITE_DEBUG_DEVICE_GRAD_NORM", false)) return;
+        if (!platform.env.getenvBoolDefault("ANTFLY_DEBUG_DEVICE_GRAD_NORM", false)) return;
         device_grad_norm_debug_done = true;
         var total: f64 = 0;
         var tensors: usize = 0;
@@ -3298,7 +3298,7 @@ fn currentResidentBytes() usize {
 }
 
 fn compiledDiag(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_COMPILED_TRAIN_TRACE", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_COMPILED_TRAIN_TRACE", false)) return;
     std.debug.print("[real-autodiff] " ++ fmt ++ "\n", args);
 }
 
