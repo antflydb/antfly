@@ -1093,15 +1093,16 @@ pub const Store = struct {
         replace_deltas,
         replace_selected: []const vector_manifest.Segment,
 
-        fn retains(self: @This(), segment: vector_manifest.Segment, base: u64) bool {
+        fn identity(segment: vector_manifest.Segment) u128 {
+            return (@as(u128, segment.generation) << 32) | segment.shard_id;
+        }
+
+        fn retains(self: @This(), segment: vector_manifest.Segment, base: u64, removed: *const std.AutoHashMapUnmanaged(u128, void)) bool {
             return switch (self) {
                 .replace_base => false,
                 .append_delta => true,
                 .replace_deltas => segment.generation == base,
-                .replace_selected => |selected| blk: {
-                    for (selected) |removed| if (removed.generation == segment.generation and removed.shard_id == segment.shard_id) break :blk false;
-                    break :blk true;
-                },
+                .replace_selected => !removed.contains(identity(segment)),
             };
         }
     };
@@ -1326,17 +1327,22 @@ pub const Store = struct {
             previous_shard = receipt.shard_id;
         }
 
+        var removed: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer removed.deinit(self.alloc);
+        if (mode == .replace_selected) {
+            for (mode.replace_selected) |segment| try removed.put(self.alloc, PublicationMode.identity(segment), {});
+        }
         var retained_count: usize = 0;
         const old_base = if (self.manifest) |manifest| manifest.base_generation else 0;
         for (self.manifest_segments) |segment| {
-            if (mode.retains(segment, old_base)) retained_count += 1;
+            if (mode.retains(segment, old_base, &removed)) retained_count += 1;
         }
         const next_count = retained_count + staged.len;
         const next_segments = try self.alloc.alloc(vector_manifest.Segment, next_count);
         errdefer self.alloc.free(next_segments);
         var retained_pos: usize = 0;
         for (self.manifest_segments) |segment| {
-            if (!mode.retains(segment, old_base)) continue;
+            if (!mode.retains(segment, old_base, &removed)) continue;
             next_segments[retained_pos] = segment;
             retained_pos += 1;
         }
@@ -1457,7 +1463,7 @@ pub const Store = struct {
 
         try obsolete_paths.ensureTotalCapacity(self.alloc, self.manifest_segments.len - retained_count + 1 + vector_manifest.wal_extents.max_extents);
         for (self.manifest_segments) |descriptor| {
-            if (mode.retains(descriptor, old_base)) continue;
+            if (mode.retains(descriptor, old_base, &removed)) continue;
             obsolete_paths.appendAssumeCapacity(try self.blockPathAlloc(descriptor.generation, descriptor.shard_id));
         }
         if (retained_wals == null) obsolete_paths.appendAssumeCapacity(try self.walPathAlloc(self.wal_generation));
@@ -4846,6 +4852,7 @@ fn openInternalWithState(
     if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
         if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
     }
+    var next_validated: usize = 0;
     if (retain_blocks and block_count == 0) for (store.manifest_segments) |descriptor| {
         if (previous) |old| {
             if (reusableBlockIndex(old, descriptor)) |old_index| {
@@ -4856,10 +4863,17 @@ fn openInternalWithState(
             }
         }
         var found: ?ValidatedBlock = null;
-        for (validated) |item| if (item.matches(descriptor)) {
+        if (next_validated < validated.len and validated[next_validated].matches(descriptor)) {
+            const item = validated[next_validated];
             found = .{ .block = item.block.retain(), .reader = item.reader };
-            break;
-        };
+            next_validated += 1;
+        } else {
+            // Callers can supply partial or unordered validated leases.
+            for (validated) |item| if (item.matches(descriptor)) {
+                found = .{ .block = item.block.retain(), .reader = item.reader };
+                break;
+            };
+        }
         const item = found orelse try readBlockValidated(&store, descriptor);
         blocks[block_count] = item.block;
         readers[block_count] = item.reader;

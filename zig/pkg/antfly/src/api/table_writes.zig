@@ -14681,7 +14681,11 @@ pub const ProvisionedTableWriteSource = struct {
             cold_open_uses_writer_cache = true;
             db = cached_db.?.db;
         }
-        _ = try db.runDueLsmObsoleteReclaimUntilIdle(startup_obsolete_reclaim_max_steps);
+        // A live writer already participates in scheduled LSM maintenance.
+        // Its catch-up holds group admission here. Draining physical work in
+        // that slot queues even writes that do not use the affected index.
+        // A transient startup owner can retire before the scheduler sees it.
+        if (!use_live_owner) _ = try db.runDueLsmObsoleteReclaimUntilIdle(startup_obsolete_reclaim_max_steps);
         var startup_status_active = true;
         defer if (startup_status_active) {
             // Every post-acquisition exit retires the transient startup marker
