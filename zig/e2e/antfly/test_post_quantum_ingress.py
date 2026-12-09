@@ -13,33 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import shutil
 import subprocess
+import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+import requests
 
 import conftest as harness
+from test_backup_restore import _metadata_quorum_leader_id
 
 
-@pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize(
-    ("group", "certificate_key"),
-    (
-        ("X25519MLKEM768", "rsa:2048"),
-        ("SecP384r1MLKEM1024", "rsa:2048"),
-        ("SecP384r1MLKEM1024", "ML-DSA-87"),
-    ),
-)
-def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
-    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
-    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
-    psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
-    if not all((haproxy, openssl, psql)):
-        pytest.skip("Requires HAProxy, OpenSSL 3.5+ and PostgreSQL 17+ psql")
-
+def _require_tls_support(openssl, group, pq_certificate):
     groups = subprocess.run(
         [openssl, "list", "-tls1_3", "-tls-groups"],
         capture_output=True,
@@ -50,7 +40,6 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
     if groups.returncode or group not in supported_groups:
         pytest.skip(f"The OpenSSL command must support {group}")
 
-    pq_certificate = certificate_key == "ML-DSA-87"
     if pq_certificate:
         signatures = subprocess.run(
             [openssl, "list", "-tls-signature-algorithms"],
@@ -63,6 +52,11 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
         ):
             pytest.skip("The OpenSSL command must support ML-DSA-87 in TLS")
 
+    return supported_groups
+
+
+def _tls_certificate(tmp_path, openssl, certificate_key):
+    pq_certificate = certificate_key == "ML-DSA-87"
     cert = tmp_path / "certificate.pem"
     key = tmp_path / "private.pem"
     ca_cert = cert
@@ -140,6 +134,29 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
         )
     pem = tmp_path / "proxy.pem"
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
+
+    return ca_cert, cert, pem
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    ("group", "certificate_key"),
+    (
+        ("X25519MLKEM768", "rsa:2048"),
+        ("SecP384r1MLKEM1024", "rsa:2048"),
+        ("SecP384r1MLKEM1024", "ML-DSA-87"),
+    ),
+)
+def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    psql = os.environ.get("ANTFLY_PSQL") or shutil.which("psql")
+    if not all((haproxy, openssl, psql)):
+        pytest.skip("Requires HAProxy, OpenSSL 3.5+ and PostgreSQL 17+ psql")
+
+    pq_certificate = certificate_key == "ML-DSA-87"
+    supported_groups = _require_tls_support(openssl, group, pq_certificate)
+    ca_cert, cert, pem = _tls_certificate(tmp_path, openssl, certificate_key)
 
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
@@ -325,3 +342,183 @@ def test_hybrid_tls_proxy_for_http_and_pgwire(tmp_path, group, certificate_key):
         success = True
     finally:
         server.stop(test_failed=not success)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_metadata_raft_requires_post_quantum_tls(tmp_path):
+    haproxy = os.environ.get("ANTFLY_HAPROXY") or shutil.which("haproxy")
+    openssl = os.environ.get("ANTFLY_PQ_OPENSSL") or shutil.which("openssl")
+    if not haproxy or not openssl:
+        pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
+    group = "SecP384r1MLKEM1024"
+    _require_tls_support(openssl, group, pq_certificate=True)
+    ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    if not Path(binary).is_file():
+        pytest.skip("Set ANTFLY_BIN to a built Antfly server")
+
+    node_ids = (1, 2, 3)
+    with harness.LoopbackPortReservations("127.0.0.1") as ports, ExitStack() as stack:
+        raft_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        proxy_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        admin_ports = dict(zip(node_ids, ports.reserve_many(3), strict=True))
+        admin_urls = {i: f"http://127.0.0.1:{admin_ports[i]}" for i in node_ids}
+        config = tmp_path / "cluster.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "orchestration_urls": admin_urls,
+                        "raft_urls": {
+                            i: f"https://localhost:{proxy_ports[i]}" for i in node_ids
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "ANTFLY_RAFT_TLS_KEY_EXCHANGE": "require_mlkem1024_mldsa87",
+            "ANTFLY_RAFT_TLS_CA_FILE": str(ca),
+        }
+
+        def stop(process):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+        @contextmanager
+        def proxy(tls_group, *, reserved=False):
+            proxy_config = tmp_path / f"{tls_group}.cfg"
+            proxy_config.write_text(
+                "global\n"
+                "    log stdout format raw local0\n"
+                "defaults\n"
+                "    mode http\n"
+                "    log global\n"
+                "    option httplog\n"
+                "    timeout connect 2s\n"
+                "    timeout client 15s\n"
+                "    timeout server 15s\n"
+                + "".join(
+                    f"listen raft{i}\n"
+                    f"    bind 127.0.0.1:{proxy_ports[i]} ssl ssl-min-ver TLSv1.3 "
+                    f"crt {pem} curves {tls_group} alpn http/1.1\n"
+                    f"    server metadata 127.0.0.1:{raft_ports[i]}\n"
+                    for i in node_ids
+                ),
+                encoding="utf-8",
+            )
+            log = tmp_path / f"{tls_group}.log"
+            with log.open("w") as output:
+
+                def start():
+                    return subprocess.Popen(
+                        [haproxy, "-db", "-f", str(proxy_config)],
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                    )
+
+                process = (
+                    ports.handoff_to(tuple(proxy_ports.values()), start)
+                    if reserved
+                    else start()
+                )
+                try:
+                    for port in proxy_ports.values():
+                        assert harness.wait_for_listener(f"tcp://127.0.0.1:{port}"), (
+                            log.read_text()
+                        )
+                    yield log
+                finally:
+                    stop(process)
+
+        processes = {}
+
+        def quorum(remaining):
+            statuses = []
+            for i in remaining:
+                response = requests.get(
+                    admin_urls[i] + "/metadata/v1/status", timeout=1
+                )
+                response.raise_for_status()
+                statuses.append(response.json())
+            return _metadata_quorum_leader_id(statuses, cluster_size=len(node_ids))
+
+        def wait_for_quorum(remaining):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if leader := quorum(remaining):
+                    return leader
+                assert all(processes[i].poll() is None for i in remaining)
+                time.sleep(0.1)
+            return None
+
+        with proxy("X25519", reserved=True) as rejected:
+            for i in node_ids:
+                node = tmp_path / str(i)
+                node.mkdir()
+                log = stack.enter_context((node / "metadata.log").open("w"))
+                command = [
+                    binary,
+                    "metadata",
+                    "--id",
+                    str(i),
+                    "--config",
+                    str(config),
+                    "--data-dir",
+                    str(node / "data"),
+                    "--health",
+                    "false",
+                    "--raft-host",
+                    "127.0.0.1",
+                    "--raft-port",
+                    str(raft_ports[i]),
+                    "--raft-tick-ms",
+                    "50",
+                    "--replica-root-dir",
+                    str(node / "replicas"),
+                    "--replica-catalog-path",
+                    str(node / "catalog"),
+                    "--snapshot-root-dir",
+                    str(node / "snapshots"),
+                ]
+                processes[i] = ports.handoff_to(
+                    (raft_ports[i], admin_ports[i]),
+                    lambda: subprocess.Popen(
+                        command, cwd=node, env=env, stdout=log, stderr=subprocess.STDOUT
+                    ),
+                )
+                stack.callback(stop, processes[i])
+            for i in node_ids:
+                assert harness.wait_for_server(
+                    admin_urls[i],
+                    path="/metadata/v1/status",
+                    processes=[("metadata", processes[i])],
+                ), (tmp_path / str(i) / "metadata.log").read_text()
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                assert quorum(node_ids) is None
+                if "no suitable key share" in rejected.read_text():
+                    break
+                time.sleep(0.1)
+            else:
+                pytest.fail(
+                    f"No classical Raft TLS rejection observed:\n{rejected.read_text()}"
+                )
+
+        with proxy(group) as accepted:
+            leader = wait_for_quorum(node_ids)
+            assert leader is not None, accepted.read_text()
+            stop(processes[leader])
+            survivors = [i for i in node_ids if i != leader]
+            successor = wait_for_quorum(survivors)
+            assert successor in survivors, accepted.read_text()
+            assert "POST /raft/" in accepted.read_text()

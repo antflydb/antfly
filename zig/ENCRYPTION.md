@@ -437,8 +437,10 @@ upstream WAL fetches. Both settings also accept `require_mlkem1024` and
 `require_mlkem1024_mldsa87`.
 Configure the peer URLs and replication upstream with HTTPS addresses
 that terminate TLS at a trusted proxy with the required group. Data
-servers register their peer address with `--raft-advertise-url`.
-Metadata peers use `metadata.raft_urls`. For a private PKI, mount the PEM
+servers register the proxy address with `--raft-advertise-url`.
+Put metadata proxy addresses in `metadata.raft_urls`. On each metadata
+node, use `--raft-host` and `--raft-port` to bind the private backend
+listener the proxy forwards to. For a private PKI, mount the PEM
 trust bundle and set `ANTFLY_RAFT_TLS_CA_FILE` or
 `ANTFLY_STANDBY_TLS_CA_FILE` to its absolute path in the corresponding
 client process. Each setting replaces system trust roots for that
@@ -515,8 +517,11 @@ query, and requires a handshake failure from a classical-only client
 on both ports. The ML-KEM-1024 case also checks rejection of clients
 that offer only `X25519MLKEM768`. All three cases passed with the
 packaged Antfly server and CLI on macOS, HAProxy 3.2.28, OpenSSL 3.5.9,
-and PostgreSQL 18.7. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` and
-`ANTFLY_PSQL` to the respective binaries as needed.
+and PostgreSQL 18.7. The same test file exercises a three-voter metadata
+Raft cluster. It checks that the peers reject an X25519-only listener,
+then elect a leader and replace it after a failure over
+SecP384r1MLKEM1024 with an ML-DSA-87 identity. Set `ANTFLY_HAPROXY`,
+`ANTFLY_PQ_OPENSSL` and `ANTFLY_PSQL` to the respective binaries as needed.
 
 ```sh
 uv run --project zig/e2e/antfly pytest -q \
