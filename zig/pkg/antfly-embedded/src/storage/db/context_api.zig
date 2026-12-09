@@ -22,10 +22,25 @@ const store = @import("enrichment/context_dependency_store.zig");
 const ctx = @import("enrichment/context_sources.zig");
 
 pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []const u8, artifact: []const u8, max_versions: usize) ![]u8 {
+    return (try dependencyReportAlloc(alloc, db, doc_key, artifact, max_versions, .public)).json;
+}
+
+pub const DependencyReportView = enum { public, internal_evidence };
+
+pub const DependencyReport = struct {
+    json: []u8,
+    has_row_evidence: bool,
+};
+
+pub fn dependencyReportAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []const u8, artifact: []const u8, max_versions: usize, view: DependencyReportView) !DependencyReport {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, "{\"freshness\":");
-    var state = try db.contextDependencyState(alloc, doc_key, artifact);
+    var snapshot = try db.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+    defer snapshot.abort();
+    var txn_reader: store.TxnReader(@TypeOf(snapshot)) = .{ .txn = &snapshot };
+    const reader = txn_reader.reader();
+    var state = try store.loadState(alloc, reader, null, doc_key, artifact);
     defer if (state) |*value| value.deinit(alloc);
     if (state) |value| {
         const fresh = try store.freshnessJsonAlloc(alloc, value);
@@ -35,26 +50,27 @@ pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
     } else try out.appendSlice(alloc, "null");
     try out.appendSlice(alloc, ",\"versions\":[");
     var first = true;
+    var has_row_evidence = false;
     if (state) |value| {
         var version = value.published_version;
         var emitted: usize = 0;
         while (version > 0 and emitted < max_versions) : (version -= 1) {
-            const manifest = (try db.contextDependencyManifest(alloc, doc_key, artifact, version)) orelse break;
+            const key = try store.historyKeyAlloc(alloc, doc_key, artifact, version);
+            defer alloc.free(key);
+            const manifest = (try reader.get(alloc, key)) orelse break;
             defer alloc.free(manifest);
             if (!first) try out.append(alloc, ',');
             first = false;
             if (std.mem.indexOf(u8, manifest, "\"row_digest\":") != null) {
                 var decoded = try store.decodeManifestAlloc(alloc, manifest);
                 defer decoded.deinit();
-                const obj = &decoded.parsed.value.object;
-                const format = obj.getPtr("format") orelse return error.InvalidDependencyState;
-                if (format.* != .integer or format.integer != store.manifest_format_with_row_digests) return error.InvalidDependencyState;
-                try store.validateManifestRowDigests(obj.*, true);
-                for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
-                format.* = .{ .integer = if (obj.contains("inherited_source_table_ids")) store.manifest_format_with_inherited_audience else store.manifest_format };
-                const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
-                defer alloc.free(public);
-                try out.appendSlice(alloc, public);
+                if (!try redactManifestRowDigests(&decoded.parsed.value)) return error.InvalidDependencyState;
+                has_row_evidence = true;
+                if (view == .public) {
+                    const public = try std.json.Stringify.valueAlloc(alloc, decoded.value(), .{});
+                    defer alloc.free(public);
+                    try out.appendSlice(alloc, public);
+                } else try out.appendSlice(alloc, manifest);
             } else try out.appendSlice(alloc, manifest);
             emitted += 1;
         }
@@ -62,7 +78,29 @@ pub fn dependenciesJsonAlloc(alloc: std.mem.Allocator, db: anytype, doc_key: []c
     try out.appendSlice(alloc, "],\"sources\":[");
     try appendSourcesTracking(alloc, &out, db, artifact);
     try out.appendSlice(alloc, "]}");
-    return out.toOwnedSlice(alloc);
+    return .{ .json = try out.toOwnedSlice(alloc), .has_row_evidence = has_row_evidence };
+}
+
+fn redactManifestRowDigests(manifest: *std.json.Value) !bool {
+    if (manifest.* != .object) return error.InvalidDependencyState;
+    const obj = &manifest.object;
+    const format = obj.getPtr("format") orelse return error.InvalidDependencyState;
+    if (format.* != .integer) return error.InvalidDependencyState;
+    const has_row_evidence = format.integer == store.manifest_format_with_row_digests;
+    try store.validateManifestRowDigests(obj.*, has_row_evidence);
+    if (!has_row_evidence) return false;
+    for (obj.get("inputs").?.array.items) |*input| _ = input.object.orderedRemove("row_digest");
+    format.* = .{ .integer = if (obj.contains("inherited_source_table_ids")) store.manifest_format_with_inherited_audience else store.manifest_format };
+    return true;
+}
+
+/// Keep the public report compatible with readers of manifests without
+/// private row-image evidence.
+pub fn redactDependencyReportRowDigests(report: std.json.Value) !void {
+    if (report != .object) return error.InvalidDependencyState;
+    const versions = report.object.get("versions") orelse return error.InvalidDependencyState;
+    if (versions != .array) return error.InvalidDependencyState;
+    for (versions.array.items) |*manifest| _ = try redactManifestRowDigests(manifest);
 }
 
 /// Each declared source of `artifact` with its effective tracking: ranked
@@ -201,4 +239,30 @@ pub fn appendImpactRow(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8
         try ctx.appendJsonString(alloc, out, p);
     }
     try out.appendSlice(alloc, "]}");
+}
+
+test "dependency report redacts historical row evidence without changing revisions" {
+    const alloc = std.testing.allocator;
+    const digest = "sha256:" ++ ("a" * *64);
+    var report = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"versions":[
+        \\  {"format":3,"inputs":[{"key":"source:1","revision":"projection","row_digest":"
+    ++ digest ++
+        \\"}],"absent":[]},
+        \\  {"format":3,"inputs":[{"key":"source:2","row_digest":"
+    ++ digest ++
+        \\"}],"absent":[],"inherited_source_table_ids":["table:2"]}
+        \\]}
+    , .{});
+    defer report.deinit();
+
+    try redactDependencyReportRowDigests(report.value);
+    const versions = report.value.object.get("versions").?.array.items;
+    try std.testing.expectEqual(@as(i64, store.manifest_format), versions[0].object.get("format").?.integer);
+    try std.testing.expectEqual(@as(i64, store.manifest_format_with_inherited_audience), versions[1].object.get("format").?.integer);
+    try std.testing.expectEqualStrings("projection", versions[0].object.get("inputs").?.array.items[0].object.get("revision").?.string);
+    const public = try std.json.Stringify.valueAlloc(alloc, report.value, .{});
+    defer alloc.free(public);
+    try std.testing.expect(std.mem.indexOf(u8, public, "row_digest") == null);
+    try redactDependencyReportRowDigests(report.value);
 }

@@ -37089,13 +37089,14 @@ pub const DB = struct {
                         }
                         try stream.write(audience);
                     },
-                    .dependencies => {
+                    .dependencies, .artifact_dependency_evidence => {
                         if (read.names.len != 1) return error.InvalidArgument;
-                        const report = try @import("context_api.zig").dependenciesJsonAlloc(alloc, self, read.key, read.names[0], context_dependency_store.default_retain_versions);
-                        defer alloc.free(report);
+                        const view: @import("context_api.zig").DependencyReportView = if (read.op == .dependencies) .public else .internal_evidence;
+                        const report = try @import("context_api.zig").dependencyReportAlloc(alloc, self, read.key, read.names[0], context_dependency_store.default_retain_versions, view);
+                        defer alloc.free(report.json);
                         try stream.beginWriteRaw();
-                        try stream.writer.print("{{\"inbox_pending\":{},\"report\":", .{try self.contextInboxHasEntries()});
-                        try stream.writer.writeAll(report);
+                        try stream.writer.print("{{\"inbox_pending\":{},\"has_row_evidence\":{},\"report\":", .{ try self.contextInboxHasEntries(), report.has_row_evidence });
+                        try stream.writer.writeAll(report.json);
                         try stream.writer.writeAll("}");
                         stream.endWriteRaw();
                     },

@@ -22279,13 +22279,30 @@ pub const ApiHttpServer = struct {
         return alloc.dupe(u8, response.json);
     }
 
-    const ArtifactDependencyRead = struct { inbox_pending: bool, report: std.json.Value };
+    const ArtifactDependencyRead = struct {
+        inbox_pending: bool,
+        report: std.json.Value,
+        has_row_evidence: bool = false,
 
-    fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, key: []const u8, artifact: []const u8) !ArtifactDependencyRead {
+        fn publicReport(self: ArtifactDependencyRead) !std.json.Value {
+            // Shared by the immediate response and both freshness outcomes.
+            try @import("antfly_local_sources").storage_db_context_api.redactDependencyReportRowDigests(self.report);
+            return self.report;
+        }
+    };
+
+    fn readArtifactDependencies(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, key: []const u8, artifact: []const u8, enforce_sources: bool) !ArtifactDependencyRead {
         const route = try table_catalog.routedGroupSnapshotUntil(a, self.catalogSource(), table, key, platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const group = (route.route orelse return error.TopologyChanged).group_id;
-        const raw = try self.contextGroupReadAlloc(a, group, table, .{ .op = "dependencies", .key = key, .names = &[_][]const u8{artifact} });
-        return std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const names = &[_][]const u8{artifact};
+        const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const raw = try self.contextGroupReadAlloc(a, group, table, .{ .op = "dependencies", .key = key, .names = names });
+        const public = try std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, raw, parse_options);
+        if (!enforce_sources or !public.has_row_evidence) return public;
+        // Older owners omit the evidence flag. An owner that advertises
+        // evidence must satisfy the service read before we authorize access.
+        const private = try self.contextGroupReadAlloc(a, group, table, .{ .op = "artifact_dependency_evidence", .key = key, .names = names });
+        return std.json.parseFromSliceLeaky(ArtifactDependencyRead, a, private, parse_options);
     }
 
     const ArtifactLineage = struct {
@@ -22603,7 +22620,7 @@ pub const ApiHttpServer = struct {
     /// of every source table first (an empty outbox for this table means all
     /// committed changes reached this table's inboxes, since acknowledgement
     /// follows delivery), then this group's inbox and state.
-    fn artifactPendingAlloc(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, sources: []const []const u8, dependent_identity: []const u8, key: []const u8, artifact: []const u8) !struct { pending: []const []const u8, read: ArtifactDependencyRead } {
+    fn artifactPendingAlloc(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, sources: []const []const u8, dependent_identity: []const u8, key: []const u8, artifact: []const u8, enforce_sources: bool) !struct { pending: []const []const u8, read: ArtifactDependencyRead } {
         var pending = std.ArrayListUnmanaged([]const u8).empty;
         for (sources) |source| {
             var span = try table_catalog.routedSpanSnapshotUntil(a, self.catalogSource(), source, "", "", platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
@@ -22617,7 +22634,7 @@ pub const ApiHttpServer = struct {
                 }
             }
         }
-        const read = try self.readArtifactDependencies(a, table, key, artifact);
+        const read = try self.readArtifactDependencies(a, table, key, artifact, enforce_sources);
         if (read.inbox_pending) try pending.append(a, "inbox");
         const state: []const u8 = blk: {
             if (read.report != .object) break :blk "missing";
@@ -22652,9 +22669,9 @@ pub const ApiHttpServer = struct {
             var initial = std.heap.ArenaAllocator.init(alloc);
             defer initial.deinit();
             const scratch = initial.allocator();
-            const read = try self.readArtifactDependencies(scratch, table, key, artifact);
+            const read = try self.readArtifactDependencies(scratch, table, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, read.report);
-            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, read.report, .{}), .json = true };
+            if (!require_current) return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, try read.publicReport(), .{}), .json = true };
         }
         const owner = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
@@ -22664,10 +22681,10 @@ pub const ApiHttpServer = struct {
             var poll = std.heap.ArenaAllocator.init(alloc);
             defer poll.deinit();
             const scratch = poll.allocator();
-            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact);
+            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact, enforce_sources);
             try self.requireArtifactLineageReads(scratch, request, tables, sources, table, artifact, outcome.read.report);
             if (outcome.pending.len == 0) {
-                var report = outcome.read.report;
+                var report = try outcome.read.publicReport();
                 if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
@@ -22677,7 +22694,7 @@ pub const ApiHttpServer = struct {
                     .message = "the artifact did not become current before the wait ended",
                     .retryable = true,
                     .pending = outcome.pending,
-                    .dependencies = outcome.read.report,
+                    .dependencies = try outcome.read.publicReport(),
                 }, .{}), .json = true };
             }
             sleepNs(50 * std.time.ns_per_ms);

@@ -587,7 +587,9 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     )
     output_id = api.get("/tables/row_outputs")["table_id"]
     owner_url = _artifact_owner_url(api, output_id, "out:1")
-    path = "/tables/row_outputs/documents/out%3A1?fields=body,_artifacts"
+    base = "/tables/row_outputs/documents/out%3A1"
+    path = base + "?fields=body,_artifacts"
+    report_path = base + "/artifacts/brief/dependencies"
     _create_user(api, "row_reader", [("row_sources", "read"), ("row_outputs", "read")])
     api.put(
         "/auth/v1/users/row_reader/row-filters/row_sources",
@@ -620,10 +622,40 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     first_input = original["inputs"][0]
     assert first_input["key"] == "source:1"
     assert first_input["row_digest"].startswith("sha256:")
+    private_params = {
+        "read_consistency": "read_index",
+        "_relational_topology": json.dumps(
+            {
+                "mode": "context_read",
+                "context": {
+                    "op": "artifact_dependency_evidence",
+                    "key": "out:1",
+                    "names": ["brief"],
+                },
+            }
+        ),
+    }
+    unsigned = requests.get(owner_url, params=private_params, timeout=5)
+    assert unsigned.status_code == 401, unsigned.text
+    internal = requests.get(
+        owner_url, headers=internal_service_headers(), params=private_params, timeout=5
+    )
+    assert internal.status_code == 200, internal.text
+    assert internal.json()["has_row_evidence"]
+    assert internal.json()["report"]["versions"][0] == original
 
     _as(api, "row_reader", "row_reader")
     visible = api.get(path)
     assert "brief" in visible.get("_artifacts", {}), visible
+    for path_suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
+        response = api.request_raw("GET", report_path + path_suffix)
+        assert response.status_code in (200, 409), response.text
+        assert "row_digest" not in response.text
+        report = response.json()
+        if response.status_code == 409:
+            report = report["dependencies"]
+        assert report["versions"]
+        assert report["versions"][0]["format"] in (1, 2)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     api.batch_write(
         "row_sources",
@@ -634,6 +666,11 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     withheld = api.get(path)
     assert withheld["body"] == visible["body"]
     assert "brief" not in withheld.get("_artifacts", {}), withheld
+    for path_suffix in ("", "?freshness=require_current&wait_timeout_ms=0"):
+        response = api.request_raw("GET", report_path + path_suffix)
+        assert response.status_code == 404, response.text
+        assert "source:1" not in response.text
+        assert "row_digest" not in response.text
 
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     refreshed = publish("rebound publication")
@@ -643,6 +680,12 @@ def test_document_artifact_row_filter_checks_bound_source_image(
     _as(api, "row_reader", "row_reader")
     rebound = api.get(path)
     assert "brief" in rebound.get("_artifacts", {}), rebound
+    historical = api.request_raw("GET", report_path)
+    assert historical.status_code == 404, historical.text
+    _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
+    report = api.get(report_path)
+    assert len(report["versions"]) >= 2
+    assert "row_digest" not in json.dumps(report)
 
 
 @pytest.mark.e2e_resource("antfly_process")
