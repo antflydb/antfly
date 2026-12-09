@@ -29627,8 +29627,13 @@ fn tryGroupedQkv(
     const k_format = metalQuantFormatForKind(k_kind);
     const v_format = metalQuantFormatForKind(v_kind);
     if (q_format == .unsupported or k_format == .unsupported or v_format == .unsupported) return null;
+    if (shared_input_only and (q_format != .q4_0 or k_format != .q4_0 or v_format != .q4_0)) return null;
     if (rows > std.math.maxInt(i32) or q_out_dim > std.math.maxInt(i32) or kv_out_dim > std.math.maxInt(i32)) return null;
-    var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
+    var planes = projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim }) catch |err| {
+        // Separate projections can reuse smaller buffers if the combined bank does not fit.
+        if (shared_input_only and err == error.MetalBufferAllocFailed) return null;
+        return err;
+    };
     var published = false;
     defer if (!published) for (&planes) |*plane| plane.deinit();
     var scratch = MetalTensor.empty;
