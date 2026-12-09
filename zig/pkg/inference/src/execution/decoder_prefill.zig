@@ -60,6 +60,10 @@ pub fn idleChunkCeiling(
         config.sliding_window == 512 and
         !config.gemma4_mtp_assistant)
     {
+        // The single-request budget still admits the largest affordable chunk.
+        if (config.hidden_size == 2560 and config.num_hidden_layers == 42 and
+            config.intermediate_size == 10240 and config.num_kv_shared_layers == 18 and !config.usesMoe())
+            return @min(ceiling, 2048);
         return @min(ceiling, 512);
     }
     // Gemma4 E2B CUDA evidence currently selects the fixed 512-row schedule.
@@ -3087,6 +3091,13 @@ test "idle prefill ceiling applies only to qualified Gemma4 geometries" {
         .sliding_window = 512,
         .ple_hidden_size = 2560,
     };
+    var e4b = gemma4_target;
+    e4b.hidden_size = 2560;
+    e4b.num_hidden_layers = 42;
+    e4b.intermediate_size = 10240;
+    e4b.num_kv_shared_layers = 18;
+    try std.testing.expectEqual(@as(usize, 2048), idleChunkCeiling(.metal, e4b, 4096));
+    try std.testing.expectEqual(@as(usize, 128), idleChunkCeiling(.metal, e4b, 128));
     try std.testing.expectEqual(
         @as(usize, 512),
         idleChunkCeiling(.metal, gemma4_target, 2048),

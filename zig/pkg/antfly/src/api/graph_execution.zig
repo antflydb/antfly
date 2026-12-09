@@ -307,8 +307,19 @@ pub const AuthorityChannel = struct {
         const parameters = try cypher.wire.parameter(owned, request.search orelse return error.InvalidQueryRequest);
         var json = try std.json.parseFromSliceLeaky(std.json.Value, owned, try std.json.Stringify.valueAlloc(owned, parameters, .{}), .{});
         if (json != .object) return error.InvalidQueryRequest;
-        if (json.object.get("query")) |query| {
+        // `text` is the search text; `query` keeps that meaning when it is a
+        // string and otherwise passes through as the membership query AST.
+        const search_text = if (json.object.get("text")) |text| blk: {
+            if (json.object.get("query")) |query| if (query == .string) return error.InvalidQueryRequest;
+            _ = json.object.swapRemove("text");
+            break :blk text;
+        } else if (json.object.get("query")) |query| blk: {
+            if (query != .string) break :blk null;
             _ = json.object.swapRemove("query");
+            break :blk query;
+        } else null;
+        if (search_text) |query| {
+            if (query != .string) return error.InvalidQueryRequest;
             const mode = json.object.get("mode") orelse std.json.Value{ .string = "text" };
             _ = json.object.swapRemove("mode");
             if (mode != .string) return error.InvalidQueryRequest;

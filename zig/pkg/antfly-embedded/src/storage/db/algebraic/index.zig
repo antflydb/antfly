@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("../query/predicate.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const platform_sync = @import("antfly_platform").sync;
@@ -6921,7 +6922,20 @@ pub const Index = struct {
         filter_json: []const u8,
         bindings: []const FilterBinding,
     ) !?FilterDocIdSet {
+        return self.docIdSetForFilterJsonWithBindingsCachedAlloc(store, filter_json, bindings, null);
+    }
+
+    /// Reads `cached` (the request's parse of this filter) when it belongs
+    /// to `filter_json` instead of parsing the string again.
+    pub fn docIdSetForFilterJsonWithBindingsCachedAlloc(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        filter_json: []const u8,
+        bindings: []const FilterBinding,
+        cached: ?*const filter_predicate.Parsed,
+    ) !?FilterDocIdSet {
         if (filter_json.len == 0) return null;
+        if (cached) |parsed| if (parsed.matches(filter_json)) return try self.docIdSetForFilterValueWithBindingsAlloc(store, parsed.value, bindings);
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
         defer parsed.deinit();
         return try self.docIdSetForFilterValueWithBindingsAlloc(store, parsed.value, bindings);
@@ -6937,9 +6951,25 @@ pub const Index = struct {
         filter_json: []const u8,
         generation: ?u64,
     ) !?doc_set.ResolvedDocFilter {
+        return self.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(store, filter_json, generation, null);
+    }
+
+    pub fn resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        filter_json: []const u8,
+        generation: ?u64,
+        cached: ?*const filter_predicate.Parsed,
+    ) !?doc_set.ResolvedDocFilter {
         if (filter_json.len == 0) return null;
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
-        defer parsed.deinit();
+        var parsed_storage: ?std.json.Parsed(std.json.Value) = null;
+        defer if (parsed_storage) |*value| value.deinit();
+        const parsed: struct { value: std.json.Value } = if (cached != null and cached.?.matches(filter_json))
+            .{ .value = cached.?.value }
+        else blk: {
+            parsed_storage = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
+            break :blk .{ .value = parsed_storage.?.value };
+        };
 
         if (try self.resolvedDocFilterForFilterValueAlloc(store, parsed.value, generation, &.{})) |resolved| {
             var owned_resolved = resolved;

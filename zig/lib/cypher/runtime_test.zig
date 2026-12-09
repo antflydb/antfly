@@ -9227,3 +9227,43 @@ test "list tail preserves nulls empty lists aliases and rejects scalar overloads
         try std.testing.expectError(error.CypherTypeMismatch, runtime.execute(std.testing.allocator, fixture.backend(), graph, &compiled, &.{}, .{}));
     }
 }
+
+test "antfly.search pushes node predicates into the search filter" {
+    const Capture = struct {
+        fixture: Fixture = .{},
+        filter_json: ?[]u8 = null,
+        fn search(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, input: b.SearchInput) !b.SearchPage {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const filter = input.parameters.property("filter_query");
+            if (filter != .null) self.filter_json = try std.json.Stringify.valueAlloc(std.testing.allocator, filter, .{});
+            return .{ .seeds = &.{.{ .node = &Fixture.nodes[0], .score = 0.9 }}, .examined = 1 };
+        }
+        fn backend(self: *@This()) b.Backend {
+            return .{ .ptr = self, .vtable = &.{ .bind = Fixture.bind, .checkpoint = checkpoint, .scan = scan, .get = get, .expand = Fixture.expand, .search = search } };
+        }
+        fn checkpoint(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try Fixture.checkpoint(&self.fixture);
+        }
+        fn scan(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cursor: ?[]const u8, limit: usize) !b.Page(*const v.Node) {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return Fixture.scan(&self.fixture, a, table, cursor, limit);
+        }
+        fn get(ptr: *anyopaque, a: std.mem.Allocator, identity: v.Identity) !?*const v.Node {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return Fixture.get(&self.fixture, a, identity);
+        }
+    };
+    var capture: Capture = .{};
+    defer if (capture.filter_json) |json| std.testing.allocator.free(json);
+    var diagnostic: c.Diagnostic = .{};
+    var compiled = try c.compile(std.testing.allocator, "CALL antfly.search('docs', {text:'question', limit:1}) YIELD node AS n, score WHERE n.title = 'Alpha' AND 0 < n.rank AND n.missing IS NULL AND n.rank <> score RETURN n.id", .{}, &diagnostic);
+    defer compiled.deinit();
+    var result = try runtime.execute(std.testing.allocator, capture.backend(), graph, &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.rows.len);
+    // `n.rank <> score` depends on another yield and stays residual.
+    try std.testing.expectEqualStrings(
+        \\{"bool":{"filter":[{"term":{"path":"/title","value":"Alpha"}},{"range":{"/rank":{"gt":0}}},{"disjuncts":[{"bool":{"must_not":[{"exists":{"path":"/missing"}}]}},{"term":{"path":"/missing","value":null}}]}]}}
+    , capture.filter_json orelse return error.TestExpectedEqual);
+}

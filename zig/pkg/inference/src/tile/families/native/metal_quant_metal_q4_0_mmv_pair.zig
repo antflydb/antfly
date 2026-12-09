@@ -17,12 +17,45 @@
 
 const program = @import("../../native_program.zig");
 
+const packed_pair = program.metal(
+    \\template<uint FixedBlocks = 0u> __attribute__((always_inline)) inline void antfly_q4_0_pair_packed_fold(device const float *input, device const uchar *weight_gate, device const uchar *weight_up, constant antfly_metal_linear_params &p, uint NR0, uint first_o, uint ib0, uint in_row, uint il, thread float *gate, thread float *up) {
+    \\    const uint blocks = FixedBlocks == 0u ? p.row_blocks : FixedBlocks;
+    \\    const uint NQ = 16u;
+    \\    for (uint b = ib0; b < blocks; b += NQ) { float yl[16]; float sumy = 0.0f; uint in_off = in_row + b * 32u + il; for (uint i = 0u; i < 8u; i += 2u) { float x0 = input[in_off + i]; float x1 = input[in_off + i + 1u]; float x16 = input[in_off + 16u + i]; float x17 = input[in_off + 16u + i + 1u]; sumy += x0 + x1 + x16 + x17; yl[i] = x0; yl[i + 1u] = x1 / 256.0f; yl[i + 8u] = x16 / 16.0f; yl[i + 9u] = x17 / 4096.0f; } for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (FixedBlocks == 0u && o >= p.out_dim) continue; uint off = o * blocks * 18u + b * 18u; ushort gate_bits = (ushort(weight_gate[off + 1]) << 8) | ushort(weight_gate[off]); ushort up_bits = (ushort(weight_up[off + 1]) << 8) | ushort(weight_up[off]); float d_gate = float(as_type<half>(gate_bits)); float d_up = float(as_type<half>(up_bits)); const device ushort *qs_gate = reinterpret_cast<const device ushort *>(weight_gate + off + 2u) + (il >> 1); const device ushort *qs_up = reinterpret_cast<const device ushort *>(weight_up + off + 2u) + (il >> 1); float qacc_gate = 0.0f; float qacc_up = 0.0f; for (uint i = 0u; i < 8u; i += 2u) { uint packed_gate = uint(qs_gate[i >> 1]); uint packed_up = uint(qs_up[i >> 1]); qacc_gate += yl[i] * float(packed_gate & 0x000Fu); qacc_gate += yl[i + 1u] * float(packed_gate & 0x0F00u); qacc_gate += yl[i + 8u] * float(packed_gate & 0x00F0u); qacc_gate += yl[i + 9u] * float(packed_gate & 0xF000u); qacc_up += yl[i] * float(packed_up & 0x000Fu); qacc_up += yl[i + 1u] * float(packed_up & 0x0F00u); qacc_up += yl[i + 8u] * float(packed_up & 0x00F0u); qacc_up += yl[i + 9u] * float(packed_up & 0xF000u); } gate[row] += d_gate * (qacc_gate - 8.0f * sumy); up[row] += d_up * (qacc_up - 8.0f * sumy); } }
+    \\}
+    \\template<typename Output> __attribute__((always_inline)) inline void antfly_q4_0_pair_simd_publish(device Output *output, constant antfly_metal_linear_params &p, constant antfly_metal_apply_activation_params &ap, uint NR0, uint r, uint first_o, ushort lane, thread float *gate, thread float *up) {
+    \\    if (NR0 == 2u) {
+    \\        float g = 0.0f, u = 0.0f;
+    \\        for (uint i = 0u; i < 2u; ++i) {
+    \\            const float a = simd_sum(gate[i]), b = simd_sum(up[i]);
+    \\            if (lane == i) { g = a; u = b; }
+    \\        }
+    \\        if (lane < 2u && first_o + lane < p.out_dim)
+    \\            output[r * p.out_dim + first_o + lane] = antfly_gated_activation_product(g, u, ap.activation_kind);
+    \\        return;
+    \\    }
+    \\    for (uint row = 0u; row < NR0; ++row) { gate[row] = simd_sum(gate[row]); up[row] = simd_sum(up[row]); } if (lane == 0u) { uint idx = r * p.out_dim + first_o; for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o < p.out_dim) output[idx + row] = antfly_gated_activation_product(gate[row], up[row], ap.activation_kind); } }
+    \\}
+    \\inline void antfly_q4_0_pair_activation_mmv_impl(device const float *input, device const uchar *weight_gate, device const uchar *weight_up, device float *output, constant antfly_metal_linear_params &p, constant antfly_metal_apply_activation_params &ap, ushort lane, ushort sgitg, uint3 tg, uint NR0, uint NSG) {
+    \\    const uint NQ = 16u; const uint NW = 32u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; uint r = tg.y; if (r >= p.rows || lane >= NW) return;
+    \\    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint ib0 = ix; uint in_row = r * p.in_dim; float gate[8]; float up[8]; for (uint row = 0u; row < 8u; ++row) { gate[row] = 0.0f; up[row] = 0.0f; }
+    \\    if (p.row_blocks == 48u && (p.out_dim == 6144u || p.out_dim == 12288u))
+    \\        antfly_q4_0_pair_packed_fold<48u>(input, weight_gate, weight_up, p, NR0, first_o, ib0, in_row, il, gate, up);
+    \\    else if (p.row_blocks == 80u && p.out_dim == 10240u)
+    \\        antfly_q4_0_pair_packed_fold<80u>(input, weight_gate, weight_up, p, NR0, first_o, ib0, in_row, il, gate, up);
+    \\    else
+    \\        antfly_q4_0_pair_packed_fold(input, weight_gate, weight_up, p, NR0, first_o, ib0, in_row, il, gate, up);
+    \\    antfly_q4_0_pair_simd_publish(output, p, ap, NR0, r, first_o, lane, gate, up);
+    \\}
+    \\
+);
+
 const program_0 =
     \\           ANTFLY_MSL_ABI_QUANT_PAIR_ACTIVATION_SIMD({{name}}) " antfly_q4_0_pair_activation_mmv_impl(input, weight_gate, weight_up, output, p, ap, lane, sgitg, tg, {{literal_0}}, {{literal_1}}); }\n"
     \\
 ;
 
-pub const source_0 = program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2", .literal_0 = "4u", .literal_1 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg2", .literal_0 = "8u", .literal_1 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4", .literal_0 = "4u", .literal_1 = "4u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg4", .literal_0 = "8u", .literal_1 = "4u" }) });
+pub const source_0 = packed_pair ++ program.render(program_0, .{ .name = "antfly_q4_0_pair_mmv_nr2_nsg4", .literal_0 = "2u", .literal_1 = "4u" }) ++ program.join(&.{ program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2", .literal_0 = "4u", .literal_1 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg2", .literal_0 = "8u", .literal_1 = "2u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr4_nsg4", .literal_0 = "4u", .literal_1 = "4u" }), program.render(program_0, .{ .name = "antfly_q4_0_pair_activation_1x_reduce_nr8_nsg4", .literal_0 = "8u", .literal_1 = "4u" }) });
 
 pub const source_1 =
     \\           ANTFLY_MSL_ABI_QUANT_PAIR_ACTIVATION_SIMD(antfly_q4_0_pair_activation_1x_reduce_nr4_nsg2_nq8) "\n"

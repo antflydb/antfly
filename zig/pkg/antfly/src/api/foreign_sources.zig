@@ -90,6 +90,71 @@ pub fn deriveSearchIdField(foreign_source: foreign_mod.PostgresConfig) ?[]const 
     return null;
 }
 
+pub fn validateSupportedPublicQuery(alloc: Allocator, body: []const u8, request: anytype) !void {
+    if (request.read_requirements != null) return error.UnsupportedQueryRequest;
+    if (request.full_text_search != null) return error.UnsupportedQueryRequest;
+    if (request.full_text_index != null) return error.UnsupportedQueryRequest;
+    if (request.semantic_search != null) return error.UnsupportedQueryRequest;
+    if (request.embedding_template != null) return error.UnsupportedQueryRequest;
+    if (request.indexes != null) return error.UnsupportedQueryRequest;
+    if (request.exclusion_query != null) return error.UnsupportedQueryRequest;
+    if (request.embeddings != null) return error.UnsupportedQueryRequest;
+    if (request.distance_under != null) return error.UnsupportedQueryRequest;
+    if (request.distance_over != null) return error.UnsupportedQueryRequest;
+    if (request.merge_config != null) return error.UnsupportedQueryRequest;
+    if (request.reranker != null) return error.UnsupportedQueryRequest;
+    if (request.graph_queries != null) return error.UnsupportedQueryRequest;
+    if (request.pruner != null) return error.UnsupportedQueryRequest;
+    if (request.search_after != null) return error.UnsupportedQueryRequest;
+    if (request.search_before != null) return error.UnsupportedQueryRequest;
+    // Ranking stages need Antfly indexes, which a foreign table has none of.
+    if (request.retrievers != null) return error.UnsupportedQueryRequest;
+    if (request.fusion != null) return error.UnsupportedQueryRequest;
+    if (request.rerank != null) return error.UnsupportedQueryRequest;
+    if (request.graph != null) return error.UnsupportedQueryRequest;
+    if (request.post_filter != null) return error.UnsupportedQueryRequest;
+    if (request.computed != null or request.evaluate != null or request.select != null) return error.UnsupportedQueryRequest;
+    if (request.aggregations) |aggregations| {
+        for (aggregations.map.values()) |aggregation| {
+            if (aggregation.from) |from| {
+                if (!std.mem.eql(u8, from, "$matches")) return error.UnsupportedQueryRequest;
+            }
+        }
+    }
+    // The stateful coordinator lowers named sources before binding the
+    // foreign table. The generated public model omits that private field.
+    const relation_field = "_relation_aggregations";
+    if (std.mem.indexOf(u8, body, relation_field) != null) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        if (parsed.value.object.contains(relation_field)) return error.UnsupportedQueryRequest;
+    }
+}
+
+/// The canonical query and the legacy filter both constrain membership.
+pub fn buildPublicQueryFilterJsonAlloc(
+    alloc: Allocator,
+    config: foreign_mod.PostgresConfig,
+    body: []const u8,
+    request: anytype,
+) !?[]u8 {
+    const query = if (request.query != null) parsed: {
+        // Use the original numeric tokens for PostgreSQL numeric values.
+        // The generated request model may already have rounded decimals.
+        var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false });
+        defer raw.deinit();
+        break :parsed try std.json.Stringify.valueAlloc(alloc, raw.value.object.get("query") orelse return error.InvalidQueryRequest, .{});
+    } else null;
+    defer if (query) |bytes| alloc.free(bytes);
+    const legacy = if (request.filter_query) |value| value.bytes else null;
+    const combined = if (query != null and legacy != null)
+        try std.fmt.allocPrint(alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ legacy.?, query.? })
+    else
+        null;
+    defer if (combined) |bytes| alloc.free(bytes);
+    return try buildEffectiveFilterQueryJsonAlloc(alloc, config, combined orelse query orelse legacy, request.filter_prefix);
+}
+
 pub fn buildEffectiveFilterQueryJsonAlloc(
     alloc: Allocator,
     foreign_source: foreign_mod.PostgresConfig,
@@ -101,34 +166,26 @@ pub fn buildEffectiveFilterQueryJsonAlloc(
     }
 
     const id_field = deriveSearchIdField(foreign_source) orelse return error.UnsupportedQueryRequest;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
 
     var prefix_obj = std.json.ObjectMap.empty;
-    errdefer prefix_obj.deinit(alloc);
-    try prefix_obj.put(alloc, try alloc.dupe(u8, "prefix"), .{ .string = try alloc.dupe(u8, filter_prefix.?) });
-    try prefix_obj.put(alloc, try alloc.dupe(u8, "field"), .{ .string = try alloc.dupe(u8, id_field) });
-    var prefix_value = std.json.Value{ .object = prefix_obj };
-    errdefer json_helpers.deinitJsonValue(alloc, &prefix_value);
+    try prefix_obj.put(arena, "prefix", .{ .string = filter_prefix.? });
+    try prefix_obj.put(arena, "field", .{ .string = id_field });
+    const prefix_value = std.json.Value{ .object = prefix_obj };
 
     if (filter_query_json) |query| {
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, query, .{});
-        defer parsed.deinit();
-
-        var conjuncts = std.json.Array.init(alloc);
-        errdefer {
-            for (conjuncts.items) |*item| json_helpers.deinitJsonValue(alloc, item);
-            conjuncts.deinit();
-        }
-        try conjuncts.append(try json_helpers.cloneJsonValue(alloc, parsed.value));
+        const original = try std.json.parseFromSliceLeaky(std.json.Value, arena, query, .{ .parse_numbers = false });
+        var conjuncts = std.json.Array.init(arena);
+        try conjuncts.append(original);
         try conjuncts.append(prefix_value);
-        prefix_value = undefined;
 
         var root = std.json.ObjectMap.empty;
-        errdefer root.deinit(alloc);
-        try root.put(alloc, try alloc.dupe(u8, "conjuncts"), .{ .array = conjuncts });
+        try root.put(arena, "conjuncts", .{ .array = conjuncts });
         return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = root }, .{});
     }
 
-    defer json_helpers.deinitJsonValue(alloc, &prefix_value);
     return try std.json.Stringify.valueAlloc(alloc, prefix_value, .{});
 }
 

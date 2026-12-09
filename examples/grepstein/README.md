@@ -198,9 +198,9 @@ OCR failure block qualification, even when full-text search is ready. Run it
 before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
-The PDF OCR profile uses revision-pinned LightOnOCR-3-4B on shared Antfly
+The PDF OCR profile uses LightOnOCR-3-4B on shared Antfly
 inference. For a throughput pilot, pass
-`--reader-config lightonocr-0.8b-reader.example.json` to select the revision-pinned
+`--reader-config lightonocr-0.8b-reader.example.json` to select the
 0.8B checkpoint at the same 8192-token ceiling. Changing the reader checkpoint
 changes the extraction recipe. Use a separate pilot table or corpus before
 promoting it to a production profile. Qualify both sizes on the deployed pool
@@ -237,6 +237,41 @@ when their visible word count is modest. Do not change sampling, rendering,
 model revision, or source identity while comparing output-budget policies.
 Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
 to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
+
+#### Qualify the OCR ladder
+
+For a small comparison table, pass
+`--reader-config lightonocr-ladder-reader.example.json`. The inference
+coordinator serves `antfly/grepstein-ocr`. Install
+`lightonocr-ladder.document_agent.example.json` as
+`models/readers/antfly/grepstein-ocr/document_agent.json` next to a
+`config.json` containing `{}`. In the coordinator's `readers` configuration,
+register the Antfly reader aliases with their leaf endpoints and credentials.
+The managed model selectors follow the deployed Antfly Inference models.
+Use the serving revision from the response to reproduce a particular benchmark.
+
+| Alias | Model selector | `max_tokens` on the managed route |
+| --- | --- | --- |
+| `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors` | 8192 |
+| `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors` | 8192 |
+| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0` | 512 |
+
+Also configure `document/ocr-verifier` with a fourth, independent OCR model on
+an inference endpoint you operate. Grepstein submits rasterized pages, so a
+replacement transcript needs independent visual corroboration. Configure the
+verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
+deployment limits.
+
+For a local run, the aliases can point at a separate Antfly process that
+hosts the configured models. For Cloud, the managed route places 0.8B on the L4
+or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
+Gemma cap makes that fallback suitable for short pages or crops. For
+longer transcripts, use a separate Gemma deployment with a higher read
+limit and configure the alias and binding to match. Point the qualification
+run at the coordinator through its default endpoint or `--inference-url`.
+The existing 4B profile remains the default until the accuracy and throughput
+comparison passes on the same pages.
+
 Use `--reader-max-output-tokens 8192` with
 `zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
 boundary. The synthetic probe does not establish corpus coverage.
@@ -250,8 +285,18 @@ retries. Pages that still truncate at the allowed ceiling require inspection and
 an explicitly qualified extraction strategy; never discard their warnings or
 mark them repaired merely because a manifest exists.
 
+For a complete result, the coordinator reports the accepted model and its
+serving revision in `data[].reader_attribution` when the backend provides it.
+Native indexing saves those values in the published unit's
+`provenance.reader_model` and `provenance.reader_revision` when it selects that
+whole-page OCR text. Mixed results use `base_reader_attribution` and regional
+overrides. Published units can carry those ranges in
+`provenance.reader_provenance_json`. The evidence field distinguishes an
+installed revision reported by the serving backend from a configured pin.
+Older backends may omit attribution.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
-on its extraction artifact to a number from 1 to 8. After a pinned reader
+on its extraction artifact to a number from 1 to 8. After a reader
 reports `ReadOutputTruncated`, Antfly can make up to that many additional
 one-image reads for the affected page. It groups visible marks into
 top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
@@ -419,6 +464,13 @@ export, derived-bucket upload, or source re-ingestion:
 grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
 grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+For a hosted table, supply the table's bearer credential through
+`GREPAF_TABLE_TOKEN` before running these commands. The older
+`ANTFLY_GREP_TABLE_TOKEN` variable belongs to the prerelease `antfly-grep` binary.
+With a hosted table binding, `IndexAuthorizationFailed` can occur on the
+index-readiness request before grep searches any text. Check the variable name
+and the credential's access to the configured table.
 
 ### Substring indexing for pages and transcripts
 
@@ -690,7 +742,7 @@ Do not treat either response as evidence that OCR failed or that the GPU is busy
 ## Measuring a private sample
 
 The bounded runners use an owned loopback server and never change Cloud tables.
-Use the released runtime and the exact model revisions from the example:
+Use the released runtime and the model selectors from the example:
 
 ```sh
 python3 benchmark_inference.py --antfly /absolute/path/antfly \
@@ -843,7 +895,7 @@ grepaf --table-config ./grepstein-speech/grep.json 'pattern'
 references a credential already available in the server keystore; it is never a
 literal token. For the Antfly provider, this flag overrides both `api_key` and
 `bearer_token` in the authored configuration, leaving one effective credential.
-The default model is the pinned hosted Whisper-small revision in
+The default model is hosted Whisper-small, configured in
 [whisper-transcriber.example.json](whisper-transcriber.example.json). Pass
 `load --transcriber-config FILE` to select another native STT model/provider.
 Do not put credential values in that file; use server secret references. Keep
@@ -1047,6 +1099,14 @@ producer JSON, accepted records and `load.json` checkpoints. Subsequent runs can
 reuse that verified binding; append states can inherit it from `--accepted-state`.
 Model, source recipe, page-window or table-identity changes are still rejected.
 
+The current hosted example selectors apply when creating a table. To resume or
+append to a table created with an explicit model revision, use its original
+`--reader-config` or `--transcriber-config`. If the table used the earlier
+implicit Whisper default, pass the
+[original Whisper configuration](https://github.com/antflydb/antfly/blob/4ed711f50dbd201a34c2d6cf7254b0c2a3889376/examples/grepstein/whisper-transcriber.example.json)
+as `--transcriber-config`. This verifies the existing recipe and preserves its
+checkpoints.
+
 Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.
@@ -1071,7 +1131,7 @@ Save a plan beside the images, for example:
   "source_fingerprint": "<copy from the raw manifest>",
   "page_number": 9,
   "page_bbox": [0, 0, 612, 792],
-  "reader": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+  "reader": "lightonai/LightOnOCR-3-4B:safetensors",
   "max_tokens": 512,
   "images": [
     {"file": "top.png", "bbox": [25, 690, 450, 750]},
@@ -1081,16 +1141,17 @@ Save a plan beside the images, for example:
 ```
 
 Run the reader and inspect the resulting batch before submitting it. For a
-whole-page retry, choose a pinned 0.8B reader and supply one image without
+whole-page retry, choose the 0.8B reader and supply one image without
 a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
 
 ```sh
 python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
 ```
 
-The reader must return the pinned model name and a completion status or finish
-reason for every image. Aggregate token usage cannot establish that each crop
-finished.
+The reader must return the requested model name, a completion status or finish
+reason for every image, and a verified serving revision for an unpinned selector.
+All crops must use the same serving revision. Aggregate token usage cannot establish
+that each crop finished.
 
 After checking the transcription against the image, submit `repair.json` to
 the table's ordinary batch endpoint. Wait for the artifact generation to

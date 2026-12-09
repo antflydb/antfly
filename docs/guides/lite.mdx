@@ -20,7 +20,8 @@ order: 5
 
 Antfly Lite is Antfly in one file. Documents, schemas, indexes, enrichments, and query-visible artifacts live in a local `.aflite` database that an application opens directly, with no server process. Choose Lite for development, desktop apps, edge workers, tests, and managed databases in Antfly Cloud. Choose a normal instance when you need replication, shard placement, multi-node scaling, or cluster metadata. Everything else, from the index model to the query API, is the same code.
 
-Embedded storage query execution rejects non-null `evaluate`; use the
+Embedded storage query execution rejects `model` and `evaluate` rerank stages
+(and the older `reranker` and `evaluate` fields) and `pruner`, which run only after a coordinator merge; use the
 [supported embedded API surface](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly-embedded/WASM.md#hosted-entry-points)
 for local queries. The file-format revision below is independent of the Antfly
 release version.
@@ -124,11 +125,8 @@ docs:
 
 ```json
 {
-  "full_text_search": {
-    "match": {
-      "field": "body",
-      "text": "local antfly"
-    }
+  "retrievers": {
+    "text": {"text": {"query": {"match": {"field": "body", "text": "local antfly"}}}}
   },
   "limit": 5
 }
@@ -514,7 +512,7 @@ func main() {
 	}
 	log.Printf("lookup: %s", doc)
 
-	hits, err := db.SearchJSON([]byte(`{"full_text_search":{"match":{"field":"body","text":"local file"}},"limit":3}`))
+	hits, err := db.SearchJSON([]byte(`{"retrievers":{"text":{"text":{"query":{"match":{"field":"body","text":"local file"}}}}},"limit":3}`))
 	if err != nil {
 		log.Fatal(err)
 	}

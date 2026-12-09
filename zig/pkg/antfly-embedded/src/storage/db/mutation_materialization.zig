@@ -988,6 +988,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             total.hbc_split_leaf_input_overflow_members_total += profileDelta(after.split_leaf_input_overflow_members_total, before.split_leaf_input_overflow_members_total);
             total.hbc_save_node_calls += profileDelta(after.save_node_calls, before.save_node_calls);
             total.hbc_split_leaf_calls += profileDelta(after.split_leaf_calls, before.split_leaf_calls);
+            total.hbc_nonroot_split_leaf_calls += profileDelta(after.nonroot_split_leaf_calls, before.nonroot_split_leaf_calls);
             total.hbc_split_internal_calls += profileDelta(after.split_internal_calls, before.split_internal_calls);
             total.hbc_range_put_calls += profileDelta(after.range_put_calls, before.range_put_calls);
             total.hbc_range_delete_calls += profileDelta(after.range_delete_calls, before.range_delete_calls);
@@ -8512,7 +8513,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer alloc.free(state_value);
 
             const json_content = @import("document_collectors.zig").assetContentTypeIsJson(request.content_type);
-            const bytes = try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
+            const bytes = if (json_content and producer_cfg.type == .extractor)
+                try artifact_seeds.extractorAssetBytesAlloc(alloc, seed_value)
+            else
+                try artifact_seeds.assetBytesAlloc(alloc, seed_value, json_content);
             defer alloc.free(bytes);
             // Output accepted for this same input is recorded by its state.
             const existing: ?artifact_seeds.Result = existing: {

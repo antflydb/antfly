@@ -26,8 +26,10 @@ class ProjectionExpressionCaseItem:
             authorization and retained source revision as value reads. Metadata may
             accelerate them; unsupported/old metadata falls back to ordinary reads.
             Untaken CASE branches do not load fields or evaluate erroring calls.
-            Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-            is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+            Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+            is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+            concat, like, ilike, json_get and json_text. like and ilike follow SQL
+            LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
             Expressions are limited to depth 64 including referenced aliases, and
             8192 nodes per request. Alias dependencies are acyclic; each alias is a
             requested output and is evaluated once per row.
@@ -41,8 +43,10 @@ class ProjectionExpressionCaseItem:
             authorization and retained source revision as value reads. Metadata may
             accelerate them; unsupported/old metadata falls back to ordinary reads.
             Untaken CASE branches do not load fields or evaluate erroring calls.
-            Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-            is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+            Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+            is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+            concat, like, ilike, json_get and json_text. like and ilike follow SQL
+            LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
             Expressions are limited to depth 64 including referenced aliases, and
             8192 nodes per request. Alias dependencies are acyclic; each alias is a
             requested output and is evaluated once per row.

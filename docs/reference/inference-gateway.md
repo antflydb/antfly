@@ -659,6 +659,20 @@ IDs and temporal evidence. Composed readers bind `transcribers/<name>` with
 `input: audio`; hosted network calls require `allow_remote: true` throughout
 the composition. Provider credentials stay in deployment configuration.
 
+Image-capable Antfly generators also serve image requests through
+`/read` and appear in the reader catalog. They use the generation executor
+with a default literal-transcription prompt when the request omits a prompt.
+Document audio bindings use a transcriber or a generator with audio input.
+Document extraction binds a structured extractor that accepts the resulting
+text and schema.
+
+The reader catalog advertises the deployed listener's JSON and framed
+request-size limits under `inference_capabilities.transport_limits`. Batch
+media and pixel limits also apply. A composed image reader supports framed
+image attachments on `/read` and reports the outcome of each page. Native
+indexing publishes accepted page text and retains available PDF text and OCR
+coverage information when a page is unresolved.
+
 Durable `/read/jobs` submissions use the same model resolution and recognition
 defaults as synchronous `/read`, including `readers/`, `transcribers/`, and
 `generators/` targets. Request options, including explicit `false`, override

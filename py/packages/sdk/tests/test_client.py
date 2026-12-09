@@ -978,6 +978,16 @@ class TestAntflyClient:
                 },
             )
 
+    @pytest.mark.parametrize("ref", ["$hits", "$fused", "$retrievers.text", "$graph.people"])
+    def test_stage_graph_selector_serializes(self, ref: str) -> None:
+        from antfly.client import _serialize_graph_queries
+
+        start = {"result_ref": ref}
+        if ref == "$graph.people":
+            start["binding"] = "person"
+        graph = {"walk": {"index": "social", "traverse": {"start": start}}}
+        assert _serialize_graph_queries(graph) == graph
+
     @pytest.mark.parametrize(
         ("start", "error"),
         [

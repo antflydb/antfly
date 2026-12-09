@@ -492,6 +492,7 @@ pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
     try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_kv_1x", .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
+    try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
     try renderCompatibilityPrefillBody(allocator, &out, "antfly_paged_attention_kv_prefill_sg", .runtime);
     return out.toOwnedSlice(allocator);
 }

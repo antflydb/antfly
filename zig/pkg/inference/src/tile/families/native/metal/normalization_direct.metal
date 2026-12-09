@@ -36,6 +36,88 @@ kernel void antfly_apply_head_rms_rope(device const float *input [[buffer(0)]], 
         else output[base + d] = value;
     }
 }
+// One SIMD group owns one split-half head. Fold in the same order as the
+// 256-thread shared-memory tree so moving the reduction to registers leaves
+// the normalization and rotary arithmetic unchanged.
+template<bool weighted>
+inline void antfly_split_head(device const float *input, device const float *weight,
+    device float *output, constant antfly_metal_head_rms_rope_params &p, uint head, ushort lane) {
+    uint base = head * p.head_dim;
+    float partial[8];
+    for (uint i = 0; i < 8; ++i) {
+        uint d = lane + i * 32u;
+        float x = input[base + d];
+        partial[i] = x * x;
+        if (p.head_dim == 512u) {
+            float y = input[base + d + 256u];
+            partial[i] += y * y;
+        }
+    }
+    for (uint i = 0; i < 4; ++i) partial[i] += partial[i + 4];
+    float sum = (partial[0] + partial[2]) + (partial[1] + partial[3]);
+    for (ushort offset = 16; offset > 0; offset >>= 1)
+        sum += simd_shuffle_down(sum, offset);
+    float inv = rsqrt(simd_broadcast_first(sum) / float(p.head_dim) + p.eps);
+    if (!weighted) {
+        for (uint d = lane; d < p.head_dim; d += 32u)
+            output[base + d] = input[base + d] * inv;
+        return;
+    }
+    uint half_head = p.head_dim / 2u, half_rope = p.rope_dim / 2u;
+    uint row = head / p.heads_per_row;
+    if (p.position_period != 0u) row %= p.position_period;
+    for (uint j = lane; j < half_head; j += 32u) {
+        float x = input[base + j] * inv * weight[j] * p.value_scale;
+        float y = input[base + half_head + j] * inv * weight[half_head + j] * p.value_scale;
+        if (j < half_rope) {
+            float freq = 1.0f / pow(p.theta, float(2u * j) / float(p.rope_dim));
+            float angle = float(p.position + row) * p.freq_scale * freq;
+            float c = cos(angle), sn = sin(angle);
+            output[base + j] = x * c - y * sn;
+            output[base + half_head + j] = x * sn + y * c;
+        } else {
+            output[base + j] = x;
+            output[base + half_head + j] = y;
+        }
+    }
+}
+kernel void antfly_head_rms_rope_split_f32_sg32(
+    device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]],
+    device float *output [[buffer(2)]], constant antfly_metal_head_rms_rope_params &p [[buffer(3)]],
+    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]) {
+    uint head = group * 4u + sg;
+    if (head >= p.total_heads) return;
+    antfly_split_head<true>(input, weight, output, p, head, lane);
+}
+
+struct antfly_qkv_head_params { antfly_metal_head_rms_rope_params q, k, v; };
+
+kernel void antfly_qkv_head_rms_rope_f32_sg32(
+    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+    device const float *qw [[buffer(3)]], device const float *kw [[buffer(4)]],
+    device float *qo [[buffer(5)]], device float *ko [[buffer(6)]], device float *vo [[buffer(7)]],
+    constant antfly_qkv_head_params &p [[buffer(8)]], ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+    uint head = group * 4u + sg;
+    if (head < p.q.total_heads) {
+        antfly_split_head<true>(q, qw, qo, p.q, head, lane);
+    } else if ((head -= p.q.total_heads) < p.k.total_heads) {
+        antfly_split_head<true>(k, kw, ko, p.k, head, lane);
+    } else if ((head -= p.k.total_heads) < p.v.total_heads) {
+        antfly_split_head<false>(v, kw, vo, p.v, head, lane);
+    }
+}
+kernel void antfly_rms_residual_rms_f32_256(
+    device const float *input [[buffer(0)]], device const float *post_weight [[buffer(1)]],
+    device const float *residual [[buffer(2)]], device const float *pre_weight [[buffer(3)]],
+    device float *sum [[buffer(4)]], device float *normalized [[buffer(5)]],
+    constant antfly_metal_apply_layer_norm_params &p [[buffer(6)]],
+    threadgroup float *scratch [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]]) {
+    antfly_rms_norm_tree<true, false>(input, post_weight, residual, sum, scratch, 0u, p.hidden_size, p.eps, 1.0f, tid, 256u);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    antfly_rms_norm_tree<false, false>(sum, pre_weight, nullptr, normalized, scratch, 0u, p.hidden_size, p.eps, 1.0f, tid, 256u);
+}
 // native-program:entry antfly_apply_head_rms_rope_hd128_sg
 // native-program:indent 11
 kernel void antfly_apply_head_rms_rope_hd128_sg(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_head_rms_rope_params &p [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {

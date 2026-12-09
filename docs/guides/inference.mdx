@@ -184,6 +184,24 @@ budget. Projection still runs on the selected backend. HEVC requires NVDEC or
 VideoToolbox. See the [inference gateway reference](../reference/inference-gateway.md)
 for supported inputs and host-specific decoder requirements.
 
+## Send Media Through the Gateway
+
+Use the media fields supported by the operation and model you select. For
+example, use document sources for PDF reading and extraction, ordered media
+parts for video embedding, audio for dictation or transcription, and image
+inputs for vision and OCR.
+
+For a framed attachment, declare the MIME type with the original bytes. Include
+codec parameters when they matter, such as `audio/webm;codecs=opus`. The gateway
+preserves declared types and can identify formats from bounded headers when a
+type is missing or is `application/octet-stream`. ISO BMFF and WebM can carry
+audio, video, or both. If their tracks cannot be identified from available
+metadata, declare the type explicitly. For remote URLs, provide the type when
+the route requires it.
+
+The selected provider or Antfly runtime validates the codec and prepares the
+media for the model. Supported media and limits vary by operation and model.
+
 ## Model Storage
 
 Models live under `$ANTFLY_INFERENCE_MODELS_DIR`, else `~/.antfly/inference/models`; `--models-dir` overrides both. A variant-less pull installs flat under the HuggingFace owner and repository name:

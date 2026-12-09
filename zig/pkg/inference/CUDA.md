@@ -48,7 +48,7 @@ The current design is based on:
 Reference links:
 
 - https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/driver-api.html
-- https://docs.nvidia.com/cuda/cuda-c-programming-guide/
+- https://docs.nvidia.com/cuda/cuda-programming-guide/
 - https://docs.nvidia.com/cuda/cuda-driver-api/
 - https://openxla.org/xla/pjrt
 - https://openxla.org/xla/gpu_architecture

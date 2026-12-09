@@ -135,6 +135,25 @@ pub fn cloneRegions(a: A, regions: []const c.Region, limit: usize) ![]c.Region {
     try budget.regions(regions, 0);
     return cloneRegionTree(a, regions);
 }
+
+pub fn cloneReaderAttribution(a: A, attribution: ?@import("antfly_documents").types.ReaderAttribution) !?@import("antfly_documents").types.ReaderAttribution {
+    var ref = attribution orelse return null;
+    ref.model = try a.dupe(u8, ref.model);
+    ref.revision = try a.dupe(u8, ref.revision);
+    return ref;
+}
+
+pub fn cloneReaderEvidence(a: A, evidence: []const @import("antfly_documents").types.ReaderEvidence, appended: ?@import("antfly_documents").types.ReaderEvidence) ![]const @import("antfly_documents").types.ReaderEvidence {
+    const Evidence = @import("antfly_documents").types.ReaderEvidence;
+    const length = @min(evidence.len + @intFromBool(appended != null), 16);
+    const entries = try a.alloc(Evidence, length);
+    for (entries, 0..) |*entry, i| {
+        entry.* = if (appended != null and i + 1 == length) appended.? else evidence[i];
+        if (entry.reader_alias) |label| entry.reader_alias = try a.dupe(u8, label);
+        entry.reader_attribution = try cloneReaderAttribution(a, entry.reader_attribution);
+    }
+    return entries;
+}
 // The complete tree was bounded before allocating. Each family keeps its
 // own allowance; consuming region slots must not shrink a child's cell budget.
 fn cloneRegionTree(a: A, regions: []const c.Region) error{ OutOfMemory, InvalidDocumentModelResult }![]c.Region {
@@ -143,6 +162,8 @@ fn cloneRegionTree(a: A, regions: []const c.Region) error{ OutOfMemory, InvalidD
         region.text = try a.dupe(u8, region.text);
         if (region.label) |label| region.label = try a.dupe(u8, label);
         if (region.model) |model| region.model = try a.dupe(u8, model);
+        region.reader_attribution = try cloneReaderAttribution(a, region.reader_attribution);
+        region.reader_evidence = try cloneReaderEvidence(a, region.reader_evidence, null);
         region.fields = try cloneValue(a, region.fields);
         region.tables = try cloneTablesUnchecked(a, region.tables);
         region.children = try cloneRegionTree(a, region.children);

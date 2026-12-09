@@ -131,6 +131,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "postgres libpq prepared replication snapshot",
             "postgres libpq exact cutover authority failure",
             "postgres libpq poll resumes from durable checkpoint",
+            "translate filter",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -1755,7 +1756,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-transcriber-credentials-test", "Verify native STT credentials, source ownership and batching").dependOn(&b.addRunArtifact(transcriber_credential_tests).step);
     const asset_inference_connection_tests = b.addTest(.{
         .root_module = index_document_producer_mod,
-        .filters = &.{ "asset producer runtime resolves native extraction", "asset producer runtime resolves an inference connection", "asset producer runtime resolves a managed reader connection" },
+        .filters = &.{
+            "asset producer runtime resolves native extraction",
+            "asset producer runtime retains shared extractor attribution",
+            "asset producer runtime single extractor response",
+            "asset producer runtime typed extractor response parsing",
+            "asset producer runtime resolves an inference connection",
+            "asset producer runtime resolves a managed reader connection",
+        },
     });
     b.step("antfly-asset-inference-connection-test", "Verify managed connections for asset generation and extraction").dependOn(&b.addRunArtifact(asset_inference_connection_tests).step);
     const index_document_producer_tests = b.addTest(.{ .root_module = index_document_producer_mod, .filters = &.{"index document checkpoint producer"} });
@@ -5100,6 +5108,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db document artifact child range batch atomically tracks dense artifact counters",
             "db ttl delete callback atomically removes dense artifacts and updates repair counters",
             "db replay skips a missing dense artifact after its source document was deleted",
+            "db dense checksum failure on reopen preserves primary reads and journal debt",
             "db replay blocks dense embedding writes when artifact payload is missing",
             "db replay blocks and preserves corrupt dense embedding artifacts",
             "db repeated replay preserves nonblocking dense artifact repair intent",
@@ -7455,10 +7464,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     native_vector_store_test_mod.addImport("antfly_vectorindex", vectorindex_mod);
     native_vector_store_test_mod.addImport("antfly-json", json_mod);
     native_vector_store_test_mod.addImport("structlog", structlog_mod);
+    const checkpoint_bench = b.addTest(.{
+        .root_module = native_vector_store_test_mod,
+        .filters = &.{"source checkpoint foreground write latency benchmark"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    @import("../../../build_support/antfly/test_partitions.zig").installLocalArtifact(b, checkpoint_bench, "install-source-vector-checkpoint-bench", "Install Linux source checkpoint latency benchmark", "source-vector-checkpoint-bench");
     const native_vector_store_tests = b.addTest(.{
         .root_module = native_vector_store_test_mod,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .filters = &.{ "storage.vector_block_store", "vector block", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive" },
+        .filters = &.{ "storage.vector_block_store", "vector block", "vector WAL", "native compaction", "sealed vector", "empty vector authority", "owned staged base", "cold projection workers", "source vector payloads adaptive", "source vector payloads detached" },
     });
     const run_native_vector_store_tests = b.addRunArtifact(native_vector_store_tests);
     const native_vector_store_test_step = b.step("vector-block-store-test", "Run native vector segment publication and recovery tests");
@@ -8219,6 +8234,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("document-collector-test", "Verify synchronous document collector ownership and allocation failures")
         .dependOn(&b.addRunArtifact(document_collector_tests).step);
 
+    const dense_replay_recovery_tests = b.addTest(.{
+        .root_module = db_test_mod,
+        .filters = &.{
+            "db replay skips a missing dense artifact after its source document was deleted",
+            "db dense checksum failure on reopen preserves primary reads and journal debt",
+            "db replay blocks and preserves corrupt dense embedding artifacts",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("dense-replay-recovery-test", "Verify dense replay isolation retains journal debt and primary reads")
+        .dependOn(&b.addRunArtifact(dense_replay_recovery_tests).step);
+
     const replay_document_integration_filters = [_][]const u8{
         "document collectors release",
         "collectDocumentWrites batches sorted document reads",
@@ -8548,6 +8575,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "ordered artifact inventory legacy direct sparse writes fence the source and model generation",
             "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
             "ordered artifact inventory chunk vectors carry unchanged text across unrelated row changes",
+            "ordered chunk vectors carry externally stored payloads across unrelated row changes",
+            "OCR proof-only chunk revisions reuse the text vector and fence its exact payload",
             "ordered artifact inventory chunk vector callback publishes and retires without reinference after acceptance",
             "templated dense artifact reuse follows the resolved model revision",
             "source vector table rejects delayed enrichment",
@@ -9097,6 +9126,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         &.{
             "storage.db.aggregations.",
             "storage.db.aggregations_contract.",
+            "storage.db.core.",
             "storage.db.apply_rw_lock.",
             "storage.db.artifact_ids.",
             "storage.db.artifact_activation_boundary.",
@@ -9362,6 +9392,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.lsm_vopr.",
         },
         &.{
+            "storage.backend_scan.",
             "storage.backend_adapter.",
             "storage.transaction_cohort_proof.",
             "storage.document_revision_control.",
@@ -9487,6 +9518,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.rowsource.",
             "storage.schema.",
             "storage.shard.",
+            "storage.sim_fixture.",
             "storage.sim_runtime.",
             "storage.transactions.",
             "storage.transaction_vopr.",

@@ -1096,7 +1096,7 @@ pub fn topologyChangedBody(alloc: std.mem.Allocator) ![]u8 {
 pub const UnsupportedHierarchyGroupingError = struct {
     status: u16 = 422,
     @"error": []const u8 = "unsupported_hierarchy_grouping",
-    message: []const u8 = "the selected index contains members without durable unit identity; use hierarchy.group_by.level=source, omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
+    message: []const u8 = "the selected index contains members without durable unit identity; group by _hierarchy.source (hierarchy.group_by.field), omit hierarchy.group_by for direct members, or query an index whose every source is unit-backed",
     reason: []const u8 = "unit_identity_unavailable",
     field: []const u8 = "hierarchy.group_by.level",
     action: []const u8 = "use_source_grouping_or_direct_members",
@@ -1969,7 +1969,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
 pub fn handleTableQueryRequest(
     alloc: std.mem.Allocator,
     table_name: []const u8,
-    body: []const u8,
+    raw_body: []const u8,
     row_filter_json: ?[]const u8,
     api: TableApi,
 ) !OwnedResponse {
@@ -1977,10 +1977,19 @@ pub fn handleTableQueryRequest(
     const diagnostic_scope = query_request_diagnostics.Scope.init(&diagnostic_context);
     defer diagnostic_scope.deinit();
 
-    if (try bodyHasInternalShardQueryFields(alloc, body)) {
+    if (try bodyHasInternalShardQueryFields(alloc, raw_body)) {
         std.log.warn("public table query rejected internal fields table={s}", .{table_name});
         return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") };
     }
+    // Lower stage keys after the raw internal-field check: lowering emits
+    // the wire fields for per-list `k` and several text lists.
+    const shaped_body = query_contract.lowerPublicQueryShapeAlloc(alloc, raw_body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedQueryRequest => return .{ .status = 422, .body = try alloc.dupe(u8, "unsupported query request") },
+        error.InvalidQueryRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid query request") },
+    };
+    defer if (shaped_body) |owned| alloc.free(owned);
+    const body = shaped_body orelse raw_body;
 
     db_mod.resetLastSortRejectionDiagnostic();
     query_request_diagnostics.reset();
@@ -2281,6 +2290,9 @@ fn objectHasInternalShardQueryField(object: std.json.ObjectMap) bool {
         "native_doc_id_constraints",
         "_filter_query_json",
         "_exclusion_query_json",
+        "_filter_predicate",
+        "_exclusion_predicate",
+        "_fusion_union",
         "_identity_read_generation",
         "identity_read_generation",
         "_filter_doc_ids",

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("query/predicate.zig");
 const planning_bindings = @import("planning_bindings.zig");
 const query_search = @import("query/search_exec.zig");
 const distributed_stats = @import("../../search/distributed_stats.zig");
@@ -367,8 +368,8 @@ fn fillPreflightStructuredFilterEstimate(
     summary.filter_id_count = saturatingCastU32(req.filter_ids.len);
     summary.exclude_id_count = saturatingCastU32(req.exclude_ids.len);
     appendPreflightStructuredQueryEstimate(summary, req.query);
-    if (req.filter_query_json.len > 0) try appendPreflightStructuredFilterJsonEstimate(alloc, summary, req.filter_query_json);
-    if (req.exclusion_query_json.len > 0) try appendPreflightStructuredFilterJsonEstimate(alloc, summary, req.exclusion_query_json);
+    if (req.filter_query_json.len > 0) try appendPreflightStructuredFilterJsonEstimate(alloc, summary, req.filter_query_json, req.parsed_filter);
+    if (req.exclusion_query_json.len > 0) try appendPreflightStructuredFilterJsonEstimate(alloc, summary, req.exclusion_query_json, req.parsed_exclusion);
 }
 
 fn appendPreflightStructuredQueryEstimate(
@@ -390,7 +391,9 @@ fn appendPreflightStructuredFilterJsonEstimate(
     alloc: std.mem.Allocator,
     summary: *PlanningStatsSummary,
     filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
 ) !void {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return appendPreflightStructuredFilterValueEstimate(summary, parsed.value);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return;
     defer parsed.deinit();
     try appendPreflightStructuredFilterValueEstimate(summary, parsed.value);
@@ -450,7 +453,7 @@ fn fillPreflightPositiveIdUpperBound(
         bound = if (bound) |existing| @min(existing, query_bound) else query_bound;
     }
     if (req.filter_query_json.len > 0) {
-        if (try positiveIdUpperBoundForFilterJson(alloc, req.filter_query_json)) |filter_bound| {
+        if (try positiveIdUpperBoundForFilterJson(alloc, req.filter_query_json, req.parsed_filter)) |filter_bound| {
             bound = if (bound) |existing| @min(existing, filter_bound) else filter_bound;
         }
     }
@@ -554,8 +557,8 @@ fn buildPreflightStructuredFilterProbeRequest(req: types.SearchRequest) types.Se
 fn preflightRequestHasExactStructuredFilterCandidate(req: types.SearchRequest) bool {
     if (req.filter_ids.len > 0 or req.exclude_ids.len > 0) return true;
     if (preflightQuerySupportsExactStructuredFilterCount(req.query)) return true;
-    if (req.filter_query_json.len > 0 and preflightFilterJsonSupportsExactStructuredFilterCount(req.filter_query_json)) return true;
-    if (req.exclusion_query_json.len > 0 and preflightFilterJsonSupportsExactStructuredFilterCount(req.exclusion_query_json)) return true;
+    if (req.filter_query_json.len > 0 and preflightFilterJsonSupportsExactStructuredFilterCount(req.filter_query_json, req.parsed_filter)) return true;
+    if (req.exclusion_query_json.len > 0 and preflightFilterJsonSupportsExactStructuredFilterCount(req.exclusion_query_json, req.parsed_exclusion)) return true;
     return false;
 }
 
@@ -575,7 +578,8 @@ fn preflightQuerySupportsExactStructuredFilterCount(query: types.Query) bool {
     };
 }
 
-fn preflightFilterJsonSupportsExactStructuredFilterCount(filter_query_json: []const u8) bool {
+fn preflightFilterJsonSupportsExactStructuredFilterCount(filter_query_json: []const u8, cached: ?*const filter_predicate.Parsed) bool {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return preflightFilterValueSupportsExactStructuredFilterCount(parsed.value);
     var arena_impl = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_impl.deinit();
     const alloc = arena_impl.allocator();
@@ -633,7 +637,9 @@ fn positiveIdUpperBoundForQuery(query: types.Query) ?u32 {
 fn positiveIdUpperBoundForFilterJson(
     alloc: std.mem.Allocator,
     filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
 ) !?u32 {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return positiveIdUpperBoundForFilterValue(parsed.value);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return null;
     defer parsed.deinit();
     return positiveIdUpperBoundForFilterValue(parsed.value);

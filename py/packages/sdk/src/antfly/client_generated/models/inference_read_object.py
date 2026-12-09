@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from ..models.inference_read_result_inherited_parts_item import InferenceReadResultInheritedPartsItem
     from ..models.inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
     from ..models.inference_read_result_transform import InferenceReadResultTransform
+    from ..models.inference_reader_attribution import InferenceReaderAttribution
+    from ..models.inference_reader_evidence import InferenceReaderEvidence
     from ..models.inference_text_region import InferenceTextRegion
 
 
@@ -42,6 +44,13 @@ class InferenceReadObject:
         native_text (str | Unset):
         notes (str | Unset): Speaker notes, separate from slide text.
         status (InferenceReadResultStatus | Unset):
+        model (None | str | Unset): Reader alias reported for the page.
+        reader_attribution (InferenceReaderAttribution | None | Unset): Whole-page reader attribution, when available.
+            Independently revised regions require separate attribution.
+        base_reader_attribution (InferenceReaderAttribution | None | Unset): Default reader for the retained text of a
+            mixed page. Explicit region attribution overrides it.
+        reader_evidence (list[InferenceReaderEvidence] | Unset): Evidence that supported the accepted page or the
+            retained base text of a mixed page.
         origin (InferenceReadResultOrigin | Unset): Default provenance for page text; mapped region origins override it.
         coordinate_space (str | Unset): Coordinate space of regions; PDF points, slide EMUs or image pixels.
         transform (InferenceReadResultTransform | Unset): Projective source transform.
@@ -70,6 +79,10 @@ class InferenceReadObject:
     native_text: str | Unset = UNSET
     notes: str | Unset = UNSET
     status: InferenceReadResultStatus | Unset = UNSET
+    model: None | str | Unset = _attrs_field(default=UNSET, kw_only=True)
+    reader_attribution: InferenceReaderAttribution | None | Unset = _attrs_field(default=UNSET, kw_only=True)
+    base_reader_attribution: InferenceReaderAttribution | None | Unset = _attrs_field(default=UNSET, kw_only=True)
+    reader_evidence: list[InferenceReaderEvidence] | Unset = _attrs_field(default=UNSET, kw_only=True)
     origin: InferenceReadResultOrigin | Unset = UNSET
     coordinate_space: str | Unset = UNSET
     transform: InferenceReadResultTransform | Unset = UNSET
@@ -85,6 +98,7 @@ class InferenceReadObject:
         from ..models.inference_audio_read_metadata import InferenceAudioReadMetadata
         from ..models.inference_read_result_fields_type_0 import InferenceReadResultFieldsType0
         from ..models.inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
+        from ..models.inference_reader_attribution import InferenceReaderAttribution
 
         text = self.text
 
@@ -122,6 +136,35 @@ class InferenceReadObject:
         status: str | Unset = UNSET
         if not isinstance(self.status, Unset):
             status = self.status.value
+
+        model: None | str | Unset
+        if isinstance(self.model, Unset):
+            model = UNSET
+        else:
+            model = self.model
+
+        reader_attribution: dict[str, Any] | None | Unset
+        if isinstance(self.reader_attribution, Unset):
+            reader_attribution = UNSET
+        elif isinstance(self.reader_attribution, InferenceReaderAttribution):
+            reader_attribution = self.reader_attribution.to_dict()
+        else:
+            reader_attribution = self.reader_attribution
+
+        base_reader_attribution: dict[str, Any] | None | Unset
+        if isinstance(self.base_reader_attribution, Unset):
+            base_reader_attribution = UNSET
+        elif isinstance(self.base_reader_attribution, InferenceReaderAttribution):
+            base_reader_attribution = self.base_reader_attribution.to_dict()
+        else:
+            base_reader_attribution = self.base_reader_attribution
+
+        reader_evidence: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.reader_evidence, Unset):
+            reader_evidence = []
+            for reader_evidence_item_data in self.reader_evidence:
+                reader_evidence_item = reader_evidence_item_data.to_dict()
+                reader_evidence.append(reader_evidence_item)
 
         origin: str | Unset = UNSET
         if not isinstance(self.origin, Unset):
@@ -199,6 +242,14 @@ class InferenceReadObject:
             field_dict["notes"] = notes
         if status is not UNSET:
             field_dict["status"] = status
+        if model is not UNSET:
+            field_dict["model"] = model
+        if reader_attribution is not UNSET:
+            field_dict["reader_attribution"] = reader_attribution
+        if base_reader_attribution is not UNSET:
+            field_dict["base_reader_attribution"] = base_reader_attribution
+        if reader_evidence is not UNSET:
+            field_dict["reader_evidence"] = reader_evidence
         if origin is not UNSET:
             field_dict["origin"] = origin
         if coordinate_space is not UNSET:
@@ -229,6 +280,8 @@ class InferenceReadObject:
         from ..models.inference_read_result_inherited_parts_item import InferenceReadResultInheritedPartsItem
         from ..models.inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
         from ..models.inference_read_result_transform import InferenceReadResultTransform
+        from ..models.inference_reader_attribution import InferenceReaderAttribution
+        from ..models.inference_reader_evidence import InferenceReaderEvidence
         from ..models.inference_text_region import InferenceTextRegion
 
         d = dict(src_dict)
@@ -285,6 +338,58 @@ class InferenceReadObject:
             status = UNSET
         else:
             status = InferenceReadResultStatus(_status)
+
+        def _parse_model(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        model = _parse_model(d.pop("model", UNSET))
+
+        def _parse_reader_attribution(data: object) -> InferenceReaderAttribution | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                reader_attribution_type_1 = InferenceReaderAttribution.from_dict(data)
+
+                return reader_attribution_type_1
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(InferenceReaderAttribution | None | Unset, data)
+
+        reader_attribution = _parse_reader_attribution(d.pop("reader_attribution", UNSET))
+
+        def _parse_base_reader_attribution(data: object) -> InferenceReaderAttribution | None | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                base_reader_attribution_type_1 = InferenceReaderAttribution.from_dict(data)
+
+                return base_reader_attribution_type_1
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(InferenceReaderAttribution | None | Unset, data)
+
+        base_reader_attribution = _parse_base_reader_attribution(d.pop("base_reader_attribution", UNSET))
+
+        _reader_evidence = d.pop("reader_evidence", UNSET)
+        reader_evidence: list[InferenceReaderEvidence] | Unset = UNSET
+        if _reader_evidence is not UNSET:
+            reader_evidence = []
+            for reader_evidence_item_data in _reader_evidence:
+                reader_evidence_item = InferenceReaderEvidence.from_dict(reader_evidence_item_data)
+
+                reader_evidence.append(reader_evidence_item)
 
         _origin = d.pop("origin", UNSET)
         origin: InferenceReadResultOrigin | Unset
@@ -377,6 +482,10 @@ class InferenceReadObject:
             native_text=native_text,
             notes=notes,
             status=status,
+            model=model,
+            reader_attribution=reader_attribution,
+            base_reader_attribution=base_reader_attribution,
+            reader_evidence=reader_evidence,
             origin=origin,
             coordinate_space=coordinate_space,
             transform=transform,
