@@ -2350,7 +2350,9 @@ fn validateNamedFullTextQueryIndexes(
     };
     for (queries) |query| {
         if (query.index_name.len == 0) return error.InvalidQueryRequest;
-        const config = indexes.get(query.index_name) orelse return error.InvalidQueryRequest;
+        // An absent name is the request's missing index, which callers
+        // report by name; a present index of another type is malformed.
+        const config = indexes.get(query.index_name) orelse return error.IndexNotFound;
         const index_type = inferIndexType(query.index_name, config) orelse return error.InvalidQueryRequest;
         if (index_type != .full_text) return error.InvalidQueryRequest;
     }
@@ -6978,7 +6980,7 @@ test "metadata.query routing validates named full text retrieval and keeps schem
     );
     queries[0].index_name = "missing_text";
     try std.testing.expectError(
-        error.InvalidQueryRequest,
+        error.IndexNotFound,
         routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &req),
     );
 }

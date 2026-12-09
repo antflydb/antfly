@@ -1356,6 +1356,14 @@ pub fn searchComposed(
         fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
         fusion_req.pruner = null;
     }
+    // In-process callers (Lite) capture the relations the request reads
+    // beyond the page; the fused window is the page plus its offset.
+    const capture = shared_req.captured_relations.len > 0 and !shared_req.fusion_union;
+    const capture_window = capture and (shared_req.relation_aggregation_sources.fused or shared_req.relation_aggregation_sources.candidates);
+    if (capture_window) {
+        fusion_req.offset = 0;
+        fusion_req.limit = shared_req.offset +| shared_req.limit;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1364,6 +1372,16 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
+    if (capture) {
+        for (shared_req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) {
+                if (graph_exec.findNamedSetByRef(named_sets.items, name)) |set| try base.recordRelationMembers(name, set.hits);
+            } else if (std.mem.eql(u8, name, "$fused_results") or std.mem.eql(u8, name, "$candidates")) {
+                try base.recordRelationMembers(name, base.hits);
+            }
+        }
+        if (capture_window and named_sets.items.len > 1) try pageCapturedWindow(&base, shared_req.offset);
+    }
 
     const fused_resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, base.hits);
     try named_sets.append(alloc, .{
@@ -1411,6 +1429,24 @@ pub fn searchComposed(
         );
     }
     return base;
+}
+
+/// Drops the leading `offset` hits a captured fused window kept.
+fn pageCapturedWindow(result: *types.SearchResult, offset: u32) !void {
+    const skip = @min(@as(usize, offset), result.hits.len);
+    if (skip == 0) return;
+    // Allocate before releasing anything so failure leaves the result intact.
+    const kept = try result.alloc.alloc(types.SearchHit, result.hits.len - skip);
+    @memcpy(kept, result.hits[skip..]);
+    for (result.hits[0..skip]) |*hit| {
+        if (result.stored_data_allocator) |body_allocator| {
+            if (hit.stored_data) |body| body_allocator.free(body);
+            hit.stored_data = null;
+        }
+        hit.deinit(result.alloc);
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {

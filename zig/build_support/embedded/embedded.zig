@@ -597,6 +597,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi handle registry retires a slot instead of wrapping its generation",
         "capi concurrent calls and closes on one handle never touch freed memory",
         "capi text and dense searches succeed while writes commit",
+        "capi search json computes aggregations over named relations",
         "capi execute graph queries honors identity read generation",
         "capi embedded graph catalog and query retain table identities across reopen",
         "capi fact relationships preserve identities and filter before ranking",

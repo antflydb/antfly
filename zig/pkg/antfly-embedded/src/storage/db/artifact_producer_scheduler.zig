@@ -52,6 +52,13 @@ pub const Scheduler = struct {
         self.retry_after_ns.store(port.now(port.ptr) +| poll_interval_ns, .release);
         return port.page(port.ptr);
     }
+    /// An accepted completion prefix makes the next one discoverable now.
+    /// Readiness backoff exists for sweeps that cannot progress; it must not
+    /// hold a document's progressing completion behind unrelated pending work.
+    pub fn wake(self: *Scheduler) void {
+        self.pending.store(true, .release);
+        self.retry_after_ns.store(0, .release);
+    }
     pub fn active(self: *const Scheduler, now_ns: u64) bool {
         return self.pending.load(.acquire) and now_ns >= self.retry_after_ns.load(.acquire);
     }
@@ -162,6 +169,21 @@ test "producer scheduler backs off failures and empty sweeps and prevents reentr
     try std.testing.expect(!try fixture.scheduler.advance(fixture.port()));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     try std.testing.expect(!fixture.scheduler.active(fixture.now_ns));
+}
+
+test "producer scheduler wakes an accepted completion through readiness backoff" {
+    const alloc = std.testing.allocator;
+    var scheduler: Scheduler = .{};
+    defer scheduler.deinit(alloc);
+    // A sweep ends with unrelated readiness still pending and nothing
+    // progressed (a later unit waiting on its provider): back off.
+    scheduler.completeWorkPage(alloc, true, false, .{ .pending = true, .progressed = false }, 100);
+    try std.testing.expect(!scheduler.active(100));
+    try std.testing.expect(!scheduler.active(100 + Scheduler.poll_interval_ns - 1));
+    // Acceptance of a document's completion prefix must run its next prefix
+    // without waiting out that backoff.
+    scheduler.wake();
+    try std.testing.expect(scheduler.active(101));
 }
 
 test "producer scheduler resumes partial retry sweeps and invalidates obsolete authority hints" {

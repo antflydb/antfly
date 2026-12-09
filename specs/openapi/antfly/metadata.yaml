@@ -2498,6 +2498,7 @@ components:
         code:
           type: string
           enum:
+            - index_not_found
             - embedding_index_not_found
             - query_embedding_input_too_large
             - query_embedding_overloaded
@@ -2515,6 +2516,9 @@ components:
             - query_timeout
         message:
           type: string
+        index:
+          type: string
+          description: The index the request named that the table does not declare (`index_not_found` only).
         retryable:
           type: boolean
     HierarchyCursorStaleError:
@@ -5685,9 +5689,9 @@ components:
           description: |
             Relation a top-level aggregation reads, like a CTE name:
             `$matches` (default for field aggregations), every document the request
-            matches; `$candidates` (default and only choice for `_computed.<name>`
-            aggregations), the candidate window the rerank stages and `post_filter`
-            see; `$fused`, the fused window before reranking; `$hits`, the returned
+            matches; `$candidates` (default for `_computed.<name>` aggregations, which
+            also accept `$hits`), the candidate window the rerank stages and
+            `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
             page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
             nodes a graph operation returned in this table. Every aggregation type
             works over every relation.
@@ -10971,8 +10975,12 @@ components:
             additionalProperties: false
             required: [type, expression]
             properties:
-              type: {type: string, enum: [terms, avg, sum, count]}
+              type: {type: string, enum: [terms, avg, sum, count, min, max]}
               expression: {$ref: "#/components/schemas/QueryExpression"}
+              scope:
+                type: string
+                enum: [candidates, hits]
+                description: Rows aggregated; `candidates` (default) every evaluated row, `hits` the returned page.
     QueryExpression:
       x-zig-type: std.json.Value
       x-go-type-skip-optional-pointer: false
@@ -13789,6 +13797,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    QueryNotFound:
+      description: The table does not exist, or the request names an index the table does not declare (`index_not_found`, naming it in `index`).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/QueryDependencyError"
+              - $ref: "#/components/schemas/Error"
     Conflict:
       description: Request conflicts with the current resource state
       content:
@@ -17317,7 +17333,7 @@ paths:
         "422":
           $ref: "#/components/responses/QueryUnprocessable"
         "404":
-          $ref: "#/components/responses/NotFound" # If table doesn't exist
+          $ref: "#/components/responses/QueryNotFound"
         "429":
           $ref: "#/components/responses/QueryRateLimited"
         "502":

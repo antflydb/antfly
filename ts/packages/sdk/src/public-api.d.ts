@@ -8745,8 +8745,10 @@ export interface components {
         /** @description A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies. */
         QueryDependencyError: {
             /** @enum {string} */
-            code: "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
+            code: "index_not_found" | "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
             message: string;
+            /** @description The index the request named that the table does not declare (`index_not_found` only). */
+            index?: string;
             retryable: boolean;
         };
         /** @description A hierarchy traversal cursor bound to an older source-artifact revision. */
@@ -11147,9 +11149,9 @@ export interface components {
             /**
              * @description Relation a top-level aggregation reads, like a CTE name:
              *     `$matches` (default for field aggregations), every document the request
-             *     matches; `$candidates` (default and only choice for `_computed.<name>`
-             *     aggregations), the candidate window the rerank stages and `post_filter`
-             *     see; `$fused`, the fused window before reranking; `$hits`, the returned
+             *     matches; `$candidates` (default for `_computed.<name>` aggregations, which
+             *     also accept `$hits`), the candidate window the rerank stages and
+             *     `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
              *     page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
              *     nodes a graph operation returned in this table. Every aggregation type
              *     works over every relation.
@@ -14823,8 +14825,13 @@ export interface components {
             aggregations?: {
                 [key: string]: {
                     /** @enum {string} */
-                    type: "terms" | "avg" | "sum" | "count";
+                    type: "terms" | "avg" | "sum" | "count" | "min" | "max";
                     expression: components["schemas"]["QueryExpression"];
+                    /**
+                     * @description Rows aggregated; `candidates` (default) every evaluated row, `hits` the returned page.
+                     * @enum {string}
+                     */
+                    scope?: "candidates" | "hits";
                 };
             };
         };
@@ -26389,17 +26396,17 @@ export interface components {
             /** @description Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom). */
             bbox_1000?: number[];
         };
-        /** @description Configured immutable identity of the reader that supplied the attributed text or evidence. */
+        /** @description Immutable identity of the reader that supplied the attributed text or evidence. */
         InferenceReaderAttribution: {
             /** @description Concrete model identifier including its artifact variant when configured. */
             model: string;
-            /** @description Configured model revision. */
+            /** @description Model revision captured from the binding or verified installation. */
             revision: string;
             /**
-             * @description The coordinator resolved this revision from its immutable binding.
+             * @description Evidence used to determine the executed revision.
              * @enum {string}
              */
-            revision_source: "configured";
+            revision_source: "configured" | "verified_installation";
         };
         InferenceReaderEvidence: {
             /** @enum {string} */
@@ -34065,6 +34072,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The table does not exist, or the request names an index the table does not declare (`index_not_found`, naming it in `index`). */
+        QueryNotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["QueryDependencyError"] | components["schemas"]["Error"];
+            };
+        };
         /** @description Request conflicts with the current resource state */
         Conflict: {
             headers: {
@@ -37751,7 +37767,7 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
-            404: components["responses"]["NotFound"];
+            404: components["responses"]["QueryNotFound"];
             409: components["responses"]["QueryConflict"];
             413: components["responses"]["QueryPayloadTooLarge"];
             422: components["responses"]["QueryUnprocessable"];

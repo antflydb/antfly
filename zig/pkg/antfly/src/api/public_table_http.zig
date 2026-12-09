@@ -207,6 +207,7 @@ pub const TableApi = struct {
         TopologyChanged,
         QueryEmbeddingInputTooLarge,
         EmbeddingIndexNotFound,
+        QueryIndexNotFound,
         QueryEmbeddingOverloaded,
         EmbedRateLimited,
         EmbedTransientFailure,
@@ -978,6 +979,31 @@ pub fn foreignSourceFailureOwnedResponse(alloc: std.mem.Allocator, source: []con
             .message = message,
             .retryable = false,
         }, .{}),
+        .json = true,
+    };
+}
+
+/// The index a request named that the table's catalog lacks, recorded where
+/// the request is classified and read where the error becomes a response.
+threadlocal var missing_query_index_buf: [256]u8 = undefined;
+threadlocal var missing_query_index_len: usize = 0;
+
+pub fn recordMissingQueryIndex(name: []const u8) void {
+    const len = @min(name.len, missing_query_index_buf.len);
+    @memcpy(missing_query_index_buf[0..len], name[0..len]);
+    missing_query_index_len = len;
+}
+
+/// 404 `index_not_found` naming the index; never retryable, since the request
+/// names an index the table does not declare.
+pub fn queryIndexNotFoundOwnedResponse(alloc: std.mem.Allocator) !OwnedResponse {
+    const name = missing_query_index_buf[0..missing_query_index_len];
+    missing_query_index_len = 0;
+    const message = try std.fmt.allocPrint(alloc, "index {s} not found", .{name});
+    defer alloc.free(message);
+    return .{
+        .status = 404,
+        .body = try std.json.Stringify.valueAlloc(alloc, .{ .code = "index_not_found", .message = message, .index = name, .retryable = false }, .{}),
         .json = true,
     };
 }
@@ -2165,6 +2191,7 @@ pub fn handleTableQueryRequest(
             error.EmbeddingIndexNotFound => {
                 return try queryDependencyErrorOwnedResponse(alloc, 422, "embedding_index_not_found", "embedding index not found", false);
             },
+            error.QueryIndexNotFound => return try queryIndexNotFoundOwnedResponse(alloc),
             error.QueryEmbeddingOverloaded => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "query_embedding_overloaded", "query embedding overloaded", true);
             },

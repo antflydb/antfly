@@ -6160,11 +6160,11 @@ test "SQL API cross-table MERGE retains both source and target range proofs" {
                 return self.store.beginRead();
             }
 
-            fn term(_: *anyopaque) ?u64 {
+            fn term(_: *anyopaque, _: @import("antfly_local_sources").api_operation.RequestContext) !?u64 {
                 return 1;
             }
 
-            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool) !bool {
+            fn propose(ptr: *anyopaque, bytes: []const u8, _: u64, submitted: *bool, _: @import("antfly_local_sources").api_operation.RequestContext) !bool {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 submitted.* = true;
                 self.writes += 1;

@@ -12005,7 +12005,14 @@ pub const ApiHttpServer = struct {
             defer binding.deinit(self.alloc);
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
-        try tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req);
+        tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
+            error.IndexNotFound => {
+                // A named text list whose index the table lacks.
+                try (MissingIndexLifecycle{ .resolve = self }).rejectMissing(table_name, query_req.*);
+                return error.InvalidQueryRequest;
+            },
+            else => return err,
+        };
         query_req.prepared_read_table_id = table.table_id;
         // Internal owners already select the retained DB before schema routing.
         // Only a request-scoped resolver owns capability descriptor memory.
@@ -17416,7 +17423,10 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
+            // A fresh read could not be pinned across a generation transition
+            // (the retry wrapper's form of GenerationTransitionActive), as when
+            // an owner is still opening after DDL.
+            error.StorageBusy, error.LeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
@@ -17519,6 +17529,7 @@ pub const ApiHttpServer = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -17969,6 +17980,7 @@ pub const ApiHttpServer = struct {
                 => return err,
                 error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
                 error.IndexRebuilding => return error.IndexRebuilding,
+                error.QueryIndexNotFound => return error.QueryIndexNotFound,
                 error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
                 error.HAReadWaitForApply,
                 error.HAReadWaitForMetadata,
@@ -18058,6 +18070,7 @@ pub const ApiHttpServer = struct {
             error.CatalogGenerationChanged, error.ReadReceiptGenerationMismatch, error.RetainedQuerySnapshotUnavailable => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.TableNotFound, error.NotFound => return error.NotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
@@ -18184,6 +18197,7 @@ pub const ApiHttpServer = struct {
             => return err,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IndexRebuilding => return error.IndexRebuilding,
+            error.QueryIndexNotFound => return error.QueryIndexNotFound,
             error.HAReadRequiresPrimary, error.ReadRequiresPrimary => return error.ReadRequiresPrimary,
             error.HAReadWaitForApply,
             error.HAReadWaitForMetadata,
@@ -18894,9 +18908,28 @@ pub const ApiHttpServer = struct {
         table_name: []const u8,
         req: db_mod.types.SearchRequest,
     ) !bool {
-        var snapshot = (try self.source.adminSnapshot()) orelse return false;
+        return try self.queryIndexCatalogState(table_name, req) == .catalog_valid;
+    }
+
+    const QueryIndexCatalogState = union(enum) {
+        /// Every index the request names is in the catalog: a missing reader
+        /// is a serving convergence gap.
+        catalog_valid,
+        /// The request names this index and the catalog lacks it (or holds it
+        /// as another kind). Borrowed from the request.
+        missing: []const u8,
+        /// The request names no index, or its table is gone.
+        unattributed,
+    };
+
+    fn queryIndexCatalogState(
+        self: *ApiHttpServer,
+        table_name: []const u8,
+        req: db_mod.types.SearchRequest,
+    ) !QueryIndexCatalogState {
+        var snapshot = (try self.source.adminSnapshot()) orelse return .unattributed;
         defer self.source.freeAdminSnapshot(&snapshot);
-        const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
+        const table = tables_api.findTableByName(&snapshot, table_name) orelse return .unattributed;
 
         // Validate every explicit index first. If any name is absent from the
         // catalog, IndexNotFound belongs to the request rather than an online
@@ -18905,24 +18938,24 @@ pub const ApiHttpServer = struct {
         if (req.index_name) |name| {
             if (db_query_search.requestBindsRootTextIndex(req)) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .full_text)) return false;
+                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .full_text)) return .{ .missing = name };
             }
             if (req.dense != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return false;
+                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return .{ .missing = name };
             }
             if (req.sparse != null) {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return false;
+                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return .{ .missing = name };
             }
             switch (req.query) {
                 .dense_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return false;
+                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .dense)) return .{ .missing = name };
                 },
                 .sparse_knn => {
                     referenced = true;
-                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return false;
+                    if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, name, .sparse)) return .{ .missing = name };
                 },
                 else => {},
             }
@@ -18934,32 +18967,44 @@ pub const ApiHttpServer = struct {
                 table.indexes_json,
                 req.primary_text_index_name,
                 req.index_name,
-            )) return false;
+            )) return if (req.primary_text_index_name orelse req.index_name) |name| .{ .missing = name } else .unattributed;
         }
         for (req.full_text_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .full_text)) return false;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .full_text)) return .{ .missing = query.index_name };
         }
         for (req.dense_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .dense)) return false;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .dense)) return .{ .missing = query.index_name };
         }
         for (req.sparse_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .sparse)) return false;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .sparse)) return .{ .missing = query.index_name };
         }
         switch (req.query) {
             .graph => |query| {
                 referenced = true;
-                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .graph)) return false;
+                if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.index_name, .graph)) return .{ .missing = query.index_name };
             },
             else => {},
         }
         for (req.graph_queries) |query| {
             referenced = true;
-            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.query.index_name, .graph)) return false;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, query.query.index_name, .graph)) return .{ .missing = query.query.index_name };
         }
-        if (!referenced) return false;
+        for (req.graph_retrievers) |retriever| {
+            referenced = true;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, retriever.query.index_name, .graph)) return .{ .missing = retriever.query.index_name };
+        }
+        for (req.graph_metric_queries) |named| {
+            referenced = true;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, named.query.index_name, .graph)) return .{ .missing = named.query.index_name };
+        }
+        if (req.graph_metric_rerank) |rerank| {
+            referenced = true;
+            if (!try tableConfigContainsCompatibleIndex(self.alloc, table.indexes_json, rerank.index_name, .graph)) return .{ .missing = rerank.index_name };
+        }
+        if (!referenced) return .unattributed;
 
         // The catalog commit and serving-snapshot publication are deliberately
         // decoupled. IndexNotFound from storage is sufficient proof of that
@@ -18968,7 +19013,7 @@ pub const ApiHttpServer = struct {
         // both misclassifies the gap as a 500 and adds a distributed status
         // read to the error path. Persistent build failures remain available
         // through index status; the query response stays safely retryable.
-        return true;
+        return .catalog_valid;
     }
 
     const MissingIndexLifecycle = union(enum) {
@@ -18979,17 +19024,38 @@ pub const ApiHttpServer = struct {
         const Disposition = enum {
             preserve,
             invalid_request,
+            index_not_found,
             rebuilding,
         };
+
+        /// Fails with QueryIndexNotFound when the request names an index the
+        /// table's catalog lacks; otherwise returns and leaves the error as is.
+        fn rejectMissing(self: @This(), table_name: []const u8, req: db_mod.types.SearchRequest) !void {
+            const server = switch (self) {
+                .resolve => |server| server,
+                else => return,
+            };
+            switch (try server.queryIndexCatalogState(table_name, req)) {
+                .missing => |name| {
+                    public_table_http.recordMissingQueryIndex(name);
+                    return error.QueryIndexNotFound;
+                },
+                else => {},
+            }
+        }
 
         fn classify(self: @This(), table_name: []const u8, req: db_mod.types.SearchRequest) !Disposition {
             return switch (self) {
                 .none => .preserve,
                 .rebuilding => .rebuilding,
-                .resolve => |server| if (try server.queryReferencesOnlyCatalogIndexes(table_name, req))
-                    .rebuilding
-                else
-                    .invalid_request,
+                .resolve => |server| switch (try server.queryIndexCatalogState(table_name, req)) {
+                    .catalog_valid => .rebuilding,
+                    .missing => |name| blk: {
+                        public_table_http.recordMissingQueryIndex(name);
+                        break :blk .index_not_found;
+                    },
+                    .unattributed => .invalid_request,
+                },
             };
         }
     };
@@ -19091,7 +19157,14 @@ pub const ApiHttpServer = struct {
                 error.IndexNotFound => switch (try missing_index_lifecycle.classify(table_name, req)) {
                     .preserve => return err,
                     .invalid_request => return error.InvalidQueryRequest,
+                    .index_not_found => return error.QueryIndexNotFound,
                     .rebuilding => return error.IndexRebuilding,
+                },
+                // Multi-shard metric scoring is refused before the metric's
+                // index is resolved; a missing index is the more precise answer.
+                error.GraphMetricGlobalMaterializationRequired => {
+                    try missing_index_lifecycle.rejectMissing(table_name, req);
+                    return err;
                 },
                 error.Timeout, error.Cancelled, error.DistributedQueryUnavailable => return err,
                 else => {
@@ -27933,6 +28006,11 @@ pub const ApiHttpServer = struct {
             error.ModelNotFound => contextual_operations.json(try self.alloc.dupe(u8, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"), false),
             error.DocIdentityNamespaceMismatch => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .doc_identity_unavailable),
             error.IndexRebuilding => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
+            error.QueryIndexNotFound => blk: {
+                var response = try public_table_http.queryIndexNotFoundOwnedResponse(self.alloc);
+                defer response.deinit(self.alloc);
+                break :blk try contextualResponseFromPublicTable(self.alloc, response);
+            },
             error.ReembedBudgetExceeded => try contextualCodedErrorResponse(true, self.alloc, 422, "reembed_budget_exceeded", "re-embedding budget exceeded; increase reembed_budget_ms or set it to zero", false),
             error.ReembedSetupRetry => try contextualCodedErrorResponse(true, self.alloc, 503, "reembed_setup_retry", "re-embedding provider setup temporarily unavailable", true),
             error.IncompletePublishedSnapshot => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .index_rebuilding),
@@ -38987,7 +39065,7 @@ test "api http hierarchy traversal preserves policy and cursor across remote hyd
     defer replay.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), reads.calls);
     // Ordinary ordered pages still require their retained snapshot token.
-    try std.testing.expectError(error.CatalogGenerationChanged, server.executePlainPublicTableQuery(
+    try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, server.executePlainPublicTableQuery(
         alloc,
         reads.source(),
         "docs",

@@ -1,0 +1,95 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Graph operations start from any relation a request produces, on any shard count."""
+
+import time
+
+import pytest
+
+from conftest import ready_index_status
+from helpers import wait_until
+
+pytestmark = pytest.mark.reuse_antfly_process
+
+
+@pytest.mark.parametrize("num_shards", [1, 3])
+def test_graph_operations_start_from_named_relations(stateful_api, num_shards):
+    table = f"graph_relations_{num_shards}_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=num_shards)
+    stateful_api._request(
+        "POST",
+        f"/tables/{table}/indexes/g",
+        {
+            "name": "g",
+            "type": "graph",
+            "edge_types": [{"name": "cites", "field": "cites"}],
+        },
+    ).raise_for_status()
+    assert wait_until(
+        lambda: ready_index_status(
+            stateful_api.get_index(table, "g"), until="queryable"
+        ),
+        timeout_s=120,
+        interval_s=0.5,
+        retry_not_found=True,
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "a": {"body": "needle", "tag": "seed", "cites": "c"},
+            "b": {"body": "needle", "tag": "seed", "cites": "d"},
+            "c": {"body": "plain", "tag": "cited"},
+            "d": {"body": "plain", "tag": "cited"},
+            "e": {"body": "other", "tag": "seed", "cites": "f"},
+            "f": {"body": "plain", "tag": "cited"},
+        },
+        sync_level="full_index",
+    )
+
+    def traverse(ref):
+        return {
+            "index": "g",
+            "traverse": {
+                "start": {"result_ref": ref, "limit": 10},
+                "edge_types": ["cites"],
+                "max_depth": 1,
+            },
+        }
+
+    body = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}}
+        },
+        "graph": {
+            "hits": traverse("$hits"),
+            "list": traverse("$retrievers.text"),
+            "fused": traverse("$fused"),
+            "candidates": traverse("$candidates"),
+        },
+        "aggregations": {
+            "cited": {"type": "terms", "field": "tag", "from": "$graph.list"}
+        },
+        "fields": ["body"],
+        "limit": 10,
+    }
+    response = stateful_api.query_table(table, body)["responses"][0]
+    assert response.get("status", 200) == 200, response
+    graph = response["graph_results"]
+    for name in ("hits", "list", "fused", "candidates"):
+        reached = {node["key"] for node in graph[name]["nodes"]}
+        assert reached == {"c", "d"}, (name, graph[name])
+    buckets = response["aggregations"]["cited"]["buckets"]
+    assert buckets == [{"key": "cited", "doc_count": 2}], buckets

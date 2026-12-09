@@ -127,7 +127,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
         .accepted => indexes.items,
         .evaluated => full_indices,
     };
-    const aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, aggregation_indices, limits);
+    var aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, aggregation_indices, limits, false);
 
     if (compiled.order_by.len > 0) {
         const keys = try scratch.alloc([]Json, count);
@@ -164,6 +164,9 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
     const accepted = indexes.items.len;
     const start = @min(req.offset, accepted);
     const end = @min(start + req.limit, accepted);
+    // `$hits` aggregations read the returned page.
+    const page_aggregations = try aggregate(scratch, provider, compiled, documents, seeds, binding_values, &field_cache, indexes.items[start..end], limits, true);
+    for (page_aggregations.object.keys(), page_aggregations.object.values()) |name, value| try d.put(scratch, &aggregations, name, value);
     const selected = try a.alloc(types.SearchHit, end - start);
     errdefer a.free(selected);
     var initialized: usize = 0;
@@ -342,13 +345,16 @@ fn buildRows(scratch: std.mem.Allocator, indices: []const usize, documents: []co
     return rows;
 }
 
-fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled: ec.Compiled, documents: []const Json, seeds: ?[]const Json, binding_values: []const []const sql.Datum, cache: *std.StringHashMapUnmanaged([]const sql.Datum), indices: []const usize, limits: sql.EvalLimits) !Json {
+fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled: ec.Compiled, documents: []const Json, seeds: ?[]const Json, binding_values: []const []const sql.Datum, cache: *std.StringHashMapUnmanaged([]const sql.Datum), indices: []const usize, limits: sql.EvalLimits, page: bool) !Json {
     var output = d.jsonObject();
     for (compiled.aggregations) |agg| {
+        if (agg.page != page) continue;
         const rows = try buildRows(scratch, indices, documents, seeds, binding_values, cache, agg.expr.dependencies);
         const datums = try decision_eval.evaluateBatchWithLimits(scratch, provider, &agg.expr.program, rows, compiled.parameters, limits);
         var sum: f64 = 0;
         var count: usize = 0;
+        var low: ?f64 = null;
+        var high: ?f64 = null;
         var buckets: std.StringArrayHashMapUnmanaged(struct { value: Json, count: usize }) = .empty;
         for (datums) |datum| {
             const value = try datumJson(datum);
@@ -360,12 +366,15 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
                 if (!bucket.found_existing) bucket.value_ptr.* = .{ .value = value, .count = 0 };
                 bucket.value_ptr.count += 1;
             } else if (!std.mem.eql(u8, agg.kind, "count")) {
-                sum += switch (value) {
+                const number: f64 = switch (value) {
                     .integer => @as(f64, @floatFromInt(value.integer)),
                     .float => value.float,
                     else => return error.FunctionTypeMismatch,
                 };
+                sum += number;
                 if (!std.math.isFinite(sum)) return error.FunctionTypeMismatch;
+                low = if (low) |current| @min(current, number) else number;
+                high = if (high) |current| @max(current, number) else number;
             }
         }
         if (std.mem.eql(u8, agg.kind, "terms")) {
@@ -380,7 +389,16 @@ fn aggregate(scratch: std.mem.Allocator, provider: d.DecisionProvider, compiled:
             try d.put(scratch, &entry, "buckets", .{ .array = array });
             try d.put(scratch, &output, agg.name, entry);
         } else {
-            const value: Json = if (std.mem.eql(u8, agg.kind, "count")) .{ .integer = @intCast(count) } else if (std.mem.eql(u8, agg.kind, "avg")) (if (count == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(count)) }) else .{ .float = sum };
+            const value: Json = if (std.mem.eql(u8, agg.kind, "count"))
+                .{ .integer = @intCast(count) }
+            else if (std.mem.eql(u8, agg.kind, "avg"))
+                (if (count == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(count)) })
+            else if (std.mem.eql(u8, agg.kind, "min"))
+                (if (low) |value| .{ .float = value } else .null)
+            else if (std.mem.eql(u8, agg.kind, "max"))
+                (if (high) |value| .{ .float = value } else .null)
+            else
+                .{ .float = sum };
             try d.put(scratch, &output, agg.name, value);
         }
     }

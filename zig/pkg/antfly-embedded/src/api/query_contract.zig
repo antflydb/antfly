@@ -3427,6 +3427,7 @@ fn parseQueryRequestWithDeadlineCore(
     }
     if (contract_fields.has_list_filters) req.list_filters = try parseListFiltersAlloc(alloc, effective_body);
     if (contract_fields.has_relation_aggregations) req.relation_aggregations_json = try parseRelationAggregationsAlloc(alloc, effective_body, &req.relation_aggregation_sources);
+    if (req.relation_aggregations_json.len > 0 or req.graph_queries.len > 0) req.captured_relations = try capturedRelationsAlloc(alloc, effective_body, req.relation_aggregations_json, &req.relation_aggregation_sources);
     if (req.list_filters.len > 0) {
         const old_list_filters = req.list_filters;
         const rewritten_list_filters = try alloc.alloc(db_mod.types.ListFilter, old_list_filters.len);
@@ -3467,6 +3468,15 @@ fn parseQueryRequestWithDeadlineCore(
 /// search returns. Reject those stages before semantic resolution or storage
 /// work, rather than returning the widened, unranked candidate window.
 pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const u8) !void {
+    return validateStoragePublicQueryRequestWithOptions(alloc, body, .{});
+}
+
+pub const StorageQueryOptions = struct {
+    /// The caller computes `aggregations.<name>.from` itself (Lite search).
+    relation_aggregations: bool = false,
+};
+
+pub fn validateStoragePublicQueryRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, options: StorageQueryOptions) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const lowered = try query_shape.lowerAlloc(arena.allocator(), body);
@@ -3475,6 +3485,7 @@ pub fn validateStoragePublicQueryRequest(alloc: std.mem.Allocator, body: []const
     };
     try validatePublicQueryEnvelopeValueAlloc(arena.allocator(), root);
     for ([_][]const u8{ "evaluate", "reranker", "pruner", query_shape.relation_aggregations_field }) |name| {
+        if (options.relation_aggregations and std.mem.eql(u8, name, query_shape.relation_aggregations_field)) continue;
         if (root.object.get(name)) |stage| {
             if (stage != .null) return error.UnsupportedQueryRequest;
         }
@@ -11716,8 +11727,8 @@ const GraphNodeIdentitySet = std.HashMapUnmanaged(GraphNodeIdentityKey, void, Gr
 
 fn validateGraphResultRef(ref: []const u8) !void {
     // `$fused_results` and the per-list names are what `$fused` and
-    // `$retrievers.<name>` lower to.
-    inline for (.{ "$query_results", "$fused_results", "$full_text_results", "$embeddings_results" }) |name| {
+    // `$retrievers.<name>` lower to; `$candidates` keeps its public name.
+    inline for (.{ "$query_results", "$fused_results", "$candidates", "$full_text_results", "$embeddings_results" }) |name| {
         if (std.mem.eql(u8, ref, name)) return;
     }
     inline for (.{ "$graph_results.", "$full_text_results.", "$aknn_results.", "$retriever_results." }) |prefix| {
@@ -11789,6 +11800,8 @@ fn freeSearchRequest(alloc: std.mem.Allocator, req: *db_mod.types.SearchRequest)
     freeNamedGraphRetrievers(alloc, req.graph_retrievers);
     freeListFilters(alloc, req.list_filters);
     if (req.relation_aggregations_json.len > 0) alloc.free(@constCast(req.relation_aggregations_json));
+    for (req.captured_relations) |name| alloc.free(name);
+    if (req.captured_relations.len > 0) alloc.free(req.captured_relations);
     if (req.graph_retrievers_json.len > 0) alloc.free(@constCast(req.graph_retrievers_json));
     freeNamedGraphMetricQueries(alloc, req.graph_metric_queries);
     if (req.graph_metric_rerank) |rerank| {
@@ -11919,6 +11932,54 @@ fn parseRelationAggregationsAlloc(alloc: std.mem.Allocator, body: []const u8, so
     return try std.json.Stringify.valueAlloc(alloc, relations, .{});
 }
 
+/// Every relation beyond the page that the request reads, by result set name:
+/// aggregation `from`s and graph `result_ref`s. The coordinator captures these
+/// where they exist (retriever lists and the fused window during fusion, the
+/// candidate window during post-processing).
+fn capturedRelationsAlloc(alloc: std.mem.Allocator, body: []const u8, relation_aggregations_json: []const u8, sources: *db_mod.types.RelationAggregationSources) ![]const []const u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names = std.StringArrayHashMapUnmanaged(void).empty;
+    if (relation_aggregations_json.len > 0) {
+        const relations = try std.json.parseFromSliceLeaky(std.json.Value, a, relation_aggregations_json, .{});
+        for (relations.object.values()) |relation| try names.put(a, relation.object.get("from").?.string, {});
+    }
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return error.InvalidQueryRequest;
+    if (root == .object) if (root.object.get("graph_queries")) |graph| try collectResultRefs(a, graph, &names, 0);
+    var out = std.ArrayListUnmanaged([]const u8).empty;
+    errdefer {
+        for (out.items) |name| alloc.free(name);
+        out.deinit(alloc);
+    }
+    for (names.keys()) |name| {
+        if (!db_mod.types.isCapturedRelationName(name)) continue;
+        if (std.mem.eql(u8, name, "$candidates")) {
+            sources.candidates = true;
+        } else if (std.mem.eql(u8, name, "$fused_results")) {
+            sources.fused = true;
+        } else sources.retrievers = true;
+        try out.append(alloc, try alloc.dupe(u8, name));
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn collectResultRefs(a: std.mem.Allocator, value: std.json.Value, names: *std.StringArrayHashMapUnmanaged(void), depth: usize) !void {
+    if (depth > 64) return error.InvalidQueryRequest;
+    switch (value) {
+        .object => |object| {
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "result_ref") and entry.value_ptr.* == .string) {
+                    try names.put(a, entry.value_ptr.string, {});
+                } else try collectResultRefs(a, entry.value_ptr.*, names, depth + 1);
+            }
+        },
+        .array => |array| for (array.items) |item| try collectResultRefs(a, item, names, depth + 1),
+        else => {},
+    }
+}
+
 fn freeListFilters(alloc: std.mem.Allocator, items: []const db_mod.types.ListFilter) void {
     for (items) |item| {
         alloc.free(item.list);
@@ -11996,7 +12057,9 @@ fn parseNamedFullTextQueriesAlloc(
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const lists = parsed.value.object.get(query_shape.full_text_queries_field) orelse return error.InvalidQueryRequest;
-    if (lists != .array or lists.array.items.len < 2 or lists.array.items.len > 16) return error.InvalidQueryRequest;
+    // One list arrives when a coordinator forwards a single named retriever
+    // (per-component fanouts keep each list's name for fusion and references).
+    if (lists != .array or lists.array.items.len == 0 or lists.array.items.len > 16) return error.InvalidQueryRequest;
     var out = std.ArrayListUnmanaged(db_mod.types.NamedFullTextQuery).empty;
     errdefer {
         freeNamedFullTextQueries(alloc, out.items);
