@@ -108,8 +108,8 @@ fn rebindDocumentDeclaration(a: std.mem.Allocator, raw: []const u8, bindings: []
         }
         const id = lineage.parseServerTableIdentity(source.table_id) orelse return null;
         const target = AudienceBinding.lookup(bindings, id) orelse return null;
-        var identity: [lineage.max_server_table_identity_len]u8 = undefined;
-        source.table_id = try config.arena.allocator().dupe(u8, lineage.formatServerTableIdentity(&identity, target));
+        var target_id_buffer: [lineage.max_server_table_identity_len]u8 = undefined;
+        source.table_id = try config.arena.allocator().dupe(u8, lineage.formatServerTableIdentity(&target_id_buffer, target));
         changed = true;
     }
     return if (changed) try config.canonicalJsonAlloc(a) else null;
