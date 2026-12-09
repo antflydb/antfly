@@ -22714,30 +22714,6 @@ pub const ApiHttpServer = struct {
         }
     }
 
-    const ImpactWitness = struct {
-        key: []const u8,
-        artifact: []const u8,
-        manifest: std.json.Value,
-    };
-
-    fn checkedImpactWitness(row: std.json.Value, key: []const u8, path: []const std.json.Value, witnesses: []const ImpactWitness) !usize {
-        if (path.len == 0 or path[0] != .string) return error.InvalidDependencyState;
-        const index = row.object.get("evidence_ref") orelse return error.InvalidDependencyState;
-        if (index != .integer) return error.InvalidDependencyState;
-        const position = std.math.cast(usize, index.integer) orelse return error.InvalidDependencyState;
-        if (position >= witnesses.len) return error.InvalidDependencyState;
-        const witness = witnesses[position];
-        if (!std.mem.eql(u8, witness.key, key) or !std.mem.eql(u8, witness.artifact, path[0].string)) return error.InvalidDependencyState;
-        if (witness.manifest != .object) return error.InvalidDependencyState;
-        const version = witness.manifest.object.get("version") orelse return error.InvalidDependencyState;
-        if (version != .integer or version.integer <= 0) return error.InvalidDependencyState;
-        if (path.len == 1) {
-            const matched = row.object.get("version") orelse return error.InvalidDependencyState;
-            if (matched != .integer or matched.integer != version.integer) return error.InvalidDependencyState;
-        }
-        return position;
-    }
-
     fn canReadImpactCandidate(
         self: *ApiHttpServer,
         a: std.mem.Allocator,
@@ -22792,6 +22768,7 @@ pub const ApiHttpServer = struct {
         if (!try self.sourceDocumentVisibleToIdentity(table, req.key, caller)) return error.NotFound;
         const context_host = @import("context_host.zig");
         const ctx_sources = @import("antfly_local_sources").storage_db_enrichment_context_sources;
+        const context_wire = @import("antfly_local_sources").storage_db_context_host_wire;
         const tables = try self.contextTablesAlloc(a);
         const source = context_host.findByName(tables, table) orelse return error.TableNotFound;
         const input_identity = try context_host.identityAlloc(a, source.table_id);
@@ -22855,7 +22832,7 @@ pub const ApiHttpServer = struct {
                     const page = try std.json.parseFromSliceLeaky(struct {
                         rows: []std.json.Value,
                         complete: bool,
-                        evidence: []const ImpactWitness = &.{},
+                        evidence: []const context_wire.ImpactWitness = &.{},
                     }, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
                     if (!page.complete) complete = false;
                     const access = try a.alloc(?bool, page.evidence.len);
@@ -22887,7 +22864,7 @@ pub const ApiHttpServer = struct {
                             const items = path.array.items;
                             if (items.len == 0 or items[items.len - 1] != .string or !std.mem.eql(u8, items[items.len - 1].string, row_artifact.string))
                                 return error.InvalidDependencyState;
-                            const index = try checkedImpactWitness(row, row_key.string, items, page.evidence);
+                            const index = try context_wire.checkedImpactWitness(row, row_key.string, items, page.evidence);
                             const witness = page.evidence[index];
                             if (access[index] == null) access[index] = try self.canReadArtifactManifest(a, request, tables, dependent.name, witness.artifact, witness.manifest);
                             if (!access[index].? or !try self.canReadImpactCandidate(a, request, tables, dependent.name, items[1..])) {

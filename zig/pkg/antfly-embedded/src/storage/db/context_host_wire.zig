@@ -87,6 +87,30 @@ pub const ReadRequest = struct {
     max_depth: u32 = 8,
 };
 
+pub const ImpactWitness = struct {
+    key: []const u8,
+    artifact: []const u8,
+    manifest: std.json.Value,
+};
+
+pub fn checkedImpactWitness(row: std.json.Value, key: []const u8, path: []const std.json.Value, witnesses: []const ImpactWitness) !usize {
+    if (path.len == 0 or path[0] != .string) return error.InvalidDependencyState;
+    const index = row.object.get("evidence_ref") orelse return error.InvalidDependencyState;
+    if (index != .integer) return error.InvalidDependencyState;
+    const position = std.math.cast(usize, index.integer) orelse return error.InvalidDependencyState;
+    if (position >= witnesses.len) return error.InvalidDependencyState;
+    const witness = witnesses[position];
+    if (!std.mem.eql(u8, witness.key, key) or !std.mem.eql(u8, witness.artifact, path[0].string)) return error.InvalidDependencyState;
+    if (witness.manifest != .object) return error.InvalidDependencyState;
+    const version = witness.manifest.object.get("version") orelse return error.InvalidDependencyState;
+    if (version != .integer or version.integer <= 0) return error.InvalidDependencyState;
+    if (path.len == 1) {
+        const matched = row.object.get("version") orelse return error.InvalidDependencyState;
+        if (matched != .integer or matched.integer != version.integer) return error.InvalidDependencyState;
+    }
+    return position;
+}
+
 pub const CapturedArtifactInputs = resolution.CapturedArtifactInputs;
 
 pub const ArtifactProjectionEvidence = union(enum) {
@@ -149,4 +173,25 @@ pub fn encodePageAlloc(alloc: Allocator, rows: []const resolution.Row, exhausted
     }
     try out.print(alloc, "],\"exhausted\":{}}}", .{exhausted});
     return out.toOwnedSlice(alloc);
+}
+
+test "reverse lineage rejects a witness for another document or version" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"key":"dependent","path":["brief"],"version":2,"evidence_ref":0}
+    ;
+    var row = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer row.deinit();
+    var manifest = try std.json.parseFromSlice(std.json.Value, a, "{\"version\":2}", .{});
+    defer manifest.deinit();
+    const path = row.value.object.get("path").?.array.items;
+    var witnesses = [_]ImpactWitness{.{ .key = "dependent", .artifact = "brief", .manifest = manifest.value }};
+    try std.testing.expectEqual(@as(usize, 0), try checkedImpactWitness(row.value, "dependent", path, &witnesses));
+    try std.testing.expectError(error.InvalidDependencyState, checkedImpactWitness(row.value, "other", path, &witnesses));
+    row.value.object.getPtr("version").?.* = .{ .integer = 1 };
+    try std.testing.expectError(error.InvalidDependencyState, checkedImpactWitness(row.value, "dependent", path, &witnesses));
+    const request =
+        \\{"mode":"context_read","context":{"op":"artifact_impact_evidence"}}
+    ;
+    try std.testing.expect(try isPrivateArtifactEvidenceRead(a, request));
 }
