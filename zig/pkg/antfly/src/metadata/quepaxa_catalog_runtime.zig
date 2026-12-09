@@ -133,6 +133,7 @@ pub const Server = struct {
         try self.admin.registerStoreReporting(&self.http_server);
         try self.admin.registerSchemaProgress(&self.http_server);
         try self.admin.registerSystemCatalog(&self.http_server);
+        try self.admin.registerSchemaValidation(&self.http_server);
         try self.admin.registerTableRetirement(&self.http_server);
         try self.admin.registerCatalogPublicationChecks(&self.http_server);
         try self.admin.registerCatalogHeads(&self.http_server);

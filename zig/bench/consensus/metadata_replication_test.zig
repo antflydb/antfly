@@ -1013,6 +1013,54 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     defer a.free(recovered_cancellation);
     try std.testing.expectEqualStrings(canceled, recovered_cancellation);
 
+    const schema_discover: CatalogCall = .{ .schema_validation_discover = .{ .group = group, .metadata_incarnation = profile.incarnation, .table = mutation.table_id } };
+    const schema_work: CatalogCall = .{ .schema_validation_work = .{ .group = group, .metadata_incarnation = profile.incarnation } };
+    const schema_lookup: @FieldType(@FieldType(CatalogCall, "schema_validation_receipt_read"), "lookup") = .{
+        .group = group,
+        .table = mutation.table_id,
+        .metadata_incarnation = profile.incarnation,
+        .id = @splat(82),
+        .plan_digest = @splat(83),
+    };
+    const schema_receipt: CatalogCall = .{ .schema_validation_receipt_read = .{ .lookup = schema_lookup, .expected = .admission } };
+    for ([_]CatalogCall{ schema_discover, schema_work, schema_receipt }) |query| {
+        const first = try client.readSystemCatalog(peer_uri, query, 5000, null);
+        defer first.deinit(a);
+        const second = try client.readSystemCatalog(follower_uri, query, 5000, null);
+        defer second.deinit(a);
+        try std.testing.expectEqualStrings(first.body, second.body);
+        switch (query) {
+            .schema_validation_discover => try std.testing.expectEqualStrings("null", first.body),
+            .schema_validation_work => {
+                const page_result = try std.json.parseFromSliceLeaky(struct { len: u8 }, tmp, first.body, .{ .ignore_unknown_fields = true });
+                try std.testing.expectEqual(@as(u8, 0), page_result.len);
+            },
+            .schema_validation_receipt_read => {
+                const result = try std.json.parseFromSliceLeaky(struct { lookup: @TypeOf(schema_lookup), head: ?std.json.Value }, tmp, first.body, .{ .ignore_unknown_fields = true });
+                try std.testing.expectEqualDeep(schema_lookup, result.lookup);
+                try std.testing.expect(result.head == null);
+            },
+            else => unreachable,
+        }
+    }
+    var denied_schema = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/system-catalog", .{follower_uri}),
+        .body = try std.json.Stringify.valueAlloc(tmp, schema_receipt, .{}),
+        .content_type = "application/json",
+    }, credentials.primary);
+    defer denied_schema.deinit(a);
+    try std.testing.expectEqual(403, denied_schema.status);
+    var denied_schema_submit = try antfly.public_api.internal_service_auth.executeRequest(a, transport.executor(), .{
+        .method = .POST,
+        .uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/schema-validation", .{follower_uri}),
+        .body = "{}",
+        .content_type = "application/octet-stream",
+    }, credentials.primary);
+    defer denied_schema_submit.deinit(a);
+    try std.testing.expectEqual(403, denied_schema_submit.status);
+    try std.testing.expectEqualDeep(canceled_cut, try survivor.readCut());
+
     servers[2].?.deinit(shutdown.afterMilliseconds(5000));
     servers[2] = null;
     const admin_uri = try std.fmt.allocPrint(tmp, "{s}/internal/v1/catalog/linearizable-snapshot", .{follower_uri});
@@ -1024,6 +1072,7 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     }, credentials.primary);
     defer no_quorum.deinit(a);
     try std.testing.expectEqual(503, no_quorum.status);
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog(follower_uri, schema_receipt, 5000, null));
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog(follower_uri, fk_prepare, 5000, null));
     try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog(follower_uri, .{ .table_retirement_queue = 0 }, 5000, null));
 }

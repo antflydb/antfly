@@ -1994,6 +1994,26 @@ pub fn schemaValidationOwnerRead(svc: anytype, alloc: std.mem.Allocator, context
     return store.schemaValidationOwnerRead(alloc, svc.metadata_group_id, request);
 }
 
+pub fn callSchemaValidation(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, input: @import("server_call.zig").Call) ![]u8 {
+    return switch (input) {
+        .schema_validation_owner_read => |request| schemaValidationOwnerRead(svc, alloc, context, request),
+        .schema_validation_discover => |request| schemaValidationDiscover(svc, alloc, context, request),
+        .schema_validation_work => |request| schemaValidationWork(svc, alloc, context, request),
+        .schema_validation_status => |request| blk: {
+            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
+            try request.validate();
+            try context.ensureActive();
+            try svc.ensureLinearizableReadWithContext(context);
+            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+            break :blk store.schemaValidationStatusJson(alloc, svc.metadata_group_id, request);
+        },
+        .schema_validation_prepare => |request| schemaValidationPrepare(svc, alloc, context, request),
+        .schema_validation_receipt_read => |request| schemaValidationReceiptRead(svc, alloc, context, request),
+        .schema_validation_submit => |command| submitSchemaValidation(svc, alloc, context, command),
+        else => error.InvalidCatalogMutation,
+    };
+}
+
 test "system catalog schema validation owner reads require narrow authority and preserve binary projection" {
     const ledger = @import("../metadata/schema_validation/read.zig");
     const Fake = struct {
@@ -2968,20 +2988,14 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         .relational_index_begin => |request| beginRelationalIndexPublication(svc, alloc, context, request),
         .relational_index_admission_status => |request| relationalIndexAdmissionStatusJson(svc, alloc, context, request),
         .relational_index_owner_decision => |request| relationalIndexOwnerDecisionJson(svc, alloc, context, request),
-        .schema_validation_owner_read => |request| schemaValidationOwnerRead(svc, alloc, context, request),
-        .schema_validation_discover => |request| schemaValidationDiscover(svc, alloc, context, request),
-        .schema_validation_work => |request| schemaValidationWork(svc, alloc, context, request),
-        .schema_validation_status => |request| blk: {
-            if (!context.setting_admin or !context.schema_validation_authority) return error.Forbidden;
-            try request.validate();
-            try context.ensureActive();
-            try svc.ensureLinearizableReadWithContext(context);
-            const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-            break :blk store.schemaValidationStatusJson(alloc, svc.metadata_group_id, request);
-        },
-        .schema_validation_prepare => |request| schemaValidationPrepare(svc, alloc, context, request),
-        .schema_validation_receipt_read => |request| schemaValidationReceiptRead(svc, alloc, context, request),
-        .schema_validation_submit => |command| submitSchemaValidation(svc, alloc, context, command),
+        .schema_validation_owner_read,
+        .schema_validation_discover,
+        .schema_validation_work,
+        .schema_validation_status,
+        .schema_validation_prepare,
+        .schema_validation_receipt_read,
+        .schema_validation_submit,
+        => callSchemaValidation(svc, alloc, context, input),
         .relational_index_owner_ack => |request| acknowledgeRelationalIndexOwner(svc, alloc, context, request),
         .relational_index_owner_ack_status => |request| relationalIndexOwnerAckStatusJson(svc, alloc, context, request),
         .relational_index_publish_decide => |request| decideRelationalIndexPublication(svc, alloc, context, request),

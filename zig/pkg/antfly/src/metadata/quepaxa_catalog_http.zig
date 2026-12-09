@@ -296,6 +296,14 @@ fn AdapterFor(comptime Group: type) type {
                 _ = try self.ensureDecoderActivation(required);
             }
 
+            fn ensureSubmissionDecoder(self: *@This(), request: operation.RequestContext, required: u16) !void {
+                self.ensureCatalogDecoderActivation(request, required) catch |err| switch (err) {
+                    // Only protocol activation may have been proposed yet.
+                    error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
+                    else => return err,
+                };
+            }
+
             pub fn ensureSqlSequenceDecoderReadyWithContext(self: *@This(), request: operation.RequestContext) !void {
                 const version = if (request.sql_command_fence == null) topology_protocol.sql_sequence_catalog_version else topology_protocol.sql_command_fence_version;
                 return self.ensureCatalogDecoderActivation(request, version);
@@ -541,12 +549,17 @@ fn AdapterFor(comptime Group: type) type {
             const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_table_retirement = command });
             // A document source also needs the scope-retirement decoder
             // when the manifest has no explicit mode marker.
-            session.ensureCatalogDecoderActivation(request, @max(required, topology_protocol.sql_scope_retirement_version)) catch |err| switch (err) {
-                // Only the protocol activation may have been proposed.
-                error.MetadataMutationOutcomeUnknown => return error.MetadataMutationNotApplied,
-                else => return err,
-            };
+            try session.ensureSubmissionDecoder(request, @max(required, topology_protocol.sql_scope_retirement_version));
             return operations.submitTableRetirement(session, a, request, command);
+        }
+
+        fn submitSchemaValidation(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: []const u8) ![]u8 {
+            const ledger = @import("schema_validation/ledger.zig");
+            if (!request.schema_validation_authority or (ledger.requiresAdmissionAuthority(command) and !request.setting_admin)) return error.Forbidden;
+            if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
+            const required = try service.transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_schema_validation = command });
+            try session.ensureSubmissionDecoder(request, required);
+            return @import("../system_catalog/operations.zig").submitSchemaValidation(session, a, request, command);
         }
 
         fn mutateFkInitialCreate(session: *CatalogMutation, a: std.mem.Allocator, request: operation.RequestContext, command: @import("fk_generation_publication.zig").InitialCommand) ![]u8 {
@@ -619,6 +632,14 @@ fn AdapterFor(comptime Group: type) type {
                 .table_retirement_owner_work,
                 => return operations.callTableRetirement(&session, a, request, input),
                 .table_retirement_submit => |command| return retryUnapplied(&session, request, submitTableRetirement, .{ a, request, command }),
+                .schema_validation_owner_read,
+                .schema_validation_discover,
+                .schema_validation_work,
+                .schema_validation_status,
+                .schema_validation_prepare,
+                .schema_validation_receipt_read,
+                => return operations.callSchemaValidation(&session, a, request, input),
+                .schema_validation_submit => |command| return retryUnapplied(&session, request, submitSchemaValidation, .{ a, request, command }),
                 .store_root_enroll => {
                     if (!request.setting_admin) return error.Forbidden;
                     try input.store_root_enroll.validate();

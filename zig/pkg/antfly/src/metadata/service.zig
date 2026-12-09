@@ -3763,8 +3763,14 @@ test "relation mutation admission projects naming capability without materializi
 }
 
 /// Allocation failure aborts admission instead of selecting another floor.
-pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
+pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
     const wire = @import("schema_reader_wire.zig");
+    const ledger = @import("schema_validation/ledger.zig");
+    const schema_validation_floor = if (encoded == .apply_schema_validation) ledger.requiredDecoderVersion(encoded.apply_schema_validation) else 0;
+    const command: metadata_storage.TransitionCommand = switch (encoded) {
+        .apply_schema_validation => |bytes| .{ .apply_schema_validation = ledger.decoderJson(bytes) orelse return metadata_topology_protocol.current_version },
+        else => encoded,
+    };
     const index_proof_envelope = switch (command) {
         .apply_system_catalog, .apply_restore_staging, .apply_fk_initial_create, .apply_fk_generation_publication, .begin_relational_index_publication, .apply_schema_validation => |bytes| bytes,
         .create_restore_job_with_staging => |request| request.plan_json,
@@ -3780,7 +3786,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         if (wire.catalogMarkers(command.apply_restore_staging) == null) return metadata_topology_protocol.current_version;
         return @max(index_proof_version, metadata_topology_protocol.restore_reservation_outcome_version);
     }
-    var required = @max(index_proof_version, try transitionBaseDecoderVersion(a, command));
+    var required = @max(index_proof_version, schema_validation_floor, try transitionBaseDecoderVersion(a, command));
     switch (command) {
         .apply_system_catalog => |bytes| {
             const Mutation = struct {
@@ -3875,6 +3881,26 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command
         else => {},
     }
     return required;
+}
+
+test "system catalog schema validation inspects framed manifests for decoder capabilities" {
+    const protocol = metadata_topology_protocol;
+    const fixtures = [_]struct { json: []const u8, version: u16 }{
+        .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"not_null\":[\"score\"]}}}}", .version = protocol.schema_validation_publication_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"retirement_root\":{}}}}", .version = protocol.table_retirement_survivors_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"selection\":{\"partition_membership\":{}}}}}", .version = protocol.sql_partition_membership_version },
+        .{ .json = "{\"begin\":{\"plan\":{\"required_indexes\":[{}]}}}", .version = protocol.sql_document_view_indexes_version },
+    };
+    const magic = "SVBI\x01\x00\x00\x00";
+    for (fixtures) |fixture| {
+        var frame: [512]u8 = @splat(0xff);
+        @memcpy(frame[0..8], magic);
+        std.mem.writeInt(u32, frame[8..12], @intCast(fixture.json.len), .little);
+        std.mem.writeInt(u32, frame[12..16], 1, .little);
+        @memcpy(frame[16..][0..fixture.json.len], fixture.json);
+        try std.testing.expectEqual(fixture.version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_schema_validation = &frame }));
+    }
+    try std.testing.expectEqual(protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_schema_validation = magic }));
 }
 
 // Decode only table features relevant to admission. Field types come from the
