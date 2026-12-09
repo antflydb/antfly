@@ -189,6 +189,10 @@ fn monotonicNowNs() u64 {
     }
 }
 
+fn metalPrefillTimestamp(phase: []const u8, rows: usize) void {
+    debugPrint("metal_prefill_cpu: phase={s} rows={d} monotonic_ns={d}\n", .{ phase, rows, monotonicNowNs() });
+}
+
 fn cudaPrefillProfileEnabled() bool {
     return !is_freestanding and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREFILL_PROFILE");
 }
@@ -728,6 +732,8 @@ pub const DecodeContext = struct {
     /// projections operate on the complete tensor without padding.
     packed_query_lengths: ?[]const usize = null,
     packed_terminal_rows: ?*PackedTerminalRows = null,
+    /// Intermediate Metal A4B prompt chunks only consume writes to paged KV.
+    discard_a4b_prefill_tail: bool = false,
     packed_recurrent_groups: ?*usize = null,
     packed_recurrent_rows: ?*usize = null,
     packed_attention_groups: ?*usize = null,
@@ -873,7 +879,16 @@ pub fn forwardHiddenOnly(
         decode_context,
         &deepseek_v4_decode_context_storage,
     );
-    const hidden_result = try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, effective_decode_context, ple_vectors);
+    var cache_context: DecodeContext = undefined;
+    const context = if (cb.kind() == .metal and batch == 1 and query_seq_len > 1 and
+        effective_decode_context != null and effective_decode_context.?.attention_mode == .paged_prefill and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and getenvBool("ANTFLY_METAL_A4B_DISCARD_PREFILL_TAIL"))
+    blk: {
+        cache_context = effective_decode_context.?.*;
+        cache_context.discard_a4b_prefill_tail = true;
+        break :blk &cache_context;
+    } else effective_decode_context;
+    const hidden_result = try forwardFinalHiddenTensorFromEmbeddings(cb, allocator, config, hidden, batch, seq_len, context, ple_vectors);
     cb.free(hidden_result.hidden);
 }
 
@@ -3486,6 +3501,10 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // Ownership transfers before every fallible preparation step. Positioned
     // absolute embeddings obey the declared context, not a historical stack size.
     if (config.position_encoding == .absolute and seq_len > config.max_position_embeddings) return error.SequenceTooLong;
+    const trace_cpu = cb.kind() == .metal and provided_decode_context != null and
+        provided_decode_context.?.attention_mode == .paged_prefill and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_CPU_TRACE");
+    const trace_rows = if (provided_decode_context) |dc| dc.query_sequence_len else seq_len;
+    if (trace_cpu) metalPrefillTimestamp("hidden_ready", trace_rows);
     var forward_kv: ?@import("../execution/forward_kv_reuse.zig").Scope = null;
     defer if (forward_kv) |*scope| scope.deinit();
     var complete_context = if (provided_decode_context) |context| context.* else DecodeContext{ .total_sequence_len = seq_len, .query_sequence_len = seq_len, .kv_sequence_len = seq_len };
@@ -3604,12 +3623,17 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         decode_context != null and decode_context.?.attention_mode == .paged_prefill and query_seq_len > 1 and
         gemma4_runtime.isQualifiedA4bArchitecture(config) and a4b_feature_flags.highMemoryFastPathEnabled() and
         !getenvBool("ANTFLY_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME");
-    const prefill_frame_layers: usize = if (a4b_metal_prefill)
-        std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
-            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, 8)
-    else
-        1;
+    const prefill_frame_layers: usize = if (a4b_metal_prefill) blk: {
+        // Retain the existing envelope unless the resident frame-size pilot is enabled.
+        const limit: usize = if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_LARGE_FRAMES"))
+            @max(8, config.num_hidden_layers)
+        else
+            8;
+        break :blk std.math.clamp(platform.env.getenvUsize("ANTFLY_INFERENCE_METAL_PREFILL_LAYERS_PER_FRAME") orelse
+            @as(usize, if (getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_PAIR_LAYERS")) 2 else 1), 1, limit);
+    } else 1;
     const group_prefill_layers = prefill_frame_layers > 1;
+    if (trace_cpu) metalPrefillTimestamp("frame_begin", trace_rows);
     var a4b_frame: Submission = if (frame_needed or group_prefill_layers) try Submission.begin(cb) else .{ .backend = cb };
     defer a4b_frame.deinit();
     if (a4b_frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(if (group_prefill_layers) .prefill else .decode);
@@ -3720,6 +3744,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     // 3. Decoder blocks
     const eval_stride = decoderLayerEvalStride(config, decode_context);
     prefetchGemmaCudaLayerWindow(cb, config, 0);
+    if (trace_cpu) metalPrefillTimestamp("first_layer_begin", trace_rows);
     for (0..config.num_hidden_layers) |layer| {
         if (shared_boundary != null and layer == shared_boundary.?) {
             if (output == .kv_only) break;
@@ -3784,6 +3809,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
                 }
             };
         }
+        if (trace_cpu and layer == 0) metalPrefillTimestamp("first_layer_encoded", trace_rows);
         var new_hidden = block_hidden;
         var owns_new_hidden = new_hidden != hidden;
         errdefer if (owns_new_hidden) cb.free(new_hidden);
@@ -3828,6 +3854,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
             owns_hidden = true;
         }
         if (group_prefill_layers and a4b_frame.owns and (layer + 1) % prefill_frame_layers == 0 and layer + 1 < config.num_hidden_layers) {
+            if (trace_cpu) metalPrefillTimestamp("frame_finish_begin", trace_rows);
             try a4b_frame.finish();
             for (deferred_a4b_hidden_frees.items) |tensor| cb.free(tensor);
             deferred_a4b_hidden_frees.clearRetainingCapacity();
@@ -3932,6 +3959,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     try cb.debugCudaTraceTensor("gpt.final_hidden", hidden);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "final_norm", null, hidden, hidden_size);
     if (a4b_frame.owns) {
+        if (trace_cpu) metalPrefillTimestamp("frame_finish_begin", trace_rows);
         try a4b_frame.finish();
         for (deferred_a4b_hidden_frees.items) |tensor| cb.free(tensor);
         deferred_a4b_hidden_frees.clearRetainingCapacity();
@@ -7635,6 +7663,13 @@ fn decoderBlockImpl(
             try applyAttentionWithCleanup(cb, config, Q_for_attn, K_attn, V_normed, batch, seq_len, num_heads, num_kv_heads, head_dim, layer, kv_layer_index, shares_kv, decode_context, raw_overrides.cleanup);
         defer freeTensorWithCleanup(cb, attn_out, raw_overrides.cleanup);
         debug_timing_stats.attention_core_nanos += @intCast(monotonicNowNs() - attn_core_started_at);
+        if (decode_context) |dc| {
+            if (dc.discard_a4b_prefill_tail and layer + 1 == config.num_hidden_layers and trace_sink == null) {
+                // The caller discards the hidden tensor. Return an owned view so
+                // frame completion and tensor retirement follow the ordinary path.
+                return cb.sliceRows2D(allocator, hidden, 0, total, hidden_size);
+            }
+        }
         // This consumer has no output rows, but the ordinary attention call
         // above must finish publishing every page's K/V before dropping the
         // pointwise tail. Metal keeps the command frame's normal completion.
@@ -7754,7 +7789,7 @@ fn decoderBlockImpl(
                 //
                 // Shared expert path: RMSNorm → dense FFN → RMSNorm
                 var norm_started_at = monotonicNowNs();
-                const parallel_ffn_norms = try applyGemmaParallelFfnPreNorms(cb, allocator, config, sa_out, layer);
+                const parallel_ffn_norms = try applyGemmaParallelFfnPreNorms(cb, allocator, config, sa_out, layer, total);
                 defer if (parallel_ffn_norms) |norms| {
                     freeTensorWithCleanup(cb, norms.first, raw_overrides.cleanup);
                     freeTensorWithCleanup(cb, norms.second, raw_overrides.cleanup);
@@ -8476,6 +8511,9 @@ pub fn lookupScaledTokenEmbeddings(
     total: usize,
     hidden_size: usize,
 ) !CT {
+    const trace_cpu = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_CPU_TRACE");
+    if (trace_cpu) metalPrefillTimestamp("embedding_begin", total);
+    defer if (trace_cpu) metalPrefillTimestamp("embedding_encoded", total);
     const scale = config.tokenEmbeddingScale();
     if (try cb.embeddingLookupScaled(embed_w, input_ids, total, hidden_size, scale)) |scaled| return scaled;
     const embedded = try cb.embeddingLookup(embed_w, input_ids, total, hidden_size);
@@ -11899,6 +11937,8 @@ fn moeFeedForwardInner(
     // optional whole-MoE contract. In particular, qualified Gemma A4B uses
     // gelu_new rather than SiLU.
     if (cb.kind() != .graph and cb.vtable.runMoeBlock != null) {
+        const trace_moe_weights = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
+        const weights_start = if (trace_moe_weights) monotonicNowNs() else 0;
         const w1 = try optionalMoeExpertWeight(cb, config, layer, 0, "w1", name_buf);
         defer if (w1) |w| cb.free(w);
         const w3 = try optionalMoeExpertWeight(cb, config, layer, 0, "w3", name_buf);
@@ -11911,6 +11951,9 @@ fn moeFeedForwardInner(
                 break :blk try optionalModelWeight(cb, config, sn);
             };
             defer if (expert_scale_ct) |s| cb.free(s);
+            if (trace_moe_weights) std.debug.print("metal_routed_prefill_weights: layer={d} rows={d} lookup_ns={d}\n", .{
+                layer, total, monotonicNowNs() -| weights_start,
+            });
             if (try cb.runMoeBlock(&.{
                 .layer_index = layer,
                 .input = input,
@@ -12449,6 +12492,7 @@ fn runGroupedExpertBatch(
 ) !bool {
     const started_at = monotonicNowNs();
     if (cb.vtable.moeLinearNoBias == null) return false;
+    if (cb.kind() == .native and !gemma4_runtime.isQualifiedA4bArchitecture(config)) return false;
     if (grouped.rows.len == 0) return true;
 
     const batch_size = grouped.rows.len;
@@ -13049,8 +13093,13 @@ fn applyGemmaParallelFfnPreNorms(
     config: Config,
     hidden: CT,
     layer: usize,
+    rows: usize,
 ) !?ops.RmsNormTripleResult {
-    if (!a4bParallelFfnFusionEnabled(
+    const ordered_prefill = cb.kind() == .metal and rows > 32 and rows <= 896 and
+        gemma4_runtime.isQualifiedA4bArchitecture(config) and
+        getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
+        !getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+    if (!ordered_prefill and !a4bParallelFfnFusionEnabled(
         cb,
         "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
         "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",

@@ -1054,6 +1054,7 @@ const ProjectorWeights = struct {
     /// cache); null for callers that bring a bare GGUF store.
     owner: ?*ProjectorStore,
     entries: std.StringHashMapUnmanaged(CT) = .empty,
+    compact_bf16_projections: std.StringHashMapUnmanaged(@import("../backends/metal_tensor.zig").MetalTensor) = .empty,
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, gguf: *tensor_store_mod.GgufStore, owner: ?*ProjectorStore) ProjectorWeights {
         return .{ .cb = cb, .allocator = allocator, .gguf = gguf, .owner = owner };
@@ -1184,6 +1185,37 @@ const ProjectorWeights = struct {
         return tensor;
     }
 
+    fn compactBf16Projection(self: *ProjectorWeights, input: CT, name: []const u8, rows: usize, in_dim: usize, out_dim: usize) !?CT {
+        if (comptime !@import("build_options").enable_metal) return null;
+        const reference = @import("diffusion_gemma_mps_reference.zig");
+        if (rows < 2 or !reference.compactVisionWeightsEnabled()) return null;
+        const gguf = self.gguf orelse return null;
+        if (!std.mem.startsWith(u8, name, "v.") and !std.mem.eql(u8, name, "mm.input_projection.weight")) return null;
+        if (self.compact_bf16_projections.getPtr(name)) |weight| {
+            return reference.linearResidentBf16(self.cb, input, weight, rows, in_dim, out_dim);
+        }
+
+        const tensors = gguf.tensorStore();
+        var ref = try tensors.describeTensor(self.allocator, name);
+        defer ref.deinit(self.allocator);
+        const mapped = tensors.mappedGgufDense(&ref) orelse return null;
+        if (mapped.dtype != .bf16 or !std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim })) return null;
+        try self.cb.checkExecutionControl();
+        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+        if (!Metal.acceptsEmbeddingStage(self.cb)) return null;
+        var weight = try Metal.uploadBf16ProjectionBytes(self.cb, mapped.payload, out_dim, in_dim);
+        errdefer weight.deinit();
+        const output = (try reference.linearResidentBf16(self.cb, input, &weight, rows, in_dim, out_dim)) orelse {
+            weight.deinit();
+            return null;
+        };
+        errdefer self.cb.free(output);
+        const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
+        try self.compact_bf16_projections.put(self.allocator, key, weight);
+        return output;
+    }
+
     fn cudaWeightKey(self: *const ProjectorWeights, buffer: []u8, layout: []const u8, name: []const u8) ?[]const u8 {
         const owner = self.owner orelse return null;
         if (self.cb.kind() != .cuda or (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY") and
@@ -1234,6 +1266,15 @@ const ProjectorWeights = struct {
         }
         self.entries.deinit(self.allocator);
         self.entries = .empty;
+        // Only Metal builds can populate this cache or release its SDK buffers.
+        if (comptime !@import("build_options").enable_metal) return;
+        var compact = self.compact_bf16_projections.iterator();
+        while (compact.next()) |entry| {
+            entry.value_ptr.deinit();
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.compact_bf16_projections.deinit(self.allocator);
+        self.compact_bf16_projections = .empty;
     }
 
     /// The cached tensor for `name`, loading it through `load` on a miss.
@@ -8320,6 +8361,13 @@ fn feedForward(
     layer: usize,
     buf: *[128]u8,
 ) !CT {
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const select_cuda_layer = @import("build_options").enable_cuda and cb.kind() == .cuda and
+        total == 2268 and cfg.vision_hidden == 1152 and cfg.intermediate_size == 4304 and !store.diffusionSource();
+    const previous_layer = if (select_cuda_layer) cuda.setVideoFfnProjectionLayer(layer) else null;
+    defer if (select_cuda_layer) {
+        _ = cuda.setVideoFfnProjectionLayer(previous_layer);
+    };
     if (visionFollowup(cb, store, cfg)) if (try cb.runEmbeddingVisionFFN(input, layer)) |out| return out;
     if (cfg.require_prepared_vision) return error.PreparedVisionUnavailable;
     if (cfg.embedding_gemma2_f32_attention and store.gguf == null) {
@@ -9048,11 +9096,14 @@ fn linearNoBiasScalarClipped(
     }
     defer if (free_linear_input) cb.free(linear_input);
 
-    const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-    const output = if (metal_source)
-        try @import("diffusion_gemma_mps_reference.zig").linear(cb, linear_input, weight, rows, in_dim, out_dim)
-    else
-        try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
+    const output = projection: {
+        if (metal_source) if (try store.compactBf16Projection(linear_input, weight_name, rows, in_dim, out_dim)) |compact_result|
+            break :projection compact_result;
+        const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
+        if (metal_source)
+            break :projection try @import("diffusion_gemma_mps_reference.zig").linear(cb, linear_input, weight, rows, in_dim, out_dim);
+        break :projection try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
+    };
     errdefer cb.free(output);
     if (silu_output) {
         if (!audioHostOps().clamp) if (try cb.clampSilu(output, spec.output_min, spec.output_max)) |fused| {

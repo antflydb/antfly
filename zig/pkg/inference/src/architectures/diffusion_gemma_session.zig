@@ -201,8 +201,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
             }
             errdefer if (self.projector) |source| source.close();
-            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a);
+            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a, mps.select(self.store));
             errdefer if (self.source_provider) |*provider| provider.close();
+            if (self.source_provider) |*provider| try provider.activate();
+            defer if (self.source_provider) |*provider| provider.deactivate();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
             return self.asSession();
         }

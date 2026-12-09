@@ -1,0 +1,461 @@
+{
+  "host": "Stinkbug, Apple M4 Max 36 GiB",
+  "binary_sha256": "f66d909376de962f7d759cf7e6ab77a395c5bf60bfb596c8a8d09bfa322faaef",
+  "model": "Gemma 4 26B-A4B Q4_0 GGUF, F16 KV, resident 14500 MiB",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_sha256_le_i32": {
+    "870": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "3750": "454fb88ba449aea125e34723264c67d150d1efa9ff77e5835d450971a24f89e2"
+  },
+  "scope": "Stinkbug short screen, 32 natural tokens per arm, resident model. The 870-row control uses the 2-query x 2-head ordered attention qualification tile (25 dispatches where counted). At 3750 the established alternative long prompt uses 896/896/896/896/166 row chunks and the qualified long paired-head schedule. Wall includes loading, first-use Metal shader compilation, 32 tokens and exit. Single arms bracketed by controls; no speed claim against llama.cpp.",
+  "candidates": {
+    "rms": "existing PREFILL_RMS_FOUR_ROWS switch; a marker was only reported on the long workload",
+    "dense": "existing PREFILL_PACKED_DENSE_Q4 switch",
+    "rms8": "first eight-row RMS dispatch prototype; it only intercepted explicit four-row threadgroup dispatches",
+    "xpose": "transpose dequantized Q4 weight tiles in threadgroup memory, request transposed simdgroup_load, original accumulation order",
+    "rms-2/4/8": "two, four, or eight lanes per row within 128-thread groups on both dispatch entry points; preserve the original sequential FP32 sum and broadcast within each row",
+    "cols": "128 output columns by 32 prompt rows; eight SIMD groups and 16 KiB scratch; each 32x16 subtile keeps the original MMA loop and order"
+  },
+  "artifacts": "Stinkbug /Users/ajroetker/antfly/.benchmark-results/a4b/goal-dense-rms-paired contains MSL, measurement sources, runner, stdout and JSON timings.",
+  "decision": "End the screen at 32 natural tokens. No Q4 tile improved whole prefill. Eight-lane RMS saved 14\u201317 ms at 870 (211 dispatches) and regressed 23\u201327 ms at 3750 (1055 dispatches). The 128-column matrix tile regressed 24\u201325 ms and 106 ms respectively. Leave runtime dispatch unchanged.",
+  "receipts": [
+    {
+      "file": "report-870,3750.json",
+      "sha256": "1065a7988cdccf1209a463f4503ff7b755d8bd060e3ff4082800f6abcfef8cef",
+      "runs": [
+        {
+          "rows": 870,
+          "arm": "ctrl",
+          "prefill_ms": 936,
+          "decode_ms": 463,
+          "wall_s": 1.6540682499762625,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rms",
+          "prefill_ms": 933,
+          "decode_ms": 463,
+          "wall_s": 1.6461376670049503,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "dense",
+          "prefill_ms": 929,
+          "decode_ms": 463,
+          "wall_s": 1.6458075419068336,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "ctrl2",
+          "prefill_ms": 929,
+          "decode_ms": 463,
+          "wall_s": 1.6217087080003694,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "ctrl",
+          "prefill_ms": 3570,
+          "decode_ms": 463,
+          "wall_s": 4.2780260420404375,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": []
+        },
+        {
+          "rows": 3750,
+          "arm": "rms",
+          "prefill_ms": 3596,
+          "decode_ms": 463,
+          "wall_s": 4.308781542000361,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "metal_prefill_rms_four_rows: rows=896 hidden=2816"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "dense",
+          "prefill_ms": 3743,
+          "decode_ms": 463,
+          "wall_s": 4.442978832987137,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "metal_prefill_packed_dense_q4: rows=896 in=2816 out=4096"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "ctrl2",
+          "prefill_ms": 3569,
+          "decode_ms": 463,
+          "wall_s": 4.281996332923882,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": []
+        }
+      ]
+    },
+    {
+      "file": "tile-report-870,3750.json",
+      "sha256": "b6186d6c1df1f9fffbaddf56a6833a7b5839bdc670510241e5f3b7b9e9feb430",
+      "runs": [
+        {
+          "rows": 870,
+          "arm": "base",
+          "prefill_ms": 928,
+          "decode_ms": 462,
+          "wall_s": 2.031717083067633,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rms8",
+          "prefill_ms": 933,
+          "decode_ms": 464,
+          "wall_s": 5.993712707888335,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "xpose",
+          "prefill_ms": 932,
+          "decode_ms": 464,
+          "wall_s": 6.041669665952213,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "dense_transpose_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "base2",
+          "prefill_ms": 931,
+          "decode_ms": 464,
+          "wall_s": 1.644438665942289,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "base",
+          "prefill_ms": 3580,
+          "decode_ms": 463,
+          "wall_s": 4.292532708030194,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": []
+        },
+        {
+          "rows": 3750,
+          "arm": "rms8",
+          "prefill_ms": 3628,
+          "decode_ms": 463,
+          "wall_s": 6.500520249945112,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "metal_prefill_rms_four_rows: rows=896 hidden=2816"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "xpose",
+          "prefill_ms": 3583,
+          "decode_ms": 464,
+          "wall_s": 6.49905199999921,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "dense_transpose_diagnostic compiled"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "base2",
+          "prefill_ms": 3572,
+          "decode_ms": 464,
+          "wall_s": 4.2884523330722,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": []
+        }
+      ]
+    },
+    {
+      "file": "rms-report-870,3750.json",
+      "sha256": "685da22a12388a978d4cb14858e3ccd146b17793e9cc66cb0452c4a32a8d92c2",
+      "runs": [
+        {
+          "rows": 870,
+          "arm": "rbase",
+          "prefill_ms": 931,
+          "decode_ms": 464,
+          "wall_s": 2.0312677909387276,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rms-4",
+          "prefill_ms": 919,
+          "decode_ms": 465,
+          "wall_s": 5.979571542004123,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=211"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rms-2",
+          "prefill_ms": 921,
+          "decode_ms": 464,
+          "wall_s": 1.6551155829802155,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=211"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rms-8",
+          "prefill_ms": 914,
+          "decode_ms": 463,
+          "wall_s": 1.6460308330133557,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=211"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "rbase2",
+          "prefill_ms": 928,
+          "decode_ms": 464,
+          "wall_s": 1.6405419589718804,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "rbase",
+          "prefill_ms": 3570,
+          "decode_ms": 464,
+          "wall_s": 4.286190084065311,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "paired_rows_heads_dispatches: 0 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "rms-4",
+          "prefill_ms": 3629,
+          "decode_ms": 463,
+          "wall_s": 6.515047458000481,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "metal_prefill_rms_four_rows: rows=896 hidden=2816",
+            "paired_rows_heads_dispatches: 0 rms_hits=1055"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "rms-2",
+          "prefill_ms": 3649,
+          "decode_ms": 464,
+          "wall_s": 4.381805375101976,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "metal_prefill_rms_four_rows: rows=896 hidden=2816",
+            "paired_rows_heads_dispatches: 0 rms_hits=1055"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "rms-8",
+          "prefill_ms": 3597,
+          "decode_ms": 463,
+          "wall_s": 4.325246416963637,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "rms_lane_diagnostic compiled",
+            "metal_prefill_rms_four_rows: rows=896 hidden=2816",
+            "paired_rows_heads_dispatches: 0 rms_hits=1055"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "rbase2",
+          "prefill_ms": 3574,
+          "decode_ms": 462,
+          "wall_s": 4.285692417062819,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "paired_rows_heads_dispatches: 0 rms_hits=0"
+          ]
+        }
+      ]
+    },
+    {
+      "file": "cols-report-870,3750.json",
+      "sha256": "0bf9192bd4001704612b13f796b5d713fab69e86980073da98410f8cf2208400",
+      "runs": [
+        {
+          "rows": 870,
+          "arm": "basecol",
+          "prefill_ms": 928,
+          "decode_ms": 462,
+          "wall_s": 2.0987527910619974,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "cols",
+          "prefill_ms": 953,
+          "decode_ms": 465,
+          "wall_s": 6.083852250012569,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "dense_columns_diagnostic compiled",
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=92"
+          ]
+        },
+        {
+          "rows": 870,
+          "arm": "colcheck",
+          "prefill_ms": 929,
+          "decode_ms": 465,
+          "wall_s": 1.6467045419849455,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+          "markers": [
+            "ordered_hd256_diagnostic library=compiled",
+            "metal_prefill_ordered_query_pair: rows=870",
+            "paired_rows_heads_dispatches: 25 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "basecol",
+          "prefill_ms": 3572,
+          "decode_ms": 464,
+          "wall_s": 4.287771499948576,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "paired_rows_heads_dispatches: 0 rms_hits=0"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "cols",
+          "prefill_ms": 3678,
+          "decode_ms": 464,
+          "wall_s": 6.557968458044343,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "dense_columns_diagnostic compiled",
+            "paired_rows_heads_dispatches: 0 rms_hits=472"
+          ]
+        },
+        {
+          "rows": 3750,
+          "arm": "colcheck",
+          "prefill_ms": 3572,
+          "decode_ms": 463,
+          "wall_s": 4.300807457999326,
+          "frozen_prefix_ids": 32,
+          "output_sha256_le_i32": "921d18b3044c380a6f855782648cac0119ffe34b3c97699d6a712e0668d117e8",
+          "markers": [
+            "paired_rows_heads_dispatches: 0 rms_hits=0"
+          ]
+        }
+      ]
+    }
+  ]
+}

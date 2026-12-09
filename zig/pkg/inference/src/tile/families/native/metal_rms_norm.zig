@@ -37,6 +37,7 @@ pub const source_1 =
         \\
         \\
         ,
+        program.metal(norm.metal_ordered_packed_rms_inverse),
         program.metal(norm.metalSerialRms("antfly_apply_rms_norm_rows", true, "antfly_metal_apply_row_norm_params")),
         program.metal(
             \\kernel void antfly_apply_rms_norm_rows_reduce(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_metal_apply_row_norm_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {
@@ -58,6 +59,24 @@ pub const source_3 =
         \\kernel void antfly_norm_clamp(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant antfly_norm_clamp_params &p [[buffer(3)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
         \\    threadgroup float shmem[32];
         \\    antfly_rms_norm_simd4_impl<true>(input, weight, output, p.rows, p.dim, p.eps, p.flags, p.lo, p.hi, shmem, tid, tpg, simd_group, simd_lane, row);
+        \\}
+        \\kernel void antfly_rms_norm_rows_triple_ordered_packed(device const packed_float4 *input [[buffer(0)]],
+        \\    device const packed_float4 *first_weight [[buffer(1)]], device const packed_float4 *second_weight [[buffer(2)]],
+        \\    device const packed_float4 *third_weight [[buffer(3)]], device packed_float4 *first_output [[buffer(4)]],
+        \\    device packed_float4 *second_output [[buffer(5)]], device packed_float4 *third_output [[buffer(6)]],
+        \\    constant antfly_metal_apply_row_norm_params &p [[buffer(7)]],
+        \\    uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+        \\    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;
+        \\    uint columns = p.hidden_size / 4u;
+        \\    uint base = row * columns;
+        \\    float inv_rms = lane == 0u ? antfly_ordered_packed_rms_inverse(input + base, p.hidden_size, p.eps) : 0.0f;
+        \\    inv_rms = simd_broadcast_first(inv_rms);
+        \\    for (uint i = lane; i < columns; i += 32u) {
+        \\        float4 normalized = float4(input[base + i]) * inv_rms;
+        \\        first_output[base + i] = normalized * float4(first_weight[i]);
+        \\        second_output[base + i] = normalized * float4(second_weight[i]);
+        \\        third_output[base + i] = normalized * float4(third_weight[i]);
+        \\    }
         \\}
         \\kernel void antfly_apply_rms_norm_rows_triple_simd4_reduce(device const float *input [[buffer(0)]], device const float *first_weight [[buffer(1)]], device const float *second_weight [[buffer(2)]], device const float *third_weight [[buffer(3)]], device float *first_output [[buffer(4)]], device float *second_output [[buffer(5)]], device float *third_output [[buffer(6)]], constant antfly_metal_apply_row_norm_params &p [[buffer(7)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint simd_group [[simdgroup_index_in_threadgroup]], uint simd_lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
         \\    if (row >= p.rows || p.hidden_size == 0u || (p.hidden_size & 3u) != 0u) return;

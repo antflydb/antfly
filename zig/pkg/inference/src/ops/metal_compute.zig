@@ -6021,6 +6021,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
+    /// Preserve the BF16 bit pattern in a device allocation for callers
+    /// with an explicit BF16 projection contract. The i16 storage is opaque.
+    pub fn uploadBf16ProjectionBytes(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize) !MetalTensor {
+        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
+        const elements = try std.math.mul(usize, rows, cols);
+        if (payload.len != try tensor_mod.DType.bf16.byteCount(elements)) return error.InvalidTensorShape;
+        const dims = [_]i32{
+            std.math.cast(i32, rows) orelse return error.InvalidTensorShape,
+            std.math.cast(i32, cols) orelse return error.InvalidTensorShape,
+        };
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
+        var weight = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), .i16, .shared, &dims);
+        errdefer weight.deinit();
+        try weight.uploadBytes(payload);
+        return weight;
+    }
+
     pub fn copyBf16Matrix(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize) !CT {
         if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
         const elements = try std.math.mul(usize, rows, cols);
@@ -7962,8 +7980,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .in_dim = in_dim,
             .out_dim = flat_out_dim,
         };
-        if (if (self.livePreparedSlot("dynamic_linear_slots", .linear, key)) |entry| @as(?usize, entry.slot) else null) |slot| {
-            const descriptor = (try metal_runtime.decoderRuntimePreparePackedMoeLinear(self.provider_impl, storage, slot, in_dim, out_dim)) orelse return null;
+        if (self.livePreparedSlot("dynamic_linear_slots", .linear, key)) |entry| {
+            const slot = entry.slot;
+            const reuse_published_mapping = getenvBool("ANTFLY_INFERENCE_METAL_REUSE_PACKED_MOE_BINDING") and
+                self.provider_impl.raw_linear_slot_model_buffer_bound[slot] and
+                entry.generation == metal_runtime.antfly_metal_prepared_binding_generation(self.provider_impl.raw_decode_runtime, .linear, slot);
+            const descriptor = (try metal_runtime.decoderRuntimePreparePackedMoeLinear(self.provider_impl, storage, slot, in_dim, out_dim, reuse_published_mapping)) orelse return null;
+            if (reuse_published_mapping) return descriptor;
             self.dynamic_linear_slots.getPtr(key).?.* = CachedPreparedSlot.capture(self.provider_impl, .linear, slot, 0);
             return descriptor;
         }
@@ -7974,6 +7997,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             slot,
             in_dim,
             out_dim,
+            false,
         )) orelse return null;
         try self.dynamic_linear_slots.put(self.allocator, key, CachedPreparedSlot.capture(self.provider_impl, .linear, slot, 0));
         return descriptor;
@@ -8120,12 +8144,60 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return storage;
     }
 
+    const MoeStagingFile = struct {
+        bytes: []const u8,
+        fd: std.posix.fd_t,
+        bytes_read: usize = 0,
+    };
+
+    fn contiguousMoeQ4Rows(
+        storage: *const QuantizedStorage,
+        expert: u32,
+        out_dim: usize,
+        row_offset: usize,
+        meta: quant_codec.PackedExpertLinearMeta,
+        projection_bytes: usize,
+    ) !?[]const u8 {
+        if (out_dim == 0) return null;
+        const first = try quant_codec.packedExpertLinearRowBlockBase(meta, expert, 0, row_offset);
+        const last = try quant_codec.packedExpertLinearRowBlockBase(meta, expert, out_dim - 1, row_offset);
+        if (last < first or last - first != projection_bytes / meta.block_size - meta.row_blocks) return null;
+        const offset = try std.math.mul(usize, first, meta.block_size);
+        if (offset > storage.raw_bytes.len or projection_bytes > storage.raw_bytes.len - offset) {
+            return error.A4bMetalRouteUnavailable;
+        }
+        return storage.raw_bytes[offset..][0..projection_bytes];
+    }
+
+    fn contiguousMoeQ4FileOffset(
+        file: MoeStagingFile,
+        storage: *const QuantizedStorage,
+        expert: u32,
+        in_dim: usize,
+        out_dim: usize,
+        projection_bytes: usize,
+    ) !?usize {
+        const view = storage.packed_expert orelse return error.A4bMetalRouteUnavailable;
+        const meta = try quant_codec.packedExpertLinearMeta(
+            storage.shape,
+            @intCast(view.expert_axis),
+            expert,
+            in_dim,
+            out_dim,
+            storage.tensor_type,
+        );
+        const source = (try contiguousMoeQ4Rows(storage, expert, out_dim, @intCast(view.row_offset), meta, projection_bytes)) orelse return null;
+        return @import("../util/c_file.zig").mappedSliceOffset(file.bytes, source);
+    }
+
     fn copyPackedMoeQ4Projection(
         storage: *const QuantizedStorage,
         expert: u32,
         in_dim: usize,
         out_dim: usize,
         destination: []u8,
+        copy_contiguous: bool,
+        staging_file: ?*MoeStagingFile,
     ) !void {
         const packed_view = storage.packed_expert orelse return error.A4bMetalRouteUnavailable;
         const meta = try quant_codec.packedExpertLinearMeta(
@@ -8139,6 +8211,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const row_bytes = try std.math.mul(usize, meta.row_blocks, meta.block_size);
         const projection_bytes = try std.math.mul(usize, out_dim, row_bytes);
         if (destination.len != projection_bytes) return error.A4bMetalRouteUnavailable;
+        if (copy_contiguous or staging_file != null) {
+            if (try contiguousMoeQ4Rows(storage, expert, out_dim, @intCast(packed_view.row_offset), meta, projection_bytes)) |source| {
+                if (staging_file) |file| {
+                    const c_file = @import("../util/c_file.zig");
+                    if (c_file.mappedSliceOffset(file.bytes, source)) |file_offset| {
+                        try c_file.readRegionFromFd(file.fd, destination, file_offset);
+                        file.bytes_read += destination.len;
+                        return;
+                    }
+                }
+                @memcpy(destination, source);
+                return;
+            }
+        }
         for (0..out_dim) |row| {
             const block_base = try quant_codec.packedExpertLinearRowBlockBase(
                 meta,
@@ -8153,6 +8239,114 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             @memcpy(destination[row * row_bytes ..][0..row_bytes], storage.raw_bytes[source_offset..][0..row_bytes]);
         }
     }
+
+    const MoeSlotMiss = struct {
+        expert: u32,
+        slot: u32,
+
+        fn lessThan(_: void, first: @This(), second: @This()) bool {
+            return first.expert < second.expert;
+        }
+    };
+
+    const MoeSlotPackBatch = struct {
+        layout: MoeSlotLayout,
+        hidden_size: usize,
+        inter_size: usize,
+        misses: []const MoeSlotMiss,
+        upload: []u8,
+        gate: *const QuantizedStorage,
+        up: *const QuantizedStorage,
+        down: *const QuantizedStorage,
+
+        fn fillGateUp(self: MoeSlotPackBatch, file: MoeStagingFile) !usize {
+            var source = file;
+            const layout = self.layout;
+            for (self.misses, 0..) |miss, index| {
+                const dst = self.upload[index * layout.expert_stride ..][0..layout.down_offset];
+                const gate_offset = try contiguousMoeQ4FileOffset(source, self.gate, miss.expert, self.hidden_size, self.inter_size, layout.gate_bytes);
+                const up_offset = try contiguousMoeQ4FileOffset(source, self.up, miss.expert, self.hidden_size, self.inter_size, layout.gate_bytes);
+                if (gate_offset != null and up_offset != null and up_offset.? -| gate_offset.? == layout.gate_bytes and
+                    layout.gate_bytes != 0)
+                {
+                    // Both views are in the same checkpoint mapping and the
+                    // up bytes immediately follow the gate bytes.
+                    try @import("../util/c_file.zig").readRegionFromFd(source.fd, dst, gate_offset.?);
+                    source.bytes_read += dst.len;
+                    continue;
+                }
+                try copyPackedMoeQ4Projection(self.gate, miss.expert, self.hidden_size, self.inter_size, dst[layout.gate_offset..][0..layout.gate_bytes], true, &source);
+                try copyPackedMoeQ4Projection(self.up, miss.expert, self.hidden_size, self.inter_size, dst[layout.up_offset..][0..layout.gate_bytes], true, &source);
+            }
+            return source.bytes_read;
+        }
+
+        fn fillDown(self: MoeSlotPackBatch, file: MoeStagingFile) !usize {
+            var source = file;
+            const layout = self.layout;
+            for (self.misses, 0..) |miss, index| {
+                const dst = self.upload[index * layout.expert_stride + layout.down_offset ..][0 .. layout.expert_stride - layout.down_offset];
+                try copyPackedMoeQ4Projection(self.down, miss.expert, self.inter_size, self.hidden_size, dst[0..layout.down_bytes], true, &source);
+                @memset(dst[layout.down_bytes..], 0);
+            }
+            return source.bytes_read;
+        }
+
+        fn fillParallel(self: MoeSlotPackBatch, file: *MoeStagingFile, io: std.Io) !bool {
+            // Each task writes disjoint byte ranges of every slot. Await both
+            // results before the caller can publish the directory or free upload.
+            var pending = io.concurrent(fillGateUp, .{ self, file.* }) catch return false;
+            const down_result = self.fillDown(file.*);
+            const gate_up_result = pending.await(io);
+            const down_bytes = try down_result;
+            file.bytes_read = down_bytes + try gate_up_result;
+            return true;
+        }
+
+        fn subBatch(self: MoeSlotPackBatch, start: usize, end: usize) MoeSlotPackBatch {
+            var batch = self;
+            batch.misses = self.misses[start..end];
+            batch.upload = self.upload[start * self.layout.expert_stride .. end * self.layout.expert_stride];
+            return batch;
+        }
+
+        fn fillExperts(self: MoeSlotPackBatch, file: MoeStagingFile) !usize {
+            const gate_up_bytes = try self.fillGateUp(file);
+            return gate_up_bytes + try self.fillDown(file);
+        }
+
+        fn fillByExpertRange(self: MoeSlotPackBatch, file: *MoeStagingFile, io: std.Io, reader_limit: usize) !bool {
+            const max_readers = 4;
+            std.debug.assert(reader_limit > 0 and reader_limit <= max_readers);
+            const readers = @min(self.misses.len, reader_limit);
+            if (readers < 2) return false;
+
+            // Each reader owns whole slots and shares only the positional file
+            // handle. The calling thread also fills a range. Join every task
+            // before reporting a fill error or returning the upload memory.
+            var work: [max_readers]MoeSlotPackBatch = undefined;
+            const FillResult = @TypeOf(self.fillExperts(file.*));
+            var pending: [max_readers - 1]?std.Io.Future(FillResult) = @splat(null);
+            for (work[0..readers], 0..) |*range, index| {
+                const start = std.math.divCeil(usize, index * self.misses.len, readers) catch unreachable;
+                const end = std.math.divCeil(usize, (index + 1) * self.misses.len, readers) catch unreachable;
+                range.* = self.subBatch(start, end);
+            }
+            for (pending[0 .. readers - 1], work[0 .. readers - 1]) |*future, range| {
+                future.* = io.concurrent(fillExperts, .{ range, file.* }) catch null;
+            }
+
+            var result = work[readers - 1].fillExperts(file.*);
+            for (pending[0 .. readers - 1], work[0 .. readers - 1]) |*future, range| {
+                const bytes = if (future.*) |*task| task.await(io) else range.fillExperts(file.*);
+                if (result) |total| {
+                    result = if (bytes) |count| total + count else |err| err;
+                } else |_| {}
+            }
+            file.bytes_read = try result;
+            return true;
+        }
+    };
 
     fn publishMoeSlotDirectory(
         self: *MetalCompute,
@@ -8177,9 +8371,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (metal_runtime.antfly_metal_use_grouped_q4_routed_prefill(runtime, request.total) == 0) return null;
         if (metal_runtime.antfly_metal_supports_grouped_q4_routed_prefill(runtime) == 0) return null;
         const expert_scale = request.expert_scale orelse return null;
+        const trace_host = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
+        const start = if (trace_host) monotonicNowNs() else 0;
         const gate = (try self.ensurePackedMoeLinearDescriptor(request.w1, 2816, 704)) orelse return null;
         const up = (try self.ensurePackedMoeLinearDescriptor(request.w3, 2816, 704)) orelse return null;
         const down = (try self.ensurePackedMoeLinearDescriptor(request.w2, 704, 2816)) orelse return null;
+        const descriptors_ready = if (trace_host) monotonicNowNs() else 0;
         if (gate.format != .q4_0 or up.format != .q4_0 or down.format != .q4_0) return null;
         const logits = toBuf(request.router_logits).metal_tensor orelse return null;
         if (!logits.isDevice()) return null;
@@ -8191,9 +8388,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&input);
         var scale = try self.ownedDeviceMetalTensorFromCt(expert_scale);
         defer self.retireTemporaryWorkspaceValue(&scale);
+        const inputs_ready = if (trace_host) monotonicNowNs() else 0;
         if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
+        const routes_encoded = if (trace_host) monotonicNowNs() else 0;
         var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
         errdefer self.retireFailedWorkspaceTensor(&out);
+        if (trace_host) std.debug.print(
+            "metal_routed_prefill_host: layer={d} rows={d} descriptors_ns={d} inputs_ns={d} route_encode_ns={d} ffn_encode_ns={d}\n",
+            .{ request.layer_index, request.total, descriptors_ready -| start, inputs_ready -| descriptors_ready, routes_encoded -| inputs_ready, monotonicNowNs() -| routes_encoded },
+        );
         try frame.finish();
         return try self.ctFromOwnedMetalTensor(out);
     }
@@ -8447,6 +8650,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.timing_stats.a4b_moe_slot_arena_successes += 1;
             return self.takeTensor(output);
         }
+        const trace_staging = getenvBool("ANTFLY_INFERENCE_METAL_TRACE_SLOT_STAGING");
+        const route_started = if (trace_staging) monotonicNowNs() else 0;
         const routes = (try moeSelectRoutesOp(
             self,
             request.layer_index,
@@ -8463,6 +8668,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.allocator.free(routes.expert_ids);
         defer self.allocator.free(routes.route_weights);
 
+        const route_ready = if (trace_staging) monotonicNowNs() else 0;
         if (!metal_runtime.decoderRuntimePrepareMoeQ4_0SlotArena(
             self.provider_impl,
             request.layer_index,
@@ -8497,55 +8703,136 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return error.A4bMetalRouteUnavailable;
         };
 
+        var misses: [runtime_root.moe.expert_slot_arena.max_route_width]MoeSlotMiss = undefined;
+        var miss_count: usize = 0;
+        for (routes.expert_ids[0..request.top_k], 0..) |expert, route_index| {
+            if (!observation.repaired[route_index]) continue;
+            misses[miss_count] = .{ .expert = expert, .slot = observation.route_slots[route_index] };
+            miss_count += 1;
+        }
+        std.debug.assert(miss_count == observation.miss_count);
+        const selected_misses = misses[0..miss_count];
+        const ordered_staging = getenvBool("ANTFLY_INFERENCE_METAL_ORDERED_SLOT_STAGING");
+        if (ordered_staging) std.sort.insertion(MoeSlotMiss, selected_misses, {}, MoeSlotMiss.lessThan);
+
         var repaired_slots: [runtime_root.moe.expert_slot_arena.max_route_width]u32 = undefined;
-        var repaired_count: usize = 0;
-        const upload_len = std.math.mul(usize, observation.miss_count, layout.expert_stride) catch {
+        const repaired_count = selected_misses.len;
+        const upload_len = std.math.mul(usize, repaired_count, layout.expert_stride) catch {
             arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
             return error.OutOfMemory;
         };
-        const upload = self.allocator.alloc(u8, upload_len) catch |err| {
-            arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-            return err;
+        const staging_started = if (trace_staging) monotonicNowNs() else 0;
+        const direct_staging = getenvBool("ANTFLY_INFERENCE_METAL_DIRECT_SLOT_STAGING");
+        const wide_range_staging = getenvBool("ANTFLY_INFERENCE_METAL_WIDE_EXPERT_RANGE_FILE_SLOT_STAGING");
+        const expert_range_staging = wide_range_staging or getenvBool("ANTFLY_INFERENCE_METAL_EXPERT_RANGE_FILE_SLOT_STAGING");
+        const expert_range_reader_limit: usize = if (wide_range_staging and repaired_count >= 4) 4 else 2;
+        var file_source: ?MoeStagingFile = blk: {
+            if (upload_len == 0 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_FILE_SLOT_STAGING"))) break :blk null;
+            const store = self.data.tensor_store orelse break :blk null;
+            const file = store.primaryGgufMapping() orelse break :blk null;
+            break :blk .{ .bytes = file.bytes, .fd = file.fd };
         };
-        defer self.allocator.free(upload);
-        @memset(upload, 0);
-        for (routes.expert_ids[0..request.top_k], 0..) |expert, route_index| {
-            if (!observation.repaired[route_index]) continue;
-            const base = repaired_count * layout.expert_stride;
-            copyPackedMoeQ4Projection(
-                gate_storage,
-                expert,
-                request.hidden_size,
-                request.inter_size,
-                upload[base + layout.gate_offset ..][0..layout.gate_bytes],
-            ) catch |err| {
+        const staging_file = if (file_source) |*file| file else null;
+        const runtime = self.provider_impl.raw_decode_runtime.?;
+        const staging = if (direct_staging and upload_len != 0)
+            metal_runtime.antfly_metal_buffer_alloc_fresh(runtime, upload_len, 0)
+        else
+            null;
+        defer if (staging) |handle| metal_runtime.antfly_metal_buffer_release(handle);
+        const mapped = if (staging) |handle| metal_runtime.antfly_metal_buffer_contents(handle) else null;
+        const host = if (mapped == null and upload_len != 0)
+            self.allocator.alloc(u8, upload_len) catch |err| {
+                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
+                return err;
+            }
+        else
+            null;
+        defer if (host) |bytes| self.allocator.free(bytes);
+        const upload: []u8 = if (mapped) |ptr|
+            @as([*]u8, @ptrCast(ptr))[0..upload_len]
+        else
+            host orelse &.{};
+        const parallel_staging = blk: {
+            if (repaired_count < 2 or (!expert_range_staging and !getenvBool("ANTFLY_INFERENCE_METAL_PARALLEL_FILE_SLOT_STAGING"))) break :blk false;
+            const file = staging_file orelse break :blk false;
+            const io = self.io orelse break :blk false;
+            const batch = MoeSlotPackBatch{
+                .layout = layout,
+                .hidden_size = request.hidden_size,
+                .inter_size = request.inter_size,
+                .misses = selected_misses,
+                .upload = upload,
+                .gate = gate_storage,
+                .up = up_storage,
+                .down = down_storage,
+            };
+            const filled = if (expert_range_staging)
+                batch.fillByExpertRange(file, io, expert_range_reader_limit)
+            else
+                batch.fillParallel(file, io);
+            break :blk filled catch |err| {
                 arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
                 return err;
             };
-            copyPackedMoeQ4Projection(
-                up_storage,
-                expert,
-                request.hidden_size,
-                request.inter_size,
-                upload[base + layout.up_offset ..][0..layout.gate_bytes],
-            ) catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            };
-            copyPackedMoeQ4Projection(
-                down_storage,
-                expert,
-                request.inter_size,
-                request.hidden_size,
-                upload[base + layout.down_offset ..][0..layout.down_bytes],
-            ) catch |err| {
-                arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
-                return err;
-            };
-            repaired_slots[repaired_count] = observation.route_slots[route_index];
-            repaired_count += 1;
+        };
+        if (!parallel_staging) {
+            for (selected_misses, 0..) |miss, index| {
+                const expert = miss.expert;
+                const base = index * layout.expert_stride;
+                copyPackedMoeQ4Projection(
+                    gate_storage,
+                    expert,
+                    request.hidden_size,
+                    request.inter_size,
+                    upload[base + layout.gate_offset ..][0..layout.gate_bytes],
+                    direct_staging or ordered_staging,
+                    staging_file,
+                ) catch |err| {
+                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
+                    return err;
+                };
+                copyPackedMoeQ4Projection(
+                    up_storage,
+                    expert,
+                    request.hidden_size,
+                    request.inter_size,
+                    upload[base + layout.up_offset ..][0..layout.gate_bytes],
+                    direct_staging or ordered_staging,
+                    staging_file,
+                ) catch |err| {
+                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
+                    return err;
+                };
+                copyPackedMoeQ4Projection(
+                    down_storage,
+                    expert,
+                    request.inter_size,
+                    request.hidden_size,
+                    upload[base + layout.down_offset ..][0..layout.down_bytes],
+                    direct_staging or ordered_staging,
+                    staging_file,
+                ) catch |err| {
+                    arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
+                    return err;
+                };
+                @memset(upload[base + layout.down_offset + layout.down_bytes .. base + layout.expert_stride], 0);
+            }
         }
-        std.debug.assert(repaired_count == observation.miss_count);
+        for (selected_misses, 0..) |miss, index| repaired_slots[index] = miss.slot;
+        const staging_packed = if (trace_staging) monotonicNowNs() else 0;
+        if (trace_staging) {
+            if (parallel_staging) {
+                std.debug.print("metal_slot_file_parallel: layer={d} misses={d}\n", .{ request.layer_index, repaired_count });
+                if (expert_range_staging) std.debug.print(
+                    "metal_slot_file_expert_ranges: layer={d} misses={d} reader_limit={d}\n",
+                    .{ request.layer_index, repaired_count, expert_range_reader_limit },
+                );
+            }
+            if (staging_file) |file| std.debug.print(
+                "metal_slot_file_staging: layer={d} bytes_read={d}\n",
+                .{ request.layer_index, file.bytes_read },
+            );
+        }
         if (shouldPublishMoeSlotDirectory(
             repaired_count,
             self.a4b_moe_slot_directory_published[request.layer_index],
@@ -8560,12 +8847,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.a4b_moe_slot_directory_published[request.layer_index] = true;
             self.timing_stats.a4b_moe_slot_map_publications += 1;
         }
+        const directory_ready = if (trace_staging) monotonicNowNs() else 0;
         if (repaired_count != 0 and !metal_runtime.decoderRuntimeUploadMoeQ4_0Slots(
             self.provider_impl,
             request.layer_index,
             repaired_slots[0..repaired_count],
             upload,
             layout.expert_stride,
+            if (mapped != null) staging else null,
         )) {
             arena.restoreLayer(request.layer_index, prior_layer) catch unreachable;
             self.a4b_moe_slot_directory_published[request.layer_index] =
@@ -8576,6 +8865,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (repaired_count != 0) self.timing_stats.a4b_moe_slot_upload_batches += 1;
         self.timing_stats.a4b_moe_slot_uploads += repaired_count;
         self.timing_stats.a4b_moe_slot_upload_bytes += upload.len;
+
+        if (trace_staging) std.debug.print(
+            "metal_slot_staging: layer={d} hits={d} misses={d} bytes={d} direct={} pack_ns={d} directory_ns={d} upload_ns={d} ordered={} route_select_ns={d} slot_prepare_ns={d}\n",
+            .{ request.layer_index, request.top_k - repaired_count, repaired_count, upload.len, mapped != null, staging_packed -| staging_started, directory_ready -| staging_packed, monotonicNowNs() -| directory_ready, ordered_staging, route_ready -| route_started, staging_started -| route_ready },
+        );
 
         var input = try self.ownedDeviceMetalTensorFromCt(request.input);
         defer self.retireTemporaryWorkspaceValue(&input);
@@ -21040,7 +21334,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         eps: f32,
     ) anyerror!?ops.RmsNormTripleResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!a4bHighMemoryFeatureEnabled(
+        const ordered_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_METAL_PREFILL_ORDERED_TRIPLE_RMS") and
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS");
+        if (!ordered_prefill and !a4bHighMemoryFeatureEnabled(
             "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
             "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
         )) return null;
@@ -21057,7 +21353,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         if (input_mt.ndim() != 2 or @as(usize, @intCast(input_mt.dim(1))) != dim) return null;
         const rows: usize = @intCast(input_mt.dim(0));
-        if (rows == 0 or rows > 32) return null;
+        if (rows == 0 or (rows > 32 and (!ordered_prefill or rows > 896 or dim != 2816))) return null;
+        if (rows <= 32 and !a4bHighMemoryFeatureEnabled(
+            "ANTFLY_METAL_ENABLE_A4B_PARALLEL_FFN_NORMS",
+            "ANTFLY_METAL_DISABLE_A4B_PARALLEL_FFN_NORMS",
+        )) return null;
         var first_weight_mt = try self.ownedDeviceMetalTensorFromCt(first_weight);
         defer self.retireTemporaryWorkspaceValue(&first_weight_mt);
         var second_weight_mt = try self.ownedDeviceMetalTensorFromCt(second_weight);
@@ -38643,7 +38943,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             metal_runtime.decoderRuntimePreparedSlotsMatchFamily(self.provider_impl, gpt_config)
         else
             metal_runtime.decoderRuntimePreparedSlotsMatchTextPrefill(self.provider_impl, gpt_config);
-        if (metal_runtime.decoderRuntimeFamilyPrepared(self.provider_impl) and slots_match) {
+        if (metal_runtime.decoderRuntimeFamilyPrepared(self.provider_impl) and slots_match and
+            gemma4_family.hasPreparedMoeLayers(self, gpt_config, configured_layer_count))
+        {
             if (reserve_kv_tokens <= metal_runtime.decoderRuntimePreparedKvTokens(self.provider_impl)) {
                 return .{
                     .prepared = true,
@@ -49404,11 +49706,62 @@ test "metal_compute: packed Q4 slot copier honors expert and fused projection of
     up_storage.packed_expert.?.row_offset = out_dim;
     var copied_gate: [projection_bytes]u8 = undefined;
     var copied_up: [projection_bytes]u8 = undefined;
-    try MetalCompute.copyPackedMoeQ4Projection(&gate_storage, 1, in_dim, out_dim, &copied_gate);
-    try MetalCompute.copyPackedMoeQ4Projection(&up_storage, 1, in_dim, out_dim, &copied_up);
+    try MetalCompute.copyPackedMoeQ4Projection(&gate_storage, 1, in_dim, out_dim, &copied_gate, true, null);
+    try MetalCompute.copyPackedMoeQ4Projection(&up_storage, 1, in_dim, out_dim, &copied_up, true, null);
     const expert_base = fused_out_dim * row_bytes;
     try std.testing.expectEqualSlices(u8, fused_q4[expert_base..][0..projection_bytes], &copied_gate);
     try std.testing.expectEqualSlices(u8, fused_q4[expert_base + projection_bytes ..][0..projection_bytes], &copied_up);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "slots.q4", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, fused_q4, 0);
+    const stride = 3 * projection_bytes + 7;
+    var packed_bytes: [5 * stride]u8 = @splat(0xff);
+    const batch = MetalCompute.MoeSlotPackBatch{
+        .layout = .{
+            .gate_offset = 0,
+            .up_offset = projection_bytes,
+            .down_offset = 2 * projection_bytes,
+            .expert_stride = stride,
+            .gate_bytes = projection_bytes,
+            .down_bytes = projection_bytes,
+        },
+        .hidden_size = in_dim,
+        .inter_size = out_dim,
+        .misses = &.{
+            .{ .expert = 1, .slot = 0 },
+            .{ .expert = 0, .slot = 1 },
+            .{ .expert = 1, .slot = 2 },
+            .{ .expert = 0, .slot = 3 },
+            .{ .expert = 1, .slot = 4 },
+        },
+        .upload = &packed_bytes,
+        .gate = &gate_storage,
+        .up = &up_storage,
+        .down = &gate_storage,
+    };
+    var source = MetalCompute.MoeStagingFile{ .bytes = fused_q4, .fd = file.handle };
+    try std.testing.expect(try batch.fillParallel(&source, io));
+    try std.testing.expectEqual(@as(usize, batch.misses.len * 3 * projection_bytes), source.bytes_read);
+    for (batch.misses, 0..) |miss, index| {
+        const weight_offset = miss.expert * expert_base;
+        const slot = packed_bytes[index * stride ..][0..stride];
+        try std.testing.expectEqualSlices(u8, fused_q4[weight_offset..][0..expert_base], slot[0..expert_base]);
+        try std.testing.expectEqualSlices(u8, fused_q4[weight_offset..][0..projection_bytes], slot[expert_base..][0..projection_bytes]);
+        try std.testing.expectEqualSlices(u8, &(@as([7]u8, @splat(0))), slot[3 * projection_bytes ..]);
+    }
+
+    const by_bank = packed_bytes;
+    for ([_]usize{ 2, 4 }) |readers| {
+        @memset(&packed_bytes, 0xff);
+        source.bytes_read = 0;
+        try std.testing.expect(try batch.fillByExpertRange(&source, io, readers));
+        try std.testing.expectEqual(@as(usize, batch.misses.len * 3 * projection_bytes), source.bytes_read);
+        try std.testing.expectEqualSlices(u8, &by_bank, &packed_bytes);
+    }
 }
 
 test "metal decoder runtime consumes effective RoPE theta once" {

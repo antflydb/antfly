@@ -353,7 +353,7 @@ const ExpertMatrix = struct {
         defer tensor.deinit();
         if (@import("build_options").enable_metal and cb.kind() == .metal) {
             const metal = @import("../ops/metal_compute.zig").MetalCompute;
-            const weight = if (tensor.dtype == .bf16 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN")) shared: {
+            const weight = if (tensor.dtype == .bf16 and mps_reference.qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN")) shared: {
                 // Widen the checkpoint bytes into the final Metal allocation.
                 // This removes the second full F32 extent from each expert read.
                 const compute: *metal = @ptrCast(@alignCast(cb.ptr));
@@ -505,7 +505,7 @@ pub const RoutedExperts = struct {
             }
             return;
         }
-        if (cb.kind() == .metal and bank.fd != null and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_BATCH_EXPERT_PROJECTIONS")) {
+        if (cb.kind() == .metal and bank.fd != null and mps_reference.qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_BATCH_EXPERT_PROJECTIONS")) {
             if (try mps_reference.linearFileBankInto(cb, input, output, bank.fd.?, bank.file_offset, @divExact(bank.bytes.len, self.experts), ends, bank.columns, bank.rows, control)) return;
         }
         var first: usize = 0;
@@ -517,7 +517,7 @@ pub const RoutedExperts = struct {
             defer cb.free(x);
             if (cb.kind() == .metal) {
                 if (bank.fd) |fd| {
-                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS")) {
+                    if (mps_reference.qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_EXPERT_PROJECTION_VIEWS")) {
                         const offset = try std.math.add(u64, bank.file_offset, expert * @divExact(bank.bytes.len, self.experts));
                         if (try mps_reference.linearFileInto(cb, x, output, first, fd, offset, count, bank.columns, bank.rows)) {
                             first = end;
@@ -665,7 +665,7 @@ pub const RoutedExperts = struct {
         defer cb.free(normalized);
         const metal_grouped = cb.kind() == .metal and mps_reference.active() and
             self.down.dtype == .known and self.down.dtype.known == .BF16 and self.gate_up.dtype == .known and self.gate_up.dtype.known == .BF16 and
-            @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION");
+            mps_reference.qualifiedOption("ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION");
         const cuda_grouped = self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers();
         if (metal_grouped and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
             std.log.info("diffusion Metal grouped expert activation rows={d} routed={d}", .{ routes.rows, count });

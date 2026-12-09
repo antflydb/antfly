@@ -37,6 +37,10 @@ pub fn canSelectResidentText(store: @import("../models/tensor_store.zig").Tensor
     inline for (.{ "REFERENCE", "RESIDENT_EXPERT_SOURCE", "MAPPED_EXPERT_SOURCE", "GROUP_EXPERT_TRANSFERS", "GROUP_EXPERT_ACTIVATION", "DEVICE_EXPERT_MIX", "PACK_EXPERT_ROWS", "WIDE_EXPERT_GROUPS", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS", "DEVICE_SAMPLING" }) |setting| {
         if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_" ++ setting) != null) return false;
     }
+    return hasCanonicalBf16Weights(store);
+}
+
+pub fn hasCanonicalBf16Weights(store: @import("../models/tensor_store.zig").TensorStore) bool {
     const file = store.ggufFile() orelse return false;
     var banks: usize = 0;
     var embedding = false;

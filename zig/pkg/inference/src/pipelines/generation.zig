@@ -3459,7 +3459,8 @@ pub const NativeGenerationPipeline = struct {
             .shared_prefix = self.prompt_cache != null or config.prompt_cache_enabled,
             .checkpoint = native_checkpoint,
             .exact_history = config.kv_cache_mode == .exact_hybrid,
-            .allow_default = gemma4DefaultReplayConfigEligible(config, false),
+            .allow_default = gemma4DefaultReplayConfigEligible(config, false) and
+                (!self.gpt_config.usesMoe() or (!has_images and !has_audio and video_bytes == null)),
         }, prompt_token_count, max_tokens);
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
         var token_ids = try allocator.alloc(i64, max_seq);

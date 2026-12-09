@@ -2564,6 +2564,11 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, cons
                                                              unsigned first_query, unsigned rows) {
     sdpa_f32_hd72_scores<1>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q32k32(float *scores, const float *query, const float *key,
+                                                                unsigned sequence, unsigned heads, unsigned head_dim,
+                                                                unsigned first_query, unsigned rows) {
+    sdpa_f32_hd72_scores<4>(scores, query, key, sequence, heads, head_dim, first_query, rows);
+}
 extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, const float *query, const float *key,
                                                              unsigned sequence, unsigned heads, unsigned head_dim,
                                                              unsigned first_query, unsigned rows) {
@@ -5230,6 +5235,123 @@ extern "C" __global__ void antfly_paged_value_f16_warp_prefix(ANTFLY_GQA_SCORE_C
         }
     }
     dst[head * head_dim + column] = denominator > 0 ? sum / denominator : 0;
+}
+
+// Both schedules prefetch 32 chronological F16 rows and preserve the same F32
+// recurrence. The two-column schedule converts each pair at prefetch
+// time. The four-column schedule retains the packed eight-byte load until use.
+template<bool Rescale>
+__device__ __forceinline__ void antfly_accumulate_value_pair(float2 value, float beta, float alpha, float* sum) {
+    sum[0] = __fmaf_rn(beta, value.x, Rescale ? __fmul_rn(sum[0], alpha) : sum[0]);
+    sum[1] = __fmaf_rn(beta, value.y, Rescale ? __fmul_rn(sum[1], alpha) : sum[1]);
+}
+
+template<unsigned Columns> struct antfly_contiguous_value_load;
+
+template<> struct antfly_contiguous_value_load<2> {
+    using Type = float2;
+    __device__ static __forceinline__ Type read(const half* value, bool valid) {
+        return valid ? __half22float2(*reinterpret_cast<const half2*>(value)) : make_float2(0, 0);
+    }
+    template<bool Rescale>
+    __device__ static __forceinline__ void accumulate(Type value, float beta, float alpha, float* sum) {
+        antfly_accumulate_value_pair<Rescale>(value, beta, alpha, sum);
+    }
+};
+
+template<> struct antfly_contiguous_value_load<4> {
+    struct alignas(8) Type { half2 low, high; };
+    __device__ static __forceinline__ Type read(const half* value, bool valid) {
+        return valid ? *reinterpret_cast<const Type*>(value) : Type{};
+    }
+    template<bool Rescale>
+    __device__ static __forceinline__ void accumulate(Type value, float beta, float alpha, float* sum) {
+        antfly_accumulate_value_pair<Rescale>(__half22float2(value.low), beta, alpha, sum);
+        antfly_accumulate_value_pair<Rescale>(__half22float2(value.high), beta, alpha, sum + 2);
+    }
+};
+
+template<unsigned Columns>
+__device__ __forceinline__ void antfly_value_contiguous_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    const unsigned columns = Columns * blockDim.x;
+    if (head_dim % columns || block_count != 0 || (value_row_bytes & 7u) != 0) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned column = blockIdx.x % tiles * columns + Columns * threadIdx.x;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const unsigned lane = threadIdx.x % 32;
+    unsigned begin = 0, end = 0;
+    if (kv_seq_len && query_position_offset >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+            kv_position_offset, sliding_window, begin, end)
+    }
+    if (end - begin > score_capacity || end > physical_token_capacity) return;
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    const unsigned head_offset = kv_head * head_dim + column;
+    const float* head_scores = scores + size_t(head) * score_capacity;
+    for (unsigned base = begin; base < end; base += 32) {
+        const unsigned count = min(32u, end - base);
+        const bool valid = lane < count;
+        const float score = valid ? head_scores[base + lane - begin] : floor;
+        const bool raised = __any_sync(0xffffffffu, score > maximum);
+        if (!raised && isfinite(maximum)) {
+            const float beta = valid ? expf(score - maximum) : 0.0f;
+            typename antfly_contiguous_value_load<Columns>::Type values[32];
+            float betas[32];
+            #pragma unroll
+            for (unsigned j = 0; j < 32; ++j) {
+                betas[j] = __shfl_sync(0xffffffffu, beta, j);
+                const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+                values[j] = antfly_contiguous_value_load<Columns>::read(value, j < count);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 32; ++j) {
+                if (j < count) {
+                    antfly_contiguous_value_load<Columns>::template accumulate<false>(values[j], betas[j], 1.0f, sum);
+                    denominator = __fadd_rn(denominator, betas[j]);
+                }
+            }
+        } else {
+            const float peak = antfly_gqa_warp_prefix_max(fmaxf(maximum, score));
+            const float previous = __shfl_up_sync(0xffffffffu, peak, 1);
+            const float alpha = valid ? expf((lane ? previous : maximum) - peak) : 1.0f;
+            const float beta = valid ? expf(score - peak) : 0.0f;
+            maximum = __shfl_sync(0xffffffffu, peak, 31);
+            typename antfly_contiguous_value_load<Columns>::Type values[32];
+            float alphas[32], betas[32];
+            #pragma unroll
+            for (unsigned j = 0; j < 32; ++j) {
+                alphas[j] = __shfl_sync(0xffffffffu, alpha, j);
+                betas[j] = __shfl_sync(0xffffffffu, beta, j);
+                const half* value = reinterpret_cast<const half*>(v + size_t(base + j) * value_row_bytes) + head_offset;
+                values[j] = antfly_contiguous_value_load<Columns>::read(value, j < count);
+            }
+            #pragma unroll
+            for (unsigned j = 0; j < 32; ++j) {
+                if (j < count) {
+                    antfly_contiguous_value_load<Columns>::template accumulate<true>(values[j], betas[j], alphas[j], sum);
+                    denominator = __fmaf_rn(denominator, alphas[j], betas[j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i)
+        dst[head * head_dim + column + i] = denominator > 0 ? sum[i] / denominator : 0;
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_pair2_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<2>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_prefetch32_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
+    antfly_value_contiguous_prefetch32_warp_prefix<4>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif
 // The long-prefix SM121 schedule shares the paged score and serial value

@@ -7750,7 +7750,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .concatRows2D = &concatRows2DOp,
     .sliceRows2D = &sliceRows2DOp,
     .mulMatId = &mulMatIdOp,
-    .moeLinearNoBias = null,
+    .moeLinearNoBias = &moeLinearNoBiasOp,
     .moeLinearNoBiasPair = null,
     .moeScatterAdd = null,
     .moeSelectRoutes = null,
@@ -11977,6 +11977,43 @@ fn mulMatIdQuantizedOp(
             out_row[o] = acc;
         }
     }
+}
+
+fn moeLinearNoBiasOp(ctx: *anyopaque, request: *const ops.MoeLinearNoBiasRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const storage = toBuf(request.weight).quantized_storage orelse return null;
+    const view = storage.packed_expert orelse return null;
+    if (!storage.tensor_type.eql(.{ .known = .Q4_0 }) or view.expert_axis != 0) return null;
+
+    const meta = try packedQuantizedMatrixMeta(storage.shape, view, request.in_dim, request.out_dim, storage.tensor_type);
+    if (meta.layout.in_axis != 2) return null;
+    if (request.expert_ids.len != request.rows) return error.InvalidPackedExpertTensor;
+    const input = getData(request.input);
+    if (input.len < request.rows * request.in_dim) return error.UnexpectedOutputShape;
+    const output = try self.allocator.alloc(f32, request.rows * request.out_dim);
+    errdefer self.allocator.free(output);
+
+    const row_bytes = meta.row_blocks * meta.block_size;
+    const bank_row_bytes = request.out_dim * row_bytes;
+
+    var first: usize = 0;
+    while (first < request.rows) {
+        const expert = request.expert_ids[first];
+        if (expert >= view.expert_count) return error.InvalidPackedExpertTensor;
+        var end = first + 1;
+        while (end < request.rows and expert == request.expert_ids[end]) : (end += 1) {}
+        const block = try quant_codec.packedExpertLinearRowBlockBase(meta.layout, expert, 0, view.row_offset);
+        _ = try quant_codec.packedExpertLinearRowBlockBase(meta.layout, expert, request.out_dim - 1, view.row_offset);
+        const byte_offset = block * meta.block_size;
+        if (byte_offset > storage.raw_bytes.len or bank_row_bytes > storage.raw_bytes.len - byte_offset)
+            return error.InvalidQuantizedDataSize;
+        const raw = storage.raw_bytes[byte_offset..][0..bank_row_bytes];
+        const src = input[first * request.in_dim .. end * request.in_dim];
+        const dst = output[first * request.out_dim .. end * request.out_dim];
+        try linearNoBiasQuantizedTyped(.Q4_0, self.io, src, raw, dst, end - first, request.in_dim, request.out_dim);
+        first = end;
+    }
+    return try self.makeBuf(output, true);
 }
 
 fn mulMatIdOp(ctx: *anyopaque, request: *const ops.MulMatIdRequest) anyerror!?CT {
@@ -43049,6 +43086,45 @@ test "linear packed q8_0 kernel supports ggml expert-last layout" {
     try linearNoBiasPackedQuantized(&input, &storage, storage.packed_expert.?, &output, 1, 32, 2, .{ .known = .Q8_0 });
     try std.testing.expectApproxEqAbs(@as(f32, 96.0), output[0], 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 128.0), output[1], 1e-4);
+}
+
+test "native grouped Q4 projection preserves expert IDs and fused row offset" {
+    const allocator = std.testing.allocator;
+    var store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const input_data: [4 * 32]f32 = @splat(1.0);
+    const input = try cb.fromFloat32Shape(&input_data, &.{ 4, 32 });
+    defer cb.free(input);
+
+    // Each expert stores two rows, with the selected half in the second row.
+    var raw: [4 * 18]u8 = undefined;
+    for (0..4) |row| {
+        const value: u8 = @intCast(9 + row);
+        raw[row * 18 ..][0..2].* = .{ 0, 0x3c };
+        @memset(raw[row * 18 + 2 ..][0..16], value | (value << 4));
+    }
+    const storage: QuantizedStorage = .{
+        .tensor_type = .{ .known = .Q4_0 },
+        .raw_bytes = &raw,
+        .shape = &.{ 2, 2, 32 },
+        .packed_expert = .{ .expert_index = 0, .expert_count = 2, .expert_axis = 0, .row_offset = 1 },
+        .raw_owned = false,
+        .allocator = allocator,
+    };
+    const weight = try compute.makeBufWithEntry(empty_f32[0..], false, "packed.weight", null, &storage, null);
+    defer cb.free(weight);
+    const output = (try moeLinearNoBiasOp(&compute, &.{
+        .input = input,
+        .expert_ids = &.{ 1, 1, 0, 1 },
+        .weight = weight,
+        .rows = 4,
+        .in_dim = 32,
+        .out_dim = 1,
+    })).?;
+    defer cb.free(output);
+    try std.testing.expectEqualSlices(f32, &.{ 128, 128, 64, 128 }, getData(output));
 }
 
 test "native mulMatId supports ggml expert-last dense layout" {

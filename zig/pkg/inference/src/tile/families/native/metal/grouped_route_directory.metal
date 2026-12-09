@@ -117,13 +117,20 @@ kernel void gather_expert_inputs(device const uint *forward [[buffer(0)]],
 
 // Publish the packed eight-word plane ABI used by q4_0_f32_grouped_projection_32x64.
 // The x/y/z indirect grid is written by the last nonempty run in first-use order.
-kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],
-                                          device uint *planes [[buffer(1)]],
-                                          device uint2 *projection_tiles [[buffer(2)]],
-                                          device uint *grid [[buffer(3)]],
-                                          device uint2 *short_rows [[buffer(4)]],
-                                          constant uint4 &shape [[buffer(5)]],
-                                          uint expert [[thread_position_in_grid]]) {
+inline bool has_q4_half_tile_tail(ExpertRun run) {
+    const uint remainder = run.count % 32u;
+    return run.tiles != 0 && remainder != 0 && remainder <= 16u;
+}
+
+template<bool SplitTails> inline void publish_q4_projection_directory(device const ExpertRun *runs,
+                                          device uint *planes,
+                                          device uint2 *projection_tiles,
+                                          device uint *grid,
+                                          device uint2 *short_rows,
+                                          constant uint4 &shape,
+                                          device uint *down_planes,
+                                          device uint *down_grid,
+                                          device uint2 *tail_tiles, device uint *tail_grid, uint expert) {
     const ExpertRun run = runs[expert];
     device uint *plane = planes + 8u * expert;
     plane[0] = run.count;
@@ -133,8 +140,28 @@ kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(
     plane[4] = plane[5] = 0;
     plane[6] = run.count ? run.start : 0;
     plane[7] = run.count ? expert : 0;
-    for (uint i = 0; i < run.tiles; ++i)
-        projection_tiles[run.tile_start + i] = uint2(expert, i);
+    device uint *down = down_planes + 8u * expert;
+    down[0] = plane[0];
+    down[1] = plane[2];
+    down[2] = plane[1];
+    down[3] = plane[2] / 32u;
+    down[4] = down[5] = 0;
+    down[6] = plane[6];
+    down[7] = plane[7];
+    const bool tail = SplitTails && has_q4_half_tile_tail(run);
+    uint preceding_tails = 0;
+    if constexpr (SplitTails) {
+        if (run.count == 0) return;
+        for (uint i = 0; i < 128; ++i) {
+            const ExpertRun other = runs[i];
+            if (other.start < run.start && has_q4_half_tile_tail(other)) ++preceding_tails;
+        }
+        // Both grids visit the same disjoint row spans as the original 32-row
+        // directory. A tail tile index is expressed in units of 16 rows.
+        if (tail) tail_tiles[preceding_tails] = uint2(expert, 2u * (run.tiles - 1u));
+    }
+    for (uint i = 0; i < run.tiles - uint(tail); ++i)
+        projection_tiles[run.tile_start - preceding_tails + i] = uint2(expert, i);
     const bool last = run.count && run.start + run.count == shape.z;
     const bool use_short = run.count && run.tiles == 0;
     uint short_start = 0;
@@ -153,9 +180,50 @@ kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(
         grid[4] = short_start + (use_short ? run.count : 0);
         grid[5] = 1;
         grid[0] = shape.y / 64u;
-        grid[1] = run.tile_start + run.tiles;
+        const uint tails = preceding_tails + uint(tail);
+        grid[1] = run.tile_start + run.tiles - tails;
         grid[2] = 1;
+        if constexpr (SplitTails) {
+            tail_grid[0] = shape.y / 64u;
+            tail_grid[1] = tails;
+            tail_grid[2] = 1;
+            tail_grid[3] = shape.x / 64u;
+            tail_grid[4] = tails;
+            tail_grid[5] = 1;
+        }
+        down_grid[0] = shape.x / 64u;
+        down_grid[1] = grid[1];
+        down_grid[2] = 1;
+        down_grid[3] = shape.x / 8u;
+        down_grid[4] = grid[4];
+        down_grid[5] = 1;
     }
+}
+
+kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+                                          device uint *planes [[buffer(1)]],
+                                          device uint2 *projection_tiles [[buffer(2)]],
+                                          device uint *grid [[buffer(3)]],
+                                          device uint2 *short_rows [[buffer(4)]],
+                                          constant uint4 &shape [[buffer(5)]],
+                                          device uint *down_planes [[buffer(6)]],
+                                          device uint *down_grid [[buffer(7)]],
+                                          uint expert [[thread_position_in_grid]]) {
+    publish_q4_projection_directory<false>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, nullptr, nullptr, expert);
+}
+
+kernel void write_q4_split_tail_projection_directory(device const ExpertRun *runs [[buffer(0)]],
+                                          device uint *planes [[buffer(1)]],
+                                          device uint2 *projection_tiles [[buffer(2)]],
+                                          device uint *grid [[buffer(3)]],
+                                          device uint2 *short_rows [[buffer(4)]],
+                                          constant uint4 &shape [[buffer(5)]],
+                                          device uint *down_planes [[buffer(6)]],
+                                          device uint *down_grid [[buffer(7)]],
+                                          device uint2 *tail_tiles [[buffer(8)]],
+                                          device uint *tail_grid [[buffer(9)]],
+                                          uint expert [[thread_position_in_grid]]) {
+    publish_q4_projection_directory<true>(runs, planes, projection_tiles, grid, short_rows, shape, down_planes, down_grid, tail_tiles, tail_grid, expert);
 }
 
 kernel void gather_projection_rows(device const uint *forward [[buffer(0)]],
@@ -196,17 +264,4 @@ kernel void prepare_eight_route_scatter(device const uint *inverse [[buffer(0)]]
     table[row] = 8 * row;
     if (row + 1 == rows) table[rows] = 8 * rows;
     for (uint k = 0; k < 8; ++k) table[rows + 1 + 8 * row + k] = sorted[k];
-}
-
-kernel void swap_q4_projection_dimensions(device const uint *gate [[buffer(0)]],
-                                          device uint *down [[buffer(1)]],
-                                          device const uint *gate_grid [[buffer(2)]],
-                                          device uint *down_grid [[buffer(3)]],
-                                          uint expert [[thread_position_in_grid]]) {
-    const uint base = 8u * expert;
-    for (uint i = 0; i < 8; ++i) down[base+i] = gate[base+i];
-    down[base+1] = gate[base+2];
-    down[base+2] = gate[base+1];
-    down[base+3] = gate[base+2] / 32u;
-    if (expert < 6u) down_grid[expert] = gate_grid[expert] * ((expert == 0u || expert == 3u) ? 4u : 1u);
 }
