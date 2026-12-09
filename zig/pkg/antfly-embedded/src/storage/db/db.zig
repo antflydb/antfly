@@ -61770,9 +61770,9 @@ pub const DB = struct {
         // The search lease holds the generation across the range scan and
         // point lookups. Release the cursor before opening the point probe.
         {
-            var scan = try self.core.store.beginCurrentScanTxn();
-            defer scan.abort();
-            try self.core.store.scanReadTxnWithContext(&scan, &lower, &upper, .{}, &anchor_scan, Scan.visit);
+            var scan_txn = try self.core.store.beginCurrentScanTxn();
+            defer scan_txn.abort();
+            try self.core.store.scanReadTxnWithContext(&scan_txn, &lower, &upper, .{}, &anchor_scan, Scan.visit);
         }
         var txn = try self.core.store.beginProbeTxn();
         defer txn.abort();
