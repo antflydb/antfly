@@ -5590,10 +5590,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try changed_embedding_names.put(alloc, try routing_arena.allocator().dupe(u8, identity.embedding_name), {});
             }
 
+            // Publication metadata needs the same durable target as projection
+            // rows. Otherwise the executor may consider this lane caught up
+            // before the manifest's repair-ledger effect has been applied.
+            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
+                if (internal_keys.isAssetArtifactKey(key)) break true;
+            } else false;
+            const source_upsert = journal_enrichment_hint == null and batchContainsSourceUpsert(batch);
+
             index_manager.catalog_mutex.lockShared();
             defer index_manager.catalog_mutex.unlockShared();
             const generated_source_advanced = journal_enrichment_hint orelse
-                (index_manager.hasGeneratedEnrichmentTargets() and batchContainsSourceUpsert(batch));
+                (source_upsert and index_manager.hasGeneratedEnrichmentTargets());
             const managed_indexes = try collectManagedIndexCandidatesLocked(
                 alloc,
                 index_manager,
@@ -5617,12 +5625,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 target_identities.deinit(alloc);
             }
 
-            // Publication metadata needs the same durable target as projection
-            // rows. Otherwise the executor may consider this lane caught up
-            // before the manifest's repair-ledger effect has been applied.
-            const has_asset_publication = for (batch.changed_artifact_keys) |key| {
-                if (internal_keys.isAssetArtifactKey(key)) break true;
-            } else false;
             var target_scope_known = true;
             for (managed_indexes) |candidate| {
                 const applicability = if (has_asset_publication)
