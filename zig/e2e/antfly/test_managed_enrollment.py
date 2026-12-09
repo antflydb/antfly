@@ -30,6 +30,7 @@ import shutil
 import struct
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -639,6 +640,84 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         verify_receipt()
         return self.data_api_urls.index(url + "/db/v1"), verify_receipt
 
+    def compact_document_checkpoint(
+        self, group: int, batch: str, auth: tuple[str, str], row: dict
+    ) -> tuple[Path, int, tuple[str, ...]]:
+        # Production retains 4,096 applied entries. Include one full batch
+        # of the 64-entry durable applied watermark.
+        count = 4096 + 64
+        donor = self.checkpoint_data_leader(group)
+        replica_index = donor - 4
+        donor_batch = batch.replace(
+            self.data_api_urls[0], self.data_api_urls[replica_index], 1
+        )
+
+        def write_lane(offset):
+            with requests.Session() as writer:
+                writer.auth = auth
+                for i in range(offset, count, 8):
+                    key = f"checkpoint-compaction-{i}"
+
+                    def write():
+                        result = writer.post(
+                            donor_batch, json={"inserts": {key: row}}, timeout=15
+                        )
+                        return None if result.status_code == 503 else result
+
+                    response = wait_until(write, timeout_s=20, interval_s=0.25)
+                    assert response is not None, (key, self.debug_logs())
+                    assert response.status_code == 201, (key, response.text)
+                    assert response.json()["inserted"] == 1, key
+
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            for _ in workers.map(write_lane, range(8)):
+                pass
+
+        snapshots = (
+            self.data_volumes[replica_index]
+            / f"data-{donor}-replicas/group-{group}/node-{donor}/snapshots"
+        )
+
+        def published():
+            return next(
+                (
+                    path
+                    for path in snapshots.glob("state-*-*.snap")
+                    if int(path.stem.split("-")[1]) >= 4096
+                ),
+                None,
+            )
+
+        artifact = wait_until(published, timeout_s=120, interval_s=0.5)
+        assert artifact is not None, self.debug_logs()
+        with artifact.open("rb") as stream:
+            assert stream.read(12) == b"AFRSPAY\x00" + struct.pack("<I", 3)
+        keys = ("checkpoint-compaction-0", f"checkpoint-compaction-{count - 1}")
+        return artifact, donor, keys
+
+    def require_reopened_checkpoint(
+        self, group: int, donor: int, artifact: Path
+    ) -> None:
+        _, cut_index, cut_term = artifact.stem.split("-")
+
+        def reopened():
+            metadata = self.metadata_leader_id_once(request_timeout_s=1)
+            if metadata is None:
+                return False
+            return any(
+                int(report["group_id"]) == group
+                and report["local_voter"]
+                and int(report["raft_term"]) > int(cut_term)
+                and int(report["raft_applied_index"]) >= int(cut_index)
+                for store in self.metadata_snapshot(metadata - 1)["stores"]
+                if int(store["store_id"]) == donor
+                for report in store.get("group_statuses", ())
+            )
+
+        assert wait_until(reopened, timeout_s=45, interval_s=0.5), self.debug_logs()
+        # Cold WAL recovery discards unreferenced snapshot payloads.
+        assert artifact.is_file(), self.debug_logs()
+
     def exercise_document_access(
         self,
         roles: tuple[str, ...],
@@ -646,6 +725,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         diagnosis: str | None = None,
         *,
         checkpoint_table_id: int | None = None,
+        checkpoint_compaction: str | None = None,
     ) -> None:
         api = self.data_api_urls[0]
         admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
@@ -659,7 +739,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         tables = api + "/databases/default/namespaces/public/tables/enrolled_records"
         user_endpoints = [api]
         if checkpoint_table_id is not None:
-            # Failover sends the write directly to a different data API.
+            # Checkpoint workloads send writes directly to the current leader.
             # Each data process has its own HTTP user and role store.
             user_endpoints = self.data_api_urls
         memberships = []
@@ -774,48 +854,61 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 activation_request, activated = self.start_checkpoint_rollout(
                     checkpoint_table_id
                 )
-                metadata_leader = self.current_metadata_leader()
-                self.metadata_procs[metadata_leader - 1].kill()
-                self.metadata_procs[metadata_leader - 1].wait(timeout=10)
-                assert self.metadata_leader_id(timeout_s=30) not in (
-                    None,
-                    metadata_leader,
-                )
-                self.restart_crashed_node(metadata=True, index=metadata_leader - 1)
-                assert self.wait_for_checkpoint_policy(activation_request) == activated
-
                 group = int(activation_request["data_group"])
-                donor = self.checkpoint_data_leader(group)
-                original = self.data_procs[donor - 4]
-                original.kill()
-                original.wait(timeout=10)
-                try:
-                    successor_index = (
-                        self.checkpoint_data_leader(group, offline=donor) - 4
-                    )
-                    replacement = batch.replace(
-                        api, self.data_api_urls[successor_index], 1
-                    )
-
-                    def write_after_failover():
-                        response = session.post(
-                            replacement,
-                            json={"inserts": {"checkpoint-failover": private_row}},
-                            timeout=5,
+                if checkpoint_compaction:
+                    artifact, compacted_voter, later_keys = (
+                        self.compact_document_checkpoint(
+                            group,
+                            batch,
+                            (reader, password),
+                            private_row,
                         )
-                        return None if response.status_code == 503 else response
+                    )
+                else:
+                    metadata_leader = self.current_metadata_leader()
+                    self.metadata_procs[metadata_leader - 1].kill()
+                    self.metadata_procs[metadata_leader - 1].wait(timeout=10)
+                    assert self.metadata_leader_id(timeout_s=30) not in (
+                        None,
+                        metadata_leader,
+                    )
+                    self.restart_crashed_node(metadata=True, index=metadata_leader - 1)
+                    assert (
+                        self.wait_for_checkpoint_policy(activation_request) == activated
+                    )
 
-                    written_after_failover = wait_until(
-                        write_after_failover,
-                        timeout_s=30,
-                        ready_when=lambda response: response is not None,
-                    )
-                    assert written_after_failover is not None, self.debug_logs()
-                    assert written_after_failover.status_code == 201, (
-                        written_after_failover.text
-                    )
-                finally:
-                    self.restart_crashed_node(metadata=False, index=donor - 4)
+                    donor = self.checkpoint_data_leader(group)
+                    original = self.data_procs[donor - 4]
+                    original.kill()
+                    original.wait(timeout=10)
+                    try:
+                        successor_index = (
+                            self.checkpoint_data_leader(group, offline=donor) - 4
+                        )
+                        replacement = batch.replace(
+                            api, self.data_api_urls[successor_index], 1
+                        )
+
+                        def write_after_failover():
+                            response = session.post(
+                                replacement,
+                                json={"inserts": {"checkpoint-failover": private_row}},
+                                timeout=5,
+                            )
+                            return None if response.status_code == 503 else response
+
+                        written_after_failover = wait_until(
+                            write_after_failover,
+                            timeout_s=30,
+                            ready_when=lambda response: response is not None,
+                        )
+                        assert written_after_failover is not None, self.debug_logs()
+                        assert written_after_failover.status_code == 201, (
+                            written_after_failover.text
+                        )
+                    finally:
+                        self.restart_crashed_node(metadata=False, index=donor - 4)
+                    later_keys = ("checkpoint-failover",)
                 self.cold_restart_data_voters()
 
                 def reopened_document():
@@ -825,11 +918,12 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 reopened = wait_until(reopened_document, timeout_s=45)
                 assert reopened is not None, self.debug_logs()
                 assert reopened.json() == public_row
-                after_failover = session.get(
-                    tables + "/documents/checkpoint-failover", timeout=5
-                )
-                assert after_failover.status_code == 200, after_failover.text
-                assert after_failover.json() == public_row
+                for key in later_keys:
+                    result = session.get(tables + f"/documents/{key}", timeout=5)
+                    assert result.status_code == 200, result.text
+                    assert result.json() == public_row
+                if checkpoint_compaction:
+                    self.require_reopened_checkpoint(group, compacted_voter, artifact)
                 assert self.wait_for_checkpoint_policy(activation_request) == activated
                 assert (
                     reopened.headers["X-Antfly-Version"]
@@ -852,6 +946,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     decrypted.headers["X-Antfly-Version"]
                     == reopened.headers["X-Antfly-Version"]
                 )
+                if checkpoint_compaction:
+                    for key in later_keys:
+                        decrypted = session.get(
+                            tables + f"/documents/{key}",
+                            params={"decrypt": "true"},
+                            timeout=5,
+                        )
+                        assert decrypted.status_code == 200, decrypted.text
+                        assert decrypted.json() == private_row
 
 
 @pytest.fixture
@@ -1005,11 +1108,35 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
 
 
 @pytest.mark.parametrize(
-    ("storage_mode", "failover", "multiple_fields", "independent_roles", "strict_pq"),
+    (
+        "storage_mode",
+        "failover",
+        "multiple_fields",
+        "independent_roles",
+        "strict_pq",
+        "checkpoint_compaction",
+    ),
     [
-        pytest.param("protected_document", False, False, False, False, id="document"),
         pytest.param(
-            "protected_document", False, False, False, True, id="document-strict-pq"
+            "protected_document", False, False, False, False, None, id="document"
+        ),
+        pytest.param(
+            "protected_document",
+            False,
+            False,
+            False,
+            True,
+            None,
+            id="document-strict-pq",
+        ),
+        pytest.param(
+            "protected_document",
+            False,
+            False,
+            False,
+            True,
+            "local",
+            id="document-strict-pq-compaction",
         ),
         pytest.param(
             "protected_document",
@@ -1017,6 +1144,7 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             False,
             False,
             False,
+            None,
             id="document-leader-failover",
         ),
         pytest.param(
@@ -1025,13 +1153,20 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
             True,
             False,
             False,
+            None,
             id="document-multiple-fields",
         ),
         pytest.param(
-            "protected_document", True, True, True, False, id="document-field-roles"
+            "protected_document",
+            True,
+            True,
+            True,
+            False,
+            None,
+            id="document-field-roles",
         ),
         pytest.param(
-            "protected_relational", False, False, False, False, id="relational"
+            "protected_relational", False, False, False, False, None, id="relational"
         ),
     ],
 )
@@ -1042,6 +1177,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
     multiple_fields,
     independent_roles,
     strict_pq,
+    checkpoint_compaction,
 ):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
@@ -1681,6 +1817,7 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             document_notes,
             diagnosis,
             checkpoint_table_id=int(published["table_id"]) if strict_pq else None,
+            checkpoint_compaction=checkpoint_compaction,
         )
         notes = document_notes.encode()
 
@@ -1699,13 +1836,16 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
 
         def observed_cohort_requests():
             lines = cluster.cohort_tls_log.read_text().splitlines()
-            for endpoint, status, required_listeners in (
+            endpoints = [
                 ("/internal/v1/managed/cohort-attest-v1", 200, 3),
                 ("/internal/v1/managed/file-offer-v1", 200, 3),
                 ("/raft/v2/managed-cohort/open", 200, 3),
                 ("/raft/v2/managed-cohort/batch", 202, 3),
                 ("/raft/v2/managed-cohort/checkpoint-activation", 200, 2),
-            ):
+            ]
+            if checkpoint_compaction:
+                endpoints.append(("/raft/v2/snapshot-managed-capability", 200, 2))
+            for endpoint, status, required_listeners in endpoints:
                 accepted = {
                     line.split()[2]
                     for line in lines

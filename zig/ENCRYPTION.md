@@ -488,7 +488,14 @@ Raft limits ordinary automatic log compaction to a stable single replica.
 Raft checks the captured membership before starting a checkpoint and again
 before publishing it. A learner joining during the build leaves the log
 intact. Enrolled fixed cohorts use a separate paired-checkpoint path.
-Production multi-process qualification of that compaction path is pending.
+The six-process local compaction drill passed with the packaged executable
+and a private ML-DSA-87 CA. It committed 4,160 protected documents, crossed
+the 4,096-entry production threshold and received capability acknowledgments
+from both remote voters over hybrid TLS. After a cold restart, the compacted
+voter reached the checkpoint index in a new term and retained the encrypted
+snapshot. Reads recovered both early and late writes, with private values
+visible only after restoring the decryption role. Recovery of a voter that
+missed the trimmed log needs separate qualification.
 [Raft TLS tests](e2e/antfly/test_post_quantum_ingress.py) · [Managed snapshot tests](e2e/antfly/test_managed_raft_upgrade.py)
 
 For enrolled cohorts, a local trim must first publish a complete encrypted
@@ -502,6 +509,9 @@ and again immediately before publication. Each probe checks the current
 enrolled root, voter set, leader term, paired checkpoint protocol and
 possession of the shared transfer key. The leader checks its current and
 durable term and fixed membership before committing the new WAL boundary.
+When the completed apply position has advanced beyond the last batched WAL
+watermark, the leader persists that position before capturing the matching
+projection and Lite primary.
 
 A separate six-process test provisions a managed document table with the
 strict profile on both Raft and the internal metadata and data APIs. Each

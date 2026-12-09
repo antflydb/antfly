@@ -6129,7 +6129,7 @@ pub const ManagedRaftRanges = struct {
             if (!host.isLocalLeader(group)) continue;
             const conf: raft_engine.core.ConfState = .{ .voters = @constCast(voters) };
             if (!conf.eql(status.conf_state)) continue;
-            const index = @min(status.applied_index, replica.wal.durableCompletedAppliedIndex());
+            const index = @min(status.applied_index, replica.wal.completedAppliedIndex());
             const threshold = host.cfg.runtime.applied_log_retained_entries;
             if (threshold == 0 or index -| replica.wal.store.compactedIndex() < threshold) continue;
             const term = try host.raftTermAt(group, index);
@@ -6170,9 +6170,17 @@ pub const ManagedRaftRanges = struct {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         try self.requireCompactionLeader(source);
-        const replica = &source.mount.host.replica;
-        const index = replica.wal.durableCompletedAppliedIndex();
-        if (index < source.cut.metadata.index) return error.AppliedSnapshotIndexMismatch;
+        const mount = source.mount;
+        const host = mount.host.raft.host;
+        const status = host.raftStatus(mount.plan.group.group_id) orelse return error.UnknownGroup;
+        const replica = &mount.host.replica;
+        const index = replica.wal.completedAppliedIndex();
+        if (index < source.cut.metadata.index or index > status.applied_index or index > status.hard.commit_index)
+            return error.AppliedSnapshotIndexMismatch;
+        // The projection and its Lite receipt describe the completed apply
+        // frontier. Persist that frontier before pinning its matching cut.
+        if (!try replica.wal.ensureDurablyAppliedThrough(source.cut.leader_term, index))
+            return error.ReadUnavailable;
         const term = try replica.wal.store.storage().term(index);
         return replica.pinCohortCheckpoint(.{ .index = index, .term = term });
     }
@@ -10966,7 +10974,7 @@ pub const DataServer = struct {
         if (self.snapshot_key_registry.directory == null) return;
         const raft = self.data_raft orelse return;
         const transport = raft.host.http_host.transport_stack.snapshot_transport;
-        const source = (try ranges.takeLocalCompaction()) orelse return;
+        var source = (try ranges.takeLocalCompaction()) orelse return;
         defer ranges.releaseLocalCompaction(source);
         const io = ranges.io;
         const plan = source.mount.plan;
@@ -10978,6 +10986,8 @@ pub const DataServer = struct {
         try context.ensureActive();
         var capture = try ranges.pinLocalCompaction(source);
         defer capture.deinit();
+        source.cut.metadata.index = capture.cut.index;
+        source.cut.metadata.term = capture.cut.term;
         const policy = @import("antfly_local_sources").common_config.primary_key_policy;
         var resolved = try self.snapshot_key_registry.resolve(self.alloc, io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(self.alloc);
