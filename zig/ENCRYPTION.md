@@ -1450,7 +1450,9 @@ older metadata voter blocked reservation and an older data replica
 blocked file provisioning. After upgrading both, the test updated one
 column, recovered an oversized-update receipt from a successor leader,
 and replaced the other column with an empty binary value. The sibling
-values survived the updates and restart.
+values survived the updates. A separate current-version run restarted all
+three data voters and recovered both column values and the same oversized
+update outcome from the original operation ticket.
 
 Protocol 281 adds independent decryption roles for document fields and
 relational columns. A declaration can supply `decrypt_roles` in the same

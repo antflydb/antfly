@@ -154,6 +154,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         self.previous_data_package = None
         self.restart_crashed_node(metadata=False, index=index)
 
+    def cold_restart_data_voters(self):
+        for process in self.data_procs:
+            process.kill()
+        for index, process in enumerate(self.data_procs):
+            process.wait(timeout=10)
+            self.restart_crashed_node(metadata=False, index=index)
+
     def current_metadata_leader(self):
         origin = self.metadata_stable_leader_id(timeout_s=30)
         assert origin is not None, self.debug_logs()
@@ -623,11 +630,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             )
             assert session.get(document, timeout=5).json() == public_row
             if cold_restart:
-                for process in self.data_procs:
-                    process.kill()
-                for index, process in enumerate(self.data_procs):
-                    process.wait(timeout=10)
-                    self.restart_crashed_node(metadata=False, index=index)
+                self.cold_restart_data_voters()
 
                 def reopened_document():
                     result = session.get(document, timeout=5)
@@ -1799,6 +1802,14 @@ def test_clustered_relational_column_replacement(
         assert reads.execute(readback, (row_key,), prepare=True).fetchall() == [
             (notes_marker, b"", 2)
         ]
+
+        cluster.cold_restart_data_voters()
+        assert wait_until(read_from_successor, timeout_s=45, interval_s=0.25) == [
+            (notes_marker, b"", 2)
+        ], cluster.debug_logs()
+        cold_decision = sql("observe", ticket)
+        assert cold_decision.status_code == 200, cold_decision.text
+        assert cold_decision.json()["managed_write"] == decision.json()["managed_write"]
 
     for node in range(4, 7):
         path = cluster.root / f"data-{node}-replicas"
