@@ -1155,6 +1155,11 @@ storage owners together before depending on authenticated impact results.
 Older manifests can carry table and row identities without a row-image
 commitment.
 
+Graph traversal also records a whole-row commitment for each returned
+member it fetched by key. This qualifies the reached document image.
+Graph membership and generated-edge audiences use their own
+authorization evidence.
+
 Replicated document-source capture requires durable data Raft protocol
 94 on the publication owner and standby journal reader 53 on its
 attached slots. A publication intent binds the row digest to the
