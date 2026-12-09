@@ -126,6 +126,10 @@ pub const Receipt = struct {
         return signInDomain(node, plan_hash, key, "Antfly QuePaxa verified return image seal v1");
     }
 
+    fn signReturnWitness(node: u64, plan_hash: [32]u8, key: [32]u8) Receipt {
+        return signInDomain(node, plan_hash, key, "Antfly QuePaxa verified return history seal v1");
+    }
+
     fn signInDomain(node: u64, plan_hash: [32]u8, key: [32]u8, domain: []const u8) Receipt {
         var mac = Mac.init(&key);
         mac.update(domain);
@@ -200,6 +204,9 @@ pub const ReturnPlan = struct {
     /// Includes any application manifest using the return image hash contract.
     snapshot_sha256: [32]u8,
     receipts_sha256: [32]u8,
+    /// Voter responsible for reproducing the approved physical image. A null
+    /// source requires every signer to reproduce the same bytes.
+    image_source: ?u64 = null,
 
     pub fn digest(self: ReturnPlan) ![32]u8 {
         if (self.migration == 0 or self.source_group == 0 or self.source_epoch == 0 or
@@ -212,7 +219,13 @@ pub const ReturnPlan = struct {
         try validateReturnRoster(self.target_voters, true);
 
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("Antfly QuePaxa to Raft cold handoff v1");
+        if (self.image_source) |node| {
+            if (std.mem.indexOfScalar(u64, self.source_voters, node) == null) return error.InvalidHandoffPlan;
+            hash.update("Antfly QuePaxa to Raft cold handoff v2");
+            hashInt(&hash, node);
+        } else {
+            hash.update("Antfly QuePaxa to Raft cold handoff v1");
+        }
         hashInt(&hash, self.migration);
         for ([_]u64{ self.source_group, self.source_epoch, self.source_application, self.cut, self.target_group }) |field| {
             hashInt(&hash, field);
@@ -229,36 +242,58 @@ pub const ReturnPlan = struct {
         return hash.finalResult();
     }
 
-    /// The caller pins the local application and committed history. Every
-    /// signer checks the image at that applied cut and its own durable results
-    /// before attesting the terminal decision.
+    /// The caller pins the local application and committed history.
     pub fn attest(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: []const u8, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
         return self.attestImage(a, log, application, .{ .bytes = snapshot }, rows, key);
     }
 
     pub fn attestImage(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, snapshot: return_image.Image, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+        if (self.image_source) |node| {
+            if (node != log.config.node) return error.MissingImageSourceAttestation;
+        }
         const hash = try self.verifyImageDigest(snapshot, rows);
-        // digest() already checks cut > 0. A native image embeds its applied
-        // index, so signers must verify it before applying the terminal seal.
+        const applied = try self.verifyLocalHistory(a, log, application, rows, hash);
+        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
+        if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
+        return Receipt.signVerifiedReturn(log.config.node, hash, key);
+    }
+
+    /// A witness checks only its own durable history and outcomes. The
+    /// receiver separately requires the image producer's attestation.
+    pub fn attestWitness(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, key: [32]u8) !Receipt {
+        const node = self.image_source orelse return error.InvalidHandoffPlan;
+        if (node == log.config.node) return error.InvalidHandoffReceipt;
+        const hash = try self.digest();
+        if (!std.mem.eql(u8, &try replayReceiptHash(rows, self.cut), &self.receipts_sha256)) return error.ConflictingHandoff;
+        _ = try self.verifyLocalHistory(a, log, application, rows, hash);
+        return Receipt.signReturnWitness(log.config.node, hash, key);
+    }
+
+    fn verifyLocalHistory(self: ReturnPlan, a: std.mem.Allocator, log: anytype, application: anytype, rows: []const ReplayReceipt, hash: [32]u8) !AppliedCut {
+        // The physical image embeds the pre-seal index. Witnesses can check
+        // the journal after applying the terminal entry as well.
         const before_seal = self.cut - 1;
+        const image_producer = self.image_source == @as(?u64, log.config.node);
         const history = try log.handoffInfo(a);
         const terminal = try log.raftReturn(a);
         const applied = try application.raftReturnAppliedCut(self.source_group, self.source_application);
         const incarnation = history.incarnation orelse return error.ConflictingHandoff;
         if (history.group != self.source_group or history.epoch != self.source_epoch or
             history.application != self.source_application or history.anchor.index != self.cut or
-            (applied.index != self.cut and applied.index != before_seal) or terminal.cut != self.cut or
+            (applied.index != before_seal and (image_producer or applied.index != self.cut)) or
+            terminal.cut != self.cut or
+            std.mem.indexOfScalar(u64, self.source_voters, log.config.node) == null or
             !std.mem.eql(u8, &try log.prefixHash(applied.index), &applied.hash) or
             !std.mem.eql(u8, &incarnation, &self.source_incarnation) or
             !std.mem.eql(u8, &terminal.plan_digest, &hash) or
             !std.mem.eql(u64, &log.config.members, self.source_voters) or
-            !std.mem.eql(u8, &try log.prefixHash(self.cut - 1), &self.prefix_hash))
+            !std.mem.eql(u8, &try log.prefixHash(before_seal), &self.prefix_hash))
             return error.ConflictingHandoff;
 
         var offset: u64 = if (log.config.snapshot_base) |base| base.index else 0;
         var prefix = try log.prefixHash(offset);
         var matched: usize = 0;
-        while (offset < self.cut - 1) {
+        while (offset < before_seal) {
             const entry = (try log.next(a, offset)) orelse return error.IncompleteHandoff;
             defer entry.content.deinit(a);
             offset = entry.slot.index;
@@ -274,9 +309,7 @@ pub const ReturnPlan = struct {
             matched += 1;
         }
         if (matched != rows.len) return error.ConflictingHandoff;
-        const image_hash = try application.raftReturnSnapshotHash(a, self.source_group, applied.index);
-        if (!std.mem.eql(u8, &image_hash, &self.snapshot_sha256)) return error.ConflictingHandoff;
-        return Receipt.signVerifiedReturn(log.config.node, hash, key);
+        return applied;
     }
 
     /// Verify against separately provisioned authorization. The receiver also
@@ -292,11 +325,24 @@ pub const ReturnPlan = struct {
         var seen: [255]bool = @splat(false);
         for (seals) |record| {
             const i = std.mem.indexOfScalar(u64, self.source_voters, record.node) orelse return error.UnknownSourceVoter;
-            if (seen[i] or !std.mem.eql(u8, &hash, &record.plan)) return error.ConflictingHandoff;
-            const expected = Receipt.signVerifiedReturn(record.node, hash, voterKey(authorization.verification_root, self.source_group, record.node));
-            if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
+            if (seen[i]) return error.ConflictingHandoff;
+            try self.verifyReceipt(hash, authorization.verification_root, record);
             seen[i] = true;
         }
+        if (self.image_source) |source| {
+            const i = std.mem.indexOfScalar(u64, self.source_voters, source).?;
+            if (!seen[i]) return error.MissingImageSourceAttestation;
+        }
+    }
+
+    fn verifyReceipt(self: ReturnPlan, hash: [32]u8, root: [32]u8, record: Receipt) !void {
+        if (!std.mem.eql(u8, &hash, &record.plan)) return error.ConflictingHandoff;
+        const key = voterKey(root, self.source_group, record.node);
+        const expected = if (self.image_source != null and self.image_source.? != record.node)
+            Receipt.signReturnWitness(record.node, hash, key)
+        else
+            Receipt.signVerifiedReturn(record.node, hash, key);
+        if (!std.crypto.timing_safe.eql([32]u8, expected.authenticator, record.authenticator)) return error.InvalidHandoffReceipt;
     }
 
     fn verifyImageDigest(self: ReturnPlan, snapshot: return_image.Image, rows: []const ReplayReceipt) ![32]u8 {

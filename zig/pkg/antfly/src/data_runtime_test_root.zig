@@ -1316,6 +1316,11 @@ const QuePaxaWorkHandoff = struct {
             return Routing.routingSnapshot(ptr, deadline);
         }
 
+        fn validatePublication(ptr: *anyopaque, contract: app.metadata_api.CatalogPublicationContract) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return contract.matches(&self.snapshot);
+        }
+
         fn source(self: *@This()) CatalogSource {
             return .{ .ptr = self, .vtable = &.{
                 .admin_snapshot = admin,
@@ -1326,6 +1331,7 @@ const QuePaxaWorkHandoff = struct {
                 .table_routing_snapshot = point,
                 .linearizable_table_routing_snapshot = point,
                 .free_routing_snapshot = Routing.freeRoutingSnapshot,
+                .validate_publication = validatePublication,
             } };
         }
     };
@@ -1359,6 +1365,7 @@ const QuePaxaWorkHandoff = struct {
             errdefer self.projection.deinit();
             self.apply.kernel_owner_source = self.bound.owner;
             self.apply.topology_apply_store = &self.projection;
+            self.projection.native_snapshot_delegate = self.apply.nativeSnapshotDelegate();
             self.host = try Host.init(a, io, @splat(71));
             errdefer self.host.deinit();
             self.table_host = try self.host.bind(member.node_id, .{
@@ -1485,7 +1492,7 @@ const QuePaxaWorkHandoff = struct {
 
     fn run(io: std.Io, dir: std.Io.Dir, root: []const u8) !void {
         var tables = [_]app.metadata.table_manager.TableRecord{.{ .table_id = binding.table_id, .name = binding.table, .placement_role = "data" }};
-        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
+        var ranges = [_]app.metadata.table_manager.RangeRecord{.{ .group_id = group, .range_id = group, .table_id = binding.table_id, .start_key = "", .end_key = null }};
         var catalog_fixture = Catalog{ .snapshot = .{
             .status = .{ .metadata_group_id = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation, .metadata_epoch = 17, .metrics = .{} },
             .tables = &tables,
@@ -1681,5 +1688,64 @@ const QuePaxaWorkHandoff = struct {
             try voter.expectRow(io, "{\"count\":2}");
             try std.testing.expectEqual(applied, try voter.replica.appliedIndex());
         }
+
+        for (&voters) |*voter| voter.replica.follower.stop();
+        try verifyReturnQuorum(io, dir, root, catalog, &voters);
+    }
+
+    fn verifyReturnQuorum(io: std.Io, dir: std.Io.Dir, root: []const u8, catalog: CatalogSource, voters: *[3]Voter) !void {
+        const Handoff = @import("replication/handoff.zig");
+        const source = voters[1].replica;
+        var draft = try source.peer.draftRaftReturn(&source.checkpoint, .{
+            .migration = 77,
+            .group = group,
+            .incarnation = "22222222222222222222222222222222".*,
+            .voters = &.{members[1].node_id},
+            .image_source = members[1].node_id,
+        }, .{ .entries = 64, .snapshot_bytes = 4 << 20 });
+        defer draft.deinit();
+        try std.testing.expect(@import("replication/native_snapshot_delegate.zig").isNative(draft.snapshot));
+        const auth: Handoff.Authorization = .{ .plan_digest = try draft.plan.digest(), .verification_root = @splat(41) };
+        const entropy: std.Random.IoSource = .{ .io = io };
+        try std.testing.expectEqual(draft.plan.cut, try source.peer.sealForRaft(.{
+            .cut = draft.plan.cut,
+            .plan_digest = auth.plan_digest,
+        }, entropy.interface(), 32));
+
+        const source_key = Handoff.voterKey(auth.verification_root, group, members[1].node_id);
+        try std.testing.expectError(error.InvalidHandoffReceipt, source.peer.attestRaftReturnWitness(draft.plan, &source.checkpoint, draft.receipts, source_key));
+        const producer = try source.peer.attestRaftReturnImage(draft.plan, &source.checkpoint, draft.image(), draft.receipts, source_key);
+        var witnesses: [2]Handoff.Receipt = undefined;
+        for ([_]usize{ 0, 2 }, &witnesses) |index, *receipt| {
+            const witness = voters[index].replica;
+            try std.testing.expect(try witness.peer.catchUp(1, draft.plan.cut));
+            const key = Handoff.voterKey(auth.verification_root, group, members[index].node_id);
+            try std.testing.expectError(error.MissingImageSourceAttestation, witness.peer.attestRaftReturnImage(draft.plan, &witness.checkpoint, draft.image(), draft.receipts, key));
+            if (index == 2) try witness.peer.applyThrough(draft.plan.cut, &witness.checkpoint, 1);
+            receipt.* = try witness.peer.attestRaftReturnWitness(draft.plan, &witness.checkpoint, draft.receipts, key);
+        }
+        try std.testing.expectError(error.MissingImageSourceAttestation, draft.plan.verifyImage(auth, &witnesses, draft.image(), draft.receipts));
+        const quorum: []const Handoff.Receipt = &.{ producer, witnesses[1] };
+        try draft.plan.verifyImage(auth, quorum, draft.image(), draft.receipts);
+
+        try dir.createDirPath(io, "returned-voter");
+        const target = try std.fs.path.join(a, &.{ root, "returned-voter" });
+        defer a.free(target);
+        var machine = try runtime.RaftTableApplyStateMachine.init(a, target, catalog, null);
+        var owner = Bound.init(&machine.write_source) catch |err| {
+            machine.deinit();
+            return err;
+        };
+        defer owner.deinitOwner();
+        defer machine.deinit();
+        try owner.owner.startApplyControl(io);
+        var projection = try ApplyStore.init(a, .{ .root_dir = target, .native_source_delegate = true, .context = owner.context.handle });
+        defer projection.deinit();
+        machine.kernel_owner_source = owner.owner;
+        machine.topology_apply_store = &projection;
+        try machine.stageNativeRaftReturn(members[1].node_id, binding, draft.plan, auth, quorum, draft.image(), draft.receipts);
+        var row = (try owner.owner.readSource().lookupGroupLocal(a, group, binding.table, "doc", .{}, .read_index)) orelse return error.MissingDocument;
+        defer row.deinit(a);
+        try std.testing.expectEqualStrings("{\"count\":2}", row.json);
     }
 };

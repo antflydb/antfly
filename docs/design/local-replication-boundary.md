@@ -33,6 +33,12 @@ interprets acknowledgement policy. Publication and failure telemetry are
 callbacks into the adapter. `replication/hot_standby/durability_policy.zig` owns the
 server policy types.
 
+The server's `replication/hot_standby` package owns streaming, replay progress,
+read eligibility, and promotion. The commit hook, durable replication log, and
+physical snapshot capture and installation use the storage adapters. Fenced
+promotion relies on deployment-level authority over the former primary. Raft
+terms and QuePaxa work generations govern authority within a consensus group.
+
 ## Binding lifetime
 
 Bindings are copied into open options, caches, DB state, and deferred completion

@@ -502,6 +502,12 @@ pub fn Peer(comptime Log: type) type {
             return plan.attestImage(self.alloc, self.log, application, snapshot, rows, key);
         }
 
+        pub fn attestRaftReturnWitness(self: *Self, plan: raft_handoff.ReturnPlan, application: anytype, rows: []const raft_handoff.ReplayReceipt, key: [32]u8) !raft_handoff.Receipt {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return plan.attestWitness(self.alloc, self.log, application, rows, key);
+        }
+
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
             var proposal = switch (try self.startAfter(prefix, request_id, bytes, control)) {
                 .committed => |index| return index,

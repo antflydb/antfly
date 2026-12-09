@@ -25,6 +25,7 @@ pub const Destination = struct {
     group: u64,
     incarnation: [32]u8,
     voters: []const u64,
+    image_source: ?u64 = null,
 };
 
 pub const Limits = struct {
@@ -90,6 +91,9 @@ pub fn pin(alloc: std.mem.Allocator, log: anytype, application: anytype, destina
     if (!log.config.ordered_membership) return error.FixedConfiguration;
     const incarnation = log.config.incarnation orelse return error.ConflictingHandoff;
     if (log.sealed != null) return error.ConfigurationSealed;
+    if (destination.image_source) |source| {
+        if (source != log.config.node) return error.InvalidHandoffPlan;
+    }
     const group = log.config.group;
     const index = log.committed;
     const prefix = try log.prefixHash(index);
@@ -109,6 +113,7 @@ pub fn pin(alloc: std.mem.Allocator, log: anytype, application: anytype, destina
         .target_incarnation = destination.incarnation,
         .source_voters = &log.config.members,
         .target_voters = destination.voters,
+        .image_source = destination.image_source,
         .snapshot_sha256 = @splat(0),
         .receipts_sha256 = @splat(0),
     };
