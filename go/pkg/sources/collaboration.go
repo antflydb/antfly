@@ -60,8 +60,11 @@ type CollaborationConfig struct {
 // tenant credentials; the standalone runner supplies environment-backed clients.
 // API base overrides are trusted application/test settings, never source config.
 type CollaborationConnector struct {
-	microsoftDelta    *microsoftDeltaRuntime
-	microsoftCoverage *CoverageReport
+	// MicrosoftDirectHydration classifies files during discovery and checkpoints
+	// their normalized sizes without retaining document contents.
+	MicrosoftDirectHydration bool
+	microsoftDelta           *microsoftDeltaRuntime
+	microsoftCoverage        *CoverageReport
 	// OnQuarantine is a trusted operator sink; returning an error aborts acquisition.
 	OnQuarantine func(context.Context, CoverageEntry) error
 	// OnAcquired receives bounded normalized Microsoft chunks before hydration
@@ -108,7 +111,7 @@ type CollaborationConnector struct {
 func (c *CollaborationConnector) newAcquisition() *CollaborationConnector {
 	return &CollaborationConnector{
 		OnQuarantine: c.OnQuarantine, OnAcquired: c.OnAcquired, MicrosoftExtractionReuse: c.MicrosoftExtractionReuse,
-		MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
+		MicrosoftDirectHydration: c.MicrosoftDirectHydration, MicrosoftResolver: c.MicrosoftResolver, MicrosoftTenantID: c.MicrosoftTenantID, MicrosoftObjectID: c.MicrosoftObjectID, AccessTokenSnapshot: c.AccessTokenSnapshot,
 		ProviderName: c.ProviderName, HTTPClient: c.HTTPClient, AccessToken: c.AccessToken,
 		Services: c.Services, APIBase: c.APIBase, GmailBase: c.GmailBase, CalendarBase: c.CalendarBase,
 		DriveBase: c.DriveBase, Extractor: c.Extractor, DownloadTransport: c.DownloadTransport,
@@ -211,7 +214,7 @@ func (c *CollaborationConnector) Validate(_ context.Context, r Request) error {
 	}
 	switch c.ProviderName {
 	case ProviderMicrosoft365:
-		if c.ContentStore != nil && !r.Preview && c.Extractor != nil && c.ExtractorVersion == "" {
+		if (c.ContentStore != nil || c.MicrosoftDirectHydration) && !r.Preview && c.Extractor != nil && c.ExtractorVersion == "" {
 			return fmt.Errorf("%w: cached custom extractors require a version", ErrInvalidInput)
 		}
 		if c.NativeAttachments {

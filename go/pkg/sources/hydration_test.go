@@ -28,6 +28,11 @@ import (
 )
 
 func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
+	for _, mode := range []string{"staged", "direct"} {
+		t.Run(mode, func(t *testing.T) { testHydrationResume(t, mode == "direct") })
+	}
+}
+func testHydrationResume(t *testing.T, direct bool) {
 	pages, details := t.TempDir(), t.TempDir()
 	reads := map[string]int{}
 	attempt := 0
@@ -56,7 +61,11 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 		}
 	})
 	connector := func() *CollaborationConnector {
-		return &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}, ContentStore: &FileAcquisitionContentStore{Directory: details}}
+		adapter := &CollaborationConnector{ProviderName: ProviderSlack, APIBase: "https://fixture.test", HTTPClient: client, Cache: &FileAcquisitionCache{Directory: pages}, ContentStore: &FileAcquisitionContentStore{Directory: details}}
+		if direct {
+			adapter.ContentStore = nil
+		}
+		return adapter
 	}
 	request := Request{Mode: ImportModeSource, SourceNamespace: "job/test", Config: SourceConfig(`{"team_id":"T1","channel_ids":["C1"],"include_threads":false}`)}
 	_, err := connector().Enumerate(t.Context(), request)
@@ -73,8 +82,13 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "private normalized body", string(body))
 	}
-	require.Equal(t, 1, reads["100.000001"])
-	require.Equal(t, 2, reads["100.000002"])
+	if direct {
+		require.Equal(t, 2, reads["100.000001"])
+		require.Equal(t, 3, reads["100.000002"])
+	} else {
+		require.Equal(t, 1, reads["100.000001"])
+		require.Equal(t, 2, reads["100.000002"])
+	}
 	files, err := os.ReadDir(pages)
 	require.NoError(t, err)
 	for _, file := range files {
@@ -84,6 +98,11 @@ func TestHydrationResumesAcrossConnectorRestarts(t *testing.T) {
 	}
 	member = false
 	require.Error(t, c.ValidateInventory(t.Context(), request, inventory))
+	if direct {
+		_, err = connector().Read(t.Context(), request, inventory.Objects[0])
+		require.Error(t, err)
+		return
+	}
 	// A corrupted private blob must fail closed even when SQL metadata is valid.
 	member = true
 	item := inventory.Objects[0]
@@ -259,4 +278,26 @@ func TestDirectGmailHydrationResumesWithMetadataOnly(t *testing.T) {
 	_, err = resumed.Read(t.Context(), req, in[0].Item)
 	require.ErrorAs(t, err, new(*RevisionChangedError))
 	require.Equal(t, 2, reads)
+}
+
+func TestDirectCheckpointSharedMetadataBudget(t *testing.T) {
+	cache := &FileAcquisitionCache{Directory: t.TempDir()}
+	// The expanded descriptor list alone would exceed the 32 MiB page budget.
+	shared := []string{strings.Repeat("descriptor", 4096)}
+	inputs := make([]Input, 1001)
+	for i := range inputs {
+		inputs[i].Metadata = map[string]any{"attachments": shared, "ordinal": i}
+	}
+	require.NoError(t, saveDirectCheckpoint(t.Context(), cache, "key", inputs))
+	data, found, err := cache.Load(t.Context(), "key")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Less(t, len(data), 1<<20)
+	items, err := directCheckpointItems("key", data)
+	require.NoError(t, err)
+	require.Len(t, items, len(inputs))
+	for i, item := range items {
+		require.EqualValues(t, i, item.Metadata["ordinal"])
+		require.Equal(t, []any{shared[0]}, item.Metadata["attachments"])
+	}
 }

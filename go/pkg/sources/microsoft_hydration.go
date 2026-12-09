@@ -111,10 +111,55 @@ func (c *CollaborationConnector) microsoftRetainText(ctx context.Context, r Requ
 	return item, nil
 }
 
+// A direct restart needs only the normalized size. Key it to the exact
+// inventory revision and recheck the current Graph grant before reuse.
+func (c *CollaborationConnector) microsoftHydrateDirect(ctx context.Context, r Request, config CollaborationConfig, item Item) (Item, error) {
+	key := "direct/v1/" + c.microsoftContentKey(r, item) + "/" + acquisitionKey(item.Revision)
+	var size int64
+	var hit bool
+	if c.Cache != nil {
+		raw, found, err := c.Cache.Load(ctx, key)
+		if err != nil {
+			return Item{}, err
+		}
+		if found {
+			var saved *int64
+			if json.Unmarshal(raw, &saved) != nil || saved == nil || *saved < 0 || *saved > maxImportSourceObjectBytes {
+				return Item{}, ErrInvalidInput
+			}
+			if err := c.microsoftVerifyHydrationItem(ctx, r, config, item); err != nil {
+				return Item{}, err
+			}
+			size, hit = *saved, true
+		}
+	}
+	if !hit {
+		text, err := c.readMicrosoftCurrent(ctx, r, config, item)
+		if err != nil {
+			return Item{}, err
+		}
+		size = int64(len(text))
+		if c.Cache != nil {
+			raw, _ := json.Marshal(size)
+			if err := c.Cache.Save(ctx, key, raw); err != nil {
+				return Item{}, err
+			}
+		}
+	}
+	item.Metadata = cloneSourceMetadata(item.Metadata)
+	delete(item.Metadata, "size_is_upper_bound")
+	item.Size = size
+	item.ContentRef = ""
+	return item, nil
+}
+
 // Metadata-only changes reuse normalized text, but only after a fresh pinned
 // authority/metadata check. Checkpoints contain references, never text or URLs
 // granting download access. Previews bypass every durable checkpoint and blob.
 func (c *CollaborationConnector) microsoftHydrateItem(ctx context.Context, r Request, config CollaborationConfig, item Item, previous *Item) (Item, error) {
+	if c.MicrosoftDirectHydration && !r.Preview {
+		return c.microsoftHydrateDirect(ctx, r, config, item)
+	}
 	candidate := ""
 	if !r.Preview && c.Cache != nil {
 		raw, found, err := c.Cache.Load(ctx, c.microsoftContentKey(r, item))
@@ -172,7 +217,7 @@ func (c *CollaborationConnector) microsoftHydrateItem(ctx context.Context, r Req
 
 func (c *CollaborationConnector) enumerateMicrosoft(ctx context.Context, r Request, config CollaborationConfig) (Inventory, error) {
 	inventory, err := c.microsoftInventory(ctx, r, config)
-	if err != nil || (c.ContentStore == nil && !r.Preview) {
+	if err != nil || (c.ContentStore == nil && !r.Preview && !c.MicrosoftDirectHydration) {
 		return inventory, err
 	}
 	prior := map[string]Item{}

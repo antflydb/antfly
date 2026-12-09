@@ -25,6 +25,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"time"
 )
 
@@ -109,6 +111,66 @@ type hydrationCheckpoint struct {
 	Items     []Item
 }
 
+// Attachments inherit parent metadata (including the entire attachment list).
+// Encode those fields once while preserving the exact public item metadata.
+type directCheckpointItem struct {
+	Item
+	Scope     string   `json:",omitempty"`
+	Inherited []string `json:",omitempty"`
+}
+
+func saveDirectCheckpoint(ctx context.Context, cache AcquisitionCache, key string, inputs []Input) error {
+	data := []byte{'['}
+	parent := inputs[0].Metadata
+	for i, input := range inputs {
+		row := directCheckpointItem{Item: input.Item}
+		if i == 0 {
+			row.Scope = key
+		}
+		if i > 0 {
+			row.Metadata = cloneSourceMetadata(row.Metadata)
+			for name, v := range row.Metadata {
+				if pv, ok := parent[name]; ok && reflect.DeepEqual(pv, v) {
+					row.Inherited = append(row.Inherited, name)
+					delete(row.Metadata, name)
+				}
+			}
+			sort.Strings(row.Inherited)
+			data = append(data, ',')
+		}
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		// The checkpoint is optional. Keep the live inventory when its metadata
+		// alone exceeds the storage page limit.
+		if len(data)+len(raw)+1 > maxImportSourceObjectBytes {
+			return nil
+		}
+		data = append(data, raw...)
+	}
+	return cache.Save(ctx, key, append(data, ']'))
+}
+
+func directCheckpointItems(key string, data []byte) ([]Item, error) {
+	var rows []directCheckpointItem
+	if json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > 1001 || rows[0].Scope != key {
+		return nil, ErrInvalidInput
+	}
+	items := make([]Item, len(rows))
+	for i, row := range rows {
+		for _, name := range row.Inherited {
+			v, ok := rows[0].Metadata[name]
+			if i == 0 || !ok || row.Metadata == nil {
+				return nil, ErrInvalidInput
+			}
+			row.Metadata[name] = v
+		}
+		items[i] = row.Item
+	}
+	return items, nil
+}
+
 func (c *CollaborationConnector) hydrationSelection(r Request) string {
 	version := c.ExtractorVersion
 	if c.NativeAttachments {
@@ -129,12 +191,16 @@ func (c *CollaborationConnector) hydrationKey(r Request, ref collaborationRef) s
 }
 func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config CollaborationConfig, ref collaborationRef, message *slackMessage) ([]Input, error) {
 	key := c.hydrationKey(r, ref)
-	// Enumeration may resume from item metadata. Read always reopens Gmail
-	// with a fresh adapter and verifies the content revision before delivery.
-	direct := !r.Preview && config.Resource == "gmail" && c.ProviderName == ProviderGoogleWorkspace && c.ContentStore == nil && c.Cache != nil && (c.Extractor == nil || c.ExtractorVersion != "")
+	// Drive and Microsoft have separate inventory paths. Here every direct
+	// collaboration read reopens the provider and verifies the pinned revision.
+	direct := !r.Preview && c.ContentStore == nil && c.Cache != nil && (c.Extractor == nil || c.ExtractorVersion != "")
 	if direct {
-		key = "direct/" + key
+		key = "direct/v2/" + key
+		if config.Resource == "calendar" {
+			key += "/" + acquisitionKey(c.calendarRoles[ref.Container])
+		}
 	}
+
 	if (!r.Preview && c.ContentStore != nil) || (r.Preview && c.previewSelection == c.hydrationSelection(r)) {
 		if items, ok := c.hydratedItems[key]; ok {
 			return checkpointInputs(items), nil
@@ -147,7 +213,12 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 		}
 		if found {
 			var checkpoint hydrationCheckpoint
-			if json.Unmarshal(raw, &checkpoint) != nil || checkpoint.Version != 1 || checkpoint.Selection != c.hydrationSelection(r) || len(checkpoint.Items) == 0 || len(checkpoint.Items) > 1001 {
+			if direct {
+				checkpoint.Items, err = directCheckpointItems(key, raw)
+				if err != nil {
+					return nil, err
+				}
+			} else if json.Unmarshal(raw, &checkpoint) != nil || checkpoint.Version != 1 || checkpoint.Selection != c.hydrationSelection(r) || len(checkpoint.Items) == 0 || len(checkpoint.Items) > 1001 {
 				return nil, ErrInvalidInput
 			}
 			out := make([]Input, 0, len(checkpoint.Items))
@@ -199,15 +270,7 @@ func (c *CollaborationConnector) hydrate(ctx context.Context, r Request, config 
 		return inputs, nil
 	}
 	if direct {
-		checkpoint := hydrationCheckpoint{Version: 1, Selection: c.hydrationSelection(r)}
-		for _, input := range inputs {
-			checkpoint.Items = append(checkpoint.Items, input.Item)
-		}
-		data, err := json.Marshal(checkpoint)
-		if err != nil {
-			return nil, err
-		}
-		if err := c.Cache.Save(ctx, key, data); err != nil {
+		if err := saveDirectCheckpoint(ctx, c.Cache, key, inputs); err != nil {
 			return nil, err
 		}
 	}
