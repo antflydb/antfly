@@ -31,7 +31,7 @@ import struct
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -209,13 +209,15 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert leader in (4, 5, 6), (last_reports, self.debug_logs())
         return leader
 
-    def start_checkpoint_rollout(self, table_id: int) -> tuple[dict, dict]:
+    def start_checkpoint_rollout(
+        self, table_id: int, *, key: str = "visit-a"
+    ) -> tuple[dict, dict]:
         route = wait_until(
             lambda: self.catalog_read(
                 {
                     "managed_table_point_route": {
                         "target": {"table": "enrolled_records"},
-                        "key_hex": b"visit-a".hex(),
+                        "key_hex": key.encode().hex(),
                         "require_serving": True,
                     }
                 }
@@ -450,6 +452,14 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             timeout_s=30,
         )
         assert route, self.debug_logs()
+        # This fixture injects its own grant through the loopback listeners.
+        # The actual pgwire and HTTP SQL calls use the advertised peer URLs.
+        local_urls = [url.removesuffix("/db/v1") for url in self.data_api_urls]
+        advertised_urls = getattr(self, "data_control_urls", local_urls)
+        local_by_advertised = dict(zip(advertised_urls, local_urls, strict=True))
+        fixture_urls = [
+            local_by_advertised[url] for url in route["data_urls"] if url is not None
+        ]
         tracked_lookup = {**lookup, "key_hex": (key + "-tracked").encode().hex()}
 
         def write(
@@ -479,9 +489,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             if zero_rows:
                 request["condition"] = {"no_match_delete": {}}
                 request["row"] = None
-            for url in route["data_urls"]:
-                if url is None:
-                    continue
+            for url in fixture_urls:
                 response = requests.post(
                     url + "/internal/v1/managed/point-write-v1",
                     headers=internal_service_headers(),
@@ -507,9 +515,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             return None
 
         def observe(operation, operation_lookup=tracked_lookup):
-            for url in route["data_urls"]:
-                if url is None:
-                    continue
+            for url in fixture_urls:
                 try:
                     response = requests.post(
                         url + "/internal/v1/managed/point-read-v1",
@@ -642,7 +648,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ), self.debug_logs()
 
         verify_receipt()
-        return self.data_api_urls.index(url + "/db/v1"), verify_receipt
+        return local_urls.index(url), verify_receipt
 
     def checkpoint_voter_applied(self, group: int, voter: int) -> int | None:
         metadata = self.metadata_leader_id_once(request_timeout_s=1)
@@ -659,10 +665,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             None,
         )
 
-    def retain_lagging_checkpoint_voter(
-        self, group: int, donor: int
-    ) -> tuple[int, Path]:
-        voter = next(node for node in range(4, 7) if node != donor)
+    def retain_lagging_checkpoint_voter(self, group: int, voter: int) -> Path:
         replica = self.data_volumes[voter - 4] / f"data-{voter}-replicas"
         saved = replica.with_name(f"before-compaction-{replica.name}")
         proc = self.data_procs[voter - 4]
@@ -675,7 +678,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             assert not (state / "cohort-selection.afse").exists(), state
         finally:
             self.restart_crashed_node(metadata=False, index=voter - 4)
-        return voter, saved
+        return saved
 
     def restore_lagging_checkpoint_voter(
         self,
@@ -683,9 +686,7 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         donor: int,
         artifact: Path,
         lagging: tuple[int, Path],
-        donor_batch: str,
-        auth: tuple[str, str],
-        row: dict,
+        write_row: Callable[[str], None],
     ) -> tuple[str, str]:
         voter, saved = lagging
         assert self.checkpoint_data_leader(group) == donor, self.debug_logs()
@@ -721,17 +722,6 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             ), self.debug_logs()
         finally:
             self.restart_crashed_node(metadata=False, index=spare - 4)
-
-        def write_row(key):
-            def write():
-                result = requests.post(
-                    donor_batch, auth=auth, json={"inserts": {key: row}}, timeout=15
-                )
-                return None if result.status_code == 503 else result
-
-            response = wait_until(write, timeout_s=30, interval_s=0.25)
-            assert response is not None, self.debug_logs()
-            assert response.status_code == 201, response.text
 
         trigger = "checkpoint-after-restore"
         write_row(trigger)
@@ -778,74 +768,67 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
         assert selection.read_bytes() == selected
         return trigger, suffix
 
-    def compact_document_checkpoint(
+    def compact_checkpoint(
         self,
         group: int,
-        batch: str,
-        auth: tuple[str, str],
-        row: dict,
+        open_writer: Callable[[int], AbstractContextManager[Callable[[str], None]]],
         *,
         exercise_transfer: bool,
+        writer_lanes: int = 8,
     ) -> tuple[Path, int, tuple[str, ...]]:
         # Production retains 4,096 applied entries. Include one full batch
         # of the 64-entry durable applied watermark.
         count = 4096 + 64
         donor = self.checkpoint_data_leader(group)
         replica_index = donor - 4
-        lagging = (
-            self.retain_lagging_checkpoint_voter(group, donor)
-            if exercise_transfer
-            else None
-        )
-        donor_batch = batch.replace(
-            self.data_api_urls[0], self.data_api_urls[replica_index], 1
-        )
+        saved_voters = {}
+        if exercise_transfer:
+            for voter in range(4, 7):
+                if voter != donor:
+                    saved_voters[voter] = self.retain_lagging_checkpoint_voter(
+                        group, voter
+                    )
 
         def write_lane(offset):
-            with requests.Session() as writer:
-                writer.auth = auth
-                for i in range(offset, count, 8):
-                    key = f"checkpoint-compaction-{i}"
+            with open_writer(replica_index) as write_row:
+                for i in range(offset, count, writer_lanes):
+                    write_row(f"checkpoint-compaction-{i}")
 
-                    def write():
-                        result = writer.post(
-                            donor_batch, json={"inserts": {key: row}}, timeout=15
-                        )
-                        return None if result.status_code == 503 else result
-
-                    response = wait_until(write, timeout_s=20, interval_s=0.25)
-                    assert response is not None, (key, self.debug_logs())
-                    assert response.status_code == 201, (key, response.text)
-                    assert response.json()["inserted"] == 1, key
-
-        with ThreadPoolExecutor(max_workers=8) as workers:
-            for _ in workers.map(write_lane, range(8)):
+        with ThreadPoolExecutor(max_workers=writer_lanes) as workers:
+            for _ in workers.map(write_lane, range(writer_lanes)):
                 pass
 
-        snapshots = (
-            self.data_volumes[replica_index]
-            / f"data-{donor}-replicas/group-{group}/node-{donor}/snapshots"
-        )
-
         def published():
-            return next(
-                (
-                    path
-                    for path in snapshots.glob("state-*-*.snap")
-                    if int(path.stem.split("-")[1]) >= 4096
-                ),
-                None,
-            )
+            artifacts = {}
+            for voter in range(4, 7):
+                snapshots = (
+                    self.data_volumes[voter - 4]
+                    / f"data-{voter}-replicas/group-{group}/node-{voter}/snapshots"
+                )
+                for path in sorted(snapshots.glob("state-*-*.snap")):
+                    if int(path.stem.split("-")[1]) >= 4096:
+                        artifacts[voter] = path
+            if not artifacts:
+                return None
+            leader = self.checkpoint_data_leader(group)
+            return (leader, artifacts[leader]) if leader in artifacts else None
 
-        artifact = wait_until(published, timeout_s=120, interval_s=0.5)
-        assert artifact is not None, self.debug_logs()
+        published_cut = wait_until(published, timeout_s=120, interval_s=0.5)
+        assert published_cut is not None, self.debug_logs()
+        donor, artifact = published_cut
         with artifact.open("rb") as stream:
             assert stream.read(12) == b"AFRSPAY\x00" + struct.pack("<I", 3)
         keys = ("checkpoint-compaction-0", f"checkpoint-compaction-{count - 1}")
-        if lagging is not None:
-            keys += self.restore_lagging_checkpoint_voter(
-                group, donor, artifact, lagging, donor_batch, auth, row
+        if saved_voters:
+            lagging = next(
+                (voter, saved)
+                for voter, saved in saved_voters.items()
+                if voter != donor
             )
+            with open_writer(donor - 4) as write_row:
+                keys += self.restore_lagging_checkpoint_voter(
+                    group, donor, artifact, lagging, write_row
+                )
         return artifact, donor, keys
 
     def require_reopened_checkpoint(
@@ -1009,14 +992,37 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 )
                 group = int(activation_request["data_group"])
                 if checkpoint_compaction:
-                    artifact, compacted_voter, later_keys = (
-                        self.compact_document_checkpoint(
-                            group,
-                            batch,
-                            (reader, password),
-                            private_row,
-                            exercise_transfer=checkpoint_compaction == "transfer",
+
+                    @contextmanager
+                    def open_writer(replica_index):
+                        donor_batch = batch.replace(
+                            api, self.data_api_urls[replica_index], 1
                         )
+                        with requests.Session() as writer:
+                            writer.auth = (reader, password)
+
+                            def write_row(key):
+                                def write():
+                                    result = writer.post(
+                                        donor_batch,
+                                        json={"inserts": {key: private_row}},
+                                        timeout=15,
+                                    )
+                                    return None if result.status_code == 503 else result
+
+                                response = wait_until(
+                                    write, timeout_s=30, interval_s=0.25
+                                )
+                                assert response is not None, (key, self.debug_logs())
+                                assert response.status_code == 201, (key, response.text)
+                                assert response.json()["inserted"] == 1, key
+
+                            yield write_row
+
+                    artifact, compacted_voter, later_keys = self.compact_checkpoint(
+                        group,
+                        open_writer,
+                        exercise_transfer=checkpoint_compaction == "transfer",
                     )
                 else:
                     metadata_leader = self.current_metadata_leader()
@@ -1331,6 +1337,15 @@ def _strict_tls_enrollment_cluster(tmp_path, resources):
         pytest.param(
             "protected_relational", False, False, False, False, None, id="relational"
         ),
+        pytest.param(
+            "protected_relational",
+            False,
+            False,
+            False,
+            True,
+            "transfer",
+            id="relational-strict-pq-compacted-catchup",
+        ),
     ],
 )
 def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
@@ -1599,11 +1614,14 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             assert response.headers.get("Cache-Control") == "no-store"
             return response.json()
 
-        with (
-            connect(origin, reader, password) as reader_conn,
-            connect(origin, writer, password) as writer_conn,
-            connect(origin) as admin_conn,
-        ):
+        with ExitStack() as sql_connections:
+            reader_conn = sql_connections.enter_context(
+                connect(origin, reader, password)
+            )
+            writer_conn = sql_connections.enter_context(
+                connect(origin, writer, password)
+            )
+            admin_conn = sql_connections.enter_context(connect(origin))
             pg_insert = (
                 "INSERT INTO enrolled_records (_id, visits, notes) VALUES (%s, %s, %s)"
             )
@@ -1865,6 +1883,168 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                 ).fetchall() == [(27, notes)]
 
             verify_pgwire_retry()
+            if checkpoint_compaction:
+                activation, policy = cluster.start_checkpoint_rollout(
+                    int(published["table_id"]), key="visit-1"
+                )
+                group = int(activation["data_group"])
+
+                lookup = {
+                    "target": {"table": "enrolled_records"},
+                    "key_hex": b"visit-1".hex(),
+                    "require_serving": True,
+                }
+                route = wait_until(
+                    lambda: cluster.catalog_read(
+                        {
+                            "managed_table_point_route": {
+                                **lookup,
+                                "include_grant_authority": True,
+                            }
+                        }
+                    ),
+                    timeout_s=30,
+                )
+                assert route is not None, cluster.debug_logs()
+                row = {
+                    "json": json.dumps({"visits": 31}),
+                    "private_base64": base64.b64encode(notes).decode(),
+                }
+
+                load_principal = list(secrets.token_bytes(16))
+
+                @contextmanager
+                def open_writer(replica_index):
+                    peers = [
+                        url.removesuffix("/db/v1") for url in cluster.data_api_urls
+                    ]
+                    peers.insert(0, peers.pop(replica_index))
+                    with requests.Session() as session:
+
+                        def write_row(key):
+                            # Keep the long compaction load at the data owner.
+                            # Use pgwire for the first compacted key and the
+                            # writes that drive catch-up after the donor restarts.
+                            if key == "checkpoint-compaction-0" or key.startswith(
+                                "checkpoint-after-"
+                            ):
+                                with connect(origin, writer, password) as conn:
+                                    assert (
+                                        select(
+                                            conn,
+                                            pg_insert,
+                                            (key, 31, notes),
+                                            prepare=True,
+                                        ).statusmessage
+                                        == "INSERT 0 1"
+                                    ), key
+                                return
+
+                            operation = {
+                                "observed_index": 0,
+                                "principal": load_principal,
+                                "id": list(secrets.token_bytes(16)),
+                                "intent_digest": list(
+                                    hashlib.sha256(
+                                        key.encode() + b"\0" + notes
+                                    ).digest()
+                                ),
+                            }
+                            rejected = {}
+
+                            def write():
+                                for peer in peers:
+                                    response = session.post(
+                                        peer + "/internal/v1/managed/point-write-v1",
+                                        headers=internal_service_headers(),
+                                        json={
+                                            "lookup": {
+                                                **lookup,
+                                                "key_hex": key.encode().hex(),
+                                            },
+                                            "expected": route["range"],
+                                            "grant": cluster.managed_relational_grant(
+                                                route, "write", operation
+                                            ),
+                                            "condition": {"absent": {}},
+                                            "operation": operation,
+                                            "row": row,
+                                        },
+                                        timeout=15,
+                                    )
+                                    disposition = response.headers.get(
+                                        "X-Antfly-Raft-Mutation-Outcome"
+                                    )
+                                    # A timeout may have committed. Retry the
+                                    # same logical operation and let the
+                                    # durable receipt resolve any ambiguity.
+                                    if (
+                                        response.status_code in (503, 504)
+                                        and disposition == "not-proposed-v1"
+                                    ) or (
+                                        response.status_code == 504
+                                        and disposition == "unknown-v1"
+                                        and response.text
+                                        == "ManagedWriteOutcomeUnknown"
+                                    ):
+                                        rejected[peer] = (
+                                            response.status_code,
+                                            response.text,
+                                        )
+                                        continue
+                                    return response
+                                return None
+
+                            response = wait_until(
+                                write,
+                                timeout_s=30,
+                                interval_s=0.25,
+                                ready_when=lambda result: result is not None,
+                            )
+                            assert response is not None, (
+                                key,
+                                rejected,
+                                cluster.debug_logs(),
+                            )
+                            assert response.status_code == 200, (key, response.text)
+                            receipt = response.json()
+                            assert receipt["rows_affected"] == 1, key
+                            assert (
+                                int(receipt["term"]) > 0 and int(receipt["index"]) > 0
+                            ), key
+
+                        yield write_row
+
+                artifact, donor, keys = cluster.compact_checkpoint(
+                    group, open_writer, exercise_transfer=True, writer_lanes=4
+                )
+                cluster.cold_restart_data_voters()
+                cluster.require_reopened_checkpoint(group, donor, artifact)
+                assert cluster.wait_for_checkpoint_policy(activation) == policy
+
+                # The initial pgwire sessions may have idled out while the
+                # workload used the data-owner endpoint. Keep the original
+                # tickets and prove they work on new pgwire sessions.
+                sql_connections.close()
+                reader_conn = sql_connections.enter_context(
+                    connect(origin, reader, password)
+                )
+                writer_conn = sql_connections.enter_context(
+                    connect(origin, writer, password)
+                )
+                admin_conn = sql_connections.enter_context(connect(origin))
+                for key in keys:
+                    assert select(
+                        reader_conn,
+                        "SELECT visits, notes FROM enrolled_records WHERE _id = %s",
+                        (key,),
+                        prepare=True,
+                    ).fetchall() == [(31, notes)]
+                verify_tracked_receipt()
+                verify_http_retry()
+                verify_http_prepared_retry()
+                verify_pgwire_retry()
+
             assert (
                 writer_conn.execute(
                     pg_update, (12, "pgwire-visit"), prepare=True
@@ -2008,6 +2188,13 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
             ]
             if checkpoint_compaction:
                 endpoints.append(("/raft/v2/snapshot-managed-capability", 200, 2))
+            if storage_mode == "protected_relational":
+                endpoints.extend(
+                    [
+                        ("/internal/v1/managed/point-write-v1", 200, 1),
+                        ("/internal/v1/managed/point-read-v1", 200, 1),
+                    ]
+                )
             for endpoint, status, required_listeners in endpoints:
                 accepted = {
                     line.split()[2]
