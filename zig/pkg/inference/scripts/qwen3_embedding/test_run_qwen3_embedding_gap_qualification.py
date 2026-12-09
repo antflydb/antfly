@@ -99,6 +99,9 @@ class BaselineGateTests(unittest.TestCase):
         env = {
             "ANTFLY_API_KEY": "secret",
             "ANTFLY_AUTH_TOKEN": "secret",
+            "ANTFLY_INFERENCE_REMOTE_BEARER": "secret",
+            "TERMITE_METAL_REMOTE_COOKIE": "secret",
+            "TERMITE_EMBED_TIMING": "1",
             "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING": "0",
             "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
             "HOME": "/tmp",
@@ -108,6 +111,7 @@ class BaselineGateTests(unittest.TestCase):
             {
                 "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
                 "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING": "0",
+                "TERMITE_EMBED_TIMING": "1",
             },
         )
 

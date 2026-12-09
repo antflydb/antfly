@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -54,19 +55,48 @@ def compiler_identity(version):
     return version.strip().splitlines()[-2:]
 
 
-def equivalent_cubins(cuobjdump, first, second):
-    # nvcc derives the _INTERNAL_ and anonymous-namespace hashes of internal
-    # symbols from build paths, so identical programs differ across checkouts.
-    def view(path, flag):
-        text = subprocess.check_output([cuobjdump, flag, str(path)], text=True)
-        return re.sub(r"_(INTERNAL|GLOBAL__N_)_[0-9a-f]{8}", r"_\1_", text).replace(
-            str(path), ""
-        )
+def normalize_cubin_path_hashes(image: bytes) -> bytes:
+    """Clear only nvcc's build-path hashes in the ELF symbol strings."""
+    if image[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("expected a little-endian ELF64 cubin")
+    section_offset = struct.unpack_from("<Q", image, 40)[0]
+    section_size, section_count = struct.unpack_from("<HH", image, 58)
+    section_header = struct.Struct("<IIQQQQIIQQ")
+    if (
+        section_size != section_header.size
+        or section_count == 0
+        or section_offset + section_size * section_count > len(image)
+    ):
+        raise ValueError("invalid cubin section table")
+    sections = [
+        section_header.unpack_from(image, section_offset + index * section_size)
+        for index in range(section_count)
+    ]
+    # ELF SHT_SYMTAB links to its SHT_STRTAB. Leave section names,
+    # relocations, constants, and every other byte in the image intact.
+    string_tables = sorted({section[6] for section in sections if section[1] == 2})
+    if not string_tables:
+        raise ValueError("missing cubin symbol table")
+    normalized = bytearray(image)
+    hashes = {}
 
-    return all(
-        view(first, flag) == view(second, flag)
-        for flag in ("-sass", "--dump-resource-usage", "--dump-elf-symbols")
-    )
+    def normalize(match):
+        original = match[2]
+        canonical = hashes.setdefault(original, f"{len(hashes):08x}".encode())
+        return match[1] + canonical
+
+    for index in string_tables:
+        if index >= section_count:
+            raise ValueError("invalid cubin symbol strings")
+        _, kind, _, _, offset, size, *_ = sections[index]
+        if kind != 3 or offset + size > len(image):
+            raise ValueError("invalid cubin symbol strings")
+        normalized[offset : offset + size] = re.sub(
+            rb"(_(?:INTERNAL|GLOBAL__N_)_)([0-9a-f]{8})(?=_\d+_)",
+            normalize,
+            image[offset : offset + size],
+        )
+    return bytes(normalized)
 
 
 def sha(path):
@@ -241,8 +271,12 @@ def main():
             if not output.is_file() or not metadata.is_file():
                 raise RuntimeError("GLiNER CUDA artifact is stale; rerun with --write")
             recorded = json.loads(metadata.read_text())
-            same_bytes = output.read_bytes() == generated.read_bytes()
-            if not same_bytes and not equivalent_cubins(cuobjdump, output, generated):
+            shipped_image = output.read_bytes()
+            rebuilt_image = generated.read_bytes()
+            same_bytes = shipped_image == rebuilt_image
+            if not same_bytes and normalize_cubin_path_hashes(
+                shipped_image
+            ) != normalize_cubin_path_hashes(rebuilt_image):
                 raise RuntimeError("GLiNER CUDA artifact is stale; rerun with --write")
             record["artifact_sha256"] = sha(output)
             if compiler_identity(recorded.get("nvcc_version", "")) == compiler_identity(

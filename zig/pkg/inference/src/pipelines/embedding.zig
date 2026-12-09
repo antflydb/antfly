@@ -6540,117 +6540,196 @@ test "raw text projection refusal preserves current B and retires quota after ac
     try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, controller.snapshot());
 }
 
+const ProjectionBoundaryProbe = struct {
+    allocator: std.mem.Allocator,
+    references: std.atomic.Value(usize) = .init(1),
+    mutex: std.atomic.Mutex = .unlocked,
+    source_counter: ?*std.atomic.Value(u64) = null,
+    retired_source_executions: u64 = 0,
+    gate: ?*std.atomic.Mutex,
+    providers: [2]?*std.atomic.Mutex = @splat(null),
+    source_backend: ?ops_mod.ComputeBackend = null,
+    cancel_on_destination: bool,
+    cancelled: bool = false,
+    live: usize = 0,
+    tokens: [128]memory_admission.AdmissionAmounts = @splat(.{}),
+    next_token: usize = 1,
+    source_token: usize = 0,
+    source_host_bytes: usize = 0,
+    source_funded_at_destination: bool = false,
+    callbacks: usize = 0,
+    callback_phase: enum { reserve, retain, release } = .reserve,
+    failure: ?anyerror = null,
+    fn create(gate: *std.atomic.Mutex, cancel_on_destination: bool) !*@This() {
+        const a = platform.allocator.processAllocator(platform.allocator.concurrentFallback());
+        const self = try a.create(@This());
+        self.* = .{ .allocator = a, .gate = gate, .cancel_on_destination = cancel_on_destination };
+        return self;
+    }
+    fn retainContext(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        _ = self.references.fetchAdd(1, .monotonic);
+        return true;
+    }
+    fn releaseContext(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.references.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+    }
+    fn budget(self: *@This()) memory_admission.AdmissionResourceBudget {
+        return .{ .context = self, .retain_context = retainContext, .release_context = releaseContext, .try_reserve = reserve, .retain = retain, .release = release };
+    }
+    fn detachGate(self: *@This()) void {
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.gate = null;
+    }
+    fn trackSource(self: *@This(), lease: *const memory_admission.AdmissionLease) !void {
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.source_token = lease.external_lease orelse if (lease.shared_external) |shared| shared.token else return error.MissingSourceExternalQuotaToken;
+        self.source_host_bytes = lease.amounts.host_scratch_bytes;
+    }
+    fn expectRefund(self: *@This(), check_funding: bool) !void {
+        // Metal can drop the final buffer retain after session close.
+        // The supplier callback and this observer share the same lock.
+        for (0..200) |_| {
+            if (try self.sourceRefunded(check_funding)) return;
+            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(try self.sourceRefunded(check_funding));
+    }
+    fn sourceRefunded(self: *@This(), check_funding: bool) !bool {
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.failure) |err| return err;
+        try std.testing.expect(self.callbacks > 0);
+        if (check_funding) try std.testing.expect(self.source_funded_at_destination);
+        return std.meta.eql(self.tokens[self.source_token], memory_admission.AdmissionAmounts{});
+    }
+    fn expectNoLiveQuota(self: *@This(), controller: *memory_admission.AdmissionController) !void {
+        // The controller publishes its refund after the supplier returns.
+        for (0..200) |_| {
+            if (std.meta.eql(controller.snapshot(), memory_admission.AdmissionAmounts{})) break;
+            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, controller.snapshot());
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 0), self.live);
+    }
+    fn check(raw: ?*anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.cancelled) return error.Cancelled;
+    }
+    fn sourceExecutions(self: *const @This()) u64 {
+        return if (self.source_counter) |counter| counter.load(.acquire) else self.retired_source_executions;
+    }
+    fn retireWrapperMetadata(self: *@This()) void {
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.retired_source_executions = self.sourceExecutions();
+        self.source_counter = null;
+    }
+    fn observe(self: *@This()) void {
+        self.callbacks += 1;
+        if (self.gate) |gate| {
+            if (!gate.tryLock()) self.failure = error.SourceModelGateDuringSupplier else gate.unlock();
+        }
+        for (self.providers, 0..) |maybe_gate, provider_index| {
+            const gate = maybe_gate orelse continue;
+            if (!gate.tryLock()) {
+                if (self.failure == null) {
+                    std.debug.print("TEXT_STAGE_SUPPLIER_PROVIDER_HELD phase={s} provider={d} source_executions={d} callbacks={d}\n", .{ @tagName(self.callback_phase), provider_index, self.sourceExecutions(), self.callbacks });
+                    std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress(), .allow_unsafe_unwind = false });
+                }
+                self.failure = error.SourceOrDestinationProviderDuringSupplier;
+            } else gate.unlock();
+        }
+        if (self.source_backend) |backend| if (backend.operationToken() != null) {
+            self.failure = error.SourceOperationDuringSupplier;
+        };
+    }
+    fn retireProviderMetadata(self: *@This(), index: usize) void {
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        if (index == 0) self.source_backend = null;
+        self.providers[index] = null;
+    }
+    fn reserve(raw: *anyopaque, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!usize {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.callback_phase = .reserve;
+        self.observe();
+        if (self.next_token == self.tokens.len) return error.ResourceLimitExceeded;
+        const token = self.next_token;
+        self.next_token += 1;
+        if (self.sourceExecutions() != 0) {
+            if (self.source_token == 0 or self.tokens[self.source_token].host_scratch_bytes < self.source_host_bytes or self.source_host_bytes < 2 * @sizeOf(f32) or self.tokens[self.source_token].hostTotalBytes() + self.tokens[self.source_token].backendTotalBytes() == 0) self.failure = error.SourceHostQuotaLostBeforeDestination;
+            self.source_funded_at_destination = true;
+            if (self.cancel_on_destination) self.cancelled = true;
+        }
+        self.tokens[token] = amounts;
+        self.live += 1;
+        return token;
+    }
+    fn retain(raw: *anyopaque, token: usize, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.callback_phase = .retain;
+        self.observe();
+        self.tokens[token] = amounts;
+    }
+    fn release(raw: *anyopaque, token: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        platform.sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        self.callback_phase = .release;
+        self.observe();
+        self.tokens[token] = .{};
+        self.live -= 1;
+    }
+    fn close(session: backends.Session) void {
+        const Sink = @import("../execution/retirement_sink.zig");
+        var sink = Sink.Ref.create() catch @panic("test cleanup sink");
+        defer sink.release();
+        var guard = sink.enter() catch @panic("test cleanup guard");
+        defer guard.finish();
+        var epoch = guard.retainEpoch() catch @panic("test cleanup epoch");
+        defer epoch.release();
+        session.closeWithBoundary(&epoch);
+    }
+};
+
 fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void {
     const a = std.testing.allocator;
     const ml = @import("ml");
     const imported = @import("../backends/imported_onnx_session.zig");
-    const Probe = struct {
-        source_counter: ?*std.atomic.Value(u64),
-        retired_source_executions: u64 = 0,
-        gate: *std.atomic.Mutex,
-        providers: [2]?*std.atomic.Mutex,
-        source_backend: ?ops_mod.ComputeBackend,
-        cancel_on_destination: bool,
-        cancelled: bool = false,
-        live: usize = 0,
-        tokens: [128]memory_admission.AdmissionAmounts = @splat(.{}),
-        next_token: usize = 1,
-        source_token: usize = 0,
-        source_host_bytes: usize = 0,
-        source_funded_at_destination: bool = false,
-        callbacks: usize = 0,
-        callback_phase: enum { reserve, retain, release } = .reserve,
-        failure: ?anyerror = null,
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.cancelled) return error.Cancelled;
-        }
-        fn sourceExecutions(self: *const @This()) u64 {
-            return if (self.source_counter) |counter| counter.load(.acquire) else self.retired_source_executions;
-        }
-        fn retireWrapperMetadata(self: *@This()) void {
-            self.retired_source_executions = self.sourceExecutions();
-            self.source_counter = null;
-        }
-        fn observe(self: *@This()) void {
-            self.callbacks += 1;
-            if (!self.gate.tryLock()) self.failure = error.SourceModelGateDuringSupplier else self.gate.unlock();
-            for (self.providers, 0..) |maybe_gate, provider_index| {
-                const gate = maybe_gate orelse continue;
-                if (!gate.tryLock()) {
-                    if (self.failure == null) {
-                        std.debug.print("TEXT_STAGE_SUPPLIER_PROVIDER_HELD phase={s} provider={d} source_executions={d} callbacks={d}\n", .{ @tagName(self.callback_phase), provider_index, self.sourceExecutions(), self.callbacks });
-                        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress(), .allow_unsafe_unwind = false });
-                    }
-                    self.failure = error.SourceOrDestinationProviderDuringSupplier;
-                } else gate.unlock();
-            }
-            if (self.source_backend) |backend| if (backend.operationToken() != null) {
-                self.failure = error.SourceOperationDuringSupplier;
-            };
-        }
-        fn retireProviderMetadata(self: *@This(), index: usize) void {
-            self.providers[index] = null;
-        }
-        fn reserve(raw: *anyopaque, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .reserve;
-            self.observe();
-            if (self.next_token == self.tokens.len) return error.ResourceLimitExceeded;
-            const token = self.next_token;
-            self.next_token += 1;
-            if (self.sourceExecutions() != 0) {
-                if (self.source_token == 0 or self.tokens[self.source_token].host_scratch_bytes < self.source_host_bytes or self.source_host_bytes < 2 * @sizeOf(f32) or self.tokens[self.source_token].hostTotalBytes() + self.tokens[self.source_token].backendTotalBytes() == 0) self.failure = error.SourceHostQuotaLostBeforeDestination;
-                self.source_funded_at_destination = true;
-                if (self.cancel_on_destination) self.cancelled = true;
-            }
-            self.tokens[token] = amounts;
-            self.live += 1;
-            return token;
-        }
-        fn retain(raw: *anyopaque, token: usize, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .retain;
-            self.observe();
-            self.tokens[token] = amounts;
-        }
-        fn release(raw: *anyopaque, token: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .release;
-            self.observe();
-            self.tokens[token] = .{};
-            self.live -= 1;
-        }
-        fn close(session: backends.Session) void {
-            const Sink = @import("../execution/retirement_sink.zig");
-            var sink = Sink.Ref.create() catch @panic("test cleanup sink");
-            defer sink.release();
-            var guard = sink.enter() catch @panic("test cleanup guard");
-            defer guard.finish();
-            var epoch = guard.retainEpoch() catch @panic("test cleanup epoch");
-            defer epoch.release();
-            session.closeWithBoundary(&epoch);
-        }
-    };
     // 0: actual resident success; 1: unsupported rank after actual prepared
     // execution; 2: cancellation first observed at destination admission.
     for (0..3) |mode| {
         // Pin the actual provider owners independently of Imported wrappers.
         // These defers run AFTER both session-close defers, including errors.
         const Shared = @import("../backends/compute_context.zig").SharedBackendContext;
-        var live_probe: ?*Probe = null;
+        var gate: std.atomic.Mutex = .unlocked;
+        const probe = try ProjectionBoundaryProbe.create(&gate, mode == 2);
+        defer {
+            probe.detachGate();
+            ProjectionBoundaryProbe.releaseContext(probe);
+        }
         var source_provider: ?*Shared = null;
         defer if (source_provider) |owner| {
-            // MetalCompute dies before the SharedContext's weight-store refunds.
-            // The Shared gate remains live through those supplier callbacks.
-            if (live_probe) |probe| probe.source_backend = null;
+            probe.retireProviderMetadata(0);
             owner.release();
-            if (live_probe) |probe| probe.retireProviderMetadata(0);
         };
         var projection_provider: ?*Shared = null;
         defer if (projection_provider) |owner| {
+            probe.retireProviderMetadata(1);
             owner.release();
-            if (live_probe) |probe| probe.retireProviderMetadata(1);
         };
         var source_graph = ml.graph.Graph.init(a);
         defer source_graph.deinit();
@@ -6677,22 +6756,21 @@ fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void
         defer a.free(projection_path);
         var source = try imported.createSessionWithOptions(a, source_path, backend_kind, .{ .graph_runtime_strategy = .partitioned });
         var source_open = true;
-        defer if (source_open) Probe.close(source);
+        defer if (source_open) ProjectionBoundaryProbe.close(source);
         var projection = try imported.createSessionWithOptions(a, projection_path, backend_kind, .{ .graph_runtime_strategy = .partitioned });
         var projection_open = true;
-        defer if (projection_open) Probe.close(projection);
+        defer if (projection_open) ProjectionBoundaryProbe.close(projection);
         const source_impl: *imported.ImportedOnnxSession = @ptrCast(@alignCast(source.ptr));
         const projection_impl: *imported.ImportedOnnxSession = @ptrCast(@alignCast(projection.ptr));
         source_provider = source_impl.shared_backend_ctx.retain();
         projection_provider = projection_impl.shared_backend_ctx.retain();
-        var gate: std.atomic.Mutex = .unlocked;
         var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
         source.execution_gate = &gate;
         source.cohort_scheduler = &scheduler;
-        var probe = Probe{ .source_counter = &source_impl.execution_count, .gate = &gate, .providers = .{ &source_impl.shared_backend_ctx.operations.gate.mutex, &projection_impl.shared_backend_ctx.operations.gate.mutex }, .source_backend = source_impl.cb, .cancel_on_destination = mode == 2 };
-        live_probe = &probe;
-        // Imported execution-count storage belongs to the wrapper; backend
-        // header is copied by value and its exact context is independently pinned.
+        probe.source_counter = &source_impl.execution_count;
+        probe.providers = .{ &source_impl.shared_backend_ctx.operations.gate.mutex, &projection_impl.shared_backend_ctx.operations.gate.mutex };
+        const source_impl_backend = source_impl.cb;
+        probe.source_backend = source_impl_backend;
         defer probe.retireWrapperMetadata();
         const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
         defer domain.release();
@@ -6700,11 +6778,11 @@ fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void
         try std.testing.expect(source.model_lifetime.?.admission_domain == null and projection.model_lifetime.?.admission_domain == null);
         source.model_lifetime.?.admission_domain = domain.pin();
         projection.model_lifetime.?.admission_domain = domain.pin();
-        try controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
+        try controller.configureResourceBudget(probe.budget());
         const admission = session_mod.RunAdmission{ .controller = controller, .backend_class = if (backend_kind == .native) .cpu else .gpu, .limits = .{ .host_limit_bytes = 8 * 1024 * 1024, .backend_limit_bytes = 8 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
         source.run_admission = admission;
         projection.run_admission = admission;
-        var pipeline = EmbeddingPipeline{ .allocator = a, .session = source, .text_projection = projection, .execution_lock = &gate, .tok = undefined, .execution_control = .{ .ptr = &probe, .check_fn = Probe.check, .native_call_policy = .in_process }, .config = .{ .normalize = false, .max_length = 2, .pooling = .mean, .resident_projection_required = mode == 0 and backend_kind == .native } };
+        var pipeline = EmbeddingPipeline{ .allocator = a, .session = source, .text_projection = projection, .execution_lock = &gate, .tok = undefined, .execution_control = .{ .ptr = probe, .check_fn = ProjectionBoundaryProbe.check, .native_call_policy = .in_process }, .config = .{ .normalize = false, .max_length = 2, .pooling = .mean, .resident_projection_required = mode == 0 and backend_kind == .native } };
         {
             var cleanup = try @import("../execution/cleanup_owner.zig").Owner.beginResident(source);
             defer cleanup.finishAfterUnlock();
@@ -6722,8 +6800,7 @@ fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void
             try permit.bindPhysicalCleanupEpoch(cleanup.epoch().?);
             // Capture the ACTUAL source permit token, not a heuristic largest
             // reservation or unrelated preprocessing/cached bank charge.
-            probe.source_token = permit.lease.?.external_lease orelse if (permit.lease.?.shared_external) |shared| shared.token else return error.MissingSourceExternalQuotaToken;
-            probe.source_host_bytes = permit.lease.?.amounts.host_scratch_bytes;
+            try probe.trackSource(&permit.lease.?);
             var projection_shell = try projection.prepareResidentRetirement();
             defer if (projection_shell) |*shell| shell.destroyUnused();
             try source.acquireSelectedCohort(pipeline.execution_control.?, &waiter);
@@ -6746,39 +6823,20 @@ fn checkPreparedTextProjectionBoundary(backend_kind: backends.BackendType) !void
         // Stop reading wrapper-owned counter metadata before actual retirement;
         // copied backend and provider gates remain live and checked through B.
         probe.retireWrapperMetadata();
-        Probe.close(source);
+        ProjectionBoundaryProbe.close(source);
         source_open = false;
-        Probe.close(projection);
+        ProjectionBoundaryProbe.close(projection);
         projection_open = false;
-        // A Metal buffer's charge is refunded when its command's completion
-        // handler drops the last retain, which can follow close. Give that
-        // refund a bounded window before checking the exact source quota.
-        for (0..200) |_| {
-            if (std.meta.eql(probe.tokens[probe.source_token], memory_admission.AdmissionAmounts{})) break;
-            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
-        }
-        try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, probe.tokens[probe.source_token]);
-        try std.testing.expect(probe.callbacks > 0);
-        if (mode != 1) try std.testing.expect(probe.source_funded_at_destination);
-        if (probe.failure) |err| return err;
-        // Wrapper retirement must release the source host quota immediately.
-        // Provider-owned physical caches stay charged until their actual owners
-        // die. Keep each borrowed observer through release callbacks, then
-        // detach it immediately after the actual owner has been destroyed.
-        projection_provider.?.release();
-        probe.retireProviderMetadata(1);
-        projection_provider = null;
-        try std.testing.expect(probe.source_backend.?.operationToken() == null);
+        try probe.expectRefund(mode != 1);
+        try std.testing.expect(source_impl_backend.operationToken() == null);
         source_provider.?.operations.assertIdle();
-        // BackendContext destroys MetalCompute before retiring its weight store;
-        // only that compute header stops being observable before release.
-        probe.source_backend = null;
-        source_provider.?.release();
+        probe.retireProviderMetadata(1);
+        projection_provider.?.release();
+        projection_provider = null;
         probe.retireProviderMetadata(0);
+        source_provider.?.release();
         source_provider = null;
-        try std.testing.expectEqual(@as(usize, 0), probe.live);
-        if (probe.failure) |err| return err;
-        try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, controller.snapshot());
+        try probe.expectNoLiveQuota(controller);
     }
 }
 
@@ -6797,100 +6855,28 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
     const a = std.testing.allocator;
     const ml = @import("ml");
     const imported = @import("../backends/imported_onnx_session.zig");
-    const Probe = struct {
-        source_counter: ?*std.atomic.Value(u64),
-        retired_source_executions: u64 = 0,
-        gate: *std.atomic.Mutex,
-        providers: []const *std.atomic.Mutex,
-        source_backend: ops_mod.ComputeBackend,
-        cancel_on_destination: bool,
-        cancelled: bool = false,
-        live: usize = 0,
-        tokens: [128]memory_admission.AdmissionAmounts = @splat(.{}),
-        next_token: usize = 1,
-        source_token: usize = 0,
-        source_host_bytes: usize = 0,
-        source_funded_at_destination: bool = false,
-        callbacks: usize = 0,
-        callback_phase: enum { reserve, retain, release } = .reserve,
-        failure: ?anyerror = null,
-        fn check(raw: ?*anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.cancelled) return error.Cancelled;
-        }
-        fn sourceExecutions(self: *const @This()) u64 {
-            return if (self.source_counter) |counter| counter.load(.acquire) else self.retired_source_executions;
-        }
-        fn retireWrapperMetadata(self: *@This()) void {
-            self.retired_source_executions = self.sourceExecutions();
-            self.source_counter = null;
-        }
-        fn observe(self: *@This()) void {
-            self.callbacks += 1;
-            if (!self.gate.tryLock()) self.failure = error.SourceModelGateDuringSupplier else self.gate.unlock();
-            for (self.providers, 0..) |gate, provider_index| {
-                if (!gate.tryLock()) {
-                    if (self.failure == null) {
-                        std.debug.print("TEXT_STAGE_SUPPLIER_PROVIDER_HELD phase={s} provider={d} source_executions={d} callbacks={d}\n", .{ @tagName(self.callback_phase), provider_index, self.sourceExecutions(), self.callbacks });
-                        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress(), .allow_unsafe_unwind = false });
-                    }
-                    self.failure = error.SourceOrDestinationProviderDuringSupplier;
-                } else gate.unlock();
-            }
-            if (self.source_backend.operationToken() != null) {
-                self.failure = error.SourceOperationDuringSupplier;
-            }
-        }
-        fn reserve(raw: *anyopaque, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .reserve;
-            self.observe();
-            if (self.next_token == self.tokens.len) return error.ResourceLimitExceeded;
-            const token = self.next_token;
-            self.next_token += 1;
-            if (self.sourceExecutions() != 0) {
-                if (self.source_token == 0 or self.tokens[self.source_token].host_scratch_bytes < self.source_host_bytes or self.source_host_bytes < 2 * @sizeOf(f32) or self.tokens[self.source_token].hostTotalBytes() + self.tokens[self.source_token].backendTotalBytes() == 0) self.failure = error.SourceHostQuotaLostBeforeDestination;
-                self.source_funded_at_destination = true;
-                if (self.cancel_on_destination) self.cancelled = true;
-            }
-            self.tokens[token] = amounts;
-            self.live += 1;
-            return token;
-        }
-        fn retain(raw: *anyopaque, token: usize, amounts: memory_admission.AdmissionAmounts) memory_admission.AdmissionResourceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .retain;
-            self.observe();
-            self.tokens[token] = amounts;
-        }
-        fn release(raw: *anyopaque, token: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.callback_phase = .release;
-            self.observe();
-            self.tokens[token] = .{};
-            self.live -= 1;
-        }
-        fn close(session: backends.Session) void {
-            const Sink = @import("../execution/retirement_sink.zig");
-            var sink = Sink.Ref.create() catch @panic("test cleanup sink");
-            defer sink.release();
-            var guard = sink.enter() catch @panic("test cleanup guard");
-            defer guard.finish();
-            var epoch = guard.retainEpoch() catch @panic("test cleanup epoch");
-            defer epoch.release();
-            session.closeWithBoundary(&epoch);
-        }
-    };
     // 0: actual resident success; 1: unsupported rank after actual prepared
     // execution; 2: cancellation first observed at destination admission.
     for (0..3) |mode| {
         // Pin the actual provider owners independently of Imported wrappers.
         // These defers run AFTER both session-close defers, including errors.
         const Shared = @import("../backends/compute_context.zig").SharedBackendContext;
+        var gate: std.atomic.Mutex = .unlocked;
+        const probe = try ProjectionBoundaryProbe.create(&gate, mode == 2);
+        defer {
+            probe.detachGate();
+            ProjectionBoundaryProbe.releaseContext(probe);
+        }
         var source_provider: ?*Shared = null;
-        defer if (source_provider) |owner| owner.release();
+        defer if (source_provider) |owner| {
+            probe.retireProviderMetadata(0);
+            owner.release();
+        };
         var projection_provider: ?*Shared = null;
-        defer if (projection_provider) |owner| owner.release();
+        defer if (projection_provider) |owner| {
+            probe.retireProviderMetadata(1);
+            owner.release();
+        };
         var source_graph = ml.graph.Graph.init(a);
         defer source_graph.deinit();
         var source_builder = ml.graph.Builder.init(&source_graph);
@@ -6916,19 +6902,21 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
         defer a.free(projection_path);
         var source = try imported.createSessionWithOptions(a, source_path, backend_kind, .{ .graph_runtime_strategy = .partitioned });
         var source_open = true;
-        defer if (source_open) Probe.close(source);
+        defer if (source_open) ProjectionBoundaryProbe.close(source);
         var projection = try imported.createSessionWithOptions(a, projection_path, backend_kind, .{ .graph_runtime_strategy = .partitioned });
         var projection_open = true;
-        defer if (projection_open) Probe.close(projection);
+        defer if (projection_open) ProjectionBoundaryProbe.close(projection);
         const source_impl: *imported.ImportedOnnxSession = @ptrCast(@alignCast(source.ptr));
         const projection_impl: *imported.ImportedOnnxSession = @ptrCast(@alignCast(projection.ptr));
         source_provider = source_impl.shared_backend_ctx.retain();
         projection_provider = projection_impl.shared_backend_ctx.retain();
-        var gate: std.atomic.Mutex = .unlocked;
         var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
         source.execution_gate = &gate;
         source.cohort_scheduler = &scheduler;
-        var probe = Probe{ .source_counter = &source_impl.execution_count, .gate = &gate, .providers = &.{ &source_impl.shared_backend_ctx.operations.gate.mutex, &projection_impl.shared_backend_ctx.operations.gate.mutex }, .source_backend = source_impl.cb, .cancel_on_destination = mode == 2 };
+        probe.source_counter = &source_impl.execution_count;
+        probe.providers = .{ &source_impl.shared_backend_ctx.operations.gate.mutex, &projection_impl.shared_backend_ctx.operations.gate.mutex };
+        const source_impl_backend = source_impl.cb;
+        probe.source_backend = source_impl_backend;
         defer probe.retireWrapperMetadata();
         const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
         defer domain.release();
@@ -6936,11 +6924,11 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
         try std.testing.expect(source.model_lifetime.?.admission_domain == null and projection.model_lifetime.?.admission_domain == null);
         source.model_lifetime.?.admission_domain = domain.pin();
         projection.model_lifetime.?.admission_domain = domain.pin();
-        try controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
+        try controller.configureResourceBudget(probe.budget());
         const admission = session_mod.RunAdmission{ .controller = controller, .backend_class = if (backend_kind == .native) .cpu else .gpu, .limits = .{ .host_limit_bytes = 8 * 1024 * 1024, .backend_limit_bytes = 8 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
         source.run_admission = admission;
         projection.run_admission = admission;
-        var pipeline = EmbeddingPipeline{ .allocator = a, .session = source, .visual_projection = if (modality == .image) projection else null, .audio_projection = if (modality == .audio) projection else null, .execution_lock = &gate, .tok = undefined, .execution_control = .{ .ptr = &probe, .check_fn = Probe.check, .native_call_policy = .in_process }, .config = .{ .normalize = false, .max_length = 2, .pooling = .mean, .resident_projection_required = mode == 0 and backend_kind == .native } };
+        var pipeline = EmbeddingPipeline{ .allocator = a, .session = source, .visual_projection = if (modality == .image) projection else null, .audio_projection = if (modality == .audio) projection else null, .execution_lock = &gate, .tok = undefined, .execution_control = .{ .ptr = probe, .check_fn = ProjectionBoundaryProbe.check, .native_call_policy = .in_process }, .config = .{ .normalize = false, .max_length = 2, .pooling = .mean, .resident_projection_required = mode == 0 and backend_kind == .native } };
         {
             var ids_tensor = try Tensor.initInt64(a, "input_ids", &.{ 1, 2 }, &.{ 1, 2 });
             defer ids_tensor.deinit();
@@ -6948,8 +6936,7 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
             defer source_stage.deinit();
             try source_stage.initBeforeExecutionInto(pipeline.session, pipeline.session, &gate, .{ .host = &.{ids_tensor} }, .{ .batch = 1, .sequence = 2, .input_bytes = 16 }, null, .resident_consumer, a, pipeline.execution_control);
             try std.testing.expect(scheduler.head == &source_stage.waiter);
-            probe.source_token = source_stage.permit.?.lease.?.external_lease orelse if (source_stage.permit.?.lease.?.shared_external) |shared| shared.token else return error.MissingSourceExternalQuotaToken;
-            probe.source_host_bytes = source_stage.permit.?.lease.?.amounts.host_scratch_bytes;
+            try probe.trackSource(&source_stage.permit.?.lease.?);
             try source_stage.enter();
             const result = pipeline.tryEmbedResidentProjection(&.{ids_tensor}, projection, modality, 1, "media.encoder.resident", "media.projection.resident", &source_stage);
             if (mode == 0) {
@@ -6966,23 +6953,12 @@ fn checkPreparedMediaSourceBoundary(backend_kind: backends.BackendType, modality
         try std.testing.expectEqual(@as(u64, if (mode == 0) 1 else 0), imported.executionStats(projection).?.executions);
         try std.testing.expect(!pipeline.execution_gate_held and scheduler.head == null);
         probe.retireWrapperMetadata();
-        Probe.close(source);
+        ProjectionBoundaryProbe.close(source);
         source_open = false;
-        Probe.close(projection);
+        ProjectionBoundaryProbe.close(projection);
         projection_open = false;
-        // A Metal buffer's charge is refunded when its command's completion
-        // handler drops the last retain, which can follow close. Give that
-        // refund a bounded window before checking the exact source quota.
-        for (0..200) |_| {
-            if (std.meta.eql(probe.tokens[probe.source_token], memory_admission.AdmissionAmounts{})) break;
-            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
-        }
-        try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, probe.tokens[probe.source_token]);
-        try std.testing.expect(probe.callbacks > 0);
-        if (mode != 1) try std.testing.expect(probe.source_funded_at_destination);
-        if (probe.failure) |err| return err;
-        try std.testing.expectEqual(@as(usize, 0), probe.live);
-        try std.testing.expectEqualDeep(memory_admission.AdmissionAmounts{}, controller.snapshot());
+        try probe.expectRefund(mode != 1);
+        try probe.expectNoLiveQuota(controller);
     }
 }
 

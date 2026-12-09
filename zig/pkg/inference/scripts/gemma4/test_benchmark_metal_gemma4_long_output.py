@@ -553,6 +553,10 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
                 "MODEL": str(self.model),
                 "GGUF": str(self.model),
                 "ANTFLY_BIN": str(self.antfly),
+                "ANTFLY_INFERENCE_API_KEY": "must-not-appear-in-provenance",
+                "ANTFLY_TRUSTED_PRINCIPAL_SECRET": "must-not-appear-in-provenance",
+                "ANTFLY_SECRET_ADMIN_TOKEN": "must-not-appear-in-provenance",
+                "ANTFLY_READ_TOKEN": "must-not-appear-in-provenance",
                 "LLAMA_CPP_BIN": str(self.llama),
                 "LLAMA_CPP_BUNDLE_ROOT": str(self.llama_bundle),
                 "ZIG_BIN": str(self.zig),
@@ -782,14 +786,7 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
         )
         self.assertEqual(
             metadata["policy_environment_prefixes"],
-            [
-                "ANTFLY_",
-                "ANTFLY_GEMMA4_",
-                "ANTFLY_INFERENCE_",
-                "LLAMA_ARG_",
-                "LLAMA_LOG_",
-                "GGML_",
-            ],
+            ["ANTFLY_", "LLAMA_ARG_", "LLAMA_LOG_", "GGML_"],
         )
         self.assertEqual(
             metadata["process_policy_env"],
@@ -1318,7 +1315,17 @@ print(f"0.17.923.567 I common_perf_print: graphs reused = {tokens - 3}")
                 "noncanonical benchmark policy environment",
             ),
             (
+                "ANTFLY_DISABLE_PAGED_KV",
+                "1",
+                "noncanonical benchmark policy environment",
+            ),
+            (
                 "ANTFLY_INFERENCE_METAL_DISABLE_GEMMA_FUSED_QKV",
+                "1",
+                "noncanonical benchmark policy environment",
+            ),
+            (
+                "ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN",
                 "1",
                 "noncanonical benchmark policy environment",
             ),

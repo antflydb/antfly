@@ -3706,14 +3706,12 @@ pub const CudaCompute = struct {
             const source = layout.readback(owner.metadata);
             const readback_words = host[0 .. source.len / @sizeOf(u32)];
             const readback_start = if (self.profile) platform.time.monotonicNs() else 0;
-            const readback_backing = copyBoundedGraphReceipt(self.compute, source, std.mem.sliceAsBytes(readback_words)) catch |err| {
-                // A driver error can surface after earlier stream work was
-                // queued. The copy drained the stream before returning, so
-                // this stack-backed receipt is no longer a DMA target.
-                if (err == error.CudaDriverError) burst_value.drained = true;
-                return err;
-            };
-            burst_value.drained = true;
+            const readback_backing = try copyBoundedGraphReceipt(
+                self.compute,
+                source,
+                std.mem.sliceAsBytes(readback_words),
+                &burst_value.drained,
+            );
             if (owner.scalar_partition != null) {
                 try layout.publishScalarReadback(readback_words, owner.next_positions[0..3], &owner.progress, &owner.next_scalar_tokens, first, second);
             } else try layout.publishReadback(readback_words, owner.next_positions[0 .. owner.rows * 3], &owner.progress, first, second);
@@ -13601,14 +13599,15 @@ pub fn copyToHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, by
     self.stats.d2h_bytes += bytes.len;
 }
 
-/// The destination may be caller-owned. Preserve the original error only
-/// after confirming that the async write can no longer reach its storage.
+// The transfer owner handles error recovery while its destination remains live.
 fn finishHostDownload(self: *CudaCompute) !void {
-    synchronizeAndDrainDeferredDeviceFrees(self) catch |err| {
-        self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        return err;
-    };
+    try synchronizeAndDrainDeferredDeviceFrees(self);
     self.stats.download_syncs += 1;
+}
+
+fn recoverHostDownload(self: *CudaCompute, drained: ?*bool) void {
+    self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    if (drained) |done| done.* = true;
 }
 
 fn copyToPinnedScalarDownloadAndSync(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !bool {
@@ -13637,44 +13636,56 @@ fn copyToPinnedScalarDownloadAndSync(self: *CudaCompute, device: buffer_mod.Devi
 
 const GraphReadbackBacking = @import("../../execution/runtime_observation.zig").CudaDecoderWorkspace.ReadbackBacking;
 
-/// Drains the stream before returning an error, so the caller may release
-/// `bytes` as soon as this returns.
-pub fn copyBoundedGraphReceipt(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !GraphReadbackBacking {
+/// Publishes stream retirement to the burst whenever the transfer owner
+/// completes or recovers the download. Earlier preflight failures leave the
+/// burst responsible for draining any earlier work.
+pub fn copyBoundedGraphReceipt(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8, drained: *bool) !GraphReadbackBacking {
+    if (!try preflightHostDownload(self, device, bytes)) return error.InvalidCudaState;
     if (self.ctx.video_cache_budget.admission == null) {
-        try copyToHostTrackedAndSync(self, device, bytes);
+        errdefer recoverHostDownload(self, drained);
+        try downloadTracked(self, device, bytes);
+        drained.* = true;
         return .legacy_policy;
     }
-    // A failed copy or wait can follow an accepted DMA into `bytes`.
-    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
 
     if (!cudaPinnedScalarDownloadsDisabled() and bytes.len <= @import("burst_readback.zig").capacity) {
         if (try self.acquireBurstReadbackSlot()) |slot| {
-            // The reader lane owns this slot through the synchronous copy.
-            // Reuse its admitted host backing without recording another event.
+            // Keep the admitted staging slot exclusively owned through any
+            // recovery drain, just as on a successful stream wait.
             slot.busy = true;
             defer slot.busy = false;
+            errdefer recoverHostDownload(self, drained);
             const staging = slot.host.bytes()[0..bytes.len];
             try copyToHostTracked(self, device, staging);
             try finishHostDownload(self);
             @memcpy(bytes, staging);
+            drained.* = true;
             return .admitted_pinned;
         }
     }
-    // Without a prepared token, the caller's receipt is the only backing.
+    errdefer recoverHostDownload(self, drained);
     try copyToHostTracked(self, device, bytes);
     try finishHostDownload(self);
+    drained.* = true;
     return .request_buffer;
 }
 
-pub fn copyToHostTrackedAndSync(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !void {
+fn preflightHostDownload(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !bool {
     if (bytes.len > device.len) return error.InvalidCudaState;
-    if (bytes.len == 0) return;
+    if (bytes.len == 0) return false;
     // Admission precedes every optional staging allocation and driver call.
     try @import("../../execution/transfer_audit.zig").checkDeviceHostAccess();
     try checkHostDownloadCapture(self, bytes.len);
-    // A failed event or stream wait can follow an accepted DMA into caller
-    // memory. Its owner may free the destination as soon as this call returns.
-    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    return true;
+}
+
+pub fn copyToHostTrackedAndSync(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !void {
+    if (!try preflightHostDownload(self, device, bytes)) return;
+    errdefer recoverHostDownload(self, null);
+    try downloadTracked(self, device, bytes);
+}
+
+fn downloadTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []u8) !void {
     const tried_pinned_scalar_download = pinnedScalarDownloadEligible(self, bytes);
     if (try copyToPinnedScalarDownloadAndSync(self, device, bytes)) return;
     if (tried_pinned_scalar_download) self.stats.pinned_scalar_download_fallbacks += 1;
@@ -44342,6 +44353,9 @@ test "CUDA host readback checks stream retirement before returning a wait failur
         fn current(_: driver_mod.CUcontext) callconv(.c) driver_mod.CUresult {
             return driver_mod.CUDA_SUCCESS;
         }
+        fn copy(_: ?*anyopaque, _: driver_mod.CUdeviceptr, _: usize, _: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
+            return driver_mod.CUDA_SUCCESS;
+        }
         fn sync(_: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
             waits += 1;
             return if (waits == 1) 1 else driver_mod.CUDA_SUCCESS;
@@ -44355,14 +44369,17 @@ test "CUDA host readback checks stream retirement before returning a wait failur
     compute.ctx.ctx = @ptrFromInt(1);
     compute.ctx.driver.fns.cuCtxSetCurrent = Fake.current;
     compute.ctx.driver.fns.cuStreamSynchronize = Fake.sync;
+    compute.ctx.driver.fns.cuMemcpyDtoHAsync = Fake.copy;
     compute.ctx.driver.fns.cuGetErrorName = Fake.describe;
     compute.ctx.driver.fns.cuGetErrorString = Fake.describe;
+    var bytes: [pinned_scalar_upload_slot_size + 1]u8 = undefined;
+    const device: buffer_mod.DeviceBuffer = .{ .ptr = 4096, .len = bytes.len };
     Fake.waits = 0;
     @import("../../test_error_logs.zig").expectErrorLogs(1);
-    try std.testing.expectError(error.CudaDriverError, finishHostDownload(&compute));
+    try std.testing.expectError(error.CudaDriverError, copyToHostTrackedAndSync(&compute, device, &bytes));
     try std.testing.expectEqual(@as(usize, 2), Fake.waits);
     try std.testing.expectEqual(@as(u64, 0), compute.stats.download_syncs);
-    try finishHostDownload(&compute);
+    try copyToHostTrackedAndSync(&compute, device, &bytes);
     try std.testing.expectEqual(@as(usize, 3), Fake.waits);
     try std.testing.expectEqual(@as(u64, 1), compute.stats.download_syncs);
 }

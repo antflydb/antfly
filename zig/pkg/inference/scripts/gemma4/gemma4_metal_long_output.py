@@ -64,14 +64,45 @@ _POLICY_ENV_NAMES = (
     "EXPECT_LLAMA_METAL_DEVICE",
     "EXPECT_LLAMA_OFFLOADED_LAYERS",
 )
-_POLICY_ENV_PREFIXES = (
-    "ANTFLY_",
-    "ANTFLY_GEMMA4_",
-    "ANTFLY_INFERENCE_",
-    "LLAMA_ARG_",
-    "LLAMA_LOG_",
-    "GGML_",
+POLICY_ENV_PREFIXES = ("ANTFLY_", "LLAMA_ARG_", "LLAMA_LOG_", "GGML_")
+_HARNESS_ENV_NAMES = frozenset(("ANTFLY_BIN", "ANTFLY_CACHE_DTYPE"))
+_TOKEN_POLICY_NAMES = frozenset(
+    (
+        "ANTFLY_INFERENCE_CUDA_CAPTURE_GREEDY_TOKEN",
+        "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN",
+        "ANTFLY_INFERENCE_CUDA_PREFILL_GREEDY_TOKEN",
+        "ANTFLY_METAL_DISABLE_PREFILL_GREEDY_TOKEN",
+    )
 )
+_POLICY_CREDENTIAL_SUFFIXES = (
+    "_ACCESS_KEY",
+    "_API_KEY",
+    "_CONNECTION_STRING",
+    "_COOKIE",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_DSN",
+    "_PASSWORD",
+    "_PASSPHRASE",
+    "_PRIVATE_KEY",
+    "_SECRET",
+    "_TOKEN",
+)
+
+
+def is_policy_environment_name(name: str) -> bool:
+    # The runner records its binary identity and cache dtype separately.
+    # Provider credentials play no part in this local-only comparison.
+    return (
+        name not in _HARNESS_ENV_NAMES
+        and name.startswith(POLICY_ENV_PREFIXES)
+        and (
+            name in _TOKEN_POLICY_NAMES
+            or not name.endswith(_POLICY_CREDENTIAL_SUFFIXES)
+        )
+    )
+
+
 _TRUE_ENV_VALUES = frozenset(("1", "true", "yes", "on"))
 _FALSE_ENV_VALUES = frozenset(("0", "false", "no", "off"))
 _BOOTSTRAP_CONFIDENCE = 0.95
@@ -1293,14 +1324,14 @@ def _load_metadata(root: Path, runs: int, requested_tokens: int) -> dict[str, An
                 "canonical benchmark shape/thermal/gate contract violated: "
                 f"{'; '.join(canonical_violations)}: {metadata_path}"
             )
-    if metadata.get("policy_environment_prefixes") != list(_POLICY_ENV_PREFIXES):
+    if metadata.get("policy_environment_prefixes") != list(POLICY_ENV_PREFIXES):
         raise BenchmarkContractError(
             f"policy-environment isolation contract changed: {metadata_path}"
         )
     process_policy_env = metadata.get("process_policy_env")
     if not isinstance(process_policy_env, dict) or any(
         not isinstance(name, str)
-        or not name.startswith(_POLICY_ENV_PREFIXES)
+        or not is_policy_environment_name(name)
         or not isinstance(value, str)
         for name, value in process_policy_env.items()
     ):

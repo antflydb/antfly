@@ -174,20 +174,22 @@ case "$allow_noncanonical_policy_normalized" in
 esac
 
 if [[ "$allow_noncanonical_policy" != true ]]; then
-  while IFS='=' read -r policy_name _; do
-    case "$policy_name" in
-      ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE)
-        ;;
-      DYLD_*|LD_LIBRARY_PATH|LD_PRELOAD)
-        echo "canonical benchmark loader override is set: $policy_name" >&2
-        exit 2
-        ;;
-      ANTFLY_*|ANTFLY_GEMMA4_*|ANTFLY_INFERENCE_*|LLAMA_ARG_*|LLAMA_LOG_*|GGML_*)
-        echo "noncanonical benchmark policy environment is set: $policy_name; use the A/B runner or set ALLOW_NONCANONICAL_POLICY=1 for an explicitly exploratory artifact" >&2
-        exit 2
-        ;;
-    esac
-  done < <(env)
+  python3 - "$SCRIPT_DIR/gemma4_metal_long_output.py" <<'PYTHON'
+import os
+import runpy
+import sys
+
+contract = runpy.run_path(sys.argv[1])
+is_policy = contract["is_policy_environment_name"]
+for name in sorted(os.environ):
+    if is_policy(name) and name != "ANTFLY_METAL_TRACE_DECODE_GQA_SPLIT_SCHEDULE":
+        print(
+            f"noncanonical benchmark policy environment is set: {name}; "
+            "use the A/B runner or set ALLOW_NONCANONICAL_POLICY=1 for an explicitly exploratory artifact",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+PYTHON
 
   if [[ -n "$PROMPT_OVERRIDE_SET" ]]; then
     echo "canonical benchmark contract violation: PROMPT must be unset so the checked-in canonical prompt builder is used" >&2
@@ -469,14 +471,18 @@ python3 - "$OUT_DIR/metadata.json" "$git_revision" "$MODEL" "$GGUF" "$model_sha2
   "$allow_noncanonical_policy" "$repo_root" "$LLAMA_CPP_BUNDLE_ROOT" \
   "$llama_bundle_sha256" "$expected_llama_cpp_bundle_sha256_normalized" \
   "$llama_binary_file_type" "$llama_loader_audit_mode" \
-  "$MAX_TOTAL_RATIO" "$MIN_DECODE_RATIO" "$MAX_CV" "$PROMPT_OVERRIDE_SET" <<'PY'
+  "$MAX_TOTAL_RATIO" "$MIN_DECODE_RATIO" "$MAX_CV" "$PROMPT_OVERRIDE_SET" \
+  "$SCRIPT_DIR/gemma4_metal_long_output.py" <<'PY'
 import json
 import os
 import platform
 import re
+import runpy
 import sys
 from pathlib import Path
 
+policy_contract = runpy.run_path(sys.argv[47])
+is_policy = policy_contract["is_policy_environment_name"]
 path = Path(sys.argv[1])
 version_output = sys.argv[13]
 version_match = re.search(r"\bversion:\s*(\d+)\s*\(([0-9a-fA-F]+)\)", version_output)
@@ -555,17 +561,11 @@ path.write_text(json.dumps({
     "expected_prompt_token_ids_sha256": sys.argv[35].lower(),
     "allow_noncanonical_policy": sys.argv[36] == "true",
     "canonical_policy": sys.argv[36] != "true",
-    "policy_environment_prefixes": [
-        "ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
-        "LLAMA_ARG_", "LLAMA_LOG_", "GGML_",
-    ],
+    "policy_environment_prefixes": list(policy_contract["POLICY_ENV_PREFIXES"]),
     "process_policy_env": {
         name: value
         for name, value in sorted(os.environ.items())
-        if name.startswith((
-            "ANTFLY_", "ANTFLY_GEMMA4_", "ANTFLY_INFERENCE_",
-            "LLAMA_ARG_", "LLAMA_LOG_", "GGML_",
-        ))
+        if is_policy(name)
     },
     "git_environment_prefixes": ["GIT_"],
     "process_git_env": {

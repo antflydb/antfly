@@ -2387,6 +2387,8 @@ test "CUDA bounded decoder drains a failed receipt transfer before returning" {
     const Fake = struct {
         var copies: usize = 0;
         var waits: usize = 0;
+        var fail_wait = false;
+        var active_slot: ?*const @import("../../../burst_readback.zig").Slot = null;
         var destination: ?*anyopaque = null;
         fn current(_: driver_mod.CUcontext) callconv(.c) driver_mod.CUresult {
             return driver_mod.CUDA_SUCCESS;
@@ -2402,7 +2404,12 @@ test "CUDA bounded decoder drains a failed receipt transfer before returning" {
             return 1;
         }
         fn sync(_: driver_mod.CUstream) callconv(.c) driver_mod.CUresult {
+            if (active_slot) |slot| std.debug.assert(slot.busy);
             waits += 1;
+            if (fail_wait) {
+                fail_wait = false;
+                return 1;
+            }
             return driver_mod.CUDA_SUCCESS;
         }
         fn describe(_: driver_mod.CUresult, name: *?[*:0]const u8) callconv(.c) driver_mod.CUresult {
@@ -2433,6 +2440,7 @@ test "CUDA bounded decoder drains a failed receipt transfer before returning" {
     Fake.destination = null;
     Fake.copies = 0;
     Fake.waits = 0;
+    Fake.fail_wait = false;
     @import("../../../../../test_error_logs.zig").expectErrorLogs(1);
     try std.testing.expectError(error.CudaDriverError, claim.read(&burst, &first, &second));
     try std.testing.expect(burst.drained);
@@ -2458,10 +2466,23 @@ test "CUDA bounded decoder drains a failed receipt transfer before returning" {
     };
     var out: [44]u8 = undefined;
     Fake.destination = if (cudaPinnedScalarDownloadsDisabled()) &out else &staging;
-    const backing = try copyBoundedGraphReceipt(&compute, .{ .ptr = 0x2000, .len = out.len }, &out);
+    const device: buffer_mod.DeviceBuffer = .{ .ptr = 0x2000, .len = out.len };
+    burst.drained = false;
+    Fake.active_slot = if (cudaPinnedScalarDownloadsDisabled()) null else &compute.lighton.burst_readback;
+    defer Fake.active_slot = null;
+    Fake.fail_wait = true;
+    @import("../../../../../test_error_logs.zig").expectErrorLogs(1);
+    try std.testing.expectError(error.CudaDriverError, copyBoundedGraphReceipt(&compute, device, &out, &burst.drained));
+    try std.testing.expect(burst.drained);
+    try std.testing.expectEqual(@as(usize, 3), Fake.waits);
+    try std.testing.expect(!compute.lighton.burst_readback.busy);
+
+    burst.drained = false;
+    const backing = try copyBoundedGraphReceipt(&compute, device, &out, &burst.drained);
+    try std.testing.expect(burst.drained);
     try std.testing.expectEqual(if (cudaPinnedScalarDownloadsDisabled()) GraphReadbackBacking.request_buffer else .admitted_pinned, backing);
     try std.testing.expectEqual(@as([44]u8, @splat(42)), out);
-    try std.testing.expectEqual(@as(usize, 2), Fake.waits);
+    try std.testing.expectEqual(@as(usize, 4), Fake.waits);
     try std.testing.expect(!compute.lighton.burst_readback.busy);
     try std.testing.expect(compute.pinned_scalar_download_buffer.host.ptr == null);
 }

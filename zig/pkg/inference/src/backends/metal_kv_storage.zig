@@ -1999,6 +1999,22 @@ fn selectionTestNotCancelled(_: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
+fn finishSelectionBufferInterval(
+    interval: *@import("metal_telemetry.zig").BufferInterval,
+    expected_frees: u64,
+) !@import("metal_telemetry.zig").BufferIntervalReport {
+    // A Metal wait publishes command results before the SDK drops every
+    // resource retain. Observe actual buffer destruction within the interval.
+    for (0..200) |_| {
+        const live = interval.snapshot(true).?;
+        if (live.owned_frees >= expected_frees) break;
+        try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
+    }
+    const settled = interval.finish(true).?;
+    try std.testing.expectEqual(expected_frees, settled.owned_frees);
+    return settled;
+}
+
 test "selected Metal GPU scorer matches decoded-key oracle before and after repack" {
     if (!build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -2121,9 +2137,8 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
             .check_ctx = null,
             .check_fn = selectionTestNotCancelled,
         });
-        const score_owned_0 = score_interval_0.finish(true).?;
+        const score_owned_0 = try finishSelectionBufferInterval(&score_interval_0, 5);
         try std.testing.expectEqual(@as(u64, 5), score_owned_0.owned_allocations);
-        try std.testing.expectEqual(@as(u64, 5), score_owned_0.owned_frees);
         try std.testing.expectEqual(score_memory_0[0], score_owned_0.live_bytes[0]);
         try std.testing.expect(score_owned_0.interval_peak_bytes[0] > score_owned_0.live_bytes[0]);
 
@@ -2172,9 +2187,8 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
             .check_ctx = null,
             .check_fn = selectionTestNotCancelled,
         });
-        const score_owned_1 = score_interval_1.finish(true).?;
+        const score_owned_1 = try finishSelectionBufferInterval(&score_interval_1, 5);
         try std.testing.expectEqual(@as(u64, 5), score_owned_1.owned_allocations);
-        try std.testing.expectEqual(@as(u64, 5), score_owned_1.owned_frees);
         try std.testing.expectEqual(score_memory_1[0], score_owned_1.live_bytes[0]);
         try std.testing.expect(score_owned_1.interval_peak_bytes[0] > score_owned_1.live_bytes[0]);
 
@@ -2254,18 +2268,10 @@ test "selected Metal GPU scorer matches decoded-key oracle before and after repa
         // This Shared download checks and flushes the actual active frame.
         // Selected positions are command-owned until that terminal boundary;
         // interval metadata must observe real SDK death, not encode return.
-        // The command's completion handler may drop its retain after the
-        // waiter wakes, so give that release a bounded window to publish.
-        for (0..200) |_| {
-            const live = positions_interval.snapshot(true).?;
-            if (live.owned_frees >= live.owned_allocations) break;
-            try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
-        }
-        const positions_owned = positions_interval.finish(true).?;
+        const positions_owned = try finishSelectionBufferInterval(&positions_interval, 1);
         // Small table/sinks use setBytes; this existing selected-position
         // route owns exactly one copied key-position MTLBuffer.
         try std.testing.expectEqual(@as(u64, 1), positions_owned.owned_allocations);
-        try std.testing.expectEqual(@as(u64, 1), positions_owned.owned_frees);
         var cpu_attention: [output_values]f32 = @splat(0);
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
         for (0..query_head_count) |head| {

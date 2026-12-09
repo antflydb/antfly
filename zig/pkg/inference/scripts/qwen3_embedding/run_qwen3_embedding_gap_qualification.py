@@ -83,26 +83,39 @@ def server(executable, argv, env, health, log_path):
                     process.wait(timeout=20)
 
 
-# Benchmark controls recorded in reports. Only these families are written;
-# credentials and other process settings never reach report files.
-REPORTED_CONTROL_PREFIXES = (
-    "ANTFLY_METAL_",
-    "ANTFLY_INFERENCE_",
-    "ANTFLY_EMBED_",
-    "TERMITE_METAL_",
-    "TERMITE_INFERENCE_",
-    "TERMITE_EMBED_",
+BASELINE_DISABLED_CONTROLS = (
+    "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS",
+    "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
+    "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",
+    "ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
 )
-SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
+REQUIRED_CONTROLS = {
+    "ANTFLY_INFERENCE_REQUIRED_BACKEND": "metal",
+    "ANTFLY_EMBED_RESIDENT_FAIL_CLOSED": "1",
+}
+REPORTED_CONTROLS = (
+    *REQUIRED_CONTROLS,
+    *BASELINE_DISABLED_CONTROLS,
+    "ANTFLY_EMBED_CAPACITY_DIAGNOSTICS",
+    "ANTFLY_EMBED_RESIDENT_REQUIRED",
+    "ANTFLY_EMBED_TIMING",
+    "ANTFLY_METAL_DISABLE_SMALL_ROWS_NORM_REDUCE",
+    "ANTFLY_METAL_DISABLE_QWEN3_SMALL_ENCODER",
+    "ANTFLY_METAL_DISABLE_QWEN3_FRAME_NORMALIZE",
+    "ANTFLY_METAL_STAGE_TIMING",
+)
+
+
+def legacy_control_name(name):
+    return "TERMITE_" + name[len("ANTFLY_") :]
 
 
 def reported_controls(env):
-    return {
-        k: v
-        for k, v in sorted(env.items())
-        if k.startswith(REPORTED_CONTROL_PREFIXES)
-        and not any(marker in k for marker in SECRET_MARKERS)
-    }
+    names = (
+        *REPORTED_CONTROLS,
+        *(legacy_control_name(name) for name in REPORTED_CONTROLS),
+    )
+    return {name: env[name] for name in sorted(names) if name in env}
 
 
 def with_legacy_spellings(env, names):
@@ -111,7 +124,7 @@ def with_legacy_spellings(env, names):
     result = dict(env)
     for name in names:
         if name.startswith("ANTFLY_") and name in result:
-            result["TERMITE_" + name[len("ANTFLY_") :]] = result[name]
+            result[legacy_control_name(name)] = result[name]
     return result
 
 
@@ -689,11 +702,7 @@ def main():
         antfly_args += ["--combined-budget-mb", str(args.combined_budget_mb)]
     url = f"http://127.0.0.1:{args.antfly_port}/ai/v1/embeddings"
     reference = f"http://127.0.0.1:{args.reference_port}"
-    env = dict(
-        os.environ,
-        ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
-        ANTFLY_EMBED_RESIDENT_FAIL_CLOSED="1",
-    )
+    env = {**os.environ, **REQUIRED_CONTROLS}
     (args.output_dir / "provenance.json").write_text(
         json.dumps(
             {
@@ -751,24 +760,11 @@ def main():
         baseline_args[baseline_args.index("--port") + 1] = str(args.reference_port)
         if args.baseline_antfly:
             baseline_env = dict(env)
-            disabled = (
-                "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS",
-                "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64",
-                "ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING",
-                "ANTFLY_METAL_ENABLE_QWEN3_HEAD_NORM_SG",
-            )
-            for flag in disabled:
+            for flag in BASELINE_DISABLED_CONTROLS:
                 # Unset flags now select qualified device defaults. The fixed
                 # comparison must explicitly disable these serving changes.
                 baseline_env[flag] = "0"
-            baseline_env = with_legacy_spellings(
-                baseline_env,
-                disabled
-                + (
-                    "ANTFLY_INFERENCE_REQUIRED_BACKEND",
-                    "ANTFLY_EMBED_RESIDENT_FAIL_CLOSED",
-                ),
-            )
+            baseline_env = with_legacy_spellings(baseline_env, REPORTED_CONTROLS)
             paired_baseline = stack.enter_context(
                 server(
                     args.baseline_antfly.resolve(),

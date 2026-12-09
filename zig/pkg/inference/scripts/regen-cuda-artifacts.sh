@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   printf 'usage: %s [--check|--write|--check-source-policy] [--portable|--fatbin|--sm89|--all]\n' "$0"
-  printf 'Regenerates checked-in CUDA artifacts with the pinned CUDA 13.2 toolkit contract.\n'
+  printf 'Set NVCC to CUDA 13.2.86. For --all or --sm89, set GLINER_NVCC to CUDA 13.2.78.\n'
   printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires CUDA 13 native / 13.2 PTX driver support.\n'
 }
 
@@ -172,19 +172,37 @@ else
 fi
 
 if [ -z "$nvcc" ]; then
-  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to a CUDA 13.2 toolkit.\n' >&2
+  printf 'error: nvcc not found. Set CUDA_HOME or NVCC to the CUDA 13.2.86 toolkit.\n' >&2
   exit 1
 fi
 
 version="$("$nvcc" --version)"
 case "$version" in
-  *"release 13.2"*) ;;
+  *"release 13.2, V13.2.86"*) ;;
   *)
-    printf 'error: expected CUDA toolkit 13.2 for artifact regeneration.\n' >&2
+    printf 'error: expected CUDA toolkit 13.2.86 for canonical artifact regeneration.\n' >&2
     printf '%s\n' "$version" >&2
     exit 1
     ;;
 esac
+
+# The checked-in GLiNER cubins use a different pinned toolkit. Check it
+# before generating or publishing any artifact in an aggregate run.
+if [ "$artifact_mode" = "all" ] || [ "$artifact_mode" = "sm89" ]; then
+  gliner_nvcc="$(command -v "${GLINER_NVCC:-}" 2>/dev/null || true)"
+  if [ -z "$gliner_nvcc" ]; then
+    printf 'error: set GLINER_NVCC to the CUDA 13.2.78 nvcc for the GLiNER cubins.\n' >&2
+    exit 1
+  fi
+  gliner_version="$("$gliner_nvcc" --version)"
+  case "$gliner_version" in
+    *"release 13.2, V13.2.78"*) ;;
+    *)
+      printf 'error: expected GLINER_NVCC from CUDA 13.2.78.\n%s\n' "$gliner_version" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 cuobjdump=""
 if [ -n "${CUOBJDUMP:-}" ]; then
@@ -716,8 +734,8 @@ build_sm89() {
       exit 1
     fi
   fi
-  NVCC="$(command -v "$nvcc")" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
-  NVCC="$(command -v "$nvcc")" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
+  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
+  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
   write_or_check "$tmp_sm89" "$sm89_dst" "sm89"
 }
 

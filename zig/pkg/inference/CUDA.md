@@ -221,11 +221,11 @@ Build flags:
 - `-Dcuda-libs=off`: do not load optional CUDA libraries.
 
 Use `scripts/regen-cuda-artifacts.sh --check` to verify CUDA artifacts and
-`scripts/regen-cuda-artifacts.sh --write` to update them. The script requires
-CUDA `13.2`, verifies portable PTX ISA `9.2` and `.target sm_75`, verifies
-fatbin cubins for the supported SM targets when `cuobjdump` is available, and
-checks that required CUDA symbols are present before updating checked-in
-artifacts. CUDA-enabled CI may verify checked-in artifact freshness, but normal
+`scripts/regen-cuda-artifacts.sh --write` to update them. Set `NVCC` or
+`CUDA_HOME` for CUDA 13.2.86. For `--all` (the default) and `--sm89`, also set
+`GLINER_NVCC` to the CUDA 13.2.78 compiler for the GLiNER cubins. The script
+verifies portable PTX ISA `9.2` and `.target sm_75`, supported SM targets in the
+fatbin, and required CUDA symbols before updating checked-in artifacts. CUDA-enabled CI may verify checked-in artifact freshness, but normal
 CI should not need CUDA.
 Fatbin generation explicitly uses `--compress-mode=speed -Xfatbin=-compress-all`
 to favor fast module loading over the smallest file. This losslessly compresses
