@@ -2543,6 +2543,7 @@ pub const Store = struct {
         } else input.store.wal_committed_bytes;
         self.checkpoint_running = true;
         if (@import("db/write_stall_trace.zig").enabled()) self.checkpoint_trace_id = @import("db/write_stall_trace.zig").nextId();
+        const trace_id = self.checkpoint_trace_id;
         var locked = true;
         const started = time.monotonicNs();
         defer {
@@ -2589,9 +2590,11 @@ pub const Store = struct {
         if (base_shards) |shards| {
             // Searches resolve exact vectors from this base as soon as it is published.
             // Let the kernel reclaim online output under normal memory pressure.
+            traceCheckpointStage(trace_id, "stage_base");
             base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
             if (base_build == null) return;
         } else {
+            traceCheckpointStage(trace_id, "stage_wal");
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
             if (wal_build == null) return;
         }
@@ -2605,6 +2608,7 @@ pub const Store = struct {
             for (validated[0..validated_count]) |*block| block.deinit(self.alloc);
             self.alloc.free(validated);
         }
+        traceCheckpointStage(trace_id, "validate_blocks");
         for (build.staged, validated) |block, *reader| {
             if (stage.cancelled()) return error.Canceled;
             if (@import("builtin").is_test and validated_count == 0) {
@@ -2623,19 +2627,23 @@ pub const Store = struct {
         // Fence the final WAL snapshot. New writers wait without holding
         // SourceLock; read acquisition and completion remain independent.
         self.checkpoint_publishing = true;
+        traceCheckpointStage(trace_id, "snapshot_suffix");
         var latest = try self.opened.clone(self.alloc);
         defer latest.deinit();
         self.mutex.unlock();
         locked = false;
         if (@import("builtin").is_test) if (self.checkpoint_test_hook) |hook| try hook(self, .publication);
+        traceCheckpointStage(trace_id, "prepare_publication");
         var prepared = if (base_build != null)
             try latest.store.prepareStagedBaseBuild(build, .{ .flatten_prefix = cut })
         else
             try latest.store.prepareStagedWalCheckpoint(&wal_build.?);
         defer prepared.deinit();
+        traceCheckpointStage(trace_id, "open_readers");
         var next = try prepared.openReadersValidated(self.alloc, &latest, validated);
         var next_owned = true;
         defer if (next_owned) next.deinit();
+        traceCheckpointStage(trace_id, "prepare_read_view");
         const publication = try self.prepareReadPublication(&next);
         var publication_owned = true;
         defer if (publication_owned) if (publication) |view| view.release();
@@ -2643,8 +2651,10 @@ pub const Store = struct {
         self.lock();
         locked = true;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
+        traceCheckpointStage(trace_id, "prepare_inventory");
         try self.prepareOpened(&next);
         errdefer if (self.incremental_inventory) self.inventory.deinit(self.alloc);
+        traceCheckpointStage(trace_id, "commit_manifest");
         self.opened.store.commitPrepared(&prepared) catch |err| {
             if (self.opened.store.poisoned) {
                 build.disarmCleanup();
@@ -2658,6 +2668,7 @@ pub const Store = struct {
         next_owned = false;
         self.publishReadView(publication);
         publication_owned = false;
+        traceCheckpointStage(trace_id, "refresh_directory");
         self.refreshDirectory(false, false);
         self.stats.checkpoint_bytes_read += input_bytes;
         for (build.staged) |block| self.stats.checkpoint_bytes_written += block.bytes;
@@ -2668,11 +2679,16 @@ pub const Store = struct {
         self.notifyCheckpointChange();
         self.mutex.unlock();
         locked = false;
+        traceCheckpointStage(trace_id, "retire");
         previous.deinit();
         prepared.reclaimObsolete();
         if (experimentEnabled("ANTFLY_BENCH_METRICS")) std.log.info("antfly_bench_source_checkpoint base={any} stage_ns={d} prepare_ns={d} commit_ns={d}", .{
             base_shards != null, staged_at -| started, prepared_at -| staged_at, committed_at -| prepared_at,
         });
+    }
+
+    fn traceCheckpointStage(id: u64, comptime phase: []const u8) void {
+        if (id != 0) std.log.info("antfly_stall_checkpoint checkpoint={d} phase={s} at_ns={d}", .{ id, phase, time.monotonicNs() });
     }
 
     pub fn statsSnapshot(self: *Store) Stats {

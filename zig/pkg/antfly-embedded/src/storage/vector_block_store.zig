@@ -4158,6 +4158,32 @@ fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
         1;
 }
 
+// Time every completed window: two resident reads can precede page faults
+// elsewhere in a physically ordered batch. Keep the hot path amortized.
+fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats) !usize {
+    var completed: usize = 0;
+    var window: usize = 2;
+    while (completed < requests.len) {
+        const end = @min(requests.len, completed + window);
+        const start = now(context);
+        for (requests[completed..end]) |*request| try run(context, request);
+        const elapsed = now(context) -| start;
+        const count = end - completed;
+        completed = end;
+        if (stats) |p| {
+            p.adaptive_probe_ns += elapsed;
+            p.caller_ns += elapsed;
+        }
+        if (adaptiveReadWorkers(requests.len - completed, elapsed / count) > 1) break;
+        window = 16;
+    }
+    return completed;
+}
+
+fn readWindowClock(_: anytype) u64 {
+    return @import("antfly_platform").time.monotonicNs();
+}
+
 fn runPositionalReadBatchProfiled(
     comptime Request: type,
     context: anytype,
@@ -4190,40 +4216,20 @@ fn runPositionalReadBatchProfiled(
         return;
     }
 
-    // Sample actual reads again in every bounded batch. A previously warm
-    // generation can be evicted; its age is not a residency signal. Reprobe
-    // every 32 entries so a warm prefix cannot serialize a large cold suffix.
-    var completed: usize = 0;
     const adaptive = if (resource_manager) |m|
         m.dense_read_adaptive orelse (Request == ExactReadRequest and context.allMappedExactReads(requests))
     else
         false;
+    const completed = if (adaptive)
+        try adaptiveReadPrefix(context, requests, run, readWindowClock, stats)
+    else
+        0;
     if (adaptive) {
-        while (completed < requests.len) {
-            const end = @min(requests.len, completed + 2);
-            const probe_start = time.monotonicNs();
-            for (requests[completed..end]) |*request| try run(context, request);
-            const elapsed = time.monotonicNs() -| probe_start;
-            const measured = end - completed;
-            completed = end;
-            if (stats) |p| {
-                p.adaptive_probe_ns += elapsed;
-                p.caller_ns += elapsed;
-            }
-            if (adaptiveReadWorkers(requests.len - completed, elapsed / measured) > 1) {
-                if (stats) |p| p.adaptive_wide_batches += 1;
-                break;
-            }
-            const inline_end = @min(requests.len, completed + 30);
-            const inline_start = if (stats != null) time.monotonicNs() else 0;
-            for (requests[completed..inline_end]) |*request| try run(context, request);
-            if (stats) |p| p.caller_ns += time.monotonicNs() -| inline_start;
-            completed = inline_end;
-        }
         if (completed == requests.len) {
             if (stats) |p| p.adaptive_inline_batches += 1;
             return;
         }
+        if (stats) |p| p.adaptive_wide_batches += 1;
     }
 
     // Keep the same bounded physical concurrency without allocating a task
@@ -7151,6 +7157,31 @@ test "vector block merge read windows bind reused offsets to retained inode iden
     try std.testing.expectEqual(@as(u8, 93), (try window.read(a, next, 15, 5000, 4096))[0]);
     try std.testing.expectEqual(@as(u8, 17), (try window.read(a, first, 4090, 100, 4096))[99]);
     try std.testing.expectError(error.EndOfStream, window.read(a, first, 8190, 4, 4096));
+}
+
+test "storage.vector_block_store adaptive reads detect cold pages after a warm prefix" {
+    const Clock = struct {
+        ns: u64 = 0,
+
+        fn now(self: *@This()) u64 {
+            return self.ns;
+        }
+
+        fn read(self: *@This(), cost: *u64) !void {
+            self.ns += cost.*;
+            cost.* = 0;
+        }
+    };
+    var clock: Clock = .{};
+    var costs: [128]u64 = @splat(100);
+    costs[2] = std.time.ns_per_ms;
+    var stats: ReadDispatchStats = .{};
+    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats);
+    try std.testing.expectEqual(@as(usize, 18), prefix);
+    for (costs[0..prefix]) |cost| try std.testing.expectEqual(@as(u64, 0), cost);
+    for (costs[prefix..]) |cost| try std.testing.expectEqual(@as(u64, 100), cost);
+    try std.testing.expectEqual(clock.ns, stats.caller_ns);
+    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null));
 }
 
 test "storage.vector_block_store adaptive read cost and available work gate helpers" {
