@@ -927,9 +927,13 @@ the applied LSN. Format 44 records the source participant's commit
 activation for a sealed upload with remote authority votes. The standby
 installs the durable read barrier and exact Raft receipt together with
 the applied LSN. An activation for a different seal leaves the cursor
-in place. Automatic graph upload journaling still requires the
-co-located authority lifecycle, terminal resolution replay, and a data
-Raft protocol gate.
+in place. Format 45 records the source participant’s terminal outcome.
+Commit rechecks the accepted remote authority votes before publishing the
+edge. Cycle rejection retains the rejection and terminal receipt. A
+retryable abort removes the upload without retiring its candidate.
+These writes retire custody and advance the standby cursor atomically.
+Automatic graph upload journaling still requires authority vote replay,
+pre-seal abort recovery, and a data Raft protocol gate.
 The graph WAL regression rejects a format-41 fetch of a fence record and
 verifies that a format-42 reader applies its exact Raft receipt. The
 storage regression exercises recovery after a failed delivery and

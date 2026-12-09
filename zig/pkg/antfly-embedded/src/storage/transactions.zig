@@ -629,6 +629,7 @@ pub const LegacyTerminalResolution = @import("source_producer_policy.zig").Legac
 pub const DagUploadCompletion = struct {
     upload: @import("db/artifact_publication_transport.zig").DagCustody,
     ordered_index: u64,
+    discard_for_retry: bool = false,
     context: *anyopaque,
     stage_metadata: *const fn (*anyopaque, Allocator, *backend_erased.Batch) anyerror!void,
 };
@@ -2630,7 +2631,8 @@ pub const TxnManager = struct {
         };
         if (extra_batch.dag_upload_completion) |generated| {
             if (status == .pending or extra_batch.external_decision_owner == null or !record.dag_source_required or
-                generated.ordered_index <= generated.upload.created_index or (status == .committed) != (extra_batch.replay != null))
+                generated.ordered_index <= generated.upload.created_index or (status == .committed) != (extra_batch.replay != null) or
+                (generated.discard_for_retry and status != .aborted))
                 return error.InvalidTxnRecord;
         }
         if (record.replication_source_required and extra_batch.replication_resolution == null) return error.ReplicationCutoverAuthorityLost;
@@ -5721,7 +5723,12 @@ pub const TxnManager = struct {
             if (recording) return error.InvalidCommitMetadata;
             try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
             try generated.stage_metadata(generated.context, self.alloc, &raw_batch);
-            if (resolve.status == .aborted) try generated.upload.complete(batch, resolve.id, generated.ordered_index);
+            if (resolve.status == .aborted) {
+                if (generated.discard_for_retry)
+                    try transport.DagCustody.discard(batch, resolve.id)
+                else
+                    try generated.upload.complete(batch, resolve.id, generated.ordered_index);
+            }
         };
 
         if (reservation) |change| if (change.ordered_publication_outbox) |outbox| {

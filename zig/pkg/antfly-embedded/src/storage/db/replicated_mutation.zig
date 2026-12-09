@@ -65,7 +65,7 @@ pub const DagPublicationResolution = struct {
     owner: @import("../transactions.zig").ExternalDecisionOwner,
     seal: @import("artifact_publication_transport.zig").DagSeal,
 
-    outcome: enum { committed, graph_cycle },
+    outcome: enum { committed, graph_cycle, aborted },
     commit_version: u64,
     resolved_participant: ?[]const u8,
     acceptances: []const types.DagSourceAcceptance,

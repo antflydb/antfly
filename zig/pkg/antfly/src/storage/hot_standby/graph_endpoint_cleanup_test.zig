@@ -27,7 +27,7 @@ const replication_effects_mod = ha_effects_mod;
 const ha_replication_record_mod = @import("antfly_local_sources").storage_db_replication_record;
 const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const publisher_adapter = @import("db_commit.zig");
-test "storage.hot_standby DAG fence serves only a qualified journal reader" {
+test "storage.hot_standby DAG control records require qualified journal readers" {
     const alloc = std.testing.allocator;
     const api = @import("replication_api.zig");
     var primary_dir = try TestDirectory.init("ha-dag-fence-primary");
@@ -83,6 +83,30 @@ test "storage.hot_standby DAG fence serves only a qualified journal reader" {
     try std.testing.expectEqual(entry.term, (try replica.orderedApplyReceipt()).?.term);
     try std.testing.expectEqual(entry.index, (try replica.orderedApplyReceipt()).?.index);
     try std.testing.expectEqual(record.lsn, try replica.replicationAppliedSequence());
+
+    const resolution = try ha_effects_mod.encodeDagPublicationResolutionAlloc(alloc, .{
+        .entry = .{ .term = 2, .index = 9 },
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(4), .admission_digest = @splat(5), .expires_at_unix_ns = 200 },
+        .seal = .{
+            .upload = .{ .namespace = ns, .digest = @splat(6), .root = @splat(7), .created_index = 5 },
+            .source_binding_digest = @splat(8),
+        },
+        .outcome = .aborted,
+        .commit_version = 100,
+        .resolved_participant = null,
+        .acceptances = &.{},
+    });
+    defer alloc.free(resolution);
+    const terminal_lsn = try @import("effects.zig").appendEncodedBatchMutationRequest(&stream, resolution, .{ .table_id = 9, .shard_id = 3 });
+    fetch.from_lsn = terminal_lsn;
+    fetch.artifact_journal_format = replication_effects_mod.dag_publication_activation_journal_version;
+    try std.testing.expectError(error.ArtifactJournalFormatUpgradeRequired, api.startReplication(alloc, &stream, fetch));
+    fetch.artifact_journal_format = api.dag_publication_resolution_journal_reader;
+    var terminal_response = try api.startReplication(alloc, &stream, fetch);
+    defer terminal_response.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), terminal_response.records.len);
+    const terminal_record = try ha_replication_record_mod.decode(terminal_response.records[0].encoded);
+    try std.testing.expectEqualSlices(u8, resolution, terminal_record.payload);
 }
 
 test "db graph endpoint cleanup pages HA mirrors exact effects across directory progress" {
