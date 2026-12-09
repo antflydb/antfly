@@ -898,7 +898,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addCuratedTestRunArtifact(b, parent_match_all_tests, &parent_match_all_filters).step);
     const logical_db_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "logical query primary", "logical query sort", "logical source certificates" },
+        .filters = &.{
+            "logical query primary",
+            "logical query sort",
+            "logical source certificates",
+            "bounded stored residual",
+            "prepared pattern filters retain lazy regex allocator ownership",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const logical_db_step = b.step("logical-field-db-test", "Run logical-field native primary and indexed query contracts");
@@ -907,6 +913,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_proof_registry.zig"),
         .target = antfly_test_mod.resolved_target,
         .optimize = antfly_test_mod.optimize,
+        .imports = &.{.{ .name = "antfly_platform", .module = antfly_test_mod.import_table.get("antfly_platform").? }},
     }) });
     const source_proof_run = b.addRunArtifact(source_proof_tests);
     logical_db_step.dependOn(&source_proof_run.step);
