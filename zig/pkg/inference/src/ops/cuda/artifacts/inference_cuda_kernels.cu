@@ -5178,6 +5178,89 @@ extern "C" __global__ void antfly_paged_score_f16_hd256_warp_per_key(ANTFLY_GQA_
 extern "C" __global__ void antfly_paged_score_f16_hd512_warp_per_key(ANTFLY_GQA_SCORE_PARAMS) {
     antfly_paged_score_f16_warp_per_key<512>(ANTFLY_GQA_SCORE_ARGS);
 }
+
+template<unsigned Count, typename Element>
+struct alignas(Count * sizeof(Element)) antfly_score_vector { Element data[Count]; };
+
+// A lane owns a consecutive vector within a 32-column dot. Each warp covers
+// all Width columns. The register and subwarp folds reproduce the two trees
+// in antfly_paged_score_f16_warp_per_key, including each F32 rounding point.
+template<unsigned Width, unsigned Heads, unsigned Vector>
+__device__ __forceinline__ void antfly_score_f16_contiguous_vector(ANTFLY_GQA_SCORE_PARAMS) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    if (!kv_seq_len || query_position_offset < kv_position_offset) return;
+    unsigned begin = 0, end = 0;
+    ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+        kv_position_offset, sliding_window, begin, end)
+
+    constexpr unsigned groups = Width / 32;
+    constexpr unsigned lanes = 32 / groups;
+    constexpr unsigned vectors = groups / Vector;
+    const unsigned tiles = (score_capacity + 7) / 8;
+    const unsigned head = blockIdx.x / tiles * Heads;
+    const unsigned offset = blockIdx.x % tiles * 8 + threadIdx.x / 32;
+    if (end > physical_token_capacity || offset >= end - begin || end - begin > score_capacity) return;
+
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned base = lane / lanes * 32 + lane % lanes * Vector;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const half* key = (const half*)(k + size_t(offset + begin) * key_row_bytes) + kv_head * Width;
+    float products[Heads][vectors][Vector];
+    #pragma unroll
+    for (unsigned a = 0; a < vectors; ++a) {
+        const unsigned col = base + a * lanes * Vector;
+        auto keys = *reinterpret_cast<const antfly_score_vector<Vector, half>*>(key + col);
+        #pragma unroll
+        for (unsigned h = 0; h < Heads; ++h) {
+            auto queries = *reinterpret_cast<const antfly_score_vector<Vector, float>*>(q + (head + h) * Width + col);
+            #pragma unroll
+            for (unsigned v = 0; v < Vector; ++v)
+                products[h][a][v] = __fmul_rn(queries.data[v], __half2float(keys.data[v]));
+        }
+    }
+    #pragma unroll
+    for (unsigned h = 0; h < Heads; ++h) {
+        #pragma unroll
+        for (unsigned step = vectors / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned a = 0; a < step; ++a) {
+                #pragma unroll
+                for (unsigned v = 0; v < Vector; ++v)
+                    products[h][a][v] = __fadd_rn(products[h][a][v], products[h][a + step][v]);
+            }
+        }
+        #pragma unroll
+        for (unsigned step = lanes / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned v = 0; v < Vector; ++v) {
+                float peer = __shfl_down_sync(0xffffffffu, products[h][0][v], step, lanes);
+                products[h][0][v] = __fadd_rn(products[h][0][v], peer);
+            }
+        }
+        #pragma unroll
+        for (unsigned step = Vector / 2; step; step /= 2) {
+            #pragma unroll
+            for (unsigned v = 0; v < step; ++v)
+                products[h][0][v] = __fadd_rn(products[h][0][v], products[h][0][v + step]);
+        }
+        float dot = products[h][0][0];
+        #pragma unroll
+        for (unsigned step = 16; step >= lanes; step /= 2)
+            dot = __fadd_rn(dot, __shfl_down_sync(0xffffffffu, dot, step));
+        float scale;
+        asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"((float)head_dim));
+        if (!lane) scores[(head + h) * score_capacity + offset] = __fmul_rn(dot, scale);
+    }
+}
+
+extern "C" __global__ void antfly_contiguous_score_f16_hd256_vec2(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_score_f16_contiguous_vector<256, 1, 2>(ANTFLY_GQA_SCORE_ARGS);
+}
+extern "C" __global__ void antfly_contiguous_score_f16_hd512_pair_vec8(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_score_f16_contiguous_vector<512, 2, 8>(ANTFLY_GQA_SCORE_ARGS);
+}
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200

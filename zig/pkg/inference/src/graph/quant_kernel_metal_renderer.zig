@@ -496,9 +496,9 @@ pub fn renderCompatibilityRuntimeAttention(allocator: std.mem.Allocator) ![]u8 {
     try renderPagedAttention1xBody(allocator, &out, "antfly_paged_attention_f16_1x_nt1024", .{ .threads_per_threadgroup = 1024, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree }, .runtime);
     try out.appendSlice(allocator,
         \\kernel void antfly_paged_prefill_f16_hd256_ordered_query_pair(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device float *output [[buffer(5)]], constant antfly_metal_paged_attention_params &p [[buffer(6)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
-        \\    threadgroup float2 scores[870];
+        \\    threadgroup float4 scores[870];
         \\    threadgroup uint physical[870];
-        \\    threadgroup float2 partials[256];
+        \\    threadgroup float4 partials[256];
         \\    antfly_paged_ordered_query_pair(q, encoded_key, v_bytes, block_table, output, p, scores, physical, partials, tid, lane, sgitg, tg);
         \\}
         \\

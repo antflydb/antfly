@@ -110,5 +110,16 @@
     "after.msl": "af742acea10a5b9786d0bf887aed0436529c5e7c3754041924d582b27075f7d1",
     "sub.m": "ef98a02844b511d7386eab855576a168811ea2508a69fd73422b6bd5a4275e93"
   },
-  "decision": "The 2\u00d72 tile saved 76 ms on first prefill with 32 verified output IDs, and 79 ms on fresh-KV repeat (830 ms vs 909 ms on both bracket controls). Below the 85 ms gate; stopped before 512-token qualification. Default unchanged."
+  "decision": "The 2×2 tile saved 76 ms on first prefill with 32 verified output IDs, and 79 ms on fresh-KV repeat (830 ms vs 909 ms on both bracket controls). Below the 85 ms gate; stopped before 512-token qualification. Default unchanged.",
+  "frozen_512_screen": {
+    "host": "Stinkbug M4 Max",
+    "package_kind": "runtime source substitution, same production control binary",
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "verified_output_ids_per_request": 512,
+    "uncached_requests_in_process": 2,
+    "first_prefill_ms": 928,
+    "second_prefill_ms": 832,
+    "first_decode_ms": 6869,
+    "second_decode_ms": 6795
+  }
 }

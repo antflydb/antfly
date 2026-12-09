@@ -22674,6 +22674,7 @@ pub extern fn antfly_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_d
     paged_v_row_stride: usize,
     suffix_tokens: usize,
 ) c_int;
+pub extern fn antfly_metal_q4_qkv_shared_input_available(runtime: ?*const RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_encode_quantized_qkv(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
@@ -22695,6 +22696,7 @@ pub extern fn antfly_metal_encode_quantized_qkv(
     v_output_handle: ?*anyopaque,
     v_offset: usize,
     scratch: ?*anyopaque,
+    shared_input_only: u32,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_apply_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
@@ -29580,6 +29582,38 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
     q_out_dim: usize,
     kv_out_dim: usize,
 ) !?RuntimeLinearTripleResult {
+    return tryGroupedQkv(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_out_dim, kv_out_dim, false);
+}
+
+pub fn tryApplySharedInputQuantizedLinearQkv(
+    self: anytype,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    q_out_dim: usize,
+    kv_out_dim: usize,
+) !?RuntimeLinearTripleResult {
+    if (rows != 1 or in_dim != 2816 or q_out_dim != 4096 or kv_out_dim != 2048) return null;
+    const runtime = self.raw_decode_runtime orelse return null;
+    if (antfly_metal_q4_qkv_shared_input_available(runtime) == 0) return null;
+    return tryGroupedQkv(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_out_dim, kv_out_dim, true);
+}
+
+fn tryGroupedQkv(
+    self: anytype,
+    q_slot: usize,
+    k_slot: usize,
+    v_slot: usize,
+    input: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    q_out_dim: usize,
+    kv_out_dim: usize,
+    shared_input_only: bool,
+) !?RuntimeLinearTripleResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or rows == 0) return null;
@@ -29606,7 +29640,7 @@ pub fn tryApplyGroupedQuantizedLinearQkv(
             else => return err,
         };
     }
-    const rc = antfly_metal_encode_quantized_qkv(runtime, @backingInt(q_format), @backingInt(k_format), @backingInt(v_format), q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, planes[0].deviceHandle(), planes[0].deviceByteOffset(), planes[1].deviceHandle(), planes[1].deviceByteOffset(), planes[2].deviceHandle(), planes[2].deviceByteOffset(), scratch.deviceHandle());
+    const rc = antfly_metal_encode_quantized_qkv(runtime, @backingInt(q_format), @backingInt(k_format), @backingInt(v_format), q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, planes[0].deviceHandle(), planes[0].deviceByteOffset(), planes[1].deviceHandle(), planes[1].deviceByteOffset(), planes[2].deviceHandle(), planes[2].deviceByteOffset(), scratch.deviceHandle(), @intFromBool(shared_input_only));
     if (!try ordinaryProjectionDispatch(rc)) return null;
     for (&planes, [3]usize{ q_slot, k_slot, v_slot }, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim }) |*output, slot, width| {
         if (!applyRuntimeLinearBiasDevice(self, slot, output, rows, width)) return error.MetalProjectionBiasDispatchFailed;

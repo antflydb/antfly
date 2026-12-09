@@ -2780,6 +2780,8 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
+    contiguous_score_f16_hd256_vec2: driver_mod.CUfunction = null,
+    contiguous_score_f16_hd512_pair_vec8: driver_mod.CUfunction = null,
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
     paged_attention_f16_q2_f32: driver_mod.CUfunction = null,
     paged_weights_f16_q2_f32: driver_mod.CUfunction = null,
@@ -3143,6 +3145,8 @@ pub const KernelModule = struct {
             std.mem.eql(u8, field, "paged_value_f16_warp_prefix") or
             std.mem.eql(u8, field, "value_contiguous_f16_pair2_prefetch32_warp_prefix") or
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_prefetch32_warp_prefix")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "contiguous_score_f16_hd256_vec2") or
+            std.mem.eql(u8, field, "contiguous_score_f16_hd512_pair_vec8")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -11134,8 +11138,20 @@ pub const KernelModule = struct {
         if (plan.launch.grid != .batch_query_heads_by_splits or consume_launch.grid != expected_consume_grid) {
             return error.InvalidCudaState;
         }
+        const vector_score = if (warp_value != null and r.block_count == 0 and r.physical_token_capacity == 544 and
+            score_capacity_u32 == 544 and r.num_heads == 16 and r.format == 2 and
+            r.q.ptr % 32 == 0 and r.k.ptr % 16 == 0 and r.key_row_bytes % 16 == 0 and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VECTOR_SCORE", true))
+            switch (r.head_dim) {
+                256 => if (r.num_kv_heads == 8 and r.sliding_window == 1024) self.contiguous_score_f16_hd256_vec2 else null,
+                512 => if (r.num_kv_heads == 2 and r.sliding_window == 0) self.contiguous_score_f16_hd512_pair_vec8 else null,
+                else => null,
+            }
+        else
+            null;
+        const score_heads = if (vector_score != null and r.head_dim == 512) r.num_heads / 2 else r.num_heads;
         const score_tiles: usize = if (warp_score != null) (score_capacity_u32 + 7) / 8 else plan.lowering.kv_splits;
-        const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, score_tiles));
+        const score_grid_x = try toU32(try checkedTensorElements(score_heads, score_tiles));
         const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
         const consume_threads: u32 = if (local_contiguous_value != null) 32 else if (short_contiguous_value != null) 64 else if (warp_value != null) 128 else consume_launch.threads_per_block;
         const column_tiles = if (warp_value != null) r.head_dim / 128 else 1;
@@ -11183,7 +11199,7 @@ pub const KernelModule = struct {
         }
         try ctx.makeCurrent();
         try ctx.launchKernel(
-            score,
+            vector_score orelse score,
             score_grid_x,
             1,
             1,

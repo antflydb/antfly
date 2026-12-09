@@ -7655,6 +7655,23 @@ fn decoderBlockImpl(
             }
         }
 
+        if (decode_context) |dc| {
+            if (dc.discard_a4b_prefill_tail and layer + 1 == config.num_hidden_layers and
+                trace_sink == null and dc.selection_query_capture == null and !shares_kv and
+                dc.kv_batch == null and getenvBool("ANTFLY_METAL_A4B_SEED_FINAL_PREFILL_KV"))
+            {
+                var attention = attentionContext(seq_len, dc);
+                attention.layer_index = kv_layer_index;
+                attention.sliding_window = if (!disableSlidingAttentionDebug() and config.layerUsesSlidingAttention(layer)) config.sliding_window else 0;
+                const key = if (qk_already_roped) K_attn else try applyUniformBatchRope(cb, K_attn, batch, dc.query_sequence_len, head_dim, config.layerRopeActiveDim(layer), config.layerRopeEffectiveTheta(layer), config.rope_freq_scale, positionOffset(seq_len, dc.query_sequence_len, dc), config.rope_layout == .consecutive_pairs);
+                defer if (key != K_attn) freeTensorWithCleanup(cb, key, raw_overrides.cleanup);
+                // Seed the same rotated key and normalized value used by attention.
+                // A backend that declines continues through ordinary attention.
+                if (try cb.seedPagedAttentionSpan(&.{ .k = key, .v = V_normed, .attention = attention, .num_kv_heads = num_kv_heads, .head_dim = head_dim }))
+                    return cb.sliceRows2D(allocator, hidden, 0, total, hidden_size);
+            }
+        }
+
         // Attention (with optional RoPE)
         const attn_core_started_at = monotonicNowNs();
         const attn_out = if (qk_already_roped)

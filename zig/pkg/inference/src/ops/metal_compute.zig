@@ -35190,7 +35190,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.timing_stats.active_decode_q_linear_ops += 1;
         } else {
             const qkv_planned = attention_setup_plan.beforeNext();
-            if (layer.moe != null and !use_a4b_packed_qkv) {
+            const separate_a4b = layer.moe != null and !use_a4b_packed_qkv;
+            const shared_qkv = if (separate_a4b) try metal_runtime.tryApplySharedInputQuantizedLinearQkv(
+                self.provider_impl,
+                layer.q_linear_slot,
+                layer.k_linear_slot,
+                layer.v_linear_slot,
+                projection_input_mt,
+                1,
+                request.hidden_size,
+                attention_input_size,
+                kv_dim,
+            ) else null;
+            if (shared_qkv) |qkv| {
+                q_projected = qkv.first;
+                have_q_projected = true;
+                k_projected = qkv.second;
+                v_projected = qkv.third;
+            } else if (separate_a4b) {
                 // Keep A4B's prepared decode numerically aligned with the
                 // qualified graph lane.  The paired K/V Q4_0 epilogue has a
                 // different reduction order from three standalone linears;

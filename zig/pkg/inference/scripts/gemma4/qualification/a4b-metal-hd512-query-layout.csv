@@ -11,3 +11,12 @@ Apple M4 Max,threadgroup_query_two_heads,166,3750,4.2557,4.2572,1359872,6,5
 Apple M4 Max,packed_kv_two_heads,870,870,3.7070,3.8145,7127040,6,5
 Apple M4 Max,packed_kv_two_heads,896,3584,17.3233,22.6804,7340032,6,5
 Apple M4 Max,packed_kv_two_heads,166,3750,4.4807,6.1627,1359872,6,5
+Apple M4 Max,fragment_scale,870,870,4.4736,4.3610,7127040,6,5
+Apple M4 Max,fragment_scale,896,3584,16.5901,16.4298,7340032,6,5
+Apple M4 Max,fragment_scale,166,3750,4.4008,4.2925,1359872,6,5
+Apple M4 Max,paired_key_tiles,870,870,3.4487,4.3777,7127040,6,5
+Apple M4 Max,paired_key_tiles,896,3584,16.5218,19.7177,7340032,6,5
+Apple M4 Max,paired_key_tiles,166,3750,4.3714,4.9808,1359872,6,5
+Apple M4 Max,paired_query_panels,870,870,3.5919,3.4581,7127040,6,5
+Apple M4 Max,paired_query_panels,896,3584,16.9941,16.9870,7340032,6,5
+Apple M4 Max,paired_query_panels,166,3750,4.2306,4.3425,1359872,6,5

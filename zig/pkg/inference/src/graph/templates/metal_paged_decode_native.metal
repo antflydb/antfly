@@ -173,8 +173,8 @@ __attribute__((always_inline)) inline void antfly_paged_decode_body(device const
     }
 }
 
-// Two consecutive full-prefix queries share key and value fetches. Keep
-// each query's 32-lane dot, 256-thread softmax tree and chronological P×V.
+// Two query rows and both GQA query heads reuse each K/V load. Each component
+// retains its 32-lane dot, 256-thread softmax tree and chronological P×V.
 template<typename Params>
 inline void antfly_paged_ordered_query_pair(device const float *q,
                                      device const uchar *encoded_key,
@@ -182,11 +182,11 @@ inline void antfly_paged_ordered_query_pair(device const float *q,
                                      device const uint *block_table,
                                      device float *output,
                                      constant Params &p,
-                                     threadgroup float2 *scores, threadgroup uint *physical,
-                                     threadgroup float2 *partials,
+                                     threadgroup float4 *scores, threadgroup uint *physical,
+                                     threadgroup float4 *partials,
                                      ushort tid, ushort lane, ushort group, uint2 tg) {
     constexpr uint rows = 870u, dim = 256u, threads = 256u, groups = threads / 32u;
-    const uint q0 = tg.x * 2u, head = tg.y;
+    const uint q0 = tg.x * 2u, head = tg.y * 2u;
     if (q0 >= rows || head >= p.num_heads) return;
     const uint end0 = q0 + 1u, end1 = q0 + 2u;
     const uint q_stride = p.num_heads * dim;
@@ -194,16 +194,17 @@ inline void antfly_paged_ordered_query_pair(device const float *q,
     const uint kv_head_base = (head / (p.num_heads / p.num_kv_heads)) * dim;
     const float scale = rsqrt(float(dim));
 
-    float2 query[8];
+    // Components are (row 0, row 1) for each of two query heads sharing this KV head.
+    float4 query[8];
     #pragma clang loop unroll(full)
     for (uint i = 0; i < 8u; ++i) {
         uint offset = q_start + uint(lane) + 32u * i;
-        query[i] = float2(q[offset], q[offset + q_stride]);
+        query[i] = float4(q[offset], q[offset + q_stride], q[offset + dim], q[offset + q_stride + dim]);
     }
     for (uint key_base = 0; key_base < end1; key_base += groups) {
         const uint key = key_base + uint(group);
         const uint token = key < end1 ? antfly_paged_attention_1x_page_token(block_table, p, key) : 0xffffffffu;
-        float2 dot = float2(0.0f);
+        float4 dot = float4(0.0f);
         if (token != 0xffffffffu) {
             const device half *k = reinterpret_cast<const device half *>(encoded_key + token * p.key_row_bytes);
             #pragma clang loop unroll(full)
@@ -213,30 +214,32 @@ inline void antfly_paged_ordered_query_pair(device const float *q,
         constexpr float masked = -3.402823466e+38f;
         float s0 = token != 0xffffffffu && key < end0 ? simd_sum(dot.x) * scale : masked;
         float s1 = token != 0xffffffffu ? simd_sum(dot.y) * scale : masked;
+        float s2 = token != 0xffffffffu && key < end0 ? simd_sum(dot.z) * scale : masked;
+        float s3 = token != 0xffffffffu ? simd_sum(dot.w) * scale : masked;
         if (lane == 0u && key < end1) {
-            scores[key] = float2(isfinite(s0) ? s0 : masked, isfinite(s1) ? s1 : masked);
+            scores[key] = float4(isfinite(s0) ? s0 : masked, isfinite(s1) ? s1 : masked, isfinite(s2) ? s2 : masked, isfinite(s3) ? s3 : masked);
             physical[key] = token == 0xffffffffu ? 0u : token;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     constexpr float masked = -3.402823466e+38f;
-    float2 local_best = float2(masked);
+    float4 local_best = float4(masked);
     for (uint key = uint(tid); key < end1; key += threads)
         local_best = max(local_best, scores[key]);
-    local_best = float2(simd_max(local_best.x), simd_max(local_best.y));
+    local_best = float4(simd_max(local_best.x), simd_max(local_best.y), simd_max(local_best.z), simd_max(local_best.w));
     if (lane == 0u) partials[group] = local_best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float2 row_partial = uint(lane) < groups ? partials[lane] : float2(masked);
-    const float2 best = float2(simd_max(row_partial.x), simd_max(row_partial.y));
+    const float4 row_partial = uint(lane) < groups ? partials[lane] : float4(masked);
+    const float4 best = float4(simd_max(row_partial.x), simd_max(row_partial.y), simd_max(row_partial.z), simd_max(row_partial.w));
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float2 sum = float2(0.0f);
+    float4 sum = float4(0.0f);
     for (uint key = uint(tid); key < end1; key += threads) {
-        const float2 score = scores[key];
+        const float4 score = scores[key];
         float e0 = best.x > -3.0e+38f && score.x > -3.0e+38f ? exp(score.x - best.x) : 0.0f;
         float e1 = best.y > -3.0e+38f && score.y > -3.0e+38f ? exp(score.y - best.y) : 0.0f;
-        scores[key] = float2(isfinite(e0) ? e0 : 0.0f, isfinite(e1) ? e1 : 0.0f);
+        float e2 = best.z > -3.0e+38f && score.z > -3.0e+38f ? exp(score.z - best.z) : 0.0f;
+        float e3 = best.w > -3.0e+38f && score.w > -3.0e+38f ? exp(score.w - best.w) : 0.0f;
+        scores[key] = float4(isfinite(e0) ? e0 : 0.0f, isfinite(e1) ? e1 : 0.0f, isfinite(e2) ? e2 : 0.0f, isfinite(e3) ? e3 : 0.0f);
         sum += scores[key];
     }
     partials[tid] = sum;
@@ -246,38 +249,41 @@ inline void antfly_paged_ordered_query_pair(device const float *q,
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (group == 0u) {
-        float2 total = partials[lane];
+        float4 total = partials[lane];
         for (ushort stride = 16u; stride != 0u; stride >>= 1u) {
-            float2 peer = float2(simd_shuffle_down(total.x, stride), simd_shuffle_down(total.y, stride));
+            float4 peer = float4(simd_shuffle_down(total.x, stride), simd_shuffle_down(total.y, stride), simd_shuffle_down(total.z, stride), simd_shuffle_down(total.w, stride));
             if (lane < stride) total += peer;
         }
         if (lane == 0u) partials[0] = total;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float2 total = partials[0];
-    const float2 inv = float2(total.x > 0.0f ? 1.0f / total.x : 0.0f,
-                             total.y > 0.0f ? 1.0f / total.y : 0.0f);
+    const float4 total = partials[0];
+    const float4 inv = float4(total.x > 0.0f ? 1.0f / total.x : 0.0f,
+                             total.y > 0.0f ? 1.0f / total.y : 0.0f,
+                             total.z > 0.0f ? 1.0f / total.z : 0.0f,
+                             total.w > 0.0f ? 1.0f / total.w : 0.0f);
     for (uint key = uint(tid); key < end1; key += threads) scores[key] *= inv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     const device half *v = reinterpret_cast<const device half *>(v_bytes) + kv_head_base + tid;
-    float2 accum = float2(0.0f);
+    float4 accum = float4(0.0f);
     uint key = 0;
     for (; end1 - key >= 4u; key += 4u) {
         float4 values;
         #pragma clang loop unroll(full)
-        for (uint j = 0; j < 4u; ++j) values[j] = float(v[physical[key+j] * p.v_row_stride]);
+        for (uint j = 0; j < 4u; ++j) values[j] = float(v[physical[key + j] * p.v_row_stride]);
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 4u; ++j) {
-            const float2 weight = scores[key+j];
-            accum += weight * select(float2(values[j]), float2(0.0f), weight == 0.0f);
+            const float4 weight = scores[key + j];
+            accum += weight * select(float4(values[j]), float4(0.0f), weight == 0.0f);
         }
     }
     for (; key < end1; ++key) {
-        const float2 weight = scores[key];
+        const float4 weight = scores[key];
         const float value = float(v[physical[key] * p.v_row_stride]);
-        accum += weight * select(float2(value), float2(0.0f), weight == 0.0f);
+        accum += weight * select(float4(value), float4(0.0f), weight == 0.0f);
     }
     output[q_start + tid] = accum.x;
     output[q_start + q_stride + tid] = accum.y;
+    output[q_start + dim + tid] = accum.z;
+    output[q_start + q_stride + dim + tid] = accum.w;
 }

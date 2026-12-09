@@ -1,0 +1,112 @@
+{
+  "host": "Wolfspider",
+  "package_sha256": "f66d909376de962f7d759cf7e6ab77a395c5bf60bfb596c8a8d09bfa322faaef",
+  "workload": "3750-token alternate fixed prompt, F16 KV, 896-row prefill, raw greedy generation, resident Q4_0; load once then repeat with zero cached prompt rows. Timed instrumented A/B repeats perform identical QKV dispatch interception bookkeeping. Times cover inner decoding of the second request.",
+  "warm_attribution": {
+    "fresh_kv_sampled_frames": 8,
+    "warm_decode_ms_per_step": {
+      "token_embedding": 0.0055,
+      "attention_pre_norm": 0.2762,
+      "attention_q_linear": 0.9971,
+      "attention_k_linear": 0.5516,
+      "attention_v_linear": 0.5145,
+      "q_head_norm_rope": 0.2285,
+      "k_head_norm_rope": 0.1931,
+      "v_norm": 0.1103,
+      "kv_write": 0.1554,
+      "paged_attention": 2.2635,
+      "attention_output_linear": 1.0431,
+      "attention_post_norm_residual": 0.1833,
+      "ffn_pre_norm_triple": 0.1795,
+      "shared_ffn": 1.5812,
+      "router_linear": 0.9691,
+      "router_topk": 0.6852,
+      "moe_gate_up": 1.8257,
+      "moe_activation": 0.1354,
+      "moe_down": 0.9999,
+      "moe_reduce": 0.1797,
+      "parallel_ffn_post_residual": 0.2935,
+      "layer_output_scale": 0.0736,
+      "tail_final_norm": 0.0094,
+      "tail_lm_head": 1.9024,
+      "tail_argmax": 0.0126
+    },
+    "source": "counter-apportioned Metal roofline intervals at decode frames 1/5/9/13/17/21/25/29 on the second request",
+    "dispatch_sample_sha256": "c50c61622d462435a9b4229948b1acee3a77d4803fb81d90537b72d689a7b313"
+  },
+  "pinned_operation_ms_per_step": {
+    "query": 0.73785,
+    "key": 0.37741,
+    "value": 0.30931,
+    "receipt": "a4b-metal-matched-decode-ops.json"
+  },
+  "captured_shape": {
+    "local_layers": 25,
+    "input_width": 2816,
+    "query_width": 4096,
+    "key_value_width": 2048
+  },
+  "isolated_replay": {
+    "weights": "25 on-host GGUF local attention layers, deterministic synthetic F32 input per layer",
+    "comparison_words_per_run": 204800,
+    "warmups": 1,
+    "runs_after_warmup": 9,
+    "units": "GPU elapsed ms for 25 layers per step",
+    "variants": [
+      "three ordinary standalone dispatches",
+      "two query, one key and one value per SIMD group",
+      "four query, two key and two value",
+      "eight query, four key and four value"
+    ],
+    "per_arm_warm_medians_ms": [
+      1.74354,
+      1.06454,
+      1.15837,
+      1.24512
+    ],
+    "all_runs_bit_identical": true,
+    "raw_measurements_csv_sha256": "3713e6fee5409f0bc4d163eb21fc389046a4e6ebf9ea34025822d421671bcbe9",
+    "math_mode": "Both replay shaders used safe math. Only the separate production-math shadow test compares actual CLI words."
+  },
+  "whole_request_runs": [],
+  "implementation": {
+    "env": "ANTFLY_INFERENCE_METAL_Q4_QKV_SHARED_INPUT=1",
+    "native_stage": "antfly_q4_0_qkv_mmv_2q1k1v",
+    "word_verification": "The PSO shares the ordinary Q4_0 small projection arithmetic and Metal library math mode. Each SIMD group owns two query rows and one row each of key and value."
+  },
+  "stinkbug": {
+    "inputs": 870,
+    "output_cap": 512,
+    "prompt_ids_sha256": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+    "validation": {
+      "actual_cli_word_comparison": "870/32, 25 local layers per step, 31 steps per request, two distinct empty KV caches, Q=4096/K=2048/V=2048 F32 values per layer",
+      "words": 12697600,
+      "mismatches_precise_library": 11281022,
+      "mismatches_shipping_library": 0,
+      "first_and_repeat_frozen_ids_per_arm": 512
+    },
+    "corrected_math_one_pair": {
+      "sequence": [
+        "fused",
+        "control"
+      ],
+      "first_decode_inner_ms": {
+        "control": 6888,
+        "fused": 6666
+      },
+      "repeat_decode_inner_ms": {
+        "control": 6815,
+        "fused": 6578
+      },
+      "fused_groups_per_process": 25550,
+      "timing_scope": "Both arms have the same dispatch hook; the candidate substitutes the generated shader. This single pair establishes a pilot advantage, with packaged native dispatch qualification tracked separately."
+    },
+    "evidence_directory": "~/antfly/.benchmark-results/a4b/goal-qkv-shared-input",
+    "receipts": [
+      "hook-shadow.report.json",
+      "hook-shadowfast.report.json",
+      "alt-fast512.report.json",
+      "hook-fast512.report.json"
+    ]
+  }
+}
