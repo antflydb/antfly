@@ -685,6 +685,44 @@ exchange. It does not establish that a checkpoint is authorized by a
 post-quantum cohort identity. The current Ed25519-only application protocols
 remain a migration gate even when a strict TLS proxy is in place.
 
+The checkpoint proof format carries a fixed-size ML-DSA-87
+countersignature alongside the original Ed25519 route proof. It binds
+both enrolled verifier fingerprints, the exact Ed25519 signature, and a
+SHA-384 digest of the canonical route fields. Offers, snapshot requests,
+grants, receipts and capability probes each use a distinct signing
+context. The verifier takes the public key from enrollment and rejects
+an absent extension when the minimum proof algorithm requires ML-DSA-87.
+Focused tests cover the proof format and the metadata policy that binds
+activation to a cluster and data group. The policy comparison rejects
+replacement snapshots that remove an activation, rewind its revision,
+or change its cohort at the same revision. The offer transport can
+use these proofs through an authority port. The live metadata resolver,
+snapshot grants and metadata snapshot installation still need wiring.
+[Checkpoint proof format](pkg/antfly/src/raft/transport/managed_checkpoint_proof.zig) · [Checkpoint proof policy](pkg/antfly/src/metadata/managed_checkpoint_policy.zig)
+
+For chunked transfers, verify ML-DSA-87 during grant negotiation. Give
+the recipient a short-lived read capability scoped to that transfer,
+its immutable checkpoint, the two enrolled roots and the current
+policy revision. Use the capability for manifest and chunk requests.
+The reader retains the donor's signed receipt and checks current
+authority again before selecting the recovered checkpoint. This keeps
+signature verification and multi-kilobyte proofs out of the chunk
+loop. Keep the capability issuer's authentication key local to the
+donor process so restart, expiry and authority changes force a fresh
+grant. The 76-byte capability format has a focused test. Snapshot
+routes still need to mint and verify it.
+[Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
+
+Authorize strict mode with an approval from every voter in the
+committed cohort. Each approval binds the current leader term,
+catalog revision, activation nonce, physical root and reporter
+incarnation. Commit approvals individually so cohort size does not
+force all signatures into one Raft command. Publish the floor only
+after checking all approvals against the current roster together.
+The approval verifier has a focused test. Publishing the votes and
+the floor still needs a metadata command.
+[Checkpoint activation approvals](pkg/antfly/src/raft/transport/managed_checkpoint_activation.zig)
+
 Bind the verifier generation to the admitted physical root and cohort.
 Rotate the sender and verifier under a committed policy that survives
 restart and restore. After promotion, exercise rejection of a fresh

@@ -1,0 +1,231 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Durable proof requirement for a managed Raft group. Absence means the
+//! upgrade has not activated. Once activated, no replacement metadata
+//! image may return the group to the legacy policy.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const incarnation = local.metadata_incarnation;
+const group_ids = local.common_group_ids;
+
+const magic = "AFCPQF1\x00";
+
+pub const Scope = struct {
+    metadata_incarnation: incarnation.MetadataClusterIncarnation,
+    data_group: u64,
+
+    fn validate(self: Scope) !void {
+        if (!group_ids.isDataGroupId(self.data_group) or !incarnation.isValid(self.metadata_incarnation))
+            return error.InvalidCheckpointProofPolicy;
+    }
+};
+
+pub const Activation = struct {
+    scope: Scope,
+    /// Committed metadata apply index of the activation decision.
+    revision: u64,
+    /// Fixed cohort digest from the same metadata decision. Transition
+    /// authorization must prove all voters of this cohort before publishing.
+    cohort: [32]u8,
+
+    pub const encoded_size = magic.len + 32 + 8 + 8 + 32;
+
+    fn validate(self: Activation) !void {
+        try self.scope.validate();
+        if (self.revision == 0 or std.mem.allEqual(u8, &self.cohort, 0))
+            return error.InvalidCheckpointProofPolicy;
+    }
+
+    pub fn encode(self: Activation) ![encoded_size]u8 {
+        try self.validate();
+        var bytes: [encoded_size]u8 = undefined;
+        bytes[0..magic.len].* = magic.*;
+        const fields = bytes[magic.len..];
+        fields[0..32].* = self.scope.metadata_incarnation;
+        std.mem.writeInt(u64, fields[32..40], self.scope.data_group, .big);
+        std.mem.writeInt(u64, fields[40..48], self.revision, .big);
+        fields[48..80].* = self.cohort;
+        return bytes;
+    }
+
+    pub fn decode(input: []const u8) !Activation {
+        if (input.len != encoded_size or !std.mem.startsWith(u8, input, magic))
+            return error.InvalidCheckpointProofPolicy;
+        const fields = input[magic.len..][0..80];
+        const activation: Activation = .{
+            .scope = .{
+                .metadata_incarnation = fields[0..32].*,
+                .data_group = std.mem.readInt(u64, fields[32..40], .big),
+            },
+            .revision = std.mem.readInt(u64, fields[40..48], .big),
+            .cohort = fields[48..80].*,
+        };
+        try activation.validate();
+        return activation;
+    }
+};
+
+/// Use the metadata cluster's existing group prefix for snapshot coverage.
+/// A cohort replacement still looks up the same policy key.
+pub fn key(buf: []u8, metadata_group: u64, data_group: u64) ![]const u8 {
+    if (!group_ids.isDataGroupId(data_group)) return error.InvalidCheckpointProofPolicy;
+    const prefix = try keyPrefix(buf, metadata_group);
+    const tail = try std.fmt.bufPrint(buf[prefix.len..], "{x:0>16}", .{data_group});
+    return buf[0 .. prefix.len + tail.len];
+}
+
+fn keyPrefix(buf: []u8, metadata_group: u64) ![]const u8 {
+    if (metadata_group == 0) return error.InvalidCheckpointProofPolicy;
+    return std.fmt.bufPrint(buf, "metadata:{x:0>16}:managed-checkpoint-proof-floor:", .{metadata_group});
+}
+
+fn dataGroupForKey(prefix: []const u8, row_key: []const u8) !?u64 {
+    if (!std.mem.startsWith(u8, row_key, prefix)) return null;
+    const tail = row_key[prefix.len..];
+    if (tail.len != 16) return error.InvalidCheckpointProofPolicy;
+    for (tail) |c| {
+        if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidCheckpointProofPolicy;
+    }
+    const group = std.fmt.parseInt(u64, tail, 16) catch return error.InvalidCheckpointProofPolicy;
+    if (!group_ids.isDataGroupId(group)) return error.InvalidCheckpointProofPolicy;
+    return group;
+}
+
+/// Resolve the floor for a live route from the current catalog image.
+/// The cohort at activation is evidence of rollout, while later admitted
+/// cohorts of the same group continue to inherit the strict policy.
+pub fn requiresMldsa87(scope: Scope, raw: ?[]const u8) !bool {
+    try scope.validate();
+    const encoded = raw orelse return false;
+    const current = try Activation.decode(encoded);
+    if (!std.meta.eql(scope, current.scope)) return error.InvalidCheckpointProofPolicy;
+    return true;
+}
+
+/// Compare one live row to its authenticated replacement before installing
+/// a metadata snapshot. A later committed activation may bind a successor
+/// cohort, but the same revision cannot name a different cohort.
+pub fn requireRetained(scope: Scope, previous: ?[]const u8, incoming: ?[]const u8, snapshot_index: u64) !void {
+    try scope.validate();
+    const candidate = if (incoming) |raw| blk: {
+        const activation = try Activation.decode(raw);
+        if (!std.meta.eql(scope, activation.scope) or activation.revision > snapshot_index)
+            return error.InvalidCheckpointProofPolicy;
+        break :blk activation;
+    } else null;
+    const raw = previous orelse return;
+    const old = try Activation.decode(raw);
+    if (!std.meta.eql(scope, old.scope)) return error.InvalidCheckpointProofPolicy;
+    const new = candidate orelse return error.CheckpointProofDowngrade;
+    if (new.revision < old.revision or
+        (new.revision == old.revision and !std.mem.eql(u8, &new.cohort, &old.cohort)))
+        return error.CheckpointProofDowngrade;
+}
+
+/// Called with the live rows and replacement rows from an authenticated
+/// metadata Raft snapshot. Only policy rows require auxiliary storage.
+pub fn requireSnapshotRetains(
+    alloc: std.mem.Allocator,
+    metadata_group: u64,
+    cluster: incarnation.MetadataClusterIncarnation,
+    existing: anytype,
+    incoming: anytype,
+    snapshot_index: u64,
+) !void {
+    var prefix_buf: [96]u8 = undefined;
+    const prefix = try keyPrefix(&prefix_buf, metadata_group);
+    const Retention = struct { previous: ?[]const u8 = null, observed: bool = false };
+    var policies = std.AutoHashMapUnmanaged(u64, Retention).empty;
+    defer policies.deinit(alloc);
+    for (existing) |row| {
+        const group = (try dataGroupForKey(prefix, row.key)) orelse continue;
+        const entry = try policies.getOrPut(alloc, group);
+        if (entry.found_existing) return error.InvalidCheckpointProofPolicy;
+        entry.value_ptr.* = .{ .previous = row.value };
+    }
+    var remaining = policies.count();
+    for (incoming) |row| {
+        const group = (try dataGroupForKey(prefix, row.key)) orelse continue;
+        const entry = try policies.getOrPut(alloc, group);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (entry.value_ptr.observed) return error.InvalidCheckpointProofPolicy;
+        const old = entry.value_ptr.previous;
+        try requireRetained(.{ .metadata_incarnation = cluster, .data_group = group }, old, row.value, snapshot_index);
+        entry.value_ptr.observed = true;
+        if (old != null) remaining -= 1;
+    }
+    if (remaining != 0) return error.CheckpointProofDowngrade;
+}
+
+test "managed checkpoint activation survives cold decode and rejects policy rewind" {
+    const t = std.testing;
+    const scope: Scope = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .data_group = 37 };
+    const activation: Activation = .{ .scope = scope, .revision = 51, .cohort = @splat(1) };
+    const encoded = try activation.encode();
+    try t.expectEqual(activation, try Activation.decode(&encoded));
+    try t.expect(!try requiresMldsa87(scope, null));
+    try t.expect(try requiresMldsa87(scope, &encoded));
+    try requireRetained(scope, &encoded, &encoded, 51);
+    try t.expectError(error.CheckpointProofDowngrade, requireRetained(scope, &encoded, null, 52));
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireRetained(scope, null, &encoded, 50));
+
+    var replacement = activation;
+    replacement.cohort = @splat(2);
+    var replacement_bytes = try replacement.encode();
+    try t.expectError(error.CheckpointProofDowngrade, requireRetained(scope, &encoded, &replacement_bytes, 52));
+    replacement.revision = 50;
+    replacement_bytes = try replacement.encode();
+    try t.expectError(error.CheckpointProofDowngrade, requireRetained(scope, &encoded, &replacement_bytes, 52));
+    replacement.revision = 52;
+    replacement_bytes = try replacement.encode();
+    try requireRetained(scope, &encoded, &replacement_bytes, 52);
+    try t.expect(try requiresMldsa87(scope, &replacement_bytes));
+    replacement.scope.data_group += 1;
+    replacement_bytes = try replacement.encode();
+    try t.expectError(error.InvalidCheckpointProofPolicy, requiresMldsa87(scope, &replacement_bytes));
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireRetained(scope, &encoded, &replacement_bytes, 52));
+    try t.expectError(error.InvalidCheckpointProofPolicy, requiresMldsa87(scope, encoded[1..]));
+    const wrong_cluster: Scope = .{ .metadata_incarnation = "1123456789abcdef0123456789abcdef".*, .data_group = scope.data_group };
+    try t.expectError(error.InvalidCheckpointProofPolicy, requiresMldsa87(wrong_cluster, &encoded));
+    try t.expectError(error.InvalidCheckpointProofPolicy, key(&.{}, 1, group_ids.main_metadata_group_id));
+    var buf: [96]u8 = undefined;
+    try t.expectEqualStrings("metadata:0000000000000001:managed-checkpoint-proof-floor:0000000000000025", try key(&buf, 1, scope.data_group));
+}
+
+test "managed checkpoint snapshot retention keeps every activated group" {
+    const t = std.testing;
+    const Row = struct { key: []const u8, value: []const u8 };
+    const cluster = "0123456789abcdef0123456789abcdef".*;
+    var first_key: [96]u8 = undefined;
+    var second_key: [96]u8 = undefined;
+    const first = try key(&first_key, 1, 37);
+    const second = try key(&second_key, 1, 38);
+    const first_policy: Activation = .{ .scope = .{ .metadata_incarnation = cluster, .data_group = 37 }, .revision = 11, .cohort = @splat(1) };
+    const second_policy: Activation = .{ .scope = .{ .metadata_incarnation = cluster, .data_group = 38 }, .revision = 12, .cohort = @splat(2) };
+    const first_bytes = try first_policy.encode();
+    const second_bytes = try second_policy.encode();
+    const live = [_]Row{ .{ .key = first, .value = &first_bytes }, .{ .key = second, .value = &second_bytes } };
+    const empty: []const Row = &.{};
+    try requireSnapshotRetains(t.allocator, 1, cluster, empty, &live, 12);
+    try requireSnapshotRetains(t.allocator, 1, cluster, &live, &live, 13);
+    try t.expectError(error.CheckpointProofDowngrade, requireSnapshotRetains(t.allocator, 1, cluster, &live, live[0..1], 13));
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, empty, &live, 11));
+    const swapped = [_]Row{ .{ .key = first, .value = &second_bytes }, .{ .key = second, .value = &first_bytes } };
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, &live, &swapped, 13));
+    const duplicate = [_]Row{ live[0], live[0] };
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, empty, &duplicate, 13));
+    try t.expectError(error.InvalidCheckpointProofPolicy, requireSnapshotRetains(t.allocator, 1, cluster, &duplicate, &live, 13));
+}
